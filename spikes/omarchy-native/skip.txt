@@ -1,0 +1,24 @@
+# Packages from upstream Omarchy's aarch64 default set (bin/omarchy-pkg-defaults aarch64 at the
+# pin) that the native spike leaves out, with the reason. Everything else upstream installs is
+# installed. Format: name, then the reason after #.
+
+# Docker and other container runtimes: need cgroup and overlay setups a chroot on the stock OS
+# does not give, and are not part of the desktop being measured.
+docker                  # Docker
+docker-buildx           # Docker
+docker-compose          # Docker
+ufw-docker              # Docker
+podman                  # container runtime (Docker's role)
+crun                    # container runtime (Docker's role)
+
+# GPU-only tools: the Paper Pro's GPU is off in the stock kernel.
+gpu-screen-recorder     # GPU video encoder
+gliff                   # remote desktop over GPU H.264
+
+# Local AI models: GPU and many GB of RAM; 2 GB here.
+omarchy-local-ai        # local model engine
+fantasi                 # image models (omarchy-local-ai)
+flowtunes               # music models (omarchy-local-ai)
+
+# x86-only: lets x86_64 binaries run on ARM (binfmt), not part of the desktop.
+qemu-user-static-binfmt # x86 emulation

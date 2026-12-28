@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omarkable.settings",
+  "name": "Settings",
+  "version": "1.0.0",
+  "author": "omarkable",
+  "description": "The gear: themes, wallpaper, Wake on LAN, the power menu and Settings in one dropdown",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Settings",
+    "description": "The gear: themes, wallpaper, Wake on LAN, the power menu and Settings in one dropdown",
+    "category": "System",
+    "allowMultiple": false
+  }
+}

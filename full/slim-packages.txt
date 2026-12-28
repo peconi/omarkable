@@ -1,0 +1,19 @@
+# omarkable full mode: packages removed from the slot copy when the light root has them (never
+# from the light root itself), with `pacman -Rns` (their dependencies that nothing else needs go
+# too). A package that other installed packages need is kept and reported. A name with a
+# leading "?" goes only while the slot would still be over the budget, in the order listed.
+# Nothing here may be in keep.txt (prepare refuses). Each can be installed again with pacman in
+# full mode; a large one belongs in data-apps.txt then.
+# Why: full mode has light mode's default app set (operator, 2026-12-25), its large apps on the
+# reMarkable's data partition (data-apps.txt), so only apps outside that set are left out here:
+# the other Chromium browsers and the CJK fonts (298 MiB). (The 1Password app joined the default
+# set on 2026-12-26 and is kept; keep.txt.)
+chromium
+google-chrome
+noto-fonts-cjk
+# only if the slot is still over the budget (in this order): vim duplicates neovim; Tailscale
+# runs in userspace mode only on the stock kernel; the GitHub and 1Password CLIs
+?vim
+?tailscale
+?github-cli
+?1password-cli

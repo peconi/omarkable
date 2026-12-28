@@ -1,0 +1,364 @@
+#!/bin/sh
+# session: the omarkable desktop in full mode, as the system service omarkable-session.service.
+#
+# Light mode runs sway in a chroot and the panel bridge on the stock side (device/bin/omarkable).
+# Full mode has no stock OS running and no xochitl: seatd, sway (as the session user, headless
+# backend plus libinput) and the bridge all run here, the bridge with the stock display runtime
+# that the installer copied into /usr/lib/omarkable/vendor (stock loader and glibc, see
+# docs/bridge.md "Full mode").
+#
+# Start order (docs/full-mode.md section 4a): the service starts beside omarkable-storage.service,
+# which opens the home on the reMarkable's data partition (about 5 s: OP-TEE, homekey, dm-crypt).
+# Meanwhile this script does what needs no home: its checks, seatd, and reading what the desktop
+# loads next into the page cache. Then it waits for omarkable-storage (wait_home) before the first
+# step that reads /home/omk: the sway config, the theme's wallpaper and Omarchy Shell all live there,
+# and everything sway starts inherits its working directory, so nothing of the desktop may start on
+# the slot's own /home/omk before the bind. After the wait it starts omarkable-session-home.target,
+# which keeps the stop order (this service stops before omarkable-storage unmounts the home).
+#
+# After the bridge has visibly driven the panel (display-controller interrupts counted in
+# /proc/interrupts), it writes /run/omarkable/panel-ready, which omarkable-session-ready.service and
+# the boot acknowledgement (boot-ok) wait for. Any of the three processes exiting ends the service;
+# systemd restarts it.
+# Settings: /var/lib/omarkable/state/session.conf, the same variables as light mode; the sway part
+# (output, wallpaper, touch and pen mapping, keyboard) comes from the root's omarkable-session-conf,
+# the same generator light mode uses, so both modes start the same desktop. OMK_BOOT_WARM=0 there turns
+# the page-cache warm-up off.
+# Power off and Reboot from the session (omarkable-power, Settings) leave state/requests/poweroff or
+# reboot and end sway; this script then powers off or reboots instead of restarting the desktop.
+set -u
+
+OMK_USER=omk
+OMK_UID=1000
+STATE=/var/lib/omarkable/state
+LOGS=/var/log/omarkable
+V=/usr/lib/omarkable/vendor
+PANEL=/usr/lib/omarkable/bin/omarkable-panel
+RUNDIR=/run/user/$OMK_UID
+LINGER_DIR=/var/lib/systemd/linger
+PATH_USER=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin
+SESSION_CONF_GEN=/usr/local/share/omarkable/libexec/omarkable-session-conf
+# How long to wait for omarkable-storage: its own limit is 150 s (TimeoutStartSec), then ensure-home
+# gives a temporary home.
+HOME_WAIT=160
+
+OMK_OUTPUT_MODE=2160x1620
+OMK_SCALE=1.75
+OMK_ROTATE=90
+OMK_TOUCH_MATRIX=""
+OMK_PEN_MATRIX=""
+OMK_PANEL_ARGS=""
+OMK_BOOT_WARM=1
+# shellcheck disable=SC1091
+[ -f "$STATE/session.conf" ] && . "$STATE/session.conf"
+
+mkdir -p "$LOGS" /run/omarkable
+up() { cut -d' ' -f1 /proc/uptime 2>/dev/null; }
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOGS/session.log" >&2; }
+die() { log "error: $*"; exit 1; }
+
+derived_matrix() {
+  case "$OMK_ROTATE" in
+    0) echo "1 0 0 0 1 0" ;;
+    90) echo "0 1 0 -1 0 1" ;;
+    180) echo "-1 0 1 0 -1 1" ;;
+    270) echo "0 -1 1 1 0 0" ;;
+    *) die "OMK_ROTATE must be 0, 90, 180 or 270" ;;
+  esac
+}
+
+# Sum of the display controller's interrupt counters over all CPUs (the CPU columns are the
+# numbers between the IRQ number and the controller name).
+lcdif_count() {
+  awk '/lcdif/ { for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i } END { print s + 0 }' /proc/interrupts
+}
+
+# What the desktop loads right after the home is open, in that order: sway, the wallpaper client,
+# the panel bridge with its display runtime, Omarchy Shell (Quickshell, its libraries, its QML).
+warm_list() {
+  for b in /usr/bin/sway /usr/bin/swaybg; do
+    [ -x "$b" ] && { echo "$b"; ldd "$b" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }'; }
+  done
+  echo "$PANEL"
+  find "$V/lib" -type f 2>/dev/null
+  if [ -x /usr/bin/quickshell ]; then
+    echo /usr/bin/quickshell
+    ldd /usr/bin/quickshell 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }'
+  fi
+  find /usr/share/omarchy/shell -type f 2>/dev/null
+}
+# Read that list into the page cache while the home opens (OP-TEE and dm-crypt mostly wait): at the
+# lowest CPU and I/O priority, in the background, never waited for, at most 30 s. Files read once more
+# by the desktop come from memory instead of the eMMC.
+WARM_PID=
+warm_start() {
+  [ "${OMK_BOOT_WARM:-1}" = 0 ] && return 0
+  (
+    warm_list | awk '!seen[$0]++' > /run/omarkable/boot-warm.list
+    exec timeout -k 2 30 nice -n 19 ionice -c 3 xargs -r -d '\n' -a /run/omarkable/boot-warm.list cat > /dev/null 2>&1
+  ) &
+  WARM_PID=$!
+}
+
+# The home: omarkable-storage.service opens it at every start (docs/storage.md). `systemctl start`
+# joins the start job systemd already runs for it and returns when that job is done, at once when the
+# home is already open (a restart of the desktop). Never fails the desktop: after HOME_WAIT,
+# ensure-home decides (the bound home, or a small temporary one).
+wait_home() {
+  if timeout -k 5 "$HOME_WAIT" systemctl start omarkable-storage.service >> "$LOGS/session.log" 2>&1; then
+    log "home ready (omarkable-storage done) at $(up) s"
+  else
+    log "omarkable-storage did not finish within $HOME_WAIT s or failed (see $LOGS/storage.log); ensure-home decides"
+  fi
+}
+
+# Logins as the session user (SSH, runuser, su) open logind sessions. Unless the user lingers, the
+# first one makes logind mount a fresh tmpfs over /run/user/1000, hiding the desktop's sockets (sway,
+# Wayland, Omarchy Shell, the grid), and the end of the last one removes the directory: the desktop
+# kept running but nothing could reach it any more (tablet, 2026-12-26). A lingering user keeps its
+# runtime dir until shutdown; the unit has logind's dir mounted before this script starts (Wants= and
+# After= user-runtime-dir@1000.service). enable-linger leaves a flag file, so later starts call nothing.
+linger_user() {
+  [ -e "$LINGER_DIR/$OMK_USER" ] && return 0
+  if timeout 10 loginctl enable-linger "$OMK_USER" 2>> "$LOGS/session.log"; then
+    log "$OMK_USER lingers now: logins as $OMK_USER keep the desktop's runtime dir"
+  else
+    log "warning: loginctl enable-linger $OMK_USER failed; the end of a login as $OMK_USER can cut the desktop off"
+  fi
+  return 0
+}
+
+# The desktop's logind session. sway runs in a session of its own (class user, type wayland, no seat:
+# seatd owns the devices), opened through PAM by runuser as a display manager or a console login opens
+# one, because polkit finds authentication agents by session: Omarchy Shell's agent (Quickshell's
+# PolkitAgent) registers for the logind session of its own process and could not register at all while
+# sway ran in this system unit with no session ("No session for pid"), so every pkexec in the desktop
+# (Tailscale's "Authorize operator", any app's privilege prompt) failed with "Error creating textual
+# authentication agent" (tablet, 2026-12-28). The session's processes live in its scope
+# (session-N.scope), outside this unit's cgroup, so the stop ends the session itself: the session
+# user's sessions of type wayland (SSH logins are tty sessions, runuser or su from a service
+# unspecified; only this script opens a wayland one).
+desktop_sessions() {
+  timeout 5 loginctl list-sessions --no-legend 2>/dev/null | while read -r sid suid _; do
+    [ "$suid" = "$OMK_UID" ] || continue
+    [ "$(timeout 5 loginctl show-session "$sid" -p Type --value 2>/dev/null)" = wayland ] && echo "$sid"
+  done
+}
+# TERM ends the session (logind stops its scope: sway and everything the desktop started), KILL what
+# is left of it.
+end_desktop_sessions() {
+  for sid in $(desktop_sessions); do
+    if [ "$1" = KILL ]; then timeout 5 loginctl kill-session --signal=KILL "$sid" 2>/dev/null
+    else timeout 5 loginctl terminate-session "$sid" 2>/dev/null; fi
+  done
+  return 0
+}
+# A session left by a run that was killed (no teardown): the unit's ExecStopPost and each start.
+end_leftover_desktop() {
+  [ -n "$(desktop_sessions)" ] || return 0
+  log "ending the desktop's leftover logind session(s): $(desktop_sessions | tr '\n' ' ')"
+  end_desktop_sessions TERM
+  sleep 2
+  end_desktop_sessions KILL
+}
+# The portals in the user manager (which lingers across sessions): xdg-desktop-portal-gtk exits 1
+# ("Error reading events from display: Broken pipe") whenever sway goes, and upstream's
+# xdg-desktop-portal-hyprland fails under sway, so every session restart left failed user units
+# (tablet, 2026-12-28). The teardown stops them while sway still runs, every start and the unit's
+# ExecStopPost clear a failed state a killed run left; D-Bus starts them again when an app asks.
+# Upstream's units stay as they are.
+PORTAL_UNITS="xdg-desktop-portal-gtk.service xdg-desktop-portal-hyprland.service xdg-desktop-portal.service"
+stop_portals() {
+  # shellcheck disable=SC2086
+  timeout 10 systemctl --user -M "$OMK_USER@.host" stop $PORTAL_UNITS 2>/dev/null
+  # shellcheck disable=SC2086
+  timeout 5 systemctl --user -M "$OMK_USER@.host" reset-failed $PORTAL_UNITS 2>/dev/null
+  return 0
+}
+if [ "${1:-}" = --end-desktop-sessions ]; then end_leftover_desktop; stop_portals; exit 0; fi
+
+SEATD_PID=; SWAY_PID=; PANEL_PID=
+teardown() {
+  trap - EXIT INT TERM HUP
+  rm -f /run/omarkable/panel-ready
+  stop_portals
+  for p in $PANEL_PID $SWAY_PID $SEATD_PID $WARM_PID; do kill -TERM "$p" 2>/dev/null; done
+  end_desktop_sessions TERM
+  sleep 2
+  for p in $PANEL_PID $SWAY_PID $SEATD_PID; do kill -KILL "$p" 2>/dev/null; done
+  end_desktop_sessions KILL
+  # The bridge's own wake lock: a bridge killed above, or one that died, cannot drop it, and a lock left
+  # here keeps the tablet awake for good (omarkable's auto-sleep never fires again).
+  echo omarkable-panel > /sys/power/wake_unlock 2>/dev/null || true
+  log "session ended"
+}
+trap teardown EXIT
+trap 'exit 143' INT TERM HUP
+
+[ -x "$PANEL" ] || die "panel bridge missing: $PANEL"
+[ -x "$V/lib/ld-linux-aarch64.so.1" ] || die "display runtime missing: $V/lib (reinstall full mode)"
+[ -d /usr/share/remarkable ] || die "waveforms missing: /usr/share/remarkable (reinstall full mode)"
+rm -f /run/omarkable/panel-ready /tmp/epframebuffer.lock
+log "session start at $(up) s (output $OMK_OUTPUT_MODE scale $OMK_SCALE rotate $OMK_ROTATE)"
+
+# ---- while the home opens: nothing here reads /home/omk
+warm_start
+tm=${OMK_TOUCH_MATRIX:-$(derived_matrix)}
+pm=${OMK_PEN_MATRIX:-$tm}
+mkdir -p /etc/omarkable
+
+# One locale for the session: the root's /etc/locale.conf when glibc has it, else C.UTF-8.
+lang=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | sed -n '1p')
+norm() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/utf-8/utf8/'; }
+if [ -z "$lang" ] || ! locale -a 2>/dev/null | tr '[:upper:]' '[:lower:]' | grep -qx "$(norm "$lang")"; then lang=C.UTF-8; fi
+
+# The session user's log directory (bar, grid, Omarchy Shell, power menu), as light mode's launcher makes it.
+mkdir -p "$STATE/logs/user" "$STATE/requests"
+chown "$OMK_UID:$OMK_UID" "$STATE/logs/user"
+# Only a power request made during this session counts.
+rm -f "$STATE/requests/poweroff" "$STATE/requests/reboot"
+
+linger_user
+mkdir -p "$RUNDIR"
+chown "$OMK_UID:$OMK_UID" "$RUNDIR"
+chmod 0700 "$RUNDIR"
+end_leftover_desktop
+stop_portals
+rm -f "$RUNDIR"/wayland-* "$RUNDIR"/sway-ipc.* /run/seatd.sock
+
+/usr/bin/seatd -g seat -l info >> "$LOGS/seatd.log" 2>&1 &
+SEATD_PID=$!
+i=0; while [ ! -S /run/seatd.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+[ -S /run/seatd.sock ] || die "seatd did not start (see $LOGS/seatd.log)"
+
+# ---- the home: from here on everything may read /home/omk
+wait_home
+# If omarkable-storage did not finish, a small temporary home, so the desktop always comes up.
+[ -x /usr/bin/omarkable-storage ] && /usr/bin/omarkable-storage ensure-home
+# The stop order: this service stops before omarkable-storage unmounts the home (never waited for).
+systemctl --no-block start omarkable-session-home.target 2>> "$LOGS/session.log" || log "could not start omarkable-session-home.target"
+
+# The full set from the root's generator (the wallpaper of the theme in the home, the branding style,
+# keyboard mapping); the built-in minimum (output and input only) if it is missing or fails.
+if [ -x "$SESSION_CONF_GEN" ] && "$SESSION_CONF_GEN" > /etc/omarkable/session.conf.new 2>> "$LOGS/session.log" \
+    && [ -s /etc/omarkable/session.conf.new ]; then
+  mv -f /etc/omarkable/session.conf.new /etc/omarkable/session.conf
+else
+  rm -f /etc/omarkable/session.conf.new
+  {
+    echo "# Written by omarkable-session.service before each start; edit $STATE/session.conf instead."
+    echo "output HEADLESS-1 mode $OMK_OUTPUT_MODE scale $OMK_SCALE"
+    echo "input type:touch {"
+    echo "    map_to_output HEADLESS-1"
+    echo "    calibration_matrix $tm"
+    echo "}"
+    echo "input type:tablet_tool {"
+    echo "    map_to_output HEADLESS-1"
+    echo "    calibration_matrix $pm"
+    echo "}"
+  } > /etc/omarkable/session.conf
+fi
+
+# sway's renderer: pixman (CPU) unless Graphics acceleration is on (the omarkable-gpu kernel) and
+# omarkable-gpu picks the GPU (gles2 on the etnaviv render node); any doubt means pixman.
+renderer=pixman
+[ -x /usr/local/bin/omarkable-gpu ] && renderer=$(/usr/local/bin/omarkable-gpu renderer 2>/dev/null)
+case $renderer in gles2) render_dev=/dev/dri/renderD128 ;; *) renderer=pixman; render_dev= ;; esac
+log "renderer $renderer"
+
+# The desktop's D-Bus session bus is the user's own bus, as on Omarchy: the lingering user manager's
+# dbus-broker at $RUNDIR/bus (user@1000 starts after omarkable-storage, so it may still be coming up:
+# up to 15 s). One bus for sway's children, the systemd user manager and the services D-Bus starts
+# (gnome-keyring's Secret Service, portals, Omarchy Shell's notifications and tray). A private
+# dbus-run-session bus here made every Secret Service call hang about 17 s and fail (1Password,
+# Discord, Brave's passwords; the keyring daemon lives on the user bus). dbus-run-session (exits with
+# sway's status) only when the user bus never appears. omarkable-bar then hands the session's
+# environment (WAYLAND_DISPLAY, SWAYSOCK, ...) to the user manager before the shell starts.
+bus=; dbus=
+i=0
+while [ "$i" -lt 30 ] && [ ! -S "$RUNDIR/bus" ]; do sleep 0.5; i=$((i + 1)); done
+if [ -S "$RUNDIR/bus" ]; then
+  bus="DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNDIR/bus"
+  log "session bus: the user bus $RUNDIR/bus"
+else
+  [ -x /usr/bin/dbus-run-session ] && dbus="/usr/bin/dbus-run-session --"
+  log "warning: no user bus at $RUNDIR/bus after 15 s; a private session bus (${dbus:-none})"
+fi
+# sway in the desktop's own logind session (see desktop_sessions above): runuser opens it through PAM
+# (system-login's pam_systemd) with the type and class below and no seat, then runs sway as the session
+# user with exactly the environment that follows. runuser waits for sway and closes the session after it.
+# shellcheck disable=SC2086
+XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SESSION_DESKTOP=sway \
+/usr/bin/runuser -u "$OMK_USER" -- \
+  /usr/bin/env -i -C "/home/$OMK_USER" HOME="/home/$OMK_USER" USER="$OMK_USER" LOGNAME="$OMK_USER" \
+  SHELL=/usr/bin/bash LANG="$lang" NO_AT_BRIDGE=1 GTK_A11Y=none PATH="$PATH_USER" \
+  XDG_RUNTIME_DIR="$RUNDIR" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway TERMINAL=foot \
+  OMARCHY_PATH=/usr/share/omarchy $bus \
+  WLR_BACKENDS=headless,libinput WLR_RENDERER="$renderer" ${render_dev:+WLR_RENDER_DRM_DEVICE=$render_dev} \
+  WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock OMK_FULL_MODE=1 \
+  $dbus /usr/bin/sway >> "$LOGS/sway.log" 2>&1 &
+SWAY_PID=$!
+
+sock=
+i=0
+while [ "$i" -lt 600 ] && [ -z "$sock" ]; do
+  for s in "$RUNDIR"/wayland-[0-9]; do [ -S "$s" ] && sock=$s; done
+  kill -0 "$SWAY_PID" 2>/dev/null || die "sway exited (see $LOGS/sway.log)"
+  [ -n "$sock" ] || sleep 0.1
+  i=$((i + 1))
+done
+[ -n "$sock" ] || die "sway did not open a Wayland socket within 60 s"
+log "sway up on $sock at $(up) s"
+
+# sway draws black until the wallpaper client (swaybg) has drawn: start the bridge once swaybg runs
+# (at most 8 s) and has had a moment for its first frame, so the panel never flashes black.
+i=0
+while [ "$i" -lt 32 ] && ! pgrep -u "$OMK_USER" -x swaybg >/dev/null 2>&1; do sleep 0.25; i=$((i + 1)); done
+sleep 0.5
+log "wallpaper client $(pgrep -u "$OMK_USER" -x swaybg >/dev/null 2>&1 && echo up || echo missing) after $(( (i + 2) / 4 )) s"
+
+before=$(lcdif_count)
+# shellcheck disable=SC2086
+/usr/bin/env -i PATH="$V/bin:/usr/bin" XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$sock" \
+  "$V/lib/ld-linux-aarch64.so.1" --library-path "$V/lib" "$PANEL" --vendor "$V/lib" \
+  --rotate "$OMK_ROTATE" $OMK_PANEL_ARGS >> "$LOGS/panel.log" 2>&1 &
+PANEL_PID=$!
+log "panel bridge started at $(up) s (pid $PANEL_PID, lcdif interrupts so far $before)"
+
+# The start-up full refresh drives the controller for a few hundred frames; 20 is a floor that
+# idle never reaches (the counter stays put while nothing is drawn).
+i=0
+while [ "$i" -lt 300 ]; do
+  kill -0 "$PANEL_PID" 2>/dev/null || die "panel bridge exited before the first refresh (see $LOGS/panel.log)"
+  now=$(lcdif_count)
+  if [ $((now - before)) -ge 20 ]; then
+    : > /run/omarkable/panel-ready
+    log "panel ready at $(up) s: $((now - before)) display interrupts since the bridge started"
+    break
+  fi
+  sleep 0.2
+  i=$((i + 1))
+done
+[ -e /run/omarkable/panel-ready ] || die "the panel was not driven within 60 s (lcdif interrupts unchanged)"
+
+while :; do
+  kill -0 "$PANEL_PID" 2>/dev/null || { rc=0; wait "$PANEL_PID" || rc=$?; die "panel bridge exited ($rc)"; }
+  if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+    rc=0; wait "$SWAY_PID" || rc=$?
+    log "sway exited ($rc)"
+    # Power off or Reboot chosen in the session: the panel keeps its last frame (the grid's
+    # goodbye artwork) while the tablet is off. Without a request, systemd restarts the desktop.
+    for req in poweroff reboot; do
+      if [ -e "$STATE/requests/$req" ]; then
+        rm -f "$STATE/requests/$req"
+        log "$req requested in the session"
+        sync
+        systemctl --no-block "$req"
+        exit 0
+      fi
+    done
+    exit 1
+  fi
+  kill -0 "$SEATD_PID" 2>/dev/null || die "seatd exited"
+  sleep 2
+done

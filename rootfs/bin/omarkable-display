@@ -1,0 +1,1765 @@
+#!/usr/bin/python3
+"""omarkable-display: the tablet's display and power settings, live in the running session.
+
+  omarkable-display daemon        the session daemon (omarkable-session-init starts it)
+  omarkable-display status        the current state as JSON
+  omarkable-display level calm|balanced|crisp|next
+                                  refresh level: when the panel's cleanup redraws run (bridge timings);
+                                  calm until you choose another
+  omarkable-display color bar|wallpaper|apps on|off
+                                  what is in color, three ticks (Settings > Display & power > Color):
+                                  the status bar, the wallpaper wherever no window covers it, the color
+                                  apps' windows. New installs tick Apps only
+  omarkable-display color off|toggle
+                                  off: the bar and the wallpaper unticked (apps stay as they are);
+                                  toggle: everything off, or back to the ticks before (OMK_COLOR_LAST)
+  omarkable-display color bar|wallpaper|all|next
+                                  the color levels of older builds: the bar, the bar and the wallpaper,
+                                  everything (all = the three ticks and every window a color app)
+  omarkable-display color-apps auto|all|off
+                                  which windows count as color apps: auto = the list below, all = every
+                                  window ("All apps" in the list's editor), off = none (Apps unticked)
+  omarkable-display color-apps [edit]|list|known|add APP|remove APP|reset
+                                  the color apps: omarkable's list (OMK_COLOR_APP_LIST: drawing, image,
+                                  PDF and comic apps, the photo viewer, the browser, About this tablet)
+                                  with your additions and removals on top (OMK_COLOR_APPS_ADD and
+                                  OMK_COLOR_APPS_REMOVE), so an app omarkable adds later still comes
+                                  unless you removed it; reset drops yours. edit (or no word) is a TUI
+                                  with a checkbox per known app; known prints them as JSON (Settings)
+  omarkable-display rotation auto|locked|toggle
+                                  follow the motion sensor, or keep the orientation shown now
+  omarkable-display keyboard-landscape on|off
+                                  the Type Folio attached keeps the folio's landscape orientation
+  omarkable-display profile saver|balanced|performance
+                                  power profile (CPU limits, Wi-Fi power save, Bluetooth, refresh
+                                  level, bar timers)
+  omarkable-display size compact|medium|large|next
+                                  Interface size: sway's output scale 1.5, 1.75 or 2 (everything on
+                                  screen: bar, app grid, Settings, terminals, browser, keyboard)
+  omarkable-display menu-text small|medium|large
+                                  Menu text: Omarchy Shell's font base (the Omarchy menu, its panels
+                                  and notifications; the bar keeps its size)
+  omarkable-display bar transparent|solid
+                                  Status bar: the wallpaper shows through the bar, or the theme's
+                                  background color behind it (upstream's bar background none|opaque)
+  omarkable-display autosleep 5|15|30|45|60|off   (off = never)
+                                  sleep after that many idle minutes (full mode)
+  omarkable-display wake-net on|off
+                                  Wake from the network: Wake-on-WLAN armed for each sleep, so a
+                                  magic packet or an SSH attempt wakes the tablet (full mode; off by
+                                  default, and on by itself while an agent's stay-awake hold is set)
+  omarkable-display palm auto|on|next
+                                  palm rejection: auto = touch pauses while the pen is near (libinput's
+                                  own pen and touch arbitration), on = touch off (pen and keys only);
+                                  next switches between them (the reMarkable key, tapped alone) and
+                                  shows an Omarchy notification "Palm rejection: Auto" or "... On"
+  omarkable-display sleep [SECS]  sleep now: the sleep screen, then suspend to RAM (full mode); wakes
+                                  on the power key and on opening the folio (SECS: also on the RTC
+                                  alarm after that many seconds, for tests)
+  omarkable-display power-key     the power key: sleep in full mode, else the lock screen
+  omarkable-display orient landscape|portrait|landscape-flipped|portrait-flipped|sensor
+                                  act as if the motion sensor reported this (tests); sensor = the
+                                  real sensor again
+  omarkable-display reapply       orientation and color zones again (sway runs it after a reload)
+
+The daemon owns the state: commands go to it over $XDG_RUNTIME_DIR/omarkable-display.sock; it
+writes $XDG_RUNTIME_DIR/omarkable-display.json for the bar and Settings, keeps the choices in
+state/session.conf (through omarkable-settings-root) and talks to the panel bridge through its
+control FIFO (docs/bridge.md). Without a running daemon a command only saves the setting.
+
+How each part works (docs/rootfs.md "Display and power settings"):
+- Refresh level: the bridge's idle-ms, max-age-ms and full-after (docs/hardware.md 8.5).
+- Color: sets of rectangles for the bridge in compositor pixels (docs/bridge.md, bridge 0.5.0):
+  zones (always color: the bar's strip when ticked, the color apps' windows), wallpaper (the
+  workspace when ticked) and covers (every other window). The bridge decides per change: a key typed
+  in a terminal stays black and white even over a color wallpaper, and what a closed window uncovers
+  gets one color pass. It draws color only where the image really holds color. An older bridge gets
+  the visible wallpaper as zones (zones_for).
+- Rotation: the motion sensor's orientation events (a root helper reads them), the Type Folio's
+  presence from sway's input list; a change switches the headless output between 2160x1620 and
+  1620x2160, the touch and pen matrices and the bridge's rotation together, behind the bridge's
+  hold, so the panel gets one full refresh instead of the steps in between.
+- Interface size: `output HEADLESS-1 scale S` behind the bridge's hold (one full refresh), saved
+  as OMK_SCALE, which omarkable-session-conf gives sway at every session start. Qt (the shell),
+  foot and Brave draw at a fractional scale themselves (wp-fractional-scale); GTK 3 (the grid,
+  Settings) draws at 2 and sway shrinks it, always with bilinear filtering whatever `scale_filter`
+  says (the output reports "nearest" only at a whole scale, where nothing is resampled): on the
+  panel the grid's text at Medium has no dropped strokes and fewer gray edge pixels than Qt's own
+  (0.46 against 0.57 per black pixel; 0.27 at Large).
+- Menu text: OMK_MENU_TEXT, turned into [font] base-size of ~/.config/omarchy/shell.toml by
+  omarkable-shell-profile; Omarchy Shell watches that file and reflows at once.
+- Status bar: OMK_BAR_BACKGROUND, turned into shell.json's bar.background (transparent: "none", as
+  upstream ships it; solid: "opaque") by omarkable-shell-profile --bar; the shell watches the file.
+- Auto-sleep: swayidle runs `omarkable-display sleep` after the chosen idle time.
+"""
+import json
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+SOCK = os.path.join(RUN, "omarkable-display.sock")
+STATEF = os.path.join(RUN, "omarkable-display.json")
+CTL = os.path.join(RUN, "omarkable-panel.ctl")
+PANEL_STATUS = os.path.join(RUN, "omarkable-panel.status")
+# The Omarchy menu card's column in buffer pixels, written by the shell's bar module
+# rootfs/config/omarchy/bar/ShellOverlay.qml (only the shell knows its layer surfaces' geometry).
+MENU_ZONE = os.path.join(RUN, "omarkable-menu.zone")
+# The open bar panel's card (Omarchy's dropdowns: battery, Wi-Fi, front light, ...) in logical pixels,
+# or "none", written by the same module from the bar's own record of it (bar.popoutCard).
+PANEL_ZONE = os.path.join(RUN, "omarkable-panel.zone")
+GET_INPUTS = 100
+GET_SEATS = 101
+STATE_CONF = os.environ.get("OMK_STATE_CONF", "/var/lib/omarkable/state/session.conf")
+ROOT_HELPER = ["sudo", "-n", "/usr/local/bin/omarkable-settings-root"]
+LOG = os.environ.get("OMK_DISPLAY_LOG", "/var/lib/omarkable/state/logs/user/display.log")
+
+# Refresh levels: (idle-ms, max-age-ms, full-after) for the bridge (docs/hardware.md 8.5).
+LEVELS = {"calm": (3000, 20000, 800), "balanced": (1500, 8000, 400), "crisp": (700, 3000, 200)}
+LEVEL_ORDER = ["calm", "balanced", "crisp"]
+COLORS = ["off", "bar", "wallpaper", "all"]   # the color levels of older builds (OMK_COLOR)
+COLOR_PARTS = ["bar", "wallpaper", "apps"]
+COLOR_APPS_MODES = ["auto", "all", "off"]
+# An older build's level -> (OMK_COLOR_BAR, OMK_COLOR_WALLPAPER, apps: None = OMK_COLOR_APPS as it is).
+# A session.conf without the new keys keeps what it showed: no OMK_COLOR line at all meant the old
+# default, "wallpaper" (the bar and the wallpaper). New installs write OMK_COLOR=off (Apps only).
+LEGACY_PARTS = {"off": ("off", "off", None), "bar": ("on", "off", None), "wallpaper": ("on", "on", None),
+                "all": ("on", "on", "all")}
+APP_ID_RE = r"[a-z0-9][a-z0-9._-]{0,63}"
+# Orientation -> (output mode, bridge --rotate, touch and pen calibration matrix). The digitizers
+# report in the panel's portrait orientation (docs/rootfs.md, the derived matrices).
+ORIENT = {
+    "landscape": ("2160x1620", 90, "0 1 0 -1 0 1"),
+    "portrait": ("1620x2160", 0, "1 0 0 0 1 0"),
+    "landscape-flipped": ("2160x1620", 270, "0 -1 1 1 0 0"),
+    "portrait-flipped": ("1620x2160", 180, "-1 0 1 0 -1 1"),
+}
+ROTATE_TO_ORIENT = {v[1]: k for k, v in ORIENT.items()}
+PROFILES = {
+    "saver": {"level": "calm"},
+    "balanced": {"level": "balanced"},
+    "performance": {"level": "crisp"},
+}
+AUTOSLEEP = ["5", "15", "30", "45", "60", "off"]   # minutes; "off" is shown as Never (operator 2026-12-25)
+# Values saved by older builds map to the nearest choice.
+AUTOSLEEP_LEGACY = {"10": "15"}
+# Interface size -> sway output scale. On the 229 ppi panel: Medium (1.75, the default since
+# 2026-12-25, the operator's choice) gives the bar 8.5 mm and Settings' buttons 9.7 mm; Large (2,
+# every toolkit pixel-exact) 9.8 mm and 11 mm; Compact (1.5) 7.3 mm and 8.3 mm, still above a 6 mm
+# finger target (docs/rootfs.md).
+SIZES = {"compact": "1.5", "medium": "1.75", "large": "2"}
+SIZE_ORDER = ["compact", "medium", "large"]
+# Menu text -> Omarchy Shell's [font] base-size (upstream's own default is 12). The menu's row labels
+# are 4/3 of it: at Interface size Large their capitals are 2.4, 2.8 and 3.4 mm tall on the panel.
+MENU_TEXT = {"small": 11, "medium": 13, "large": 16}
+# Status bar: transparent (upstream's default, the wallpaper shows through) or solid (the theme's
+# background color behind the bar; the operator, 2026-12-27).
+BAR_BACKGROUND = ("transparent", "solid")
+# Palm rejection (docs/pen.md): the word, the notification's title word and its line. The reMarkable
+# key, tapped alone, steps through PALM_ORDER (rootfs/config/sway/config).
+# There is no "Off" (touch kept on while the pen is near): libinput 1.33 pairs a tablet with the first
+# touch screen it sees whatever their device groups (evdev-tablet.c tablet_setup_touch_arbitration),
+# and has no setting to stop that, so Auto is the least rejection the stack offers (docs/pen.md).
+PALM = {"auto": ("Auto", "Touch pauses while the pen is near"),
+        "on": ("On", "Touch is off: pen and keys only")}
+PALM_ORDER = ["auto", "on"]
+PALM_GLYPH = "\U000f0e47"  # the hand of Settings' Hand row (Nerd Font, Material Design)
+KEYBOARD_ID = "11997:1:rM_Keyboard"  # the Type Folio (vendor 0x2edd), present only while attached
+# The color apps omarkable ships (color-apps auto), matched against a window's app_id, whole or its last
+# dotted part (com.github.xournalpp.xournalpp -> xournalpp): drawing (Xournal++, rnote), the photo viewer
+# (omaview, Omarchy's) and other image viewers, PDF and comic readers, the browser (Brave: photos and
+# pages in color), and About this tablet (omarkable-about opens fastfetch in foot --app-id
+# omarkable-fastfetch: the logo, keys and color blocks in the theme's colors). Not on it: KOReader (its
+# pages are mostly text, and a cover cannot be colored apart from the page), a plain terminal (foot:
+# every key would wait for the slower color waveform), Radio Atlas (its globe is a panel of the shell,
+# in color with the status bar). The user's additions and removals (OMK_COLOR_APPS_ADD, _REMOVE) are
+# layered on top, so an app added here later still comes unless the user removed it (docs/rootfs.md).
+COLOR_APP_LIST = "xournalpp,rnote,omaview,imv,swayimg,loupe,eog,zathura,mcomix,brave-browser,omarkable-fastfetch"
+# OMK_COLOR is the older builds' level, kept as a summary for other readers (the theme's paper variant
+# at "off"); the three ticks are OMK_COLOR_BAR, OMK_COLOR_WALLPAPER and OMK_COLOR_APPS ("" = not chosen
+# yet: from OMK_COLOR, see LEGACY_PARTS). New installs: Apps only (the operator's ruling of 2026-12-27).
+# The refresh level defaults to calm (the owner, 2026-12-28: "Default refresh on system should be Calm,
+# rather than balanced"): every session.conf without OMK_REFRESH_LEVEL; a level written there stays.
+DEFAULTS = {"OMK_REFRESH_LEVEL": "calm", "OMK_COLOR": "wallpaper", "OMK_COLOR_ON": "wallpaper", "OMK_ROTATION": "auto",
+            "OMK_COLOR_BAR": "", "OMK_COLOR_WALLPAPER": "", "OMK_COLOR_LAST": "", "OMK_COLOR_APPS_ADD": "",
+            "OMK_COLOR_APPS_REMOVE": "",
+            "OMK_ROTATION_LOCKED": "landscape", "OMK_KEYBOARD_LANDSCAPE": "on", "OMK_POWER_PROFILE": "balanced",
+            "OMK_AUTOSLEEP": "30", "OMK_SCALE": "1.75", "OMK_MENU_TEXT": "medium",
+            "OMK_COLOR_APPS": "auto", "OMK_COLOR_APP_LIST": COLOR_APP_LIST, "OMK_WAKE_NET": "off",
+            "OMK_PALM": "auto", "OMK_BAR_BACKGROUND": "transparent"}
+# A setting the daemon saved counts over the file while its root helper (run in the background)
+# has not finished writing it, at most this long; then the file wins again.
+PENDING_S = 30
+
+
+def log(msg):
+    line = "%s display: %s\n" % (time.strftime("%F %T"), msg)
+    try:
+        with open(LOG, "a") as f:
+            f.write(line)
+    except OSError:
+        sys.stderr.write(line)
+
+
+def read_conf(path=None):
+    v = dict(DEFAULTS)
+    try:
+        with open(path or STATE_CONF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(OMK_[A-Z_]+)=[\"']?([^\"'#\s]*)", line)
+                if m:
+                    v[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    v["OMK_AUTOSLEEP"] = AUTOSLEEP_LEGACY.get(v.get("OMK_AUTOSLEEP"), v.get("OMK_AUTOSLEEP"))
+    if v["OMK_AUTOSLEEP"] not in AUTOSLEEP:
+        v["OMK_AUTOSLEEP"] = DEFAULTS["OMK_AUTOSLEEP"]
+    return migrate_color(v)
+
+
+def migrate_color(v):
+    """The three color ticks from an older build's level where session.conf has none of them yet (what
+    the user saw stays: "wallpaper" = the bar and the wallpaper, "all" = everything)."""
+    lv = v.get("OMK_COLOR") if v.get("OMK_COLOR") in COLORS else DEFAULTS["OMK_COLOR"]
+    lb, lw, la = LEGACY_PARTS[lv]
+    chosen = v.get("OMK_COLOR_BAR") in ("on", "off") or v.get("OMK_COLOR_WALLPAPER") in ("on", "off")
+    if v.get("OMK_COLOR_BAR") not in ("on", "off"):
+        v["OMK_COLOR_BAR"] = lb
+    if v.get("OMK_COLOR_WALLPAPER") not in ("on", "off"):
+        v["OMK_COLOR_WALLPAPER"] = lw
+    if v.get("OMK_COLOR_APPS") not in COLOR_APPS_MODES:
+        v["OMK_COLOR_APPS"] = "auto"
+    if la and not chosen:
+        v["OMK_COLOR_APPS"] = la
+    return v
+
+
+def color_parts(conf):
+    """{"bar": bool, "wallpaper": bool, "apps": "auto"|"all"|"off"} from a read_conf() dict."""
+    c = migrate_color(dict(conf))
+    return {"bar": c["OMK_COLOR_BAR"] == "on", "wallpaper": c["OMK_COLOR_WALLPAPER"] == "on",
+            "apps": c["OMK_COLOR_APPS"]}
+
+
+def legacy_level(parts):
+    """The older builds' level that best sums the ticks up (OMK_COLOR, for the theme and older readers):
+    off = nothing of the screen itself in color (the theme's paper variant)."""
+    if parts["apps"] == "all":
+        return "all"
+    if parts["wallpaper"]:
+        return "wallpaper"
+    return "bar" if parts["bar"] else "off"
+
+
+def encode_parts(parts):
+    """The ticks as OMK_COLOR_LAST words: bar+wallpaper+apps, all-apps for every window, none."""
+    w = [k for k in ("bar", "wallpaper") if parts[k]]
+    w += {"auto": ["apps"], "all": ["all-apps"]}.get(parts["apps"], [])
+    return "+".join(w) or "none"
+
+
+def decode_parts(word, conf=None):
+    """OMK_COLOR_LAST back into ticks; an older build's OMK_COLOR_ON (bar, wallpaper, all) when it is
+    empty; Apps only when neither says anything."""
+    word = (word or "").strip()
+    if not word and conf is not None and conf.get("OMK_COLOR_ON") in COLORS[1:]:
+        lb, lw, la = LEGACY_PARTS[conf["OMK_COLOR_ON"]]
+        apps = la or (conf.get("OMK_COLOR_APPS") if conf.get("OMK_COLOR_APPS") in COLOR_APPS_MODES else "auto")
+        return {"bar": lb == "on", "wallpaper": lw == "on", "apps": apps}
+    toks = set(word.split("+")) if word else {"apps"}
+    return {"bar": "bar" in toks, "wallpaper": "wallpaper" in toks,
+            "apps": "all" if "all-apps" in toks else "auto" if "apps" in toks else "off"}
+
+
+def any_color(parts):
+    return parts["bar"] or parts["wallpaper"] or parts["apps"] != "off"
+
+
+# ---------------------------------------------------------------- geometry (pure, tested on the host)
+def rect(x, y, w, h):
+    return {"x": int(x), "y": int(y), "width": int(w), "height": int(h)}
+
+
+def subtract(r, c):
+    """r minus c as a list of up to four rectangles (dicts with x, y, width, height)."""
+    x0, y0 = max(r["x"], c["x"]), max(r["y"], c["y"])
+    x1 = min(r["x"] + r["width"], c["x"] + c["width"])
+    y1 = min(r["y"] + r["height"], c["y"] + c["height"])
+    if x1 <= x0 or y1 <= y0:
+        return [r]
+    out = []
+    rx1, ry1 = r["x"] + r["width"], r["y"] + r["height"]
+    if y0 > r["y"]:
+        out.append(rect(r["x"], r["y"], r["width"], y0 - r["y"]))
+    if y1 < ry1:
+        out.append(rect(r["x"], y1, r["width"], ry1 - y1))
+    if x0 > r["x"]:
+        out.append(rect(r["x"], y0, x0 - r["x"], y1 - y0))
+    if x1 < rx1:
+        out.append(rect(x1, y0, rx1 - x1, y1 - y0))
+    return out
+
+
+def lock_died(run=None):
+    """True when omarkable-lock's guard file ($XDG_RUNTIME_DIR/omarkable-locked) names a lock process that
+    is gone: it ended without the right PIN (a crash, SIGKILL), so the session must lock again (fail
+    closed). The lock removes the file itself after the right PIN."""
+    try:
+        with open(os.path.join(run or RUN, "omarkable-locked")) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def touch_held(run=None):
+    """True while the lock screen (its guard file omarkable-locked) or the first-run screens
+    (omarkable-firstrun.touch) are up, each naming a live process: touch stays on for them whatever
+    palm rejection says (the owner could not tap his PIN after a restart with palm rejection On)."""
+    for name in ("omarkable-locked", "omarkable-firstrun.touch"):
+        try:
+            with open(os.path.join(run or RUN, name)) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def relock():
+    """Start omarkable-lock again (from the home: never the caller's folder)."""
+    subprocess.Popen(["omarkable-lock"], cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def lock_shown(tree):
+    """True while omarkable's lock screen (a foot window, app_id omarkable-lock) is on screen."""
+    stack = [tree or {}]
+    while stack:
+        n = stack.pop()
+        if n.get("app_id") == "omarkable-lock" and n.get("visible", True):
+            return True
+        stack.extend(n.get("nodes") or [])
+        stack.extend(n.get("floating_nodes") or [])
+    return False
+
+
+def bar_strips(out, ws):
+    """The parts of the output outside the workspace's usable area: the bar's exclusive zone."""
+    o = rect(0, 0, out["width"], out["height"])
+    w = rect(ws["x"] - out["x"], ws["y"] - out["y"], ws["width"], ws["height"])
+    return [r for r in subtract(o, w) if r["width"] > 0 and r["height"] > 0]
+
+
+def color_app(app_id, names):
+    """Is a window with this app_id one of the color apps (names: lowercase, whole app_id or its last
+    dotted part)?"""
+    a = (app_id or "").lower()
+    return bool(a) and (a in names or a.rsplit(".", 1)[-1] in names)
+
+
+def split_ids(value):
+    return {n.strip().lower() for n in (value or "").split(",") if n.strip()}
+
+
+def app_list(conf):
+    """The color apps in effect: omarkable's list plus the user's additions minus the user's removals."""
+    return (split_ids(conf.get("OMK_COLOR_APP_LIST")) | split_ids(conf.get("OMK_COLOR_APPS_ADD"))) - \
+        split_ids(conf.get("OMK_COLOR_APPS_REMOVE"))
+
+
+def apps_change(conf, op, app=""):
+    """(OMK_COLOR_APPS_ADD, OMK_COLOR_APPS_REMOVE) after add APP, remove APP or reset: an app of
+    omarkable's list is removed by remembering it in _REMOVE (so the list itself can grow in later
+    builds), any other app is added in _ADD; reset forgets both. None for a bad app id."""
+    base = split_ids(conf.get("OMK_COLOR_APP_LIST") or COLOR_APP_LIST)
+    add, rem = split_ids(conf.get("OMK_COLOR_APPS_ADD")), split_ids(conf.get("OMK_COLOR_APPS_REMOVE"))
+    a = (app or "").strip().lower()
+    if op == "reset":
+        add, rem = set(), set()
+    elif op in ("add", "remove") and re.fullmatch(APP_ID_RE, a):
+        if op == "add":
+            rem.discard(a)
+            if a not in base:
+                add.add(a)
+        else:
+            add.discard(a)
+            if a in base:
+                rem.add(a)
+    else:
+        return None
+    return ",".join(sorted(add)), ",".join(sorted(rem))
+
+
+def desktop_apps(dirs=None):
+    """Installed apps with a window: (app id, name) from the .desktop files (StartupWMClass, else the
+    file's name), apps hidden from menus and terminal programs left out."""
+    dirs = dirs or [os.path.expanduser("~/.local/share/applications"), "/usr/local/share/applications",
+                    "/usr/share/applications"]
+    seen, out = set(), []
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".desktop") or fn in seen:
+                continue
+            seen.add(fn)
+            kv = {}
+            try:
+                with open(os.path.join(d, fn), encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("[") and kv:
+                            break
+                        k, eq, val = line.strip().partition("=")
+                        if eq and k not in kv:
+                            kv[k] = val
+            except OSError:
+                continue
+            if kv.get("NoDisplay") == "true" or kv.get("Hidden") == "true" or kv.get("Terminal") == "true":
+                continue
+            aid = (kv.get("StartupWMClass") or fn[:-len(".desktop")]).lower()
+            if re.fullmatch(APP_ID_RE, aid):
+                out.append((aid, kv.get("Name") or aid))
+    return out
+
+
+def known_apps(conf, desktop=None):
+    """Every app the list editor shows: omarkable's list and the installed apps, each with its name,
+    whether it is a color app now and whether it is on omarkable's list."""
+    names = app_list(conf)
+    base = split_ids(conf.get("OMK_COLOR_APP_LIST") or COLOR_APP_LIST)
+    rows = {}
+    for aid, name in (desktop if desktop is not None else desktop_apps()):
+        rows.setdefault(aid, name)
+    for aid in sorted(base | split_ids(conf.get("OMK_COLOR_APPS_ADD")) | split_ids(conf.get("OMK_COLOR_APPS_REMOVE"))):
+        rows.setdefault(aid, KNOWN_NAMES.get(aid, aid))
+    return [{"id": aid, "name": rows[aid], "on": color_app(aid, names), "ours": color_app(aid, base)}
+            for aid in sorted(rows, key=lambda k: rows[k].lower())]
+
+
+KNOWN_NAMES = {"xournalpp": "Xournal++", "rnote": "Rnote", "omaview": "Photos (omaview)", "imv": "imv",
+               "swayimg": "swayimg", "loupe": "Loupe", "eog": "Eye of GNOME", "zathura": "Zathura",
+               "mcomix": "MComix", "brave-browser": "Brave", "omarkable-fastfetch": "About this tablet"}
+
+
+def screen_windows(tree, ws_name, names, all_apps=False):
+    """The windows on screen: on the workspace named ws_name (tiled and floating) plus a fullscreen one
+    wherever it is, each {"rect", "color", "floating"}; color: a color app (every window with all_apps)
+    that sway shows (a hidden tab is never a color zone)."""
+    out = []
+
+    def leaves(n, on_ws, floating):
+        kids = n.get("nodes", []) + n.get("floating_nodes", [])
+        if not kids and n.get("type") in ("con", "floating_con") and n.get("rect") and (on_ws or n.get("fullscreen_mode")):
+            vis = n.get("visible", True)
+            out.append({"rect": n["rect"], "floating": floating or n.get("type") == "floating_con",
+                        "color": bool(vis and (all_apps or color_app(n.get("app_id"), names)))})
+        for k in n.get("nodes", []):
+            leaves(k, on_ws or (n.get("type") == "workspace" and n.get("name") == ws_name), floating)
+        for k in n.get("floating_nodes", []):
+            leaves(k, on_ws or (n.get("type") == "workspace" and n.get("name") == ws_name), True)
+    leaves(tree or {}, False, False)
+    return out
+
+
+def bridge_sets(parts, out, ws, wins, scale):
+    """The bridge's color sets (bridge 0.5.0, src/colorzone.c) as its words, in buffer pixels: zones (the
+    bar's strip when ticked, the color apps' windows), wallpaper (the workspace when ticked) and covers
+    (every other window; a tiled one minus the floating color apps above it). More than 32 covers: the
+    wallpaper stays gray rather than a key typed in a window being drawn in color."""
+    def rel(r):
+        return rect(r["x"] - out["x"], r["y"] - out["y"], r["width"], r["height"])
+
+    def words(rs):
+        rs = [r for r in rs if r["width"] > 0 and r["height"] > 0]
+        return " ".join("%d,%d,%d,%d" % (round(r["x"] * scale), round(r["y"] * scale), round(r["width"] * scale),
+                                         round(r["height"] * scale)) for r in rs) or "none"
+    zs = bar_strips(out, ws) if parts["bar"] else []
+    color = [w for w in wins if w["color"]] if parts["apps"] != "off" else []
+    zs = (zs + [rel(w["rect"]) for w in color])[:16]
+    wall = [rel(ws)] if parts["wallpaper"] else []
+    floats = [rel(w["rect"]) for w in color if w["floating"]]
+    covers = []
+    for w in wins:
+        if w in color:
+            continue
+        pieces = [rel(w["rect"])]
+        if not w["floating"]:
+            for f in floats:
+                pieces = [p for q in pieces for p in subtract(q, f)]
+        covers += pieces
+    if len(covers) > 32:
+        wall, covers = [], covers[:32]
+    return {"covers": words(covers), "wallpaper": words(wall), "zones": words(zs)}
+
+
+def zones_for(level, out, ws, windows, scale, apps=()):
+    """Color zones for the bridge, in compositor buffer pixels: "none", "all" or "X,Y,W,H ...".
+    out, ws: the output's and the focused workspace's rects (logical); windows: rects of the
+    windows on it (logical, layout coordinates); apps: rects of the color apps' windows on screen,
+    color zones at every level (color-apps auto)."""
+    if level == "all":
+        return "all"
+    appz = [rect(a["x"] - out["x"], a["y"] - out["y"], a["width"], a["height"]) for a in apps
+            if a["width"] > 0 and a["height"] > 0][:8]
+    zs = [] if level == "off" else bar_strips(out, ws)
+    if level == "wallpaper":
+        free = [rect(ws["x"] - out["x"], ws["y"] - out["y"], ws["width"], ws["height"])]
+        for win in windows:
+            c = rect(win["x"] - out["x"], win["y"] - out["y"], win["width"], win["height"])
+            free = [p for f in free for p in subtract(f, c)]
+            if len(free) > 24:
+                break
+        free = [f for f in free if f["width"] >= 8 and f["height"] >= 8]
+        if len(zs) + len(free) + len(appz) > 16:  # the bridge takes 16: the whole workspace instead
+            free = [rect(ws["x"] - out["x"], ws["y"] - out["y"], ws["width"], ws["height"])]
+        zs += free
+    zs += appz
+    if not zs:
+        return "none"
+    return " ".join("%d,%d,%d,%d" % (round(z["x"] * scale), round(z["y"] * scale), round(z["width"] * scale),
+                                       round(z["height"] * scale)) for z in zs)
+
+
+def size_name(scale):
+    """The Interface size whose output scale this is ("" for a scale set some other way)."""
+    try:
+        f = float(scale)
+    except (TypeError, ValueError):
+        return ""
+    return next((k for k, v in SIZES.items() if abs(float(v) - f) < 0.001), "")
+
+
+def menu_overlay(level, seats, zone, scale=1, panel="none"):
+    """The bridge's overlay zone for the shell's layer surfaces: an open bar panel's card (panel,
+    reported by the shell while one is open), else the menu card's column while a layer surface
+    holds the keyboard (sway's seat focus is 0 exactly then: the Omarchy menu, the app grid,
+    Settings), at the levels where it adds color (bar, wallpaper); else "none". The shell's own
+    signal for this (Qt.application.state) turns Active at the first menu and never back.
+    zone and panel are logical pixels as the shell writes them; the bridge gets buffer pixels at
+    the output's scale (Qt's Screen.devicePixelRatio stays 2 at a fractional scale, so the shell
+    cannot convert it itself)."""
+    if level not in ("bar", "wallpaper"):
+        return "none"
+    if isinstance(panel, str) and re.fullmatch(r"\d{1,5},\d{1,5},\d{1,5},\d{1,5}", panel):
+        x, y, w, h = (int(v) for v in panel.split(","))
+        if w > 0 and h > 0:
+            return "%d,%d,%d,%d" % (round(x * scale), round(y * scale), round(w * scale), round(h * scale))
+    if not isinstance(seats, list) or not seats:
+        return "none"
+    if not isinstance(zone, str) or not re.fullmatch(r"\d{1,5},\d{1,5},\d{1,5},\d{1,5}", zone):
+        return "none"
+    _x, _y, w, h = (int(v) for v in zone.split(","))
+    if w <= 0 or h <= 0:
+        return "none"
+    if any(isinstance(st, dict) and st.get("focus") == 0 for st in seats):
+        x, y = (int(v) for v in zone.split(",")[:2])
+        return "%d,%d,%d,%d" % (round(x * scale), round(y * scale), round(w * scale), round(h * scale))
+    return "none"
+
+
+def wanted_orientation(conf, keyboard, sensor, current):
+    """Which orientation to show: the folio's landscape while the keyboard is attached (when that
+    rule is on), the locked one, else the sensor's (lying flat keeps the current one)."""
+    if keyboard and conf.get("OMK_KEYBOARD_LANDSCAPE", "on") == "on":
+        return "landscape"
+    if conf.get("OMK_ROTATION", "auto") == "locked":
+        lk = conf.get("OMK_ROTATION_LOCKED", "landscape")
+        return lk if lk in ORIENT else current
+    return sensor if sensor in ORIENT else current
+
+
+def next_in(seq, cur):
+    return seq[(seq.index(cur) + 1) % len(seq)] if cur in seq else seq[0]
+
+
+# ---------------------------------------------------------------- the mouse cursor
+# The cursor shows exactly while a real mouse or touchpad is connected (Bluetooth or USB), never for the
+# pen or the touch screen, and leaves the panel at once when the mouse goes (docs/pen.md, "The mouse
+# cursor"). sway has one cursor per seat and unhides it for any pointer activity, the pen's included
+# (a touch hides it), so the switch is sway's own hide timer plus the cursor's image: without a mouse
+# the 1 ms timer and the invisible omk-none theme (the pen unhides the cursor on every motion, and
+# then it has no image to show), with one Adwaita and no timer (shown; typing still hides it, the
+# config's when-typing). The config starts with 1 ms, so nothing shows before this daemon has looked.
+POINTER_TYPES = ("pointer", "touchpad")
+CURSOR_HIDE_MS = {False: 1, True: 0}
+# The tablet's own digitizers (the pen, "Elan marker input", and the touch screen) and wlr virtual pointers
+# never count, whatever type sway gives them: only a real mouse or touchpad shows the cursor.
+NOT_A_MOUSE = re.compile(r"^(Elan_(marker|touch)(_input)?|wlr_virtual_pointer.*)$")
+
+
+def real_pointers(inputs):
+    """The identifiers of sway's inputs that are a real mouse or touchpad, in sway's order: libinput
+    devices of type pointer or touchpad. Never omarkable-gestures' wlr virtual pointer (the long-press
+    right-click; a virtual device has no libinput section), the pen (tablet_tool), the touch screen
+    (touch), a keyboard, or a pointer half of the Type Folio; the pen, the touch screen and a virtual
+    pointer not even when sway lists them as a pointer or touchpad (NOT_A_MOUSE)."""
+    out = []
+    for i in inputs if isinstance(inputs, list) else []:
+        if not isinstance(i, dict) or i.get("type") not in POINTER_TYPES or not isinstance(i.get("libinput"), dict):
+            continue
+        ident = i.get("identifier")
+        if not isinstance(ident, str) or not ident or ident == KEYBOARD_ID or ident in out:
+            continue
+        if NOT_A_MOUSE.match(ident.split(":", 2)[-1]):
+            continue
+        out.append(ident)
+    return out
+
+
+# sway 1.12 unhides its cursor on every pen motion (only touch does not) and has no option to stop it,
+# so while no mouse is connected the cursor's image itself is invisible: every image of the seat's theme
+# comes from omk-none, fully transparent cursors this daemon writes into the user's icon folder. Clients
+# that ask by shape (foot, Qt, GTK 3.24.52, SDL) get their images from the seat's theme too. Each image
+# is as large as its nominal size: a 1 x 1 cursor crashed sway (wlroots asserts on the scaled size).
+SHOWN_THEME = "Adwaita 32"
+HIDDEN_THEME = "omk-none"
+HIDDEN_THEME_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                                "icons", HIDDEN_THEME)
+CURSOR_NAMES = (
+    # cursor-shape-v1 (v2) names, as sway asks the theme for them
+    "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text",
+    "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize",
+    "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize",
+    "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out",
+    "dnd-ask", "all-resize",
+    # the X11 names clients that load cursors themselves still use
+    "left_ptr", "xterm", "ibeam", "hand1", "hand2", "pointing_hand", "watch", "left_ptr_watch", "cross",
+    "fleur", "sb_h_double_arrow", "sb_v_double_arrow", "top_left_corner", "top_right_corner",
+    "bottom_left_corner", "bottom_right_corner", "top_side", "bottom_side", "left_side", "right_side",
+    "question_arrow", "whats_this", "X_cursor", "forbidden", "openhand", "closedhand", "dnd-move", "dnd-copy",
+    "dnd-link", "dnd-none", "size_hor", "size_ver", "size_bdiag", "size_fdiag", "split_h", "split_v", "plus",
+    "pencil", "color-picker", "link")
+HIDDEN_SIZES = (24, 32, 48, 64, 96)
+
+
+def hidden_xcursor(sizes=HIDDEN_SIZES):
+    """One Xcursor file: a fully transparent square image at each nominal size."""
+    out = struct.pack("<4sIII", b"Xcur", 16, 0x10000, len(sizes))
+    pos = 16 + 12 * len(sizes)
+    images = b""
+    for n in sizes:
+        out += struct.pack("<III", 0xFFFD0002, n, pos + len(images))
+        images += struct.pack("<9I", 36, 0xFFFD0002, n, 1, n, n, n // 2, n // 2, 0) + bytes(n * n * 4)
+    return out + images
+
+
+def write_hidden_theme(theme=HIDDEN_THEME_DIR):
+    """Writes omk-none (index.theme, one file, every name a link to it) where it is missing or differs;
+    True when the theme is complete afterwards."""
+    data = hidden_xcursor()
+    index = "[Icon Theme]\nName=%s\nComment=omarkable: no cursor while no mouse is connected\n" % HIDDEN_THEME
+    try:
+        cur = os.path.join(theme, "cursors")
+        os.makedirs(cur, exist_ok=True)
+        for path, body in ((os.path.join(theme, "index.theme"), index.encode()),
+                           (os.path.join(cur, "default"), data)):
+            try:
+                with open(path, "rb") as f:
+                    if f.read() == body:
+                        continue
+            except OSError:
+                pass
+            if os.path.islink(path):
+                os.unlink(path)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(body)
+            os.replace(tmp, path)
+        for name in CURSOR_NAMES:
+            link = os.path.join(cur, name)
+            if name == "default" or (os.path.islink(link) and os.readlink(link) == "default"):
+                continue
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink("default", link)
+        return True
+    except OSError as e:
+        log("cursor: the invisible theme could not be written (%s): only the hide timer hides it" % e)
+        return False
+
+
+def cursor_commands(mice, hidden=True):
+    """sway's commands for the cursor: with a mouse Adwaita and no hide timer, without one the 1 ms hide
+    timer and the invisible theme (Adwaita when that could not be written: a theme sway cannot find
+    would bring wlroots' built-in, visible cursor)."""
+    if mice:
+        return ["seat * xcursor_theme %s" % SHOWN_THEME, "seat * hide_cursor %d" % CURSOR_HIDE_MS[True]]
+    return ["seat * hide_cursor %d" % CURSOR_HIDE_MS[False],
+            "seat * xcursor_theme %s" % ("%s 32" % HIDDEN_THEME if hidden else SHOWN_THEME)]
+
+
+# ---------------------------------------------------------------- sway IPC (i3 protocol)
+class Sway:
+    MAGIC = b"i3-ipc"
+
+    def __init__(self, path=None):
+        self.path = path or os.environ.get("SWAYSOCK") or self.find()
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(self.path)
+
+    @staticmethod
+    def find():
+        for n in sorted(os.listdir(RUN)):
+            if n.startswith("sway-ipc.") and n.endswith(".sock"):
+                return os.path.join(RUN, n)
+        raise OSError("no sway IPC socket in %s" % RUN)
+
+    def send(self, t, payload=b""):
+        self.s.sendall(self.MAGIC + struct.pack("=II", len(payload), t) + payload)
+
+    def recv(self):
+        h = self._read(14)
+        n, t = struct.unpack("=II", h[6:])
+        return t, json.loads(self._read(n) or b"null")
+
+    def _read(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("sway closed the IPC connection")
+            b += c
+        return b
+
+    def ask(self, t, payload=b""):
+        self.send(t, payload)
+        while True:
+            rt, data = self.recv()
+            if rt == t:
+                return data
+
+    def cmd(self, text):
+        res = self.ask(0, text.encode())
+        bad = [r.get("error", "?") for r in (res or []) if not r.get("success")]
+        if bad:
+            log("sway refused %r: %s" % (text, "; ".join(bad)))
+        return not bad
+
+
+# ---------------------------------------------------------------- client side
+def ask_daemon(line, timeout=8):
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(timeout)
+    c.connect(SOCK)
+    c.sendall((line + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = c.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    c.close()
+    return json.loads(data or b"{}")
+
+
+SAVE_KEYS = {"level": "OMK_REFRESH_LEVEL", "profile": "OMK_POWER_PROFILE",
+             "autosleep": "OMK_AUTOSLEEP", "keyboard-landscape": "OMK_KEYBOARD_LANDSCAPE", "rotation": "OMK_ROTATION",
+             "menu-text": "OMK_MENU_TEXT", "wake-net": "OMK_WAKE_NET", "palm": "OMK_PALM",
+             "bar": "OMK_BAR_BACKGROUND"}
+
+
+def color_save_offline(argv, conf):
+    """The color commands without a running daemon: the settings they would save, or None."""
+    parts = color_parts(conf)
+    if argv[0] == "color" and len(argv) == 3 and argv[1] in COLOR_PARTS and argv[2] in ("on", "off"):
+        new = dict(parts)
+        if argv[1] == "apps":
+            new["apps"] = ("auto" if parts["apps"] == "off" else parts["apps"]) if argv[2] == "on" else "off"
+        else:
+            new[argv[1]] = argv[2] == "on"
+        return color_kv(new)
+    if argv[0] == "color" and len(argv) == 2 and argv[1] in COLORS:
+        return color_kv(level_parts(argv[1], parts))
+    if argv[0] == "color-apps" and len(argv) == 2 and argv[1] in COLOR_APPS_MODES:
+        return color_kv(dict(parts, apps=argv[1]))
+    if argv[0] == "color-apps" and argv[1:2] and argv[1] in ("add", "remove", "reset"):
+        ch = apps_change(conf, argv[1], argv[2] if len(argv) > 2 else "")
+        return None if ch is None else {"OMK_COLOR_APPS_ADD": ch[0], "OMK_COLOR_APPS_REMOVE": ch[1]}
+    return None
+
+
+def level_parts(level, parts):
+    """An older build's level as ticks (bar and wallpaper; apps only change for all)."""
+    lb, lw, la = LEGACY_PARTS[level]
+    return {"bar": lb == "on", "wallpaper": lw == "on", "apps": la or parts["apps"]}
+
+
+def color_kv(parts):
+    return {"OMK_COLOR_BAR": "on" if parts["bar"] else "off", "OMK_COLOR_WALLPAPER": "on" if parts["wallpaper"] else "off",
+            "OMK_COLOR_APPS": parts["apps"], "OMK_COLOR": legacy_level(parts)}
+
+
+def print_apps(conf):
+    for a in known_apps(conf):
+        print("[%s] %-24s %s%s" % ("x" if a["on"] else " ", a["id"], a["name"], "  (omarkable's list)" if a["ours"] else ""))
+    mode = color_parts(conf)["apps"]
+    if mode != "auto":
+        print("Color apps: %s" % ("every window (All apps)" if mode == "all" else "off (Apps unticked)"))
+
+
+def apps_tui(conf):
+    """The color apps as a list of checkboxes in the terminal: arrows or j and k to move, space or enter
+    to tick, a for All apps, r to reset to omarkable's list, q to leave. Each tick applies at once."""
+    import curses
+
+    def run(scr):
+        curses.curs_set(0)
+        pos = 0
+        while True:
+            c = read_conf()
+            rows = known_apps(c)
+            mode = color_parts(c)["apps"]
+            scr.erase()
+            h, w = scr.getmaxyx()
+            scr.addnstr(0, 0, "Color apps: drawn in color whenever they are on the screen", w - 1, curses.A_BOLD)
+            scr.addnstr(1, 0, "space: tick   a: All apps [%s]   r: omarkable's list   q: done" % ("x" if mode == "all" else " "), w - 1)
+            top = max(0, pos - (h - 4))
+            for i, a in enumerate(rows[top:top + h - 3]):
+                line = "[%s] %s%s" % ("x" if a["on"] else " ", a["name"], "  (omarkable's list)" if a["ours"] else "")
+                scr.addnstr(3 + i, 0, line, w - 1, curses.A_REVERSE if top + i == pos else 0)
+            scr.refresh()
+            k = scr.getch()
+            if k in (ord("q"), 27):
+                return
+            if k in (curses.KEY_DOWN, ord("j")):
+                pos = min(len(rows) - 1, pos + 1)
+            elif k in (curses.KEY_UP, ord("k")):
+                pos = max(0, pos - 1)
+            elif k in (ord(" "), 10, 13) and rows:
+                ask_or_save(["color-apps", "remove" if rows[pos]["on"] else "add", rows[pos]["id"]])
+            elif k == ord("a"):
+                ask_or_save(["color-apps", "auto" if mode == "all" else "all"])
+            elif k == ord("r"):
+                ask_or_save(["color-apps", "reset"])
+    curses.wrapper(run)
+    return 0
+
+
+def ask_or_save(argv):
+    try:
+        r = ask_daemon(" ".join(argv), timeout=8)
+        return 0 if r.get("ok") else 1
+    except OSError:
+        kv = color_save_offline(argv, read_conf())
+        if kv is None:
+            return 1
+        return subprocess.run(ROOT_HELPER + ["set"] + [x for k, v in kv.items() for x in (k, v)]).returncode
+
+
+def client(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "color-apps" and argv[1:] in ([], ["edit"]):
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return apps_tui(read_conf())
+        print_apps(read_conf())
+        return 0
+    if argv[0] == "color-apps" and argv[1:] == ["list"]:
+        print_apps(read_conf())
+        return 0
+    if argv[0] == "color-apps" and argv[1:] == ["known"]:
+        print(json.dumps(known_apps(read_conf())))
+        return 0
+    line = " ".join(argv)
+    try:
+        r = ask_daemon(line, timeout=900 if argv[0] == "sleep" else 8)
+    except OSError:
+        # No daemon (no session): save a plain choice so the next session starts with it.
+        if len(argv) == 2 and argv[0] in SAVE_KEYS and argv[1] not in ("next", "toggle"):
+            p = subprocess.run(ROOT_HELPER + ["set", SAVE_KEYS[argv[0]], argv[1]])
+            return p.returncode
+        if len(argv) == 2 and argv[0] == "size" and argv[1] in SIZES:
+            return subprocess.run(ROOT_HELPER + ["set", "OMK_SCALE", SIZES[argv[1]]]).returncode
+        kv = color_save_offline(argv, read_conf()) if argv[0] in ("color", "color-apps") else None
+        if kv is not None:
+            return subprocess.run(ROOT_HELPER + ["set"] + [x for k, v in kv.items() for x in (k, v)]).returncode
+        if argv[0] == "status":
+            print(json.dumps({"daemon": False, **{k: v for k, v in read_conf().items() if k in DEFAULTS}}))
+            return 0
+        print("omarkable-display: the display daemon is not running", file=sys.stderr)
+        return 1
+    if not r.get("ok"):
+        print("omarkable-display: %s" % r.get("error", "failed"), file=sys.stderr)
+        return 1
+    print(json.dumps(r.get("state", {})))
+    return 0
+
+
+# ---------------------------------------------------------------- the daemon
+class Daemon:
+    def __init__(self):
+        self.conf = read_conf()
+        self.pending = {}           # settings being saved: key -> (value, time, helper process)
+        self.sway = Sway()
+        self.events = Sway(self.sway.path)
+        try:
+            self.events.ask(2, json.dumps(["window", "workspace", "input", "output"]).encode())
+        except OSError:
+            self.events = Sway(self.sway.path)
+            self.events.ask(2, json.dumps(["window", "workspace", "input"]).encode())
+        self.timers = {}
+        self.sensor = None          # orientation the motion sensor reports (None: unknown)
+        self.fake = None            # `orient` override for tests
+        self.sensor_proc = None
+        self.sensor_retry = 0.0
+        self.keyboard = False
+        self.orient = self.current_orientation()
+        self.zones = None           # the color sets last sent to the bridge: {"zones": ..., ...} (None: none yet)
+        self.overlay = None         # the overlay last sent to the bridge (menu_overlay)
+        self.idle_proc = None
+        self.sleeping = False
+        self.woke_at = 0.0
+        self.last_sleep = {}
+        self.clients = []
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.unlink(SOCK)
+        except OSError:
+            pass
+        self.srv.bind(SOCK)
+        os.chmod(SOCK, 0o600)
+        self.srv.listen(8)
+
+    # --- helpers
+    def later(self, name, delay, fn):
+        self.timers[name] = (time.monotonic() + delay, fn)
+
+    def ctl(self, *lines):
+        """Write commands to the bridge's control FIFO; False when no bridge reads it."""
+        if not os.path.exists(CTL):
+            return False
+        try:
+            fd = os.open(CTL, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            os.write(fd, ("\n".join(lines) + "\n").encode())
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        return True
+
+    def save(self, **kv):
+        """Persist settings in state/session.conf through the root helper (in the background)."""
+        args = []
+        for k, v in kv.items():
+            self.conf[k] = v
+            args += [k, v]
+        if args:
+            p = subprocess.Popen(ROOT_HELPER + ["set"] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            for k, v in kv.items():
+                self.pending_saves()[k] = (v, time.monotonic(), p)
+
+    def pending_saves(self):
+        if not isinstance(getattr(self, "pending", None), dict):
+            self.pending = {}
+        return self.pending
+
+    def reload_conf(self):
+        """The saved settings again: state/session.conf is the truth, not what the daemon read at its
+        start. Settings, the first-run wizard, a test tool or the user may have changed the file since,
+        and the next sway reload (its exec_always runs `reapply`) must not set the output back to the
+        daemon's older Interface size. The daemon's own saves count over the file only while their
+        root helper (run in the background) is still writing, at most PENDING_S seconds: once it has
+        finished, the file has the value, or something newer that wins."""
+        conf = read_conf()
+        now = time.monotonic()
+        pend = self.pending_saves()
+        for k, (v, t, p) in list(pend.items()):
+            if p.poll() is not None or now - t > PENDING_S:
+                del pend[k]
+            else:
+                conf[k] = v
+        self.conf = conf
+
+    def panel_status(self):
+        st = {}
+        try:
+            with open(PANEL_STATUS) as f:
+                for line in f:
+                    k, _, v = line.strip().partition("=")
+                    st[k] = v
+        except OSError:
+            pass
+        return st
+
+    def output(self):
+        outs = [o for o in self.sway.ask(3) if o.get("active", True)]
+        return outs[0] if outs else None
+
+    def current_orientation(self):
+        try:
+            rot = int(self.panel_status().get("rotate", "90"))
+        except ValueError:
+            rot = 90
+        o = self.output()
+        if o and o["rect"]["width"] < o["rect"]["height"]:
+            return "portrait-flipped" if rot == 180 else "portrait"
+        return ROTATE_TO_ORIENT.get(rot, "landscape") if rot in (90, 270) else "landscape"
+
+    def state(self):
+        c = self.conf
+        parts = color_parts(c)
+        z = self.zones or {}
+        st = {"daemon": True, "level": c["OMK_REFRESH_LEVEL"], "color": legacy_level(parts), "color_on": c["OMK_COLOR_ON"],
+              "color_bar": "on" if parts["bar"] else "off", "color_wallpaper": "on" if parts["wallpaper"] else "off",
+              "color_apps": parts["apps"], "color_apps_list": sorted(app_list(c)),
+              "color_apps_added": sorted(split_ids(c.get("OMK_COLOR_APPS_ADD"))),
+              "color_apps_removed": sorted(split_ids(c.get("OMK_COLOR_APPS_REMOVE"))),
+              "wallpaper_zone": z.get("wallpaper"), "covers": len((z.get("covers") or "none").split()) if z.get("covers") not in (None, "none") else 0,
+              "rotation": c["OMK_ROTATION"], "orientation": self.orient, "sensor": self.fake or self.sensor,
+              "sensor_faked": self.fake is not None, "keyboard": self.keyboard,
+              "keyboard_landscape": c["OMK_KEYBOARD_LANDSCAPE"], "profile": c["OMK_POWER_PROFILE"],
+              "autosleep": c["OMK_AUTOSLEEP"], "sleep_supported": sleep_supported(), "zones": z.get("zones"),
+              "size": size_name(c["OMK_SCALE"]), "scale": c["OMK_SCALE"], "menu_text": c["OMK_MENU_TEXT"],
+              "wake_net": c["OMK_WAKE_NET"], "wake_net_now": wake_net_reason(c, stay_awake_hold()),
+              "palm": c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto",
+              "bar": c.get("OMK_BAR_BACKGROUND") if c.get("OMK_BAR_BACKGROUND") in BAR_BACKGROUND else "transparent",
+              "last_sleep": self.last_sleep}
+        return st
+
+    def write_state(self):
+        tmp = STATEF + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.state(), f)
+        os.replace(tmp, STATEF)
+
+    # --- refresh level and color
+    def apply_level(self):
+        lv = self.conf["OMK_REFRESH_LEVEL"]
+        i, a, n = LEVELS.get(lv, LEVELS[DEFAULTS["OMK_REFRESH_LEVEL"]])
+        return self.ctl("idle-ms %d" % i, "max-age-ms %d" % a, "full-after %d" % n)
+
+    def parts(self):
+        return color_parts(self.conf)
+
+    def bridge_new(self):
+        """Does the running bridge take the wallpaper and covers sets (0.5.0 and newer)?"""
+        try:
+            return tuple(int(x) for x in self.panel_status().get("version", "0").split(".")[:2]) >= (0, 5)
+        except ValueError:
+            return False
+
+    def compute_zones(self):
+        """The color sets for the bridge (bridge_sets), or the visible wallpaper as zones for an older
+        bridge (zones_for)."""
+        parts = self.parts()
+        new = self.bridge_new()
+        nothing = {"covers": "none", "wallpaper": "none", "zones": "none"} if new else {"zones": "none"}
+        if not any_color(parts):
+            return nothing
+        tree = self.sway.ask(4)
+        # The lock screen shows the theme's accent while the bar or the wallpaper is ticked (it is up
+        # rarely, so the slower color waveform costs little there).
+        if (parts["bar"] or parts["wallpaper"]) and lock_shown(tree):
+            return dict(nothing, zones="all")
+        out = self.output()
+        ws = next((w for w in self.sway.ask(1) if w.get("focused")), None) or \
+            next((w for w in self.sway.ask(1) if w.get("visible")), None)
+        if not out or not ws:
+            return nothing
+        scale = out.get("scale", 1) or 1
+        names = app_list(self.conf)
+        if new:
+            wins = screen_windows(tree, ws["name"], names, parts["apps"] == "all")
+            return bridge_sets(parts, out["rect"], ws["rect"], wins, scale)
+        level = "all" if parts["apps"] == "all" else "wallpaper" if parts["wallpaper"] else "bar" if parts["bar"] else "off"
+        windows = visible_windows(tree, ws["name"]) if level == "wallpaper" else []
+        apps = color_app_windows(tree, ws["name"], names) if parts["apps"] == "auto" else []
+        return {"zones": zones_for(level, out["rect"], ws["rect"], windows, scale, apps)}
+
+    def apply_zones(self, force=False):
+        z = self.compute_zones()
+        sent = dict(self.zones or {})
+        for k in ("covers", "wallpaper", "zones"):   # covers first: the redraw of a zone change sees them
+            if k in z and (force or sent.get(k) != z[k]) and self.ctl("%s %s" % (k, z[k])):
+                sent[k] = z[k]
+        if sent != (self.zones or {}) or force:
+            self.zones = sent
+            self.write_state()
+        self.check_overlay()
+
+    def check_overlay(self):
+        """The menu's overlay zone (menu_overlay): sway sends no event when a layer surface takes or
+        gives back the keyboard, so its seat is asked once a second, only while the level is bar or
+        wallpaper (nothing runs at the default, color off). The bridge's idle cleanup, which draws
+        the color, comes later than that anyway (1.5 s at the balanced level)."""
+        parts = self.parts()
+        level = "bar" if parts["bar"] or parts["wallpaper"] else "off"
+        want = "none"
+        if level == "bar":
+            zone, panel = "", "none"
+            try:
+                with open(MENU_ZONE) as f:
+                    zone = f.read().strip()
+                with open(PANEL_ZONE) as f:
+                    panel = f.read().strip()
+            except OSError:
+                pass
+            out = self.output() or {}
+            want = menu_overlay(level, self.sway.ask(GET_SEATS), zone, out.get("scale", 1) or 1, panel)
+            self.later("overlay", 1.0, self.check_overlay)
+        else:
+            self.timers.pop("overlay", None)
+        if want != self.overlay and self.ctl("overlay " + want):
+            self.overlay = want
+
+    # --- orientation
+    def update_keyboard(self):
+        try:
+            self.keyboard = any(i.get("identifier") == KEYBOARD_ID for i in self.sway.ask(GET_INPUTS))
+        except OSError:
+            pass
+
+    def update_cursor(self, why="", force=False):
+        """Shows the cursor while a real mouse or touchpad is connected, hides it otherwise (at once:
+        sway's 1 ms hide timer unsets the image and damages its rectangle, so the panel clears it)."""
+        try:
+            mice = real_pointers(self.sway.ask(GET_INPUTS))
+        except OSError:
+            return
+        old, self.mice = getattr(self, "mice", None), mice
+        if not force and old is not None and bool(old) == bool(mice):
+            return  # a second mouse came or went: the cursor stays as it is
+        # The bridge asks sway's screencopy for the cursor only while told so (sway draws it only into
+        # frames that ask): told before sway shows it, and after sway hid it, so the bridge's next
+        # whole frame finds the cursor's last rectangle clean and redraws it.
+        if mice:
+            self.send_cursor()
+        for c in cursor_commands(mice, getattr(self, "hidden_theme", True)):
+            self.sway.cmd(c)
+        if not mice:
+            self.send_cursor()
+        log("cursor %s (%s): %s" % ("shown" if mice else "hidden", why, ", ".join(mice) or "no mouse"))
+
+    def send_cursor(self):
+        return self.ctl("cursor %s" % ("on" if getattr(self, "mice", None) else "off"))
+
+    def bridge_settle(self):
+        """The bridge's FIFO appeared (at start, or after the bridge restarted): its settings again."""
+        self.apply_level()
+        self.send_cursor()  # a new bridge starts without the cursor
+        self.zones = None
+        self.overlay = None
+        self.later("first", 0.5, lambda: self.decide("start") if self.orient != wanted_orientation(
+            self.conf, self.keyboard, self.fake or self.sensor, self.orient) else self.apply_zones(force=True))
+
+    def decide(self, why=""):
+        if why.split(" ")[0] in ("sensor", "orient") and os.path.exists(os.path.join(RUN, "omarkable-pen.active")):
+            self.later("decide", 1.0, lambda: self.decide(why))  # the pen writes (the bridge's flag): turn later
+            return
+        want = wanted_orientation(self.conf, self.keyboard, self.fake or self.sensor, self.orient)
+        if want != self.orient:
+            log("orientation %s -> %s (%s)" % (self.orient, want, why))
+            self.apply_orientation(want)
+        else:
+            self.write_state()
+
+    def wallpaper(self, orient):
+        if self.conf.get("OMK_WALLPAPER"):
+            return None  # the user's own wallpaper stays as it is
+        role, how = ("wallpaper", "fill") if ORIENT[orient][0] == "2160x1620" else ("wallpaper_portrait", "center")
+        try:
+            f = subprocess.run(["omarkable-brand", "file", role], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return "output * bg %s %s #ffffff" % (f, how) if f and re.fullmatch(r"[A-Za-z0-9_./@-]+", f) else None
+
+    def apply_orientation(self, orient, force=False):
+        mode, rot, matrix = ORIENT[orient]
+        out = self.output()
+        name = out["name"] if out else "HEADLESS-1"
+        held = self.ctl("hold")
+        cur_mode = "%dx%d" % (out["current_mode"]["width"], out["current_mode"]["height"]) if out and out.get("current_mode") else ""
+        if cur_mode != mode or force:
+            # The scale too: a sway reload brings back the session start's, and this runs after it.
+            self.sway.cmd("output %s mode %s scale %s" % (name, mode, self.conf["OMK_SCALE"]))
+            bg = self.wallpaper(orient)
+            if bg:
+                self.sway.cmd(bg)
+        self.sway.cmd("input type:touch calibration_matrix %s" % matrix)
+        self.sway.cmd("input type:tablet_tool calibration_matrix %s" % matrix)
+        self.ctl("rotate %d" % rot)
+        self.orient = orient
+        self.zones = None
+        # Give the bar, the wallpaper client and the windows a moment to redraw at the new size,
+        # then one full refresh with the new color zones.
+        self.later("release", 1.8 if held else 0.1, self.release)
+        self.write_state()
+
+    def release(self):
+        self.apply_zones(force=True)
+        self.ctl("release")
+
+    # --- sensor
+    def start_sensor(self):
+        if self.sensor_proc or time.monotonic() < self.sensor_retry:
+            return
+        try:
+            self.sensor_proc = subprocess.Popen(ROOT_HELPER + ["sensor", "watch"], stdin=subprocess.PIPE,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            log("motion sensor reader started")
+        except OSError as e:
+            log("motion sensor reader: %s" % e)
+            self.sensor_retry = time.monotonic() + 60
+
+    def sensor_line(self, line):
+        m = re.match(r"orientation (\S+)", line)
+        if not m:
+            log("motion sensor: %s" % line)
+            return
+        o = m.group(1)
+        if o not in ORIENT:
+            return  # lying flat or unknown: keep the current orientation
+        if o != self.sensor:
+            self.sensor = o
+            # Debounce: the tablet is being turned; act once it has been still for a second.
+            self.later("decide", 1.0, lambda: self.decide("sensor"))
+
+    # --- interface size and menu text
+    def apply_scale(self):
+        """The output scale from OMK_SCALE, behind the bridge's hold: every client redraws at the new
+        size, then the panel gets one full refresh with the color zones of the new layout."""
+        out = self.output()
+        name = out["name"] if out else "HEADLESS-1"
+        held = self.ctl("hold")
+        ok = self.sway.cmd("output %s scale %s" % (name, self.conf["OMK_SCALE"]))
+        self.zones = None
+        self.overlay = None
+        self.later("release", 1.8 if held else 0.1, self.release)
+        return None if ok else "sway refused the scale"
+
+    def apply_menu_text(self, name):
+        """The shell's font base: omarkable-shell-profile installs shell.toml with it (the file stays
+        managed), and Omarchy Shell reflows when the file changes."""
+        try:
+            subprocess.Popen(["omarkable-shell-profile", "--quiet"], env=dict(os.environ, OMK_MENU_TEXT=name),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            return "omarkable-shell-profile: %s" % e
+        return None
+
+    def apply_bar(self, name):
+        """Status bar: omarkable-shell-profile --bar rewrites shell.json's bar.background (the file stays
+        managed); the shell watches it and repaints the bar once."""
+        try:
+            subprocess.Popen(["omarkable-shell-profile", "--quiet", "--bar"], env=dict(os.environ, OMK_BAR_BACKGROUND=name),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            return "omarkable-shell-profile: %s" % e
+        return None
+
+    # --- sleep
+    def restart_idle(self):
+        if self.idle_proc:
+            self.idle_proc.terminate()
+            try:
+                self.idle_proc.wait(3)
+            except subprocess.TimeoutExpired:
+                self.idle_proc.kill()
+            self.idle_proc = None
+        mins = self.conf["OMK_AUTOSLEEP"]
+        if mins == "off" or not sleep_supported():
+            return
+        try:
+            self.idle_proc = subprocess.Popen(["swayidle", "-w", "timeout", str(int(mins) * 60), "omarkable-display sleep"],
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log("auto-sleep after %s min (swayidle)" % mins)
+        except OSError as e:
+            log("auto-sleep: swayidle missing (%s)" % e)
+
+    def do_sleep(self, wake_after=None):
+        """The sleep screen, then suspend to RAM; back on the desktop after the wake. wake_after
+        (seconds) arms the RTC alarm for tests."""
+        if not sleep_supported():
+            return "sleep is supported in full mode only"
+        if self.sleeping:
+            return None
+        # The power key that woke the tablet reaches sway after the resume, and the power key
+        # means sleep: ignore sleep requests for a few seconds after a wake.
+        if time.monotonic() - self.woke_at < 8:
+            return "just woke up"
+        self.sleeping = True
+        try:
+            subprocess.run(["omarkable-grid", "sleep"], timeout=10, capture_output=True)
+            # Let the sleep screen reach the panel in quality, then draw nothing more: the helper
+            # waits for the panel's power IC to switch off (30 s after the last update) before it
+            # can suspend, and any update would start that wait again.
+            time.sleep(1.0)
+            self.ctl("clean")
+            time.sleep(1.0)
+            self.ctl("hold 900")
+            t0 = time.time()
+            extra = ["--wake-after", str(wake_after)] if wake_after else []
+            wake_net = self.wake_net_arm()
+            try:
+                p = subprocess.run(ROOT_HELPER + ["suspend"] + extra, capture_output=True, text=True, timeout=None)
+            finally:
+                if wake_net != "off":
+                    self.wake_net_disarm()
+            self.last_sleep = {"rc": p.returncode, "at": int(t0), "out": p.stdout.strip()[-200:],
+                               "err": p.stderr.strip()[-200:], "wake_net": wake_net}
+            log("sleep: rc %d %s %s" % (p.returncode, p.stdout.strip(), p.stderr.strip()))
+            self.woke_at = time.monotonic()
+            subprocess.run(["omarkable-grid", "wake"], timeout=10, capture_output=True)
+            self.ctl("release")
+            if p.returncode == 0:
+                subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                return None
+            return (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
+        finally:
+            self.sleeping = False
+            self.write_state()
+
+    def apply_palm_sway(self, mode):
+        """On turns the touch screen off in sway (apps get no finger input; the gesture helper reads
+        the state file and rests too); Auto and Off keep it on. Never off under the lock screen or
+        the first-run screens (touch_held): they call `palm restore` when they close."""
+        off = mode == "on" and not touch_held()
+        self.sway.cmd("input type:touch events %s" % ("disabled" if off else "enabled"))
+
+    def apply_palm(self, mode, announce=False):
+        """Palm rejection: sway's touch switch, then the notification (in the background, so a key
+        press never waits for the notification server)."""
+        self.apply_palm_sway(mode)
+        if announce:
+            threading.Thread(target=self.palm_notice, args=(mode,), daemon=True).start()
+
+    def tell_grid_palm(self, mode):
+        """Settings shows palm rejection too: tell the resident grid, which redraws only an open General
+        tab showing another choice. In the background; without a resident grid it does nothing."""
+        try:
+            subprocess.Popen(["omarkable-grid", "palm", mode], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log("palm rejection: telling Settings: %s" % e)
+
+    def palm_notice(self, mode):
+        """An Omarchy notification through upstream's own sender, replacing the previous one, so
+        tapping through the three choices leaves one card."""
+        title, body = "Palm rejection: " + PALM[mode][0], PALM[mode][1]
+        cmd = ["omarchy-notification-send", "-g", PALM_GLYPH, title, body, "-t", "3000", "-p"]
+        if getattr(self, "palm_note_id", None):
+            cmd += ["-r", self.palm_note_id]
+        if not shutil.which(cmd[0]):
+            cmd = ["notify-send", "-a", "omarkable", "-t", "3000", title, body]
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            nid = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""
+            if nid.isdigit():
+                self.palm_note_id = nid
+        except (OSError, subprocess.SubprocessError) as e:
+            log("palm rejection notice: %s" % e)
+
+    def wake_net_arm(self):
+        """Wake from the network for this sleep (wake_net_reason): the root helper arms Wake-on-WLAN
+        (rootfs/bin/omarkable-wakenet). Returns "off", "armed (WHY)" or "arm failed: ...". A failure
+        never stops the sleep: the tablet then sleeps as before, reachable by its keys only."""
+        why = wake_net_reason(self.conf, stay_awake_hold())
+        if not why:
+            return "off"
+        try:
+            p = subprocess.run(ROOT_HELPER + ["wakenet", "arm"], capture_output=True, text=True, timeout=30)
+            rc, out, err = p.returncode, p.stdout.strip(), p.stderr.strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            rc, out, err = 1, "", str(e)
+        if rc == 0:
+            log("wake-net armed (%s): %s" % (why, out))
+            return "armed (%s)" % why
+        err = (err.splitlines() or ["exit %d" % rc])[-1]
+        log("wake-net arm failed (%s): %s" % (why, err))
+        return "arm failed: " + err
+
+    def wake_net_disarm(self):
+        """After the wake: Wake-on-WLAN back to what it was (also after a failed arm, which may have
+        changed part of it); the helper's answer names the interrupt that woke the tablet."""
+        try:
+            p = subprocess.run(ROOT_HELPER + ["wakenet", "disarm"], capture_output=True, text=True, timeout=30)
+            log("wake-net disarmed: %s" % (p.stdout.strip() or p.stderr.strip() or "rc %d" % p.returncode))
+        except (OSError, subprocess.SubprocessError) as e:
+            log("wake-net disarm: %s" % e)
+
+    # --- power profile
+    def apply_profile(self, name):
+        p = subprocess.run(ROOT_HELPER + ["profile", name], capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            return (p.stderr.strip().splitlines() or ["profile failed"])[-1]
+        self.save(OMK_POWER_PROFILE=name, OMK_REFRESH_LEVEL=PROFILES[name]["level"])
+        self.apply_level()
+        log("profile %s: %s" % (name, p.stdout.strip()))
+        # Bar timers follow the profile: omarkable-shell-profile rewrites shell.json, which the shell
+        # watches and applies in place. No bar restart: the battery panel's profile buttons run this,
+        # and a restart closed the panel under the finger and redrew the whole bar.
+        subprocess.Popen(["omarkable-shell-profile", "--quiet"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return None
+
+    # --- commands
+    def command(self, line):
+        a = line.split()
+        if not a:
+            return "empty command"
+        cmd, arg = a[0], (a[1] if len(a) > 1 else "")
+        self.reload_conf()
+        c = self.conf
+        if cmd == "status":
+            return None
+        if cmd == "level":
+            v = next_in(LEVEL_ORDER, c["OMK_REFRESH_LEVEL"]) if arg == "next" else arg
+            if v not in LEVELS:
+                return "level: calm, balanced, crisp or next"
+            self.save(OMK_REFRESH_LEVEL=v)
+            self.apply_level()
+            return None
+        if cmd == "color":
+            old = self.parts()
+            last = None
+            if len(a) == 3 and arg in COLOR_PARTS and a[2] in ("on", "off"):
+                new = color_save_offline(a, c)
+                new = {"bar": new["OMK_COLOR_BAR"] == "on", "wallpaper": new["OMK_COLOR_WALLPAPER"] == "on",
+                       "apps": new["OMK_COLOR_APPS"]}
+            elif arg == "toggle" and len(a) == 2:
+                if any_color(old):
+                    new, last = {"bar": False, "wallpaper": False, "apps": "off"}, encode_parts(old)
+                else:
+                    new = decode_parts(c.get("OMK_COLOR_LAST"), c)
+            elif arg == "next" and len(a) == 2:
+                new = level_parts(next_in(COLORS, legacy_level(old)), old)
+            elif arg in COLORS and len(a) == 2:
+                new = level_parts(arg, old)
+            else:
+                return "color: bar|wallpaper|apps on|off, off, toggle, next, or a level (bar, wallpaper, all)"
+            return self.apply_color(old, new, last)
+        if cmd == "color-apps":
+            old = self.parts()
+            if arg in COLOR_APPS_MODES and len(a) == 2:
+                return self.apply_color(old, dict(old, apps=arg))
+            if arg in ("add", "remove", "reset"):
+                ch = apps_change(c, arg, a[2] if len(a) > 2 else "")
+                if ch is None or (arg != "reset" and len(a) != 3):
+                    return "color-apps: add APP or remove APP (an app id: letters, digits, dot, dash), or reset"
+                self.save(OMK_COLOR_APPS_ADD=ch[0], OMK_COLOR_APPS_REMOVE=ch[1])
+                self.write_state()
+                self.later("zones", 0.1, lambda: self.apply_zones(force=True))
+                return None
+            return "color-apps: auto, all, off, add APP, remove APP, reset, list or edit"
+        if cmd == "rotation":
+            v = arg
+            if arg == "toggle":
+                v = "auto" if c["OMK_ROTATION"] == "locked" else "locked"
+            if v not in ("auto", "locked"):
+                return "rotation: auto, locked or toggle"
+            kv = {"OMK_ROTATION": v}
+            if v == "locked":
+                kv["OMK_ROTATION_LOCKED"] = self.orient
+            self.save(**kv)
+            self.decide("rotation " + v)
+            return None
+        if cmd == "keyboard-landscape":
+            if arg not in ("on", "off"):
+                return "keyboard-landscape: on or off"
+            self.save(OMK_KEYBOARD_LANDSCAPE=arg)
+            self.decide("keyboard rule " + arg)
+            return None
+        if cmd == "orient":
+            if arg == "sensor":
+                self.fake = None
+            elif arg in ORIENT:
+                self.fake = arg
+            else:
+                return "orient: landscape, portrait, landscape-flipped, portrait-flipped or sensor"
+            self.decide("orient " + arg)
+            return None
+        if cmd == "profile":
+            if arg not in PROFILES:
+                return "profile: saver, balanced or performance"
+            return self.apply_profile(arg)
+        if cmd == "size":
+            v = next_in(SIZE_ORDER, size_name(c["OMK_SCALE"])) if arg == "next" else arg
+            if v not in SIZES:
+                return "size: compact, medium, large or next"
+            self.save(OMK_SCALE=SIZES[v])
+            log("interface size %s (scale %s)" % (v, SIZES[v]))
+            return self.apply_scale()
+        if cmd == "menu-text":
+            if arg not in MENU_TEXT:
+                return "menu-text: small, medium or large"
+            self.save(OMK_MENU_TEXT=arg)
+            log("menu text %s (font base %d)" % (arg, MENU_TEXT[arg]))
+            return self.apply_menu_text(arg)
+        if cmd == "bar":
+            if arg not in BAR_BACKGROUND:
+                return "bar: transparent or solid"
+            self.save(OMK_BAR_BACKGROUND=arg)
+            log("status bar %s" % arg)
+            return self.apply_bar(arg)
+        if cmd == "autosleep":
+            if arg not in AUTOSLEEP:
+                return "autosleep: 5, 15, 30, 45, 60 or off (never)"
+            self.save(OMK_AUTOSLEEP=arg)
+            self.restart_idle()
+            return None
+        if cmd == "palm":
+            cur = c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto"
+            if arg == "restore":   # the lock or the first run closed: the saved choice again, silently
+                self.apply_palm(cur)
+                return None
+            v = next_in(PALM_ORDER, cur) if arg == "next" else arg
+            if v not in PALM:
+                return "palm: auto, on or next"
+            self.save(OMK_PALM=v)
+            log("palm rejection %s" % v)
+            self.apply_palm(v, announce=True)
+            self.write_state()       # the new choice first, then an open Settings page is told
+            self.tell_grid_palm(v)
+            return None
+        if cmd == "wake-net":
+            if arg not in ("on", "off"):
+                return "wake-net: on or off"
+            self.save(OMK_WAKE_NET=arg)
+            return None
+        if cmd == "sleep":
+            if not arg.isdigit():
+                hold = stay_awake_hold()
+                if hold:
+                    log("auto-sleep held: %s" % hold)
+                    return "held: " + hold
+            return self.do_sleep(int(arg) if arg.isdigit() else None)
+        if cmd == "power-key":
+            if sleep_supported():
+                return self.do_sleep()
+            subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return None
+        if cmd == "reapply":
+            self.later("reapply", 0.5, lambda: self.apply_orientation(self.orient, force=True))
+            self.apply_palm_sway(c.get("OMK_PALM", "auto"))  # a sway reload forgets runtime input settings
+            self.update_cursor("reload", force=True)  # ... and brings back the config's hide_cursor
+            self.apply_level()
+            return None
+        return "unknown command %s" % cmd
+
+    def on_client(self, c):
+        try:
+            data = c.recv(4096).decode(errors="replace").strip()
+            err = self.command(data.splitlines()[0] if data else "")
+            self.write_state()
+            reply = {"ok": err is None, "state": self.state()}
+            if err:
+                reply["error"] = err
+            c.sendall((json.dumps(reply) + "\n").encode())
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def on_event(self):
+        t, ev = self.events.recv()
+        if (t == 0x80000003 and ev.get("change") == "close"
+                and (ev.get("container") or {}).get("app_id") == "omarkable-lock"):
+            # The lock window closed: if the lock itself is gone without the PIN, lock again at once.
+            self.later("relock", 0.5, lambda: lock_died() and (log("lock died without the PIN: locking again"), relock()))
+        if t == 0x80000015:  # input
+            if (ev.get("input") or {}).get("type") in POINTER_TYPES and ev.get("change") in ("added", "removed"):
+                self.update_cursor("%s %s" % ((ev.get("input") or {}).get("identifier", "?"), ev["change"]))
+            if (ev.get("input") or {}).get("identifier") == KEYBOARD_ID and ev.get("change") in ("added", "removed"):
+                self.keyboard = ev["change"] == "added"
+                log("Type Folio %s" % ("attached" if self.keyboard else "detached"))
+                self.later("decide", 0.5, lambda: self.decide("keyboard"))
+        elif any_color(self.parts()):
+            # Windows or workspaces changed: the visible wallpaper, the bar's strip or a color app's
+            # window moved, opened or closed.
+            self.later("zones", 0.3, self.apply_zones)
+
+    def apply_color(self, old, new, last=None):
+        """Saves the ticks (and OMK_COLOR, their summary for older readers), switches the theme's variant
+        when the summary turns off or on, then sends the bridge its new sets."""
+        kv = color_kv(new)
+        if last:
+            kv["OMK_COLOR_LAST"] = last
+        self.save(**kv)
+        flip = (legacy_level(new) == "off") != (legacy_level(old) == "off")
+        if flip:
+            # The e-ink theme follows: the paper variant with nothing of the screen in color, else color.
+            try:
+                subprocess.Popen(["omarkable-theme", "variant", "paper" if legacy_level(new) == "off" else "color", "--quiet"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError as e:
+                log("omarkable-theme: %s" % e)
+        self.write_state()  # the bar's item and Settings change first ...
+        self.later("zones", 0.6 if flip else 0.1, lambda: self.apply_zones(force=True))  # ... then the bridge redraws
+        return None
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        log("start (orientation %s, level %s, color %s, rotation %s, profile %s, auto-sleep %s, scale %s, menu text %s)" % (
+            self.orient, self.conf["OMK_REFRESH_LEVEL"], encode_parts(self.parts()), self.conf["OMK_ROTATION"],
+            self.conf["OMK_POWER_PROFILE"], self.conf["OMK_AUTOSLEEP"], self.conf["OMK_SCALE"], self.conf["OMK_MENU_TEXT"]))
+        self.update_keyboard()
+        self.hidden_theme = write_hidden_theme()
+        self.update_cursor("start", force=True)
+        # The bridge's FIFO appears a few seconds after sway; settle the panel settings once it does.
+        self.bridge_ready = False
+        self.write_state()
+        self.start_sensor()
+        self.restart_idle()
+        self.apply_palm(self.conf.get("OMK_PALM", "auto") if self.conf.get("OMK_PALM") in PALM else "auto")
+        p = subprocess.run(ROOT_HELPER + ["profile", self.conf["OMK_POWER_PROFILE"]], capture_output=True, text=True,
+                           timeout=30)
+        log("profile %s at start: %s" % (self.conf["OMK_POWER_PROFILE"], (p.stdout or p.stderr).strip()))
+        while True:
+            if not self.bridge_ready and os.path.exists(CTL):
+                self.bridge_ready = True
+                self.bridge_settle()
+            if self.bridge_ready and not os.path.exists(CTL):
+                self.bridge_ready = False  # the bridge restarted: settle it again when it is back
+            if self.sensor_proc and self.sensor_proc.poll() is not None:
+                log("motion sensor reader exited (%s)" % self.sensor_proc.returncode)
+                self.sensor_proc = None
+                self.sensor_retry = time.monotonic() + 30
+            self.start_sensor()
+            now = time.monotonic()
+            timeout = 30.0 if self.bridge_ready else 1.0
+            for _n, (t, _f) in self.timers.items():
+                timeout = max(0.0, min(timeout, t - now))
+            rl = [self.srv, self.events.s] + ([self.sensor_proc.stdout] if self.sensor_proc else [])
+            r, _, _ = select.select(rl, [], [], timeout)
+            if self.srv in r:
+                c, _ = self.srv.accept()
+                c.settimeout(2)
+                self.on_client(c)
+            if self.events.s in r:
+                self.on_event()
+            if self.sensor_proc and self.sensor_proc.stdout in r:
+                line = self.sensor_proc.stdout.readline().decode(errors="replace").strip()
+                if line:
+                    self.sensor_line(line)
+            now = time.monotonic()
+            for n in [n for n, (t, _f) in self.timers.items() if t <= now]:
+                _t, f = self.timers.pop(n)
+                try:
+                    f()
+                except OSError as e:
+                    log("timer %s: %s" % (n, e))
+
+
+def color_app_windows(tree, ws_name, names):
+    """Rects of the color apps' windows on screen: on the workspace named ws_name (tiled and floating,
+    sway's visible flag set), plus a fullscreen one wherever it is."""
+    out = []
+
+    def leaves(n, on_ws):
+        kids = n.get("nodes", []) + n.get("floating_nodes", [])
+        if not kids and n.get("type") in ("con", "floating_con") and n.get("rect") and n.get("visible", True) \
+                and color_app(n.get("app_id"), names) and (on_ws or n.get("fullscreen_mode")):
+            out.append(n["rect"])
+        for k in kids:
+            leaves(k, on_ws or (n.get("type") == "workspace" and n.get("name") == ws_name))
+    leaves(tree or {}, False)
+    return out
+
+
+def visible_windows(tree, ws_name):
+    """Rects of the windows on the workspace named ws_name (tiled and floating)."""
+    out = []
+
+    def leaves(n):
+        kids = n.get("nodes", []) + n.get("floating_nodes", [])
+        if not kids and n.get("type") in ("con", "floating_con") and n.get("rect"):
+            out.append(n["rect"])
+        for k in kids:
+            leaves(k)
+
+    def find(n):
+        if n.get("type") == "workspace" and n.get("name") == ws_name:
+            leaves(n)
+            return True
+        return any(find(k) for k in n.get("nodes", []))
+    find(tree)
+    return out
+
+
+STAY_AWAKE = "/var/lib/omarkable/state/stay-awake"
+WAKE_LOCKS = "/sys/power/wake_lock"
+
+
+def stay_awake_hold(now=None):
+    """Why idle or folio sleep must not happen now, or "". Agents working on the tablet hold it
+    awake with a kernel wake lock named omk-agent* (gone at every restart) or, across restarts,
+    with STAY_AWAKE holding an expiry time in epoch seconds. A plain suspend ignores kernel wake
+    locks, so the daemon checks both itself. The power key still sleeps."""
+    now = time.time() if now is None else now
+    try:
+        with open(WAKE_LOCKS) as f:
+            names = [n for n in f.read().split() if n.startswith("omk-agent")]
+        if names:
+            return "wake lock " + names[0]
+    except OSError:
+        pass
+    try:
+        with open(STAY_AWAKE) as f:
+            until = float(f.read().split()[0])
+        if until > now:
+            return "stay-awake until %s" % time.strftime("%H:%M", time.localtime(until))
+    except (OSError, ValueError, IndexError):
+        pass
+    return ""
+
+
+def wake_net_reason(conf, hold):
+    """Why this sleep arms Wake from the network, or "" (not armed). Off by default: staying on the
+    Wi-Fi network costs power while asleep (docs/hardware.md, section 7). On with the setting, and
+    by itself while an agent's stay-awake hold is set (stay_awake_hold), so a development tablet put
+    to sleep anyway (the power key still sleeps) can be woken from another computer."""
+    if conf.get("OMK_WAKE_NET", "off") == "on":
+        return "setting"
+    if hold:
+        return "held (%s)" % hold
+    return ""
+
+
+def sleep_supported():
+    """Suspend to RAM in full mode only: in light mode the reMarkable OS owns sleep."""
+    return os.path.exists("/usr/lib/omarkable/full/boot-ok") and os.environ.get("OMK_FULL_MODE", "1") == "1"
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] == ["daemon"]:
+        try:
+            if ask_daemon("status", timeout=2).get("ok"):
+                return 0  # one daemon per session
+        except OSError:
+            pass
+        Daemon().run()
+        return 0
+    return client(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

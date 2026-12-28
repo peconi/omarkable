@@ -1,0 +1,266 @@
+# omarkable sway defaults: Omarchy's key bindings (translated from its Hyprland config) and an
+# e-ink theme (pure black on white, no transparency, no animations, no blinking). The desktop shell is
+# upstream's Omarchy Shell (bar, Omarchy menu, notifications) with omarkable's tablet profile, or
+# waybar (OMK_SHELL=waybar in state/session.conf); omarkable-bar picks and supervises it.
+# Replaced on every install. Put your changes in ~/.config/sway/config, which includes this file.
+
+set $mod Mod4
+set $share /usr/local/share/omarkable
+set $term foot
+set $font JetBrainsMono Nerd Font
+set $menu omarkable-grid apps
+set $settings omarkable-grid settings
+
+### Output (one headless output; the panel bridge mirrors it onto the e-ink panel)
+# Size, scale and the touch/pen mapping come from the launcher (rotation is a per-device setting).
+# The launcher's /etc/omarkable/session.conf (included below, after the input defaults) sets the
+# wallpaper (the large omarkable logo, centered, pixel for pixel) when the branding is installed.
+output * bg #ffffff solid_color
+output * scale 1.75
+
+### Look: a tablet, not a desktop (the operator's tablet profile): e-ink black on white, no title bars,
+### no gaps (a gap shows the wallpaper, and its centered logo peeked out between two tiled windows as
+### stray black fragments). Tiled windows get a thin line between them, so three terminals side by
+### side read as three: a 2 px border (logical pixels, so it follows the interface size), never at
+### the screen edges or around a lone window (hide_edge_borders both, smart_borders on). The focused
+### window's border is black, the others' mid gray: two neighbors meet in a 4 px line, half black
+### beside the focused one. Black and #808080 are fixed here on purpose: every e-ink theme keeps a
+### white page, and the gray dithers to an even 50 % pattern in the fast waveform and turns true
+### gray in the bridge's quality pass. Floating dialogs keep a 2 px edge (black when focused, gray
+### otherwise) so they do not melt into the white page behind them.
+font pango:$font 11
+default_border pixel 2
+default_floating_border pixel 2
+hide_edge_borders --i3 both
+smart_borders on
+gaps inner 0
+gaps outer 0
+titlebar_border_thickness 2
+titlebar_padding 6 3
+#                       border  backgr. text    indicator child_border
+client.focused          #000000 #000000 #ffffff #000000   #000000
+client.focused_inactive #808080 #ffffff #000000 #808080   #808080
+client.unfocused        #808080 #ffffff #000000 #808080   #808080
+client.urgent           #000000 #ffffff #000000 #000000   #000000
+client.placeholder      #ffffff #ffffff #000000 #ffffff   #ffffff
+client.background       #ffffff
+focus_follows_mouse no
+mouse_warping none
+focus_on_window_activation focus
+workspace_layout default
+xwayland disable
+
+### Input: Type Folio keyboard, touch and pen
+input type:keyboard {
+    xkb_layout us
+    repeat_delay 400
+    repeat_rate 25
+}
+input type:touchpad {
+    tap enabled
+    natural_scroll enabled
+}
+# The cursor shows only while a real mouse or touchpad is connected (Bluetooth or USB), never for the
+# pen or touch: omarkable-display switches sway's hide timer on every input change, 1 ms without a
+# mouse (hidden at once), off with one; it starts hidden until the daemon has looked (docs/pen.md,
+# "The mouse cursor"). Typing hides it too. Size 32 is about 6 mm on the panel at Medium, a desktop
+# cursor's size.
+seat * hide_cursor 1
+seat * hide_cursor when-typing enable
+seat * xcursor_theme Adwaita 32
+floating_modifier $mod normal
+
+### Per-session settings from the launcher: output size and scale, wallpaper, touch and pen
+### mapping, and the keyboard mapping from the first-run wizard (omarkable-keyboard). Included
+### after the defaults above so its keyboard block wins.
+include /etc/omarkable/session.conf
+# Settings and the wizard change the keyboard mapping in state/session.conf while the session runs;
+# re-apply it after every config load so a `swaymsg reload` (which re-reads the session.conf
+# written at session start) never brings an older mapping back.
+exec_always omarkable-keyboard apply
+# The same for the orientation and the color zones of omarkable-display (a reload brings back the
+# session start's output size); it does nothing when its daemon is not running yet.
+exec_always omarkable-display reapply
+
+### Shell, app grid, on-screen keyboard, first-run wizard and lock screen
+# The shell (Omarchy Shell or waybar) runs under a supervisor that restarts it whenever it exits
+# (Omarchy also starts its bar from its autostart, not from a compositor bar block). `exec` runs once
+# per session, not on reload. omarkable-session-init keeps the touch app grid resident and hidden,
+# so a tap shows it at once.
+exec omarkable-bar --supervise
+exec omarkable-session-init
+exec omarkable-osk start
+# Pen and finger gestures (edge swipes: menu, app grid, workspaces; two-finger tap: the Window
+# menu; long press: right-click) and the on-screen keyboard for text fields while the Type Folio is
+# detached: omarkable-gestures, docs/pen.md "Gestures".
+exec omarkable-gestures --supervise
+# First-run wizard on the first start, the PIN lock screen on every later one (docs/firstrun.md):
+# the fullscreen rule and the "omarkable-locked" sway mode come from the wizard's own snippet.
+include /usr/local/share/omarkable/config/firstrun/sway.conf
+exec omarkable-firstrun --startup
+
+### Autostart: apps add a sway snippet (one `exec ...` line) to /etc/omarkable/autostart.d/NN-name.conf
+### inside the chroot, for example 50-localsend.conf for LocalSend's receive service.
+include /etc/omarkable/autostart.d/*.conf
+
+### Applications (Omarchy: default/hypr/bindings/applications.lua)
+bindsym $mod+Return exec $term
+bindsym $mod+Alt+Return exec omarkable-launch tmux
+bindsym $mod+Ctrl+Return exec omarkable-launch herdr
+bindsym $mod+Shift+Return exec omarkable-launch browser
+bindsym $mod+Shift+b exec omarkable-launch browser
+bindsym $mod+Shift+f exec omarkable-launch files
+bindsym $mod+Shift+n exec omarkable-launch editor
+# Music TUI: upstream's cliamp binding, through upstream's launcher (apps/media)
+bindsym $mod+Shift+Alt+m exec omarchy-launch-or-focus-tui cliamp
+# Omarchy 3's Wi-Fi, Bluetooth and audio TUIs (apps/nettui). Omarchy 3 bound them to Super+Ctrl+W, B and A
+# (default/hypr/bindings/utilities.conf at v3.8.4); upstream 4.6.3 gave those keys to the background
+# switcher and its Bluetooth and audio panels, and Super+Shift+Ctrl+A to its agent picker, so the TUIs
+# take the same letters with Shift, and M (mixer) for audio.
+bindsym $mod+Ctrl+Shift+w exec omarkable-nettui wifi
+bindsym $mod+Ctrl+Shift+b exec omarkable-nettui bluetooth
+bindsym $mod+Ctrl+Shift+m exec omarkable-nettui audio
+
+### Menus (Omarchy: default/hypr/bindings/utilities.lua). Touch-first: the app grid and the
+### Settings screen (omarkable-grid) are also the Apps and Settings buttons and the status items of
+### the bar. Super+Space stays the app grid (the Cmd+Space habit the first-run wizard teaches);
+### Omarchy's menu is Super+Alt+Space and its System (power) menu Super+Escape, as upstream binds
+### them. With waybar, those two open Settings and the fuzzel system menu.
+bindsym $mod+Space exec $menu
+bindsym $mod+Alt+Space exec omarkable-bar menu root
+bindsym $mod+Escape exec omarkable-bar menu system
+bindsym $mod+Ctrl+Escape exec $settings
+# Upstream's Bluetooth panel (default/hypr/bindings/utilities.lua: SUPER + CTRL + B); full mode only,
+# where the bar has it. Settings > Bluetooth (pairing with a passkey) works in both modes.
+bindsym $mod+Ctrl+b exec omarchy-shell shell toggle omarchy.bluetooth
+# The theme's next wallpaper (Omarchy's background switcher key; omarkable-theme background next).
+bindsym $mod+Ctrl+w exec omarkable-theme background next
+# The stock logind ignores the power key (HandlePowerKey=ignore), so the session owns it: in full mode
+# it puts the tablet to sleep (the sleep screen, suspend to RAM; the lock screen after the wake when a
+# PIN is set), elsewhere it locks (omarkable-lock returns at once when no PIN is set or the lock is up).
+bindsym XF86PowerOff exec omarkable-display power-key || omarkable-lock
+# Closing the Type Folio's cover sleeps the same way; opening it wakes the tablet (a wake source).
+bindswitch --locked lid:on exec omarkable-display sleep
+bindsym $mod+Shift+s exec omarkable-localsend open
+bindsym $mod+k exec omarkable-keybindings
+bindsym $mod+Shift+Space exec omarkable-bar toggle
+bindsym Print exec omarkable-screenshot
+bindsym $mod+Ctrl+Alt+c exec omarkable-screenshot
+# e-ink: full refresh (clears ghosting), cycle the refresh policy, on-screen keyboard
+bindsym $mod+Ctrl+r exec omarkable-refresh
+bindsym $mod+Ctrl+Alt+r exec omarkable-refresh cycle
+bindsym $mod+Ctrl+k exec omarkable-osk toggle
+### The Type Folio's reMarkable key (KEY_RIGHTMETA 126, xkb keycode 134, Super_R) tapped alone switches
+### palm rejection between Auto and On, with a notification (docs/pen.md). --release fires only when no
+### other key came between its press and release, so every Super chord with it stays a Super chord.
+bindcode --release 134 exec omarkable-display palm next
+### Right Alt + the reMarkable key: a full refresh now (the owner, 2026-12-27), beside Super+Ctrl+R and the
+### bar's refresh item. Right Alt is Alt in both shortcut styles (Mac style swaps only the left Alt); sway
+### sees the key before its own modifier counts, so the chord is Mod1+134 on the press, and the lone tap
+### above (no modifiers on release) does not fire while Alt is held.
+bindcode Mod1+134 exec omarkable-refresh
+# Front light
+bindsym XF86MonBrightnessUp exec omarkable-status light-up
+bindsym XF86MonBrightnessDown exec omarkable-status light-down
+bindsym $mod+Ctrl+Up exec omarkable-status light-up
+bindsym $mod+Ctrl+Down exec omarkable-status light-down
+# Leave the desktop and return to the reMarkable UI (also in the Super+Escape menu).
+bindsym $mod+Shift+Ctrl+Escape exit
+
+### Universal clipboard (Omarchy: default/hypr/bindings/clipboard.lua): Super+C copies, Super+V
+### pastes, Super+X cuts in every app, the terminal included, while Ctrl+C still interrupts there.
+### In Mac style Super is the Cmd key, so these are Cmd+C / Cmd+V / Cmd+X. Like Omarchy, sway sends
+### a key chord to the focused window: Ctrl+Insert (copy) and Shift+Insert (paste), which GTK, Qt,
+### Brave and foot (config/foot/foot.ini; Omarchy binds them in its own terminals too) take as
+### clipboard keys, and Ctrl+X (cut). wtype is a separate virtual keyboard, so the held Super does
+### not reach the app.
+bindsym $mod+c exec wtype -M ctrl -k Insert -m ctrl
+bindsym $mod+v exec wtype -M shift -k Insert -m shift
+bindsym $mod+x exec wtype -M ctrl -k x -m ctrl
+
+### Windows (Omarchy: default/hypr/bindings/tiling.lua)
+bindsym $mod+w kill
+bindsym $mod+q kill
+bindsym Ctrl+Alt+Delete [all] kill
+bindsym $mod+j layout toggle split
+bindsym $mod+t floating toggle
+bindsym $mod+f fullscreen toggle
+bindsym $mod+l layout toggle all
+bindsym $mod+g layout toggle tabbed split
+bindsym $mod+o floating toggle, sticky toggle
+
+bindsym $mod+Left focus left
+bindsym $mod+Right focus right
+bindsym $mod+Up focus up
+bindsym $mod+Down focus down
+bindsym $mod+Shift+Left move left
+bindsym $mod+Shift+Right move right
+bindsym $mod+Shift+Up move up
+bindsym $mod+Shift+Down move down
+bindsym Alt+Tab focus next sibling
+bindsym Alt+Shift+Tab focus prev sibling
+
+# Resize: Super with - and = (Omarchy's code:20 and code:21); Shift for height, Alt fine, Ctrl coarse.
+bindsym $mod+minus resize shrink width 100px
+bindsym $mod+equal resize grow width 100px
+bindsym $mod+Shift+minus resize shrink height 100px
+bindsym $mod+Shift+equal resize grow height 100px
+bindsym $mod+Alt+minus resize shrink width 25px
+bindsym $mod+Alt+equal resize grow width 25px
+bindsym $mod+Shift+Alt+minus resize shrink height 25px
+bindsym $mod+Shift+Alt+equal resize grow height 25px
+bindsym $mod+Ctrl+minus resize shrink width 300px
+bindsym $mod+Ctrl+equal resize grow width 300px
+bindsym $mod+Ctrl+Shift+minus resize shrink height 300px
+bindsym $mod+Ctrl+Shift+equal resize grow height 300px
+
+### Workspaces 1-5 (always shown in the bar): Super+N switches, Super+Shift+N moves the window
+### and follows, Super+Shift+Alt+N moves it silently. Add 6-10 in ~/.config/sway/config if wanted.
+bindsym $mod+1 workspace number 1
+bindsym $mod+2 workspace number 2
+bindsym $mod+3 workspace number 3
+bindsym $mod+4 workspace number 4
+bindsym $mod+5 workspace number 5
+bindsym $mod+Shift+1 move container to workspace number 1, workspace number 1
+bindsym $mod+Shift+2 move container to workspace number 2, workspace number 2
+bindsym $mod+Shift+3 move container to workspace number 3, workspace number 3
+bindsym $mod+Shift+4 move container to workspace number 4, workspace number 4
+bindsym $mod+Shift+5 move container to workspace number 5, workspace number 5
+bindsym $mod+Shift+Alt+1 move container to workspace number 1
+bindsym $mod+Shift+Alt+2 move container to workspace number 2
+bindsym $mod+Shift+Alt+3 move container to workspace number 3
+bindsym $mod+Shift+Alt+4 move container to workspace number 4
+bindsym $mod+Shift+Alt+5 move container to workspace number 5
+bindsym $mod+Tab workspace next_on_output
+bindsym $mod+Shift+Tab workspace prev_on_output
+bindsym $mod+Ctrl+Tab workspace back_and_forth
+
+# Scratchpad (Omarchy: Super+S toggles, Super+Alt+S moves the window there)
+bindsym $mod+s scratchpad show
+bindsym $mod+Alt+s move scratchpad
+
+### Window rules
+for_window [app_id="omarkable-float"] floating enable
+# About this tablet (omarkable-about): fastfetch in its own app id, a color app (omarkable-display)
+for_window [app_id="omarkable-fastfetch"] floating enable
+# Omarchy's own terminal class (the Omarchy menu's install, remove and setup terminals): floating
+# and centered, as Omarchy's window rules have it on Hyprland.
+for_window [app_id="^org\.omarchy\.terminal$"] floating enable, resize set 900 640, move position center
+# Small windows float, centered, as Omarchy's own window rule has them on Hyprland (default/hypr/apps/
+# system.lua, its floating-window tag: Omarchy's terminal and bash windows, About, TUI.float, 875 x
+# 600): the network and disk speed tests (omarkable-speedtest, at the size foot -W gives them),
+# upstream's About and bash windows, a TUI installed to float. Left tiled on purpose: foot itself
+# (the tablet's terminal), btop (a full-screen app with its own tiled boxes here), the Super+K key
+# bindings (a full-screen page by design).
+for_window [app_id="^org\.omarchy\.speedtest$"] floating enable, move position center
+for_window [app_id="^(org\.omarchy\.(bash|about)|Omarchy|About|TUI\.float)$"] floating enable, resize set 875 600, move position center
+for_window [app_id="omarkable-localsend"] floating enable
+# Omarchy 3's Wi-Fi, Bluetooth and audio TUIs (apps/nettui) float at the same size, as upstream's
+# floating-window rule had them until Quattro retired them (default/hypr/apps/system.conf at v3.8.4:
+# org.omarchy.impala, org.omarchy.bluetui, org.omarchy.wiremix). Omarchy's picture viewer and media player sizes its window to the picture and
+# floats centered, as upstream's system.lua has it (omaview, apps/media).
+for_window [app_id="^org\.omarchy\.(impala|bluetui|wiremix)$"] floating enable, resize set 875 600, move position center
+for_window [app_id="^omaview$"] floating enable, move position center
+for_window [app_id="wvkbd"] floating enable, sticky enable, border none
+# The on-screen keyboard must stay above the app grid and Settings (overlay layer): wvkbd is itself
+# a layer-shell surface, so nothing to do here; listed for whoever looks for it.

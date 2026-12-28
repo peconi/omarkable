@@ -1,0 +1,28 @@
+# omarkable packages taken from upstream Omarchy's own pacman repository (operator approved 2026-12-24).
+# Repository: [omarchy] Server = https://pkgs.omarchy.org/stable/$arch, signed by Omarchy's packaging key
+# 40DFB630FF42BCFFB047046CF0134EE680CAC571 (fetched from Omarchy's Web Key Directory for pkgs@omarchy.org,
+# as upstream's bin/omarchy-update-keyring does), then by the keys in omarchy-keyring.
+# apps/defaults/install.sh adds the repository AFTER Arch Linux ARM's repos, so ALARM's builds win for the
+# names both carry (btop, wlroots0.20, ...), and installs these names as omarchy/NAME.
+# Why after and not first like upstream: upstream pairs [omarchy]-first with its ALARM snapshot mirror
+# (arm-stable-mirror.omarchy.org); omarkable keeps the live ALARM mirrors (see docs/packages.md).
+# VERIFIED 2026-12-24: every name below is in https://pkgs.omarchy.org/stable/aarch64/omarchy.db with ARCH aarch64.
+# Format: "name tier", tier is default (installed by install.sh) or optional (OMK_APPS_EXTRA or a shorthand).
+# Parse with: sed 's/#.*//' omarchy-repo.txt | awk 'NF {print $1, $2}'
+
+omarchy-keyring   default    # the repository's signing keys; installed first
+omarchy           default    # 4.6.3; upstream Omarchy: Omarchy Shell's QML, the Omarchy menu, themes and commands (/usr/share/omarchy); the session's GUI
+omarchy-settings  default    # 4.6.3; Omarchy's system settings files (install.sh keeps /etc/os-release Arch Linux ARM's: omarkable is not Omarchy)
+quickshell        default    # Omarchy Shell's runtime (Qt Quick; software renderer in light mode)
+omawrite          default    # 0.7.9; DHH's Markdown writing app (Qt Quick), Omarchy's Typora replacement
+omarchy-nvim      default    # LazyVim as Omarchy ships it, plugins pre-cached in /etc/skel; omarchy-nvim-setup copies it
+claude-code       default    # 2.1.358; Anthropic's native binary, pacman owns updates
+openai-codex      default    # 0.180.0; OpenAI's Codex CLI
+1password-cli     default    # 2.44.0; op
+1password         default    # 8.12.50 desktop app (Electron, 614 MiB in /opt/1Password; full mode keeps it on the data partition)
+brave-bin         default    # 1.101.68; the one browser (operator's choice, 2026-12-24 and 2026-12-26; docs/packages.md)
+herdr             optional   # 0.9.5, terminal workspace manager for AI coding agents (upstream base)
+folio             default    # 0.8.7, Omarchy's file manager (Qt Quick), the Files app; yazi stays in the terminal
+plain             optional   # 0.4.2, Omarchy's config-file editor (Qt Quick)
+omaview           default    # 0.1.2, Omarchy's picture viewer and media player (Qt Quick; upstream base); pictures and videos (apps/media)
+cliamp            default    # 3.1.0, Omarchy's music TUI (upstream base, Super+Shift+Alt+M); songs open in it (apps/media)

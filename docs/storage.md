@@ -1,0 +1,188 @@
+# Storage: full mode's home and large apps on the reMarkable's data partition
+
+Owner: full mode's storage (`full/lib/omk-storage.sh`, `full/overlay/usr/bin/omarkable-storage`, `full/overlay/etc/systemd/system/omarkable-storage.service`, `install-full.sh storage`). Labels: VERIFIED (read or run on the tablet, stock OS 3.29.1.0, full mode on omarkable's kernel `6.12.49-omarkable-3.29.1.0`), DESIGN (decided, built, not yet run on a tablet), UNKNOWN.
+
+## 1. Why
+
+Full mode's system lives in a 4 GiB root slot (`root_b`). Its session user's home lived there too, and grew: on 2026-12-25 the slot was 98 % full (118 MB free) with `/home/omk` at 746 MB, mostly the reMarkable sync's mirror of a real library (314 MB), its download cache and Brave's cache (334 MB in `~/.cache`) and Brave's profile (94 MB). The tablet has a 48.7 GB data partition (`mmcblk0p5`, the reMarkable's `/home`, 34 GB free) that full mode did not use. Now the home lives there.
+
+## 2. What it does
+
+- At every start, `omarkable-storage.service` (beside `omarkable-session.service`, which waits for it before it reads the home or starts any app and stops before it; [full-mode.md](full-mode.md) section 4a) opens the data partition with the reMarkable's own key, mounts it at `/run/omarkable/data` (`rw,nosuid,nodev,noatime`) and binds `omarkable/full-home/omk` to `/home/omk`, `omarkable/full-cache/pacman` to `/var/cache/pacman/pkg` and each large app in `omarkable/full-apps/` to its normal path (section 11). On the reMarkable side the same directory is `/home/omarkable/full-home/omk`. All of full mode's mounts are made by this one unit, so a later unlock step can be ordered before it.
+- At shutdown it unmounts both binds and the partition and closes the mapping, so the reMarkable software finds its home as it left it. A busy mount is left to systemd's final unmount, which kills what holds it first.
+- `/etc/omarkable/storage.env` in the slot (`OMK_STORAGE=data`) switches it on; without the file the home stays in the slot (installs made before this feature).
+- Nothing else on the data partition is written: not xochitl's notebooks (`root/.local/share/remarkable`), not light mode's root (`root/omarkable`), not the partition itself (never formatted, resized or checked from full mode; the reMarkable software checks it with `fsck` at its next start, as it does at every start).
+
+| On the data partition | Mode | Seen in full mode as |
+| --- | --- | --- |
+| `omarkable/.omarkable-data` | 0644 root | the marker: a directory without it is never written or removed |
+| `omarkable/full-home/omk/` | 0700 omk | `/home/omk` |
+| `omarkable/full-cache/pacman/` | 0755 root | `/var/cache/pacman/pkg` |
+| `omarkable/full-drive/drive.img` | 0700 root (the folder) | the USB drive (Settings > USB > Drive, exFAT), mounted at `~/Drive` in Network mode ([usb.md](usb.md) section 6) |
+| `omarkable/full-apps/<path>` | as the package made it (root) | `<path>`: `/opt/brave-bin`, `/opt/1Password`, ... (section 11) |
+
+## 3. How full mode opens the data partition (VERIFIED)
+
+The reMarkable software opens it at every start with four units (`data.mount`, `tee-supplicant.service`, `keystore.service`, `homecryptor.service`, read on root_a): p1 is mounted at `/data` (`rw,sync,data=journal,journal_checksum`), `tee-supplicant` serves OP-TEE's secure storage from `/data/tee`, `homekey load` logs in to the OP-TEE PKCS#11 token `device-token`, reads the wrapped home key and loads it into the kernel keyring as the CAAM trusted key `homekey`, and `dmsetup create` maps p5 with `capi:xts(aes)-plain64 :32:trusted:homekey` (`homekey unload` then drops it from the keyring; dm-crypt keeps its own copy).
+
+Full mode does exactly that, from the reMarkable slot mounted read-only, inside a private mount namespace (`unshare -m`, so every mount of the unlock vanishes with it):
+
+1. Mount the reMarkable slot (the root slot this system did not start from) `ro,noload` at `/run/omarkable/storage-stock`, with fresh `proc`, `sys`, `devtmpfs` and two small tmpfs.
+2. Mount p1 there exactly as the reMarkable's fstab does, and start the stock `tee-supplicant` in a chroot.
+3. In one session keyring (`keyctl session`): the stock `homekey load`, then `dmsetup create omarkable-rmhome` with the reMarkable's own table, then `homekey unload`.
+4. Stop the supplicant and unmount p1 and the slot (the namespace ends).
+
+What it never runs: `keystore init` (it can initialize a token) and `homecryptor` (it encrypts a plain ext4 partition in place and can provision a new key). It refuses to touch p5 when `blkid` sees a plain filesystem on it (the reMarkable would encrypt that in place), and it mounts the mapping only when `blkid` reads `TYPE=ext4 LABEL=home` and `dumpe2fs` records no errors.
+
+Each failed key login counts against the token (OP-TEE's PKCS#11 TA saves the counter before it checks the PIN and locks the token after 7 failures; `docs/encryption.md` section 4.2). So a failed unlock is recorded in `/var/lib/omarkable/storage/unlock-failed` and not tried again at the next start until `omarkable-storage retry`; every start of the reMarkable software logs in successfully and resets the counter.
+
+Read-only probe on the tablet in full mode (2026-12-25, before anything was written; p1 imaged to the computer first, sha256 `7d414b66...`):
+
+| Check | Result |
+| --- | --- |
+| Kernel pieces | `/dev/tee0`, `/dev/teepriv0`, `trusted_caam_*` in `/proc/kallsyms`, `trusted.source=caam` on the command line, `optee: revision 4.8 (cb1f9310041b556d)` |
+| Token list with the stock `pkcs11-tool` (no login) | slot 0 `device-token` and slot 1 `user-token`: `login required, rng, token initialized, PIN initialized, user PIN to be changed`; slot 2 uninitialized; no new TEE devices appear when the supplicant starts |
+| `homekey load` | rc 0, `trusted: homekey` in the session keyring |
+| `dmsetup create --readonly` with the reMarkable's table | `ACTIVE (READ-ONLY)`; `blkid`: `LABEL=home TYPE=ext4`; `dumpe2fs -h`: state clean, the stock feature set, 12756983 blocks, 9015448 free (34 GB), last mounted on `/home` |
+| After the login | token flags unchanged (no `user PIN count low`) |
+| Afterwards | `homekey` revoked in the keyring, no supplicant left, p1 mounted nowhere |
+
+## 4. When it cannot be opened (DESIGN, tested offline)
+
+The start never hangs and never stops the desktop:
+
+- Every step has a time limit (the whole unlock 60 s, `homekey load` 25 s, the service 150 s).
+- On any failure (unlock refused or timed out, a wrong filesystem, recorded errors, no home on the data partition) the session gets a temporary home: a 256 MB tmpfs on `/home/omk`, seeded from `/etc/skel` and a few small config files (`/var/lib/omarkable/storage/skel`), with `STORAGE-NOT-MOUNTED.txt` saying why. The real home stays untouched wherever it is.
+- `/run/omarkable/storage.state` records `OMK_STORAGE_STATE=data|slot|fallback` and the reason; the bar shows "temp home" (below); `omarkable-storage status` explains.
+- The session script runs `omarkable-storage ensure-home` before the desktop: if the service did not finish (killed by its time limit), it mounts the temporary home itself.
+
+## 5. Moving an existing home: `omarkable-storage setup` and `free-old`
+
+In full mode, as root (the plan first, then the plan id and the typed phrase, like every write of the installer):
+
+```sh
+sudo omarkable-storage setup                     # the plan
+sudo omarkable-storage setup --execute --plan-id ID --confirm "HOME root_b"
+sudo omarkable-storage free-old                  # the plan
+sudo omarkable-storage free-old --execute --plan-id ID --confirm "FREE root_b"
+```
+
+`setup` stops the desktop, refuses while any process of `omk` still runs, marks the copy incomplete, copies the slot's `/home/omk` and package cache with `rsync -aHAX --numeric-ids --one-file-system`, and verifies before anything uses the copy: the same file count and bytes, the same type, mode, owner, size and time for every entry, and the same sha256 for the token and state files (`~/.config/omarkable`, `~/.local/state/omarkable`: the reMarkable sync's `rmapi.conf` token, its author id, its state). Only then it writes `storage.env`, binds the new home and starts the desktop. A home already on the data partition is never overwritten by the slot's copy. The old copy stays in the slot.
+
+`free-old` removes the old copy from the slot only when the home is bound from the data partition, the recorded copy's token still matches, `omarkable-rmsync status` (as `omk`) says paired and `omarkable-rmsync sync --dry-run` finds nothing new to download (`new 0, changed 0`). It removes the files through a bind of `/` without submounts and refuses unless that directory is on the slot's own filesystem, never the data partition behind the bind.
+
+Both are idempotent: a second run prints `NOTHING_TO_DO`.
+
+## 6. The installer and the uninstaller
+
+- New installs (`./install-omarchy-full.sh`): after the slot write and before the switch, `install-full.sh storage` on the reMarkable side, where the data partition is `/home`: the layout in `/home/omarkable`, the slot's `/home/omk` copied there (from a read-only mount of the slot) and verified the same way, then `OMK_STORAGE=data` written into the slot (mounted read-write while the stock updater is stopped, read back on a read-only mount). Phrase `HOME root_b`, which the host passes after the typed `FULL`. A refusal leaves the home in the slot with a warning. A second run prints `NOTHING_TO_DO`.
+- An existing full mode (the installer finds it running): it reads `omarkable-storage status` and, when the home is still in the slot, shows `omarkable-storage setup`'s plan and asks to type `HOME` (Enter keeps it in the slot).
+- `install-full.sh storage` refuses a slot installed before this feature (no `omarkable-storage` in it): bring the files with `device/omk-sync.sh`, then run `omarkable-storage setup` in full mode.
+- `./uninstall-omarchy.sh --full` (and `--all`) asks at the end: "Type REMOVE DATA to delete them, or press Enter to keep them", naming `/home/omarkable`. The default keeps them; `--yes` never removes them. `install-full.sh storage remove` (plan, phrase `REMOVE DATA`) removes only a `/home/omarkable` that carries the marker.
+
+## 7. The low-space guard
+
+`omarkable-status storage` (an Omarchy Shell bar item, every 5 minutes) prints `omarkable-storage bar`: an alert glyph with the free megabytes when the slot has under 300 MB free (`89 MB`), "temp home" while the home is a temporary one, and nothing otherwise, so the bar shows nothing when all is well. The text is short because the bar's right group otherwise runs into the clock (the first, longer text "system 89 MB free" did on the tablet).
+
+## 8. Light mode keeps its own home (decision)
+
+Light mode's root is a directory on the same data partition (`/home/root/omarkable/root`), with its own `/home/omk` inside. The two homes stay separate, and light mode's reMarkable sync stays unpaired unless the user pairs it:
+
+- The two roots are upgraded independently (pacman in each), so the same profile would be opened by different program versions; Chromium-based browsers refuse or damage a profile written by a newer version, and rmapi's tree cache and rmsync's state assume one writer per mirror.
+- Only one mode runs at a time, so sharing would be possible, but the gain (one pairing, one mirror) is small: the account allows several paired devices, and a second mirror costs about 300 MB of 34 GB free.
+- `./uninstall-omarchy.sh --light` removes `/home/root/omarkable` and never touches `/home/omarkable`; `--full` asks about `/home/omarkable` and never touches light mode's home.
+
+## 9. Verified on the tablet (2026-12-25)
+
+The operator's Paper Pro in full mode (omarkable's kernel, release omk3), files installed by hand from `wip/storage` (other lanes had newer files on the tablet, so no full dev-loop sync), then a round trip to the reMarkable software and back. All VERIFIED.
+
+| Step | Result |
+| --- | --- |
+| Before | root_b 98 % full: 93,573,120 bytes free; `/home/omk` 2077 files, 779,895,446 bytes; the bar showed the low-space warning (`p6-storage-low-space-bar.png`) |
+| `omarkable-storage setup`, then `--execute --plan-id ... --confirm "HOME root_b"` | unlock, copy and verification in 20 s: `files=2077 bytes=779895446` on both sides, `owners, modes, sizes and times: identical (2502 entries)`, `token and state files: 15 identical by sha256`, token mode 600 owner omk; `/home/omk` bound from `omarkable/full-home/omk`, the desktop back |
+| `omarkable-rmsync status` as omk | `paired: yes`, mirror 99 documents |
+| `omarkable-rmsync sync --dry-run` as omk | `new 0, changed 1`: the one notebook omarkable itself had edited in place after the last sync; the same dry run against the old copy in the slot (`HOME` on a bind of `/`) gave the same line, so nothing came from the move. One `sync` (1 downloaded), then `new 0, changed 0, ... unchanged 99` |
+| Way back (`omarkable-reboot-to-remarkable --yes`) | full mode's shutdown stopped `omarkable-storage` cleanly; on the reMarkable side `/home` mounted read-write without a journal recovery, `systemd-fsck`: `home: clean, 191875/9753120 files, 3933445/12756983 blocks`; xochitl active with no error lines in its journal; its document folder held the same 17 entries (2 documents) as seen from full mode before; the token flags unchanged; `optee: revision 4.8 (0f992e9626996f8e)` (a different build from the one slot b starts) |
+| `install-full.sh storage` on the reMarkable side | `NOTHING_TO_DO: root_b keeps its home in /home/omarkable/full-home/omk already`; `storage remove` planned with `REMOVE DATA` (not run) |
+| `install-full.sh switch`, full mode again | acknowledged (`rootb_errcnt=0`); `omarkable-storage.service` 5.4 s at start, `OMK_STORAGE_STATE=data`, p1 mounted nowhere, no supplicant left |
+| `omarkable-storage free-old`, then `--execute ... --confirm "FREE root_b"` | its own checks passed (`paired`, `new 0, changed 0`); `freed: slot free space 89 MB before, 837 MB after` (93,442,048 to 878,702,592 bytes); a second run `NOTHING_TO_DO`; the bar's warning gone (`p6-storage-after-free.png`) |
+
+Found on the tablet and fixed (each with a check that fails on the code before):
+
+- The unlock's cleanup read a `local` variable from its EXIT trap after the function had returned (`supp: unbound variable`), so the cleanup stopped early; the private namespace and `reap_unlock` still released everything, as checked. The pid is global now.
+- BusyBox's `xargs` on the reMarkable side has no `-0`: the tally counted 0 bytes there, and the manifest would have been empty on both sides. `find -exec ... {} +` now (BusyBox has it).
+- `systemctl enable` makes an absolute wants link that dangles under a mount point, so the reMarkable side read "no omarkable-storage" in a slot that had it; `-L` now.
+- rmapi renews the user token in `rmapi.conf` on every run, so `free-old` refused after one sync; it compares the device token line now (the long-lived credential), never printing it.
+- The first bar text ("system 89 MB free") ran into the clock in the middle of the bar; it is "89 MB" with the alert glyph now.
+
+Seen, not ours: twice during the run an SSH session from the computer left the reMarkable slot mounted read-only at `/tmp/omk-stock-ro` in full mode, which makes `omarkable-reboot-to-remarkable` (Reboot into reMarkable in the power menu) refuse with "is in use"; it was unused and unmounted again.
+
+## 10. Not done
+
+- No inner encryption: the home is protected by the reMarkable's hardware-bound key (the data partition) and the PIN screen lock, as `docs/encryption.md` 4.2 describes for "PIN only". The password-protected LUKS2 image of `docs/encryption.md` 4.1 would live in `omarkable/` on the same partition.
+- The OP-TEE in the older bootloader copy of slot b (`mmcblk0boot1`) served the unlock above with the 3.29.1.0 `homekey`; after a reMarkable update both bootloader copies change and the unlock has to be checked again (the installer refuses unreviewed releases anyway).
+
+## 11. The large apps on the data partition
+
+Full mode's slot holds a lean base: the session (sway, Omarchy Shell, the panel bridge, the bar), the terminal, the core tools and the libraries everything shares. The large apps of light mode's default set live on the data partition and appear at their normal paths through bind mounts, so full mode has the same apps as light mode without filling the 4 GiB slot.
+
+### 11.1 What lives there
+
+`full/lib/data-apps.txt` lists them, one path per line: a directory a package owns entirely, or (marked `file`) one large file. In the slot each path is an empty directory (or an empty file) that serves as the mount point; on the data partition the files sit at the same path below `omarkable/full-apps/`.
+
+| Path | App | Size on the data partition (tablet, 2026-12-25) |
+| --- | --- | --- |
+| `/opt/brave-bin` | Brave, the default browser | 400 MiB |
+| `/opt/1Password` | the 1Password app (since 2026-12-26: bound before `pacman -S omarchy/1password`, which installed into it with the slot's free space unchanged; Firefox, not shipped since then, had `/usr/lib/firefox` here: removing it freed 286 MB on the data partition) | 614 MiB |
+| `/usr/lib/openai-codex` | Codex | 490 MiB (package size) |
+| `/usr/lib/claude-code` | Claude Code | 334 MiB |
+| `/usr/lib/gcc` | the compiler's own programs (cc1, cc1plus, lto1) and libraries | most of gcc's 188 MiB (package size) |
+| `/usr/include` | the C headers of every package (many owners) | 203 MiB |
+| `/usr/local/lib/omarkable/koreader` | KOReader (installed by the pen apps, not pacman) | 93 MiB |
+| `/usr/local/lib/omarkable/gurk` | Signal (gurk) | 43 MiB |
+| `/usr/local/lib/omarkable/rmsync` | reMarkable sync (its Python environment) | 33 MiB |
+| `/usr/share/xournalpp` | Xournal++'s data; the operator named it, its package is small | 2 MiB |
+| `/usr/bin/gh`, `op`, `gdb`, `tailscaled`, `tailscale`, `lazygit`, `yazi` (files) | the GitHub CLI, the 1Password CLI, the debugger, Tailscale, lazygit, yazi | 41, 45, 40, 31, 24, 22, 22 MiB |
+| `/usr/bin/node`, `cliamp` (files, since 2026-12-27) | Node.js (yt-dlp needs it, cliamp needs yt-dlp), cliamp the music TUI | 72, 36 MiB (on the tablet: `omarkable-storage apps` moved both, root_b free 1,544,708,096 bytes before and 1,658,077,184 after; `node --version`, `cliamp --version` and `pacman -Qk` fine) |
+
+The rest of each package (desktop file, icons, small libraries) stays in the slot. VERIFIED on the tablet (11.5); the fresh-install path (prepare, storage) is tested offline only (`full/tests/test-install-full.sh`).
+
+Not moved: the libraries several apps share (Qt, GTK, LLVM, Python, Folio's and Papers' dependencies), because the session needs them or a directory bind cannot hold them, static libraries other than glibc's and the GObject introspection XML (left out of the slot, as before), and LocalSend (13 MiB, its receiver starts with the desktop).
+
+### 11.2 How the mounts are made
+
+- The same unit as the home, `omarkable-storage.service`, after the home is bound: each listed path from `omarkable/full-apps/<path>` with `mount --bind`, then `remount,bind,suid,nodev` (the slot allowed setuid programs too: Brave's sandbox helper; never device files). Only `omarkable/` on the data partition is written, as before.
+- A directory with no files in the slot and none on the data partition (an app that is not installed yet) gets an empty directory on the data partition, bound, so that pacman installs it there.
+- A path whose files are still in the slot (a slot installed before this, or an app pacman installed while the data partition was closed) stays in the slot until `sudo omarkable-storage apps` moves it: plan, then `--execute --plan-id ID --confirm "APPS root_b"`; it copies, compares file count, bytes and every entry's type, mode, owner, size and time (a file: its content), binds the copy, then removes the slot's copy (a directory through a bind of `/` without submounts, never the data partition behind the bind; a file by renaming an empty file over it, so a running program keeps the old one). A second run prints `NOTHING_TO_DO`.
+- At shutdown the binds go first, in reverse order, then the home, then the partition; a busy bind is left to systemd's final unmount, as with the home.
+- When the data partition cannot be opened, nothing is bound: the base desktop starts on the temporary home and the bar says `temp home, no apps`; with the home bound but an installed app's path empty, it says `no apps`. `omarkable-storage status` lists every app with where it lives.
+
+### 11.3 pacman
+
+pacman's database stays in the slot and owns the files as before; only the bytes live on the data partition.
+
+- A directory is written through its bind: an upgrade or a new install lands on the data partition, a removal empties the directory there.
+- `/etc/pacman.d/hooks/00-omarkable-data-apps.hook` runs `omarkable-storage apps-guard` before any transaction that touches a listed path. While the home is on the data partition it refuses to write a listed directory that is neither bound nor in the slot (pacman would otherwise put it into the slot, and its database would no longer match the copy on the data partition). It unbinds a bound file the transaction replaces or removes (lazily, so a running program keeps its file), because a mount point cannot be replaced.
+- `/etc/pacman.d/hooks/zz-omarkable-data-apps.hook` runs `omarkable-storage apps-post` after it: a file pacman wrote into the slot moves to the data partition and is bound again (so an upgrade of Claude Code needs its size free in the slot for a moment), and when pacman removed it, the copy on the data partition goes too.
+- With the home in the slot (no `storage.env`), the hooks change nothing and pacman installs into the slot as before.
+
+### 11.4 New installs
+
+`install-full.sh prepare` moves the listed paths out of the image into `stage/full-apps/` (same filesystem, so a rename) and records each one's file count, bytes and sum in `stage/full-apps.env`; the image holds the empty mount points. `install-full.sh storage` (run by the host installer after the slot write, phrase `HOME root_b`) copies them to `/home/omarkable/full-apps/` and compares them with the record; it also does this on a set-up tablet whose copy differs from the image's (an older Firefox there), and refuses a slot without `data-apps.txt`, which could not bind them. The first start then binds them.
+
+### 11.5 On the tablet (VERIFIED, 2026-12-25)
+
+Full mode on omarkable's kernel, the files of this branch installed by hand (`omarkable-storage`, `omk-storage.sh`, `data-apps.txt`, `install-full.sh` and the two hooks; the dev loop does not carry the overlay).
+
+| Step | Result |
+| --- | --- |
+| Before | slot 3,311,337,472 bytes used, 856,502,272 free; Firefox, Codex, the compiler, the debugger, Tailscale and the GitHub and 1Password CLIs missing (light mode's root has 555 packages, the slot 532) |
+| `omarkable-storage apps`, then `--execute ... --confirm "APPS root_b"` | 20 s: Brave, Claude Code, the headers, KOReader, gurk, rmsync and Xournal++'s data copied, compared and bound, the slot's copies removed; lazygit and yazi moved as files; empty directories bound for Firefox, Codex and gcc. Slot 2,316,439,552 bytes used, 1,851,400,192 free. A second run: `NOTHING_TO_DO` |
+| `pacman -Syu --needed openai-codex base-devel gdb tailscale 1password-cli github-cli firefox` | 404 MiB downloaded, 1,468 MiB installed; both hooks ran; lazygit's upgrade (0.68 to 0.69, a file entry) and the new gh, op, gdb, tailscale and tailscaled binaries were moved to the data partition after the transaction. Omarchy's own hook refuses a direct pacman call without `OMARCHY_ALLOW_DIRECT_PACMAN=1` |
+| The build files the old slot copy left out | 19,627 headers, pkg-config, CMake and autoconf files and glibc's static libraries copied from light mode's root for packages at the same version (all were); 0 of 21,715 missing afterwards |
+| Each app once | `codex --version`: codex-cli 0.180.0; `cc hello.c`: "hello from cc" (GCC 16.1.1); `firefox --headless --screenshot https://example.com`: a 1366 x 835 PNG; Brave 1.101.68, Claude Code 2.1.358, gh 2.108.0, op 2.44.0, gdb 18.1, Tailscale 1.106.6, lazygit 0.69.0, yazi 26.9.1 |
+| `pacman -R firefox github-cli`, then `pacman -S` again | Firefox's directory on the data partition empty (still bound), gh's copy there removed with its slot entry; after the reinstall Firefox 286 MiB on the data partition, gh bound again; the slot's free space the same before and after; `pacman -Qk`: 0 missing files for firefox, github-cli, lazygit, claude-code, openai-codex, gcc (brave-bin's 271 missing are the locales the slot copy always left out) |
+| A restart of full mode (`omarkable-reboot --yes`) | `omarkable-storage.service` 6.0 s, all 17 paths bound at start, the desktop up, the bar without a warning, `apps`: `NOTHING_TO_DO` |
+| After | slot 2,667,945,984 bytes used, 1,499,893,760 free |
+
+Not yet on the tablet: Omarchy's Folio, Papers and tldr (the default set's new names; the swap from zathura and tealdeer is in light mode's installer, and full mode gets them with `pacman -S folio papers tldr` after `pacman -R tealdeer`), and the fresh-install path (`prepare` moving the apps out of the image, `install-full.sh storage` putting them on the data partition).

@@ -1,0 +1,2586 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omarkable-rmsync: the reMarkable cloud on omarkable.
+
+Pairs omarkable with a reMarkable account the way the desktop app and the browser extension do
+(a one-time code from my.remarkable.com), mirrors the cloud to ~/reMarkable with notebooks
+rendered to PDF, uploads PDFs and EPUBs, and writes new notebooks in the tablet's own v6 page
+format. The cloud protocol is spoken by rmapi (github.com/ddvk/rmapi, AGPL-3.0), a separate
+program that apps/rmsync/install.sh downloads; this file only runs it. Pages are read and written
+with rmscene and drawn with rmc (both MIT), from the venv the installer builds.
+
+  omarkable-rmsync pair [--code CODE] [--host URL]   pair with an account (one-time code)
+  omarkable-rmsync unpair                            forget the pairing on this side
+  omarkable-rmsync status                            pairing, last sync, mirror
+  omarkable-rmsync ls [PATH] [--json]                list a cloud folder
+  omarkable-rmsync get DOC [--out DIR] [--svg]       download DOC (path or id) and render it
+  omarkable-rmsync put FILE [FOLDER]                 upload a PDF, EPUB or .rmdoc (never overwrites)
+  omarkable-rmsync sync [--force] [--dry-run]        one-way mirror of the cloud to ~/reMarkable
+  omarkable-rmsync new NAME [--strokes F] [--folder F] [--out F.rmdoc] [--no-upload]
+                                                     write a new notebook (v6 page) and upload it
+  omarkable-rmsync edit DOC [--page N | --new-page]  write on a notebook page in the pen app
+                                                     (Xournal++), then write it back as a new layer
+  omarkable-rmsync write-back SESSION [--yes]        write a saved pen-app page back
+  omarkable-rmsync append-page DOC [--strokes F]     add a page at the end of a notebook
+  omarkable-rmsync add-layer DOC --page N --strokes F    add strokes to a page as a new layer
+  omarkable-rmsync rename DOC NAME / move DOC FOLDER / mkdir FOLDER
+  omarkable-rmsync backups / restore BACKUP          the copy taken before every in-place write
+  omarkable-rmsync tui [--sync]                      browse the mirror (fzf); --sync first syncs
+  omarkable-rmsync open [--sync]                     the TUI in a terminal window (app grid;
+                                                     Settings > USB > Sync now opens it with --sync)
+  omarkable-rmsync status [--json]                   (--json: for Settings, asks the cloud nothing)
+  omarkable-rmsync auto [on|off|status]              the quiet sync: daily (the default) or off
+  omarkable-rmsync background --first|--session|--daily
+                                                     the quiet sync itself (see below)
+
+The library arrives without anybody asking: right after a pairing the first sync starts in the
+background (background --first), and at every session start (background --session, from the
+session's autostart) a pairing without the library on this tablet (one a reinstall restored) gets
+its first sync too. While auto is daily (the default; Settings > USB > Sync reMarkable library), a
+user timer (omarkable-rmsync.timer, full mode) runs background --daily once a day, and the session
+start syncs when the last sync is older than a day. Every background run is niced, logs to
+~/.local/state/omarkable/rmsync/background.log, prints nothing, skips quietly offline (no default
+route), on battery below 20 percent or when synced within 20 hours, and notifies only when it
+fails. sync, background and status only read the cloud (rmapi find and get): nothing is written.
+
+In-place writes (append-page, add-layer, rename, move, write-back, restore) back up every file of
+the document first, upload with the root's generation check, stop if the document changed in the
+cloud meanwhile, and read the result back byte for byte. OMK_RMSYNC_EDIT_ALLOW (names or ids
+separated by |) limits them to the listed documents.
+
+Files: the device token in ~/.config/omarkable/rmsync/rmapi.conf (mode 0600, never printed),
+rmapi's tree cache and downloaded .rmdoc files in ~/.cache/omarkable/rmsync/, the sync state in
+~/.local/state/omarkable/rmsync/state.json, the mirror in ~/reMarkable/ (OMK_RMSYNC_DIR).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import dataclasses
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+from typing import NamedTuple
+from xml.etree import ElementTree
+from xml.sax.saxutils import quoteattr
+
+VERSION = "0.2.0"
+LIB = Path(os.environ.get("OMK_RMSYNC_LIB", "/usr/local/lib/omarkable/rmsync"))
+VENV = Path(os.environ.get("OMK_RMSYNC_VENV", str(LIB / "venv")))
+
+
+def _reexec_in_venv() -> None:
+    """Run under the venv's Python (rmscene, rmc) when this file was started by another one."""
+    if os.environ.get("OMK_RMSYNC_IN_VENV") == "1":
+        return
+    py = VENV / "bin" / "python3"
+    if not py.exists() or Path(sys.prefix).resolve() == VENV.resolve():
+        return
+    os.environ["OMK_RMSYNC_IN_VENV"] = "1"
+    os.execv(str(py), [str(py), os.path.abspath(__file__)] + sys.argv[1:])
+
+
+def _xdg(var: str, default: str) -> Path:
+    v = os.environ.get(var, "")
+    return Path(v) if v.startswith("/") else Path.home() / default
+
+
+CONF = _xdg("XDG_CONFIG_HOME", ".config") / "omarkable" / "rmsync"
+CACHE = _xdg("XDG_CACHE_HOME", ".cache") / "omarkable" / "rmsync"
+STATE_DIR = _xdg("XDG_STATE_HOME", ".local/state") / "omarkable" / "rmsync"
+DATA = _xdg("XDG_DATA_HOME", ".local/share") / "omarkable" / "rmsync"
+MIRROR = Path(os.environ.get("OMK_RMSYNC_DIR") or (Path.home() / "reMarkable"))
+TOKENS = CONF / "rmapi.conf"
+HOSTFILE = CONF / "host"
+AUTHOR = CONF / "author"          # this install's author id in pages it writes (a UUID, not a secret)
+STATE = STATE_DIR / "state.json"
+DOCS = CACHE / "docs"
+REMOVED = MIRROR / ".rmsync-removed"
+BACKUPS = DATA / "backups"         # every file of a document, taken before each in-place write
+EDITS = DATA / "edits"             # pen-app sessions (edit / write-back)
+AUTOFILE = CONF / "auto"          # the quiet sync: "daily" (also when missing) or "off"
+BGLOG = STATE_DIR / "background.log"
+LOW_BATTERY = 20                   # percent: below it, on battery, a background sync waits
+
+# Be gentle with the cloud: a sync at most every MIN_INTERVAL seconds unless --force, a pause
+# between document downloads, and few parallel requests inside rmapi.
+MIN_INTERVAL = int(os.environ.get("OMK_RMSYNC_MIN_INTERVAL", "300"))
+PAUSE = float(os.environ.get("OMK_RMSYNC_PAUSE", "1"))
+CONCURRENT = os.environ.get("OMK_RMSYNC_CONCURRENT", "4")
+# Time limits for one rmapi run. rmapi keeps an index of every document (its tree cache) and writes
+# it only when a run finishes, so the first run after pairing downloads the whole index and a run
+# killed before the end saves nothing. Measured on a Paper Pro over Wi-Fi with 4 parallel requests:
+# 169 s for an account of 98 documents in 39 folders, about 1.2 s each (2026-12-25). Cold runs
+# therefore get a much longer limit than runs with an index.
+TIMEOUT = int(os.environ.get("OMK_RMSYNC_TIMEOUT", "600"))
+COLD_TIMEOUT = int(os.environ.get("OMK_RMSYNC_COLD_TIMEOUT", "3600"))
+PAIR_REGISTER_LIMIT = 180   # seconds for rmapi to turn the one-time code into a device token
+CODE_URL = "https://my.remarkable.com/device/desktop/connect"
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+
+
+class Fail(Exception):
+    """A user-facing error: printed without a traceback, exit status 1."""
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"omarkable-rmsync: {msg}", file=sys.stderr, flush=True)
+
+
+def redact(text: str) -> str:
+    """Never let a token reach the terminal or a log, whatever rmapi prints."""
+    return TOKEN_RE.sub("<token>", text or "")
+
+
+def private_dir(p: Path) -> Path:
+    p.mkdir(parents=True, exist_ok=True)
+    os.chmod(p, 0o700)
+    return p
+
+
+def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".omk-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------
+# rmapi
+
+def current_host() -> str:
+    env = os.environ.get("OMK_RMSYNC_HOST", "").strip()
+    if env:
+        return env.rstrip("/")
+    try:
+        return HOSTFILE.read_text().strip().rstrip("/")
+    except FileNotFoundError:
+        return ""
+
+
+def rmapi_bin() -> str:
+    for c in (os.environ.get("OMK_RMSYNC_RMAPI"), str(LIB / "rmapi"), shutil.which("rmapi")):
+        if c and os.access(c, os.X_OK):
+            return c
+    raise Fail("rmapi is not installed (apps/rmsync/install.sh installs it)")
+
+
+def tree_cache() -> Path:
+    return CACHE / "rmapi-cache" / "rmapi" / "tree.cache"
+
+
+def rmapi_limit(timeout: int | None) -> int:
+    """The time limit for one rmapi run: the caller's (or TIMEOUT), raised to COLD_TIMEOUT while
+    rmapi has no index yet, because that run downloads every document's index first."""
+    limit = timeout if timeout is not None else TIMEOUT
+    return max(limit, COLD_TIMEOUT) if not tree_cache().exists() else limit
+
+
+def rmapi_setup(args: list[str], ask: bool = False) -> tuple[list[str], dict]:
+    """rmapi's command line and environment: omarkable's token file and cache, -ni (never prompt)
+    unless ask=True."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RMAPI_")}  # never RMAPI_TRACE
+    env["RMAPI_CONFIG"] = str(TOKENS)
+    env["XDG_CACHE_HOME"] = str(CACHE / "rmapi-cache")  # rmapi keeps tree.cache under it
+    env["RMAPI_CONCURRENT"] = CONCURRENT
+    host = current_host()
+    if host:
+        env["RMAPI_HOST"] = host
+    private_dir(CONF)
+    private_dir(CACHE / "rmapi-cache")
+    return [rmapi_bin()] + ([] if ask else ["-ni"]) + args, env
+
+
+def rmapi(args: list[str], *, cwd: Path | None = None, stdin: str | None = None,
+          timeout: int | None = None, ask: bool = False) -> subprocess.CompletedProcess:
+    """Run rmapi once; see rmapi_setup and rmapi_limit."""
+    cmd, env = rmapi_setup(args, ask)
+    limit = rmapi_limit(timeout)
+    cold = not tree_cache().exists()
+    old = os.umask(0o077)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, input=stdin if stdin is not None else "",
+                           capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"rmapi {args[0]} did not finish in {limit} s"
+                   + (" (the first run downloads the index of every document; OMK_RMSYNC_COLD_TIMEOUT "
+                      "raises the limit)" if cold else ""))
+    finally:
+        os.umask(old)
+    p.stdout, p.stderr = redact(p.stdout), redact(p.stderr)
+    if p.returncode != 0:
+        err = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        last = err[-1] if err else f"exit status {p.returncode}"
+        if "missing token" in p.stderr:
+            raise Fail("not paired yet: run omarkable-rmsync pair")
+        raise Fail(f"rmapi {args[0]} failed: {last}")
+    return p
+
+
+def paired() -> bool:
+    try:
+        text = TOKENS.read_text()
+    except FileNotFoundError:
+        return False
+    m = re.search(r"^devicetoken:\s*(\S+)", text, re.M)
+    return bool(m and m.group(1) not in ('""', "''"))
+
+
+def json_out(text: str):
+    """rmapi -json prints one JSON array; anything before it is noise."""
+    i = text.find("[")
+    if i < 0:
+        return []
+    return json.loads(text[i:])
+
+
+def rmapi_json(args: list[str]) -> str:
+    # -json is a global flag: it goes before the command (rmapi -ni -json find /).
+    return rmapi(["-json"] + args).stdout
+
+
+def cloud_nodes() -> list[dict]:
+    """Every folder and document outside the trash: one rmapi run, one root request when unchanged."""
+    return json_out(rmapi_json(["find", "/"]))
+
+
+# ---------------------------------------------------------------------------------------------
+# the cloud tree
+
+def safe_name(name: str) -> str:
+    n = re.sub(r"[\x00-\x1f\x7f]", "", name or "").replace("/", "_").strip()
+    if n in ("", ".", ".."):
+        n = "untitled"
+    if n.startswith("."):
+        n = "_" + n[1:]
+    return n[:180]
+
+
+def build_tree(nodes: list[dict]) -> dict[str, dict]:
+    """id -> {name, kind, parent, rel}: rel is the local path relative to the mirror (no suffix).
+
+    Two entries that would land on the same local name in one folder keep the first (by id) and
+    give the others a " (id8)" suffix, so the mapping is stable from run to run."""
+    by_id = {n["id"]: n for n in nodes if n.get("id")}
+    out: dict[str, dict] = {}
+
+    def parts(i: str, seen: set) -> list[str]:
+        n = by_id.get(i)
+        if n is None or i in seen:
+            return []
+        seen.add(i)
+        p = n.get("parent") or ""
+        if p in ("", "trash") or p not in by_id:
+            return [i]
+        return parts(p, seen) + [i]
+
+    for i, n in by_id.items():
+        out[i] = {"name": n.get("name", ""), "kind": "folder" if n.get("type") == "CollectionType" else "doc",
+                  "parent": n.get("parent") or "", "modified": n.get("modifiedClient", ""),
+                  "version": n.get("version", 0), "chain": parts(i, set())}
+    # Local names per folder, de-duplicated deterministically.
+    local: dict[str, str] = {}
+    taken: dict[tuple, str] = {}
+    for i in sorted(out, key=lambda k: (len(out[k]["chain"]), k)):
+        e = out[i]
+        parent_rel = local.get(e["chain"][-2], "") if len(e["chain"]) > 1 else ""
+        base = safe_name(e["name"])
+        key = (parent_rel, base.lower(), e["kind"] == "folder")
+        if key in taken and taken[key] != i:
+            base = f"{base} ({i[:8]})"
+        taken[(parent_rel, base.lower(), e["kind"] == "folder")] = i
+        local[i] = f"{parent_rel}/{base}" if parent_rel else base
+    for i, e in out.items():
+        e["rel"] = local[i]
+        e["path"] = "/" + "/".join(out[c]["name"] for c in e["chain"] if c in out)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# .rmdoc files and rendering
+
+def read_rmdoc(path: Path) -> dict:
+    """The parts of a .rmdoc (zip) we need: id, content, metadata, page order, files."""
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        content_name = next((n for n in names if n.endswith(".content") and "/" not in n), None)
+        if content_name is None:
+            raise Fail(f"{path.name}: not a reMarkable document (no .content)")
+        docid = content_name[: -len(".content")]
+        content = json.loads(z.read(content_name) or b"{}")
+        meta_name = f"{docid}.metadata"
+        metadata = json.loads(z.read(meta_name)) if meta_name in names else {}
+        rm = {Path(n).stem: n for n in names if n.startswith(docid + "/") and n.endswith(".rm")}
+        return {"id": docid, "content": content, "metadata": metadata, "names": names,
+                "rm": rm, "pages": page_order(content, list(rm)), "type": content.get("fileType") or "notebook"}
+
+
+def page_order(content: dict, rm_ids: list[str]) -> list[str]:
+    """Page ids in reading order: cPages (firmware 3+, CRDT idx order, deleted pages left out),
+    else the older pages list, else whatever .rm files there are."""
+    cp = content.get("cPages")
+    if isinstance(cp, dict) and cp.get("pages"):
+        live = [p for p in cp["pages"] if not (p.get("deleted") or {}).get("value")]
+        live.sort(key=lambda p: ((p.get("idx") or {}).get("value", ""), p.get("id", "")))
+        return [p["id"] for p in live if p.get("id")]
+    if content.get("pages"):
+        return [p for p in content["pages"] if isinstance(p, str)]
+    return sorted(rm_ids)
+
+
+BLANK_SVG = ('<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" '
+             'width="445.6" height="594.1" viewBox="0 0 445.6 594.1"><rect width="100%" height="100%" '
+             'fill="white"/></svg>\n')
+
+
+def page_svg(rm_bytes: bytes) -> str:
+    """One page as SVG: version 6 (firmware 3 and later) through rmc, with a plain polyline drawing
+    if rmc cannot read it; versions 3 and 5 (older firmware, still in many accounts) drawn plainly."""
+    if rm_bytes.startswith(OLD_LINES):
+        return old_lines_svg(rm_bytes)
+    try:
+        from rmscene import read_tree
+    except ImportError:
+        raise Fail("rmscene is missing, so pages cannot be drawn (apps/rmsync/install.sh builds its venv)")
+    tree = read_tree(io.BytesIO(rm_bytes))
+    try:
+        from rmc.exporters.svg import tree_to_svg
+        buf = io.StringIO()
+        tree_to_svg(tree, buf)
+        return buf.getvalue()
+    except Exception as e:  # noqa: BLE001  (fall back on any rmc failure)
+        warn(f"rmc could not draw a page ({type(e).__name__}: {e}); using plain lines")
+        return plain_svg(tree)
+
+
+def plain_svg(tree) -> str:
+    from rmscene import scene_items as si
+    lines = []
+
+    def walk(node):
+        for child in node.children.values():
+            if isinstance(child, si.Group):
+                walk(child)
+            elif isinstance(child, si.Line):
+                lines.append(child)
+    walk(tree.root)
+    scale = 72.0 / 226
+    paths = []
+    for ln in lines:
+        pts = " ".join(f"{(p.x + 702) * scale:.2f},{p.y * scale:.2f}" for p in ln.points)
+        paths.append(f'<polyline fill="none" stroke="black" stroke-width="{max(ln.thickness_scale, 1) * 0.6:.2f}" '
+                     f'stroke-linecap="round" stroke-linejoin="round" points="{pts}"/>')
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" '
+            'width="445.6" height="594.1" viewBox="0 0 445.6 594.1">\n' + "\n".join(paths) + "\n</svg>\n")
+
+
+# Pages written by firmware before 3.0: ".lines" versions 3 and 5. rmscene and rmc read only
+# version 6, so these are parsed here. Layout (little endian): a 43-byte header, the layer count,
+# then per layer the stroke count, per stroke pen, color, an unused int, the brush size, (version 5
+# only) one more int, the point count, and per point x, y, speed, tilt, width, pressure as floats.
+# x runs 0..1404 and y 0..1872 from the top left corner of a reMarkable 2 sized page.
+OLD_LINES = (b"reMarkable .lines file, version=5", b"reMarkable .lines file, version=3")
+OLD_ERASERS = {6, 8}            # eraser, erase area: nothing to draw
+OLD_HIGHLIGHTERS = {5, 18}
+OLD_COLORS = {0: "black", 1: "#7f7f7f", 2: "white", 3: "#e8d300", 4: "#3fa34d", 5: "#e0569b",
+              6: "#2f5fd0", 7: "#d03030", 8: "#a0a0a0"}
+
+
+def old_lines_svg(data: bytes) -> str:
+    import struct
+    v5 = data.startswith(OLD_LINES[0])
+    pos = 43
+    scale = 72.0 / 226
+
+    def take(fmt: str) -> tuple:
+        nonlocal pos
+        vals = struct.unpack_from(fmt, data, pos)
+        pos += struct.calcsize(fmt)
+        return vals
+
+    paths = []
+    try:
+        (layers,) = take("<i")
+        if not 0 <= layers <= 64:
+            raise ValueError(f"{layers} layers")
+        for _ in range(layers):
+            (strokes,) = take("<i")
+            if not 0 <= strokes <= len(data) // 24 + 1:
+                raise ValueError(f"{strokes} strokes")
+            for _ in range(strokes):
+                pen, color, _unused, _size = take("<iiif")
+                if v5:
+                    take("<i")
+                (count,) = take("<i")
+                if not 0 <= count <= len(data) // 24 + 1:
+                    raise ValueError(f"{count} points")
+                pts = [take("<6f") for _ in range(count)]
+                if pen in OLD_ERASERS or not pts:
+                    continue
+                if len(pts) == 1:
+                    pts = pts * 2
+                width = max(sum(p[4] for p in pts) / len(pts) * scale, 0.3)
+                xy = " ".join(f"{p[0] * scale:.2f},{p[1] * scale:.2f}" for p in pts)
+                if pen in OLD_HIGHLIGHTERS:
+                    style = f'stroke="{OLD_COLORS.get(color, "#e8d300") if color > 2 else "#e8d300"}" stroke-opacity="0.35"'
+                else:
+                    style = f'stroke="{OLD_COLORS.get(color, "black")}"'
+                paths.append(f'<polyline fill="none" {style} stroke-width="{width:.2f}" stroke-linecap="round" '
+                             f'stroke-linejoin="round" points="{xy}"/>')
+    except (struct.error, ValueError) as e:
+        raise Fail(f"cannot read this version {3 + 2 * v5} page ({e})")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" '
+            'width="447.3" height="596.4" viewBox="0 0 447.3 596.4">\n'
+            '<rect width="100%" height="100%" fill="white"/>\n' + "\n".join(paths) + "\n</svg>\n")
+
+
+def svgs_to_pdf(svgs: list[str], out: Path, tmp: Path) -> bool:
+    """Join SVG pages into one PDF with rsvg-convert (librsvg); False when it is missing."""
+    exe = shutil.which("rsvg-convert")
+    if not exe:
+        warn("rsvg-convert (librsvg) is missing: kept the pages as SVG only")
+        return False
+    files = []
+    for n, s in enumerate(svgs, 1):
+        f = tmp / f"page-{n:04d}.svg"
+        f.write_text(s)
+        files.append(str(f))
+    part = tmp / "out.pdf"
+    subprocess.run([exe, "-f", "pdf", "-o", str(part)] + files, check=True, capture_output=True)
+    atomic_write(out, part.read_bytes())
+    return True
+
+
+def render(rmdoc: Path, base: Path, *, keep_svg: bool = False) -> list[Path]:
+    """Write what a person wants to read for one document next to `base` (no suffix):
+    notebook -> base.pdf (every page drawn); pdf/epub -> the original file as base.pdf or
+    base.epub, plus base.ink.pdf with the annotated pages drawn when there is ink.
+    Returns the files written."""
+    d = read_rmdoc(rmdoc)
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix="omk-rmsync-") as t, zipfile.ZipFile(rmdoc) as z:
+        tmp = Path(t)
+        if d["type"] in ("pdf", "epub"):
+            src = f"{d['id']}.{d['type']}"
+            if src in d["names"]:
+                out = base.with_name(base.name + "." + d["type"])
+                atomic_write(out, z.read(src))
+                written.append(out)
+            inked = [p for p in d["pages"] if p in d["rm"]] or sorted(d["rm"])
+            pages = inked
+            pdf_out = base.with_name(base.name + ".ink.pdf")
+        else:
+            pages = d["pages"] or sorted(d["rm"])
+            pdf_out = base.with_name(base.name + ".pdf")
+        if pages:
+            svgs = [page_svg(z.read(d["rm"][p])) if p in d["rm"] else BLANK_SVG for p in pages]
+            if svgs_to_pdf(svgs, pdf_out, tmp):
+                written.append(pdf_out)
+            if keep_svg or not shutil.which("rsvg-convert"):
+                sdir = base.with_name(base.name + ".svg")
+                for n, s in enumerate(svgs, 1):
+                    f = sdir / f"page-{n:03d}.svg"
+                    atomic_write(f, s.encode())
+                    written.append(f)
+    return written
+
+
+# ---------------------------------------------------------------------------------------------
+# writing: new notebooks in the v6 format
+
+PENS = {"fineliner": "FINELINER_2", "ballpoint": "BALLPOINT_2", "marker": "MARKER_2",
+        "pencil": "PENCIL_2", "mechanical-pencil": "MECHANICAL_PENCIL_2", "highlighter": "HIGHLIGHTER_2"}
+COLORS = {"black": "BLACK", "gray": "GRAY", "white": "WHITE", "yellow": "YELLOW", "green": "GREEN",
+          "pink": "PINK", "blue": "BLUE", "red": "RED"}
+
+# Page coordinates of a v6 page: x = 0 is the middle of the page (-702..702 on a reMarkable 2
+# sized page), y = 0 the top, y grows down (0..1872). The Paper Pro's pages are larger and use
+# the same origin.
+DEMO_STROKES = {"strokes": [
+    {"tool": "fineliner", "points": [[-400, 300], [400, 300], [400, 700], [-400, 700], [-400, 300]]},
+    {"tool": "fineliner", "points": [[-400, 300], [400, 700]]},
+    {"tool": "ballpoint", "points": [[-400 + 40 * i, 900 + (60 if i % 2 else -60)] for i in range(21)]},
+    {"tool": "marker", "width": 6, "points": [[-300, 1200], [-100, 1100], [100, 1300], [300, 1200]]},
+]}
+
+
+def page_blocks(strokes: list[dict]):
+    """The blocks of one v6 page holding `strokes` on its first layer, laid out like a page the
+    tablet creates (author table, migration info, page info, the layer, one line item per stroke)."""
+    from rmscene import scene_items as si
+    from rmscene.crdt_sequence import CrdtSequenceItem
+    from rmscene.scene_stream import (AuthorIdsBlock, MigrationInfoBlock, PageInfoBlock,
+                                      SceneGroupItemBlock, SceneLineItemBlock, SceneTreeBlock,
+                                      TreeNodeBlock)
+    from rmscene.tagged_block_common import CrdtId, LwwValue
+
+    yield AuthorIdsBlock(author_uuids={1: uuid.uuid4()})
+    yield MigrationInfoBlock(migration_id=CrdtId(1, 1), is_device=True)
+    yield PageInfoBlock(loads_count=1, merges_count=0, text_chars_count=0, text_lines_count=0)
+    yield SceneTreeBlock(tree_id=CrdtId(0, 11), node_id=CrdtId(0, 0), is_update=True, parent_id=CrdtId(0, 1))
+    yield TreeNodeBlock(si.Group(node_id=CrdtId(0, 1)))
+    yield TreeNodeBlock(si.Group(node_id=CrdtId(0, 11), label=LwwValue(timestamp=CrdtId(0, 12), value="Layer 1")))
+    yield SceneGroupItemBlock(parent_id=CrdtId(0, 1), item=CrdtSequenceItem(
+        item_id=CrdtId(0, 13), left_id=CrdtId(0, 0), right_id=CrdtId(0, 0), deleted_length=0, value=CrdtId(0, 11)))
+    left = CrdtId(0, 0)
+    for n, s in enumerate(strokes):
+        item_id = CrdtId(1, 20 + n)
+        yield SceneLineItemBlock(parent_id=CrdtId(0, 11), item=CrdtSequenceItem(
+            item_id=item_id, left_id=left, right_id=CrdtId(0, 0), deleted_length=0, value=stroke_line(n, s)))
+        left = item_id
+
+
+def stroke_line(n: int, s: dict):
+    """One stroke of the JSON format (tool, color, width, points [[x, y(, pressure)], ...]) as an
+    rmscene Line."""
+    from rmscene import scene_items as si
+    tool = PENS.get(str(s.get("tool", "fineliner")).lower())
+    color = COLORS.get(str(s.get("color", "black")).lower())
+    if tool is None or color is None:
+        raise Fail(f"stroke {n + 1}: tool must be one of {', '.join(PENS)}; color one of {', '.join(COLORS)}")
+    pts = s.get("points") or []
+    if len(pts) < 2:
+        raise Fail(f"stroke {n + 1}: needs at least two points")
+    width = float(s.get("width", 2))
+    if not 0.1 <= width <= 50:
+        raise Fail(f"stroke {n + 1}: width {width} is out of range (0.1 to 50)")
+    points = [si.Point(x=float(p[0]), y=float(p[1]), speed=8, direction=0,
+                       width=int(round(width * 4)), pressure=max(0, min(255, int(p[2]))) if len(p) > 2 else 160)
+              for p in pts]
+    return si.Line(color=getattr(si.PenColor, color), tool=getattr(si.Pen, tool), points=points,
+                   thickness_scale=width, starting_length=0.0)
+
+
+def page_bytes(strokes: list[dict]) -> bytes:
+    from rmscene import read_tree
+    from rmscene.scene_stream import write_blocks
+    buf = io.BytesIO()
+    write_blocks(buf, list(page_blocks(strokes)), options={"version": "3.1"})
+    data = buf.getvalue()
+    # Read it back before anything leaves the machine: a page the parser rejects is never uploaded.
+    from rmscene import scene_items as si
+    tree = read_tree(io.BytesIO(data))
+    found = sum(1 for _ in _walk_lines(tree.root, si))
+    if found != len(strokes):
+        raise Fail(f"wrote {len(strokes)} strokes but read back {found}")
+    return data
+
+
+def _walk_lines(node, si):
+    for child in node.children.values():
+        if isinstance(child, si.Group):
+            yield from _walk_lines(child, si)
+        elif isinstance(child, si.Line):
+            yield child
+
+
+def notebook_rmdoc(name: str, pages: list[bytes]) -> tuple[str, bytes]:
+    """A new notebook as a .rmdoc archive: .content in the firmware 3 layout (formatVersion 2,
+    cPages), .metadata, .pagedata and one .rm file per page. Returns (document id, zip bytes)."""
+    docid = str(uuid.uuid4())
+    now = str(int(time.time() * 1000))
+    page_ids = [str(uuid.uuid4()) for _ in pages]
+    author = str(uuid.uuid4())
+    idx = [_idx(n) for n in range(len(pages))]
+    content = {
+        "cPages": {
+            "lastOpened": {"timestamp": "1:1", "value": page_ids[0] if page_ids else ""},
+            "original": {"timestamp": "0:0", "value": -1},
+            "pages": [{"id": p, "idx": {"timestamp": "1:2", "value": idx[n]},
+                       "template": {"timestamp": "1:3", "value": "Blank"}} for n, p in enumerate(page_ids)],
+            "uuids": [{"first": author, "second": 1}],
+        },
+        "coverPageNumber": 0, "documentMetadata": {}, "extraMetadata": {}, "fileType": "notebook",
+        "fontName": "", "formatVersion": 2, "lineHeight": -1, "orientation": "portrait",
+        "pageCount": len(pages), "pageTags": [], "sizeInBytes": str(sum(len(p) for p in pages)),
+        # The pre-3.0 page list too: the tablet reads cPages, older readers (rmfakecloud's PDF
+        # export, older tools) only this.
+        "pages": page_ids,
+        "tags": [], "textAlignment": "justify", "textScale": 1, "zoomMode": "bestFit",
+    }
+    metadata = {"createdTime": now, "lastModified": now, "lastOpened": "0", "lastOpenedPage": 0,
+                "parent": "", "pinned": False, "type": "DocumentType", "visibleName": name}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(f"{docid}.content", json.dumps(content, indent=4))
+        z.writestr(f"{docid}.metadata", json.dumps(metadata, indent=4))
+        # One template name per page: the older form of cPages' template field, which .rmdoc
+        # exports still carry and rmapi's own reader requires.
+        z.writestr(f"{docid}.pagedata", "".join("Blank\n" for _ in pages))
+        for p, data in zip(page_ids, pages):
+            z.writestr(f"{docid}/{p}.rm", data)
+    return docid, buf.getvalue()
+
+
+def _idx(n: int) -> str:
+    """Page order keys as the tablet spells them: ba, bb, ... bz, bza, bzb, ..."""
+    s = "b"
+    while n >= 25:
+        s += "z"
+        n -= 25
+    return s + "abcdefghijklmnopqrstuvwxy"[n]
+
+
+# ---------------------------------------------------------------------------------------------
+# in-place writes: the sync protocol
+#
+# rmapi swaps the root by generation, but when the generation has moved it re-reads the tree and
+# applies its change again (api/sync15/apictx.go, Sync), so an edit made while the tablet synced
+# the same document replaces what the tablet wrote. In-place writes therefore speak the blob
+# protocol here, with a stricter rule: the write stops when THIS document changed since it was
+# downloaded, and is re-based only over changes to other documents. Reads and pairing stay
+# with rmapi.
+
+SYNC_HOST = "https://internal.cloud.remarkable.com"          # rmapi v0.0.35 config/url.go
+AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering"
+USER_AGENT = f"omarkable-rmsync/{VERSION}"
+HTTP_TIMEOUT = int(os.environ.get("OMK_RMSYNC_HTTP_TIMEOUT", "60"))
+ROOT_TRIES = 4      # swaps tried while only OTHER documents move under us
+
+
+class Conflict(Fail):
+    """The document changed in the cloud while we were writing it: nothing was overwritten."""
+
+
+class RootMoved(Exception):
+    """PUT /sync/v3/root answered 412: the root's generation moved since it was read."""
+
+
+def _crc32c_table() -> list[int]:
+    t = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        t.append(c)
+    return t
+
+
+_CRC32C = _crc32c_table()
+
+
+def crc32c(data: bytes) -> int:
+    """CRC-32C (Castagnoli), for the x-goog-hash header every upload carries."""
+    c = 0xFFFFFFFF
+    for b in data:
+        c = _CRC32C[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _conf_value(key: str) -> str:
+    try:
+        text = TOKENS.read_text()
+    except FileNotFoundError:
+        return ""
+    m = re.search(rf"^{key}:\s*(\S+)\s*$", text, re.M)
+    return m.group(1).strip("\"'") if m else ""
+
+
+def _jwt_exp(token: str) -> int:
+    """The expiry of a JWT, read without verifying it (we only decide whether to renew)."""
+    try:
+        part = token.split(".")[1]
+        return int(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("exp", 0))
+    except (IndexError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: D102  (redirects are followed by hand, without the token)
+        return None
+
+
+class IdxEntry(NamedTuple):
+    hash: str
+    type: str
+    id: str
+    subfiles: int
+    size: int
+
+
+def parse_index(data: bytes) -> tuple[str, list[IdxEntry]]:
+    """A docSchema index: schema 3 (entries only) or 4 (a summary line, then entries)."""
+    lines = data.decode("utf-8").split("\n")
+    schema = lines[0].strip()
+    if schema not in ("3", "4"):
+        raise Fail(f"index with unknown schema {schema[:10]!r}")
+    out = []
+    for ln in lines[2 if schema == "4" else 1:]:
+        if not ln.strip():
+            continue
+        f = ln.split(":")
+        if len(f) != 5:
+            raise Fail("index line with the wrong number of fields")
+        out.append(IdxEntry(f[0], f[1], f[2], int(f[3]), int(f[4])))
+    return schema, out
+
+
+def index_hash(schema: str, data: bytes, entries: list[IdxEntry]) -> str:
+    """The hash the cloud names an index by: schema 4, SHA-256 of the text; schema 3, SHA-256 of
+    the entries' binary hashes in id order (rmapi sync15 common.go HashEntries)."""
+    if schema == "4":
+        return sha256(data)
+    return _hash_entries(entries)
+
+
+def _hash_entries(entries: list[IdxEntry]) -> str:
+    return sha256(b"".join(bytes.fromhex(e.hash) for e in sorted(entries, key=lambda e: e.id)))
+
+
+def index_matches(h: str, schema: str, data: bytes, entries: list[IdxEntry]) -> bool:
+    """Whether a downloaded index is the one named `h`. Either naming is accepted for either
+    schema: rmapi names schema 3 indexes by their entries and schema 4 by their text, and what
+    other clients do for document indexes is not documented."""
+    return h in (index_hash(schema, data, entries), sha256(data), _hash_entries(entries))
+
+
+def doc_index(files: dict[str, bytes]) -> tuple[bytes, str, int]:
+    """A document's index in schema 3, as rmapi writes it: (text, hash, total size)."""
+    ents = sorted((name, sha256(b), len(b)) for name, b in files.items())
+    text = "3\n" + "".join(f"{h}:0:{n}:0:{s}\n" for n, h, s in ents)
+    return text.encode(), sha256(b"".join(bytes.fromhex(h) for _, h, _ in ents)), sum(s for _, _, s in ents)
+
+
+def root_index(entries: list[IdxEntry]) -> tuple[bytes, str]:
+    """The root index in schema 4, entries sorted by id (what current servers require)."""
+    ents = sorted(entries, key=lambda e: e.id)
+    text = (f"4\n0:.:{len(ents)}:{sum(e.size for e in ents)}\n"
+            + "".join(f"{e.hash}:{e.type}:{e.id}:{e.subfiles}:{e.size}\n" for e in ents))
+    return text.encode(), sha256(text.encode())
+
+
+class Cloud:
+    """The parts of sync 1.5 an in-place write needs: the root pointer, blobs, the root swap."""
+
+    def __init__(self):
+        host = current_host()
+        self.sync = host or SYNC_HOST
+        self.auth = host or AUTH_HOST
+        self.token = ""
+        self.requests = 0
+        self.opener = urllib.request.build_opener(_NoRedirect)
+
+    def _http(self, method: str, url: str, data: bytes | None = None, headers: dict | None = None,
+              token: str = "") -> tuple[int, bytes]:
+        h = {"User-Agent": USER_AGENT}
+        h.update(headers or {})
+        if token:
+            h["Authorization"] = "Bearer " + token
+        for attempt in range(4):
+            self.requests += 1
+            try:
+                with self.opener.open(urllib.request.Request(url, data=data, method=method, headers=h),
+                                      timeout=HTTP_TIMEOUT) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                body = e.read()
+                if e.code in (301, 302, 303, 307, 308) and method == "GET" and e.headers.get("Location"):
+                    # a signed storage URL: fetched without our token
+                    with self.opener.open(urllib.request.Request(e.headers["Location"], headers={"User-Agent": USER_AGENT}),
+                                          timeout=HTTP_TIMEOUT) as r:
+                        return r.status, r.read()
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(2 ** attempt * 2)
+                    continue
+                return e.code, body
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt < 3:
+                    time.sleep(2 ** attempt * 2)
+                    continue
+                raise Fail(f"cannot reach {urllib.parse.urlsplit(url).netloc}: {getattr(e, 'reason', e)}")
+        raise Fail("unreachable")
+
+    def user_token(self, renew: bool = False) -> str:
+        """rmapi's stored user token while it has 10 minutes left; else a new one from the device
+        token, kept in memory only (rmapi.conf is never written here)."""
+        if self.token and not renew:
+            return self.token
+        tok = "" if renew else _conf_value("usertoken")
+        if not tok or _jwt_exp(tok) < time.time() + 600:
+            dev = _conf_value("devicetoken")
+            if not dev:
+                raise Fail("not paired yet: run omarkable-rmsync pair")
+            st, body = self._http("POST", self.auth + "/token/json/2/user/new", b"", token=dev)
+            if st == 401:
+                raise Fail("the cloud no longer accepts this device (removed at my.remarkable.com?): pair again")
+            if st != 200:
+                raise Fail(f"could not get a user token (HTTP {st})")
+            tok = body.decode().strip()
+        self.token = tok
+        return tok
+
+    def call(self, method: str, path: str, data: bytes | None = None, headers: dict | None = None) -> tuple[int, bytes]:
+        for renew in (False, True):
+            st, body = self._http(method, self.sync + path, data, headers, token=self.user_token(renew))
+            if st != 401:
+                return st, body
+        raise Fail("the cloud refused the user token twice; check omarkable-rmsync status")
+
+    def root(self) -> tuple[str, int]:
+        st, body = self.call("GET", "/sync/v4/root")
+        if st != 200:
+            raise Fail(f"cannot read the cloud's root (HTTP {st})")
+        j = json.loads(body)
+        return j["hash"], int(j["generation"])
+
+    def get(self, h: str, name: str) -> bytes:
+        st, body = self.call("GET", f"/sync/v3/files/{h}", headers={"rm-filename": name})
+        if st != 200:
+            raise Fail(f"cannot download {name} (HTTP {st})")
+        return body
+
+    def _upload_headers(self, name: str, data: bytes, ctype: str) -> dict:
+        return {"rm-filename": name, "Content-Type": ctype,
+                "x-goog-hash": "crc32c=" + base64.b64encode(crc32c(data).to_bytes(4, "big")).decode()}
+
+    def put(self, h: str, name: str, data: bytes) -> None:
+        ctype = "text/plain; charset=UTF-8" if name == "root.docSchema" else "application/octet-stream"
+        st, _ = self.call("PUT", f"/sync/v3/files/{h}", data, self._upload_headers(name, data, ctype))
+        if st not in (200, 201, 202):
+            raise Fail(f"upload of {name} failed (HTTP {st})")
+
+    def swap_root(self, h: str, generation: int) -> int:
+        """The compare-and-swap: succeeds only while the root is still at `generation`."""
+        body = json.dumps({"broadcast": True, "hash": h, "generation": generation}).encode()
+        st, resp = self.call("PUT", "/sync/v3/root", body,
+                             self._upload_headers("roothash", body, "application/octet-stream"))
+        if st == 412:
+            raise RootMoved()
+        if st != 200:
+            raise Fail(f"the root swap failed (HTTP {st})")
+        j = json.loads(resp)
+        if j.get("hash") != h:
+            raise Fail("the cloud answered the root swap with another hash")
+        return int(j["generation"])
+
+    def root_entries(self, h: str) -> list[IdxEntry]:
+        data = self.get(h, "root.docSchema")
+        schema, ents = parse_index(data)
+        if not index_matches(h, schema, data, ents):
+            raise Fail("the root index does not match its hash")
+        if schema == "3":   # written back as schema 4, the way rmapi converts it
+            ents = [e._replace(type="0") for e in ents]
+        return ents
+
+    def doc(self, e: IdxEntry) -> tuple[bytes, dict[str, bytes]]:
+        """A document's index and every one of its files, each checked against its hash."""
+        idx = self.get(e.hash, f"{e.id}.docSchema")
+        schema, ents = parse_index(idx)
+        if not index_matches(e.hash, schema, idx, ents):
+            raise Fail("a document index does not match its hash")
+        files = {}
+        for f in ents:
+            data = self.get(f.hash, f.id)
+            if sha256(data) != f.hash:
+                raise Fail(f"{f.id}: the downloaded file does not match its hash")
+            files[f.id] = data
+        return idx, files
+
+
+def _find(entries: list[IdxEntry], docid: str) -> IdxEntry | None:
+    return next((e for e in entries if e.id == docid), None)
+
+
+# ---------------------------------------------------------------------------------------------
+# in-place writes: the transaction (backup, edit, upload, compare-and-swap, verify)
+
+def check_allowed(docid: str, meta: dict) -> None:
+    """Folders and trashed documents are never edited. With OMK_RMSYNC_EDIT_ALLOW set (names or
+    ids separated by |), nothing else is either: tests against a real account set it to the one
+    document they made. The refusal names only the id, never another document's title."""
+    if meta.get("type") != "DocumentType":
+        raise Fail(f"refused: {docid[:8]} is a folder, not a document")
+    if meta.get("parent") == "trash" or meta.get("deleted"):
+        raise Fail(f"refused: {docid[:8]} is in the trash")
+    allow = os.environ.get("OMK_RMSYNC_EDIT_ALLOW")
+    if allow is not None:
+        names = {s for s in allow.split("|") if s}
+        if docid not in names and meta.get("visibleName") not in names:
+            raise Fail(f"refused: document {docid[:8]} is not in OMK_RMSYNC_EDIT_ALLOW; nothing was written")
+
+
+def _write_tree(base: Path, files: dict[str, bytes]) -> None:
+    for name, data in files.items():
+        parts = Path(name).parts
+        if not parts or name.startswith("/") or any(p in ("", ".", "..") for p in parts):
+            raise Fail(f"unsafe file name in the document: {name[:60]!r}")
+        p = base.joinpath(*parts)
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write(p, data, 0o600)
+
+
+def _read_tree(base: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(base)): p.read_bytes() for p in sorted(base.rglob("*")) if p.is_file()}
+
+
+def make_backup(docid: str, meta: dict, root: tuple[str, int], entry: IdxEntry, idx: bytes,
+                files: dict[str, bytes], op: str) -> Path:
+    """Every file of the document as downloaded, its index, and where the root stood, in
+    ~/.local/share/omarkable/rmsync/backups/<id>/<time>/. omarkable-rmsync restore puts it back."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    d = private_dir(BACKUPS / docid) / stamp
+    n = 1
+    while d.exists():
+        n += 1
+        d = BACKUPS / docid / f"{stamp}-{n}"
+    d.mkdir(mode=0o700)
+    _write_tree(d / "files", files)
+    atomic_write(d / "index.docSchema", idx, 0o600)
+    info = {"version": 1, "op": op, "doc": docid, "name": meta.get("visibleName", ""), "host": current_host(),
+            "created": int(time.time()), "root": root[0], "generation": root[1], "doc_hash": entry.hash,
+            "files": {k: sha256(v) for k, v in files.items()}}
+    atomic_write(d / "backup.json", (json.dumps(info, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+    return d
+
+
+def _update_backup(d: Path, **kw) -> None:
+    info = json.loads((d / "backup.json").read_text())
+    info.update(kw)
+    atomic_write(d / "backup.json", (json.dumps(info, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+
+
+def write_doc(docid: str, edit, *, op: str, expect: str | None = None, cloud: Cloud | None = None,
+              expect_hint: str = "") -> dict:
+    """Change one document in place, safely.
+
+    1. Read the root and the document (every file checked against its hash).
+    2. Refuse folders, the trash, and anything outside OMK_RMSYNC_EDIT_ALLOW; with `expect`,
+       refuse when the document is no longer the version an earlier step saw.
+    3. Back up every file, then let `edit(files, meta, ctx)` return (changed, removed); the
+       edited version is kept next to the backup whatever happens next.
+    4. Upload the new files and the document's index (blobs are named by their hash, so this
+       changes nothing anyone sees yet).
+    5. Swap the root by generation, re-reading it right before: if THIS document changed in the
+       meantime the write stops (Conflict); if only other documents changed, the new root is
+       built from the current one and the swap tried again.
+    6. Download the root, the index and every file again and compare them byte for byte."""
+    cloud = cloud or Cloud()
+    root_hash, gen = cloud.root()
+    entries = cloud.root_entries(root_hash)
+    entry = _find(entries, docid)
+    if entry is None:
+        raise Fail(f"document {docid[:8]} is not in the cloud")
+    idx, files = cloud.doc(entry)
+    mname = f"{docid}.metadata"
+    if mname not in files:
+        raise Fail(f"document {docid[:8]} has no metadata")
+    meta = json.loads(files[mname])
+    check_allowed(docid, meta)
+    if expect and entry.hash != expect:
+        raise Conflict("the document changed in the cloud since then (another device wrote to it); nothing was "
+                       "written" + (f". {expect_hint}" if expect_hint else ""))
+    backup = make_backup(docid, meta, (root_hash, gen), entry, idx, files, op)
+    try:
+        changed, removed = edit(dict(files), meta, {"cloud": cloud, "entries": entries})
+    except Fail as e:
+        _update_backup(backup, result=f"not written: {e}"[:200])
+        raise
+    if not changed and not removed:
+        raise Fail("the edit changed nothing")
+    new_files = {k: v for k, v in files.items() if k not in removed}
+    new_files.update(changed)
+    new_idx, doc_hash, size = doc_index(new_files)
+    _write_tree(backup / "edited" / "files", new_files)
+    atomic_write(backup / "edited" / "index.docSchema", new_idx, 0o600)
+    for name, data in changed.items():
+        if files.get(name) != data:
+            cloud.put(sha256(data), name, data)
+    cloud.put(doc_hash, f"{docid}.docSchema", new_idx)
+    pause = float(os.environ.get("OMK_RMSYNC_TEST_PAUSE_BEFORE_SWAP", "0") or 0)
+    if pause > 0:   # tests only: leaves room for a concurrent change from "another device"
+        say(f"(test) waiting {pause:g} s before the root swap")
+        time.sleep(pause)
+    new_root = ""
+    for attempt in range(ROOT_TRIES):
+        cur_hash, cur_gen = cloud.root()
+        if new_root and cur_hash == new_root:      # our swap landed, its answer was lost
+            gen_after = cur_gen
+            break
+        if (cur_hash, cur_gen) != (root_hash, gen):
+            entries = cloud.root_entries(cur_hash)
+            now = _find(entries, docid)
+            if now is None or now.hash != entry.hash:
+                _update_backup(backup, result="conflict")
+                raise Conflict(f"the document changed in the cloud while it was being written (another device "
+                               f"synced it); nothing was overwritten. The cloud keeps that version; the version "
+                               f"before it and this edit are kept in {backup}")
+            root_hash, gen = cur_hash, cur_gen
+        new_entries = [e for e in entries if e.id != docid] + [entry._replace(hash=doc_hash, subfiles=len(new_files), size=size)]
+        root_bytes, new_root = root_index(new_entries)
+        cloud.put(new_root, "root.docSchema", root_bytes)
+        try:
+            gen_after = cloud.swap_root(new_root, gen)
+            break
+        except RootMoved:
+            continue
+    else:
+        _update_backup(backup, result="busy")
+        raise Conflict(f"the cloud kept changing during {ROOT_TRIES} tries; nothing was written. Backup and edit: {backup}")
+    checked = verify_write(cloud, docid, doc_hash, new_idx, new_files, new_root)
+    _update_backup(backup, result="written", after={"doc_hash": doc_hash, "root": new_root, "generation": gen_after,
+                                                     "files": {k: sha256(v) for k, v in new_files.items()}})
+    return {"backup": backup, "doc_hash": doc_hash, "generation": (gen, gen_after), "checked": checked,
+            "name": json.loads(new_files[mname]).get("visibleName", "") if mname in new_files else "",
+            "requests": cloud.requests}
+
+
+def verify_write(cloud: Cloud, docid: str, doc_hash: str, idx: bytes, files: dict[str, bytes], new_root: str) -> int:
+    """Read back what the cloud now serves for the document and compare it byte for byte."""
+    cur, _ = cloud.root()
+    if cur != new_root:
+        now = _find(cloud.root_entries(cur), docid)
+        if now is None or now.hash != doc_hash:
+            raise Fail("written, but another device changed the document again right after; check it on the tablet "
+                       "(the backup can be restored with omarkable-rmsync restore)")
+    if cloud.get(doc_hash, f"{docid}.docSchema") != idx:
+        raise Fail("verify: the cloud serves a different document index than was written")
+    for name, data in files.items():
+        if cloud.get(sha256(data), name) != data:
+            raise Fail(f"verify: the cloud serves different bytes for {name}")
+    return len(files) + 1
+
+
+# ---------------------------------------------------------------------------------------------
+# in-place writes: the edits (a page, a layer of strokes, a name, a folder)
+
+OUR_LAYER = "omarkable"
+
+
+def author_id() -> str:
+    """This install's author UUID. Every reMarkable device and app writes page items under its
+    own author, so items written here can never take an id the tablet uses."""
+    try:
+        return str(uuid.UUID(AUTHOR.read_text().strip()))
+    except (FileNotFoundError, ValueError):
+        pass
+    u = str(uuid.uuid4())
+    private_dir(CONF)
+    atomic_write(AUTHOR, (u + "\n").encode(), 0o600)
+    return u
+
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, indent=4, ensure_ascii=False).encode()
+
+
+def touched_meta(files: dict[str, bytes], docid: str, **changes) -> dict[str, bytes]:
+    """The document's .metadata with `changes` applied and lastModified set to now; every other
+    field the firmware keeps there stays as it was."""
+    mname = f"{docid}.metadata"
+    meta = json.loads(files[mname])
+    meta.update(changes)
+    now = int(time.time() * 1000)
+    meta["lastModified"] = now if isinstance(meta.get("lastModified"), int) else str(now)
+    return {mname: _json_bytes(meta)}
+
+
+def notebook_content(files: dict[str, bytes], docid: str) -> dict:
+    name = f"{docid}.content"
+    if name not in files:
+        raise Fail(f"document {docid[:8]} has no .content")
+    c = json.loads(files[name])
+    kind = c.get("fileType") or "notebook"
+    if kind != "notebook":
+        raise Fail(f"pages and layers are written to notebooks only (this document is a {kind})")
+    return c
+
+
+def page_ids(files: dict[str, bytes], docid: str) -> list[str]:
+    rm = [Path(n).stem for n in files if n.startswith(docid + "/") and n.endswith(".rm")]
+    return page_order(notebook_content(files, docid), rm)
+
+
+def _cpages_author(cp: dict, me: str) -> int:
+    """Our number in the page list's author table (cPages.uuids), added when missing."""
+    uu = cp.setdefault("uuids", [])
+    for u in uu:
+        if u.get("first") == me:
+            return int(u["second"])
+    n = max([int(u.get("second", 0)) for u in uu] + [1]) + 1
+    uu.append({"first": me, "second": n})
+    return n
+
+
+def _ts_max(obj, author: int) -> int:
+    """The highest counter `author` has used in the page list's CRDT timestamps ("author:counter")."""
+    m, stack = 0, [obj]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, dict):
+            t = o.get("timestamp")
+            if isinstance(t, str):
+                a, _, c = t.partition(":")
+                if a == str(author) and c.isdigit():
+                    m = max(m, int(c))
+            stack.extend(o.values())
+        elif isinstance(o, list):
+            stack.extend(o)
+    return m
+
+
+def _idx_after(key: str) -> str:
+    """An order key that sorts after `key` (the page list orders pages by these strings)."""
+    if not key:
+        return "ba"
+    if "a" <= key[-1] < "y":
+        return key[:-1] + chr(ord(key[-1]) + 1)
+    return key + "n"
+
+
+def edit_append_page(files: dict[str, bytes], docid: str, strokes: list[dict], me: str) -> tuple[dict, str]:
+    """A new last page (with `strokes` on its layer, or empty), in the page list the way the
+    tablet keeps it: cPages entry with our author's timestamps, the older pages list and
+    .pagedata when the notebook has them. Returns (changed files, the new page's id)."""
+    content = notebook_content(files, docid)
+    pid = str(uuid.uuid4())
+    template = "Blank"
+    cp = content.get("cPages")
+    if isinstance(cp, dict) and isinstance(cp.get("pages"), list):
+        live = [p for p in cp["pages"] if not (p.get("deleted") or {}).get("value")]
+        live.sort(key=lambda p: ((p.get("idx") or {}).get("value", ""), p.get("id", "")))
+        if live:   # a new page gets the last page's template, as on the tablet
+            template = (live[-1].get("template") or {}).get("value") or template
+        a = _cpages_author(cp, me)
+        n = _ts_max(cp, a) + 1
+        last = max(((p.get("idx") or {}).get("value", "") for p in cp["pages"]), default="")
+        cp["pages"].append({"id": pid, "idx": {"timestamp": f"{a}:{n}", "value": _idx_after(last)},
+                            "template": {"timestamp": f"{a}:{n + 1}", "value": template}})
+        count = len(live) + 1
+        if isinstance(content.get("pages"), list):
+            content["pages"].append(pid)
+    elif isinstance(content.get("pages"), list):
+        content["pages"].append(pid)
+        count = len(content["pages"])
+    else:
+        raise Fail("this notebook's page list has a layout omarkable does not know; nothing was written")
+    if "pageCount" in content:
+        content["pageCount"] = count
+    changed = {f"{docid}.content": _json_bytes(content), f"{docid}/{pid}.rm": page_bytes(strokes)}
+    pd = f"{docid}.pagedata"
+    if pd in files:
+        old = files[pd]
+        changed[pd] = old + (b"\n" if old and not old.endswith(b"\n") else b"") + template.encode() + b"\n"
+    return changed, pid
+
+
+def edit_add_layer(files: dict[str, bytes], docid: str, page_no: int, strokes: list[dict], me: str,
+                   label: str = OUR_LAYER) -> dict:
+    order = page_ids(files, docid)
+    if not 1 <= page_no <= len(order):
+        raise Fail(f"page {page_no}: the notebook has {len(order)} page{'s' if len(order) != 1 else ''}")
+    name = f"{docid}/{order[page_no - 1]}.rm"
+    if name not in files:      # nobody has written on this page yet: a new page file
+        return {name: page_bytes(strokes)}
+    return {name: add_layer(files[name], strokes, me, label)}
+
+
+def rm_blocks(data: bytes) -> list[tuple[int, int, int]]:
+    """(start, end, type) of every top-level block of a v6 page; the blocks must tile the file."""
+    from rmscene.tagged_block_common import HEADER_V6
+    if not data.startswith(HEADER_V6):
+        raise Fail("this page is not in the version 6 format (firmware 3 and later); write on it once on "
+                   "the tablet so it is converted, then try again")
+    pos, out = len(HEADER_V6), []
+    while pos < len(data):
+        if pos + 8 > len(data):
+            raise Fail("the page ends inside a block header")
+        end = pos + 8 + int.from_bytes(data[pos:pos + 4], "little")
+        if end > len(data):
+            raise Fail("the page ends inside a block")
+        out.append((pos, end, data[pos + 7]))
+        pos = end
+    return out
+
+
+def _block_bytes(block) -> bytes:
+    from packaging.version import Version
+    from rmscene.tagged_block_writer import TaggedBlockWriter
+    buf = io.BytesIO()
+    block.write(TaggedBlockWriter(buf, options={"version": Version("3.1")}))
+    return buf.getvalue()
+
+
+def _crdt_ids(obj, out: list) -> None:
+    """Every CrdtId inside a parsed block (dataclasses, lists, dicts, CRDT sequences)."""
+    from rmscene import scene_items as si
+    from rmscene.tagged_block_common import CrdtId
+    if isinstance(obj, CrdtId):
+        out.append(obj)
+    elif isinstance(obj, si.Line):
+        if obj.move_id is not None:
+            out.append(obj.move_id)
+    elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            _crdt_ids(getattr(obj, f.name), out)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _crdt_ids(k, out)
+            _crdt_ids(v, out)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for v in obj:
+            _crdt_ids(v, out)
+    elif isinstance(getattr(obj, "_items", None), dict):     # a CrdtSequence
+        _crdt_ids(list(obj._items.values()), out)
+
+
+def _line_sig(line) -> tuple:
+    return (int(line.tool), int(line.color), line.thickness_scale, line.color_rgba,
+            tuple((p.x, p.y, p.speed, p.direction, p.width, p.pressure) for p in line.points))
+
+
+def scene_lines(tree) -> list[tuple]:
+    """(group id, line) of every line on a page, in drawing order."""
+    from rmscene import scene_items as si
+    out = []
+
+    def walk(g):
+        for child in g.children.values():
+            if isinstance(child, si.Group):
+                walk(child)
+            elif isinstance(child, si.Line):
+                out.append((g.node_id, child))
+    walk(tree.root)
+    return out
+
+
+def add_layer(data: bytes, strokes: list[dict], me: str, label: str = OUR_LAYER) -> bytes:
+    """`strokes` added to a v6 page as a new layer, without rewriting a byte of what is there.
+
+    The new blocks go in at block boundaries, where the tablet keeps blocks of their kind (the
+    tree entry after the tree entries, the layer node after the layer nodes, the layer list item
+    after the layer list items, the lines at the end); the page's author table gains this
+    install's author when it is missing, re-encoded only after proving that the encoder
+    reproduces the original table exactly. The result is read back: every existing line must
+    be unchanged and the new layer must hold exactly the new strokes, or nothing is returned."""
+    from rmscene import read_tree
+    from rmscene import scene_items as si
+    from rmscene.crdt_sequence import CrdtSequenceItem
+    from rmscene.scene_stream import (AuthorIdsBlock, SceneGroupItemBlock, SceneLineItemBlock,
+                                      SceneTreeBlock, TreeNodeBlock, read_blocks)
+    from rmscene.tagged_block_common import HEADER_V6, CrdtId, LwwValue
+    if not strokes:
+        raise Fail("no strokes to add")
+    blocks = rm_blocks(data)
+    parsed = list(read_blocks(io.BytesIO(data)))
+    authors = [b for b in parsed if isinstance(b, AuthorIdsBlock)]
+    where = [b for b in blocks if b[2] == AuthorIdsBlock.BLOCK_TYPE]
+    if len(authors) != 1 or len(where) != 1:
+        raise Fail("the page has no single author table; nothing was written")
+    a_start, a_end, _ = where[0]
+    table = dict(authors[0].author_uuids)
+    mine = uuid.UUID(me)
+    aid = next((k for k, v in table.items() if v == mine), None)
+    new_author = None
+    if aid is None:
+        if _block_bytes(AuthorIdsBlock(author_uuids=table))[8:] != data[a_start + 8:a_end]:
+            raise Fail("cannot extend this page's author table exactly; nothing was written")
+        aid = max(list(table) + [1]) + 1
+        if aid > 255:
+            raise Fail("the page has too many authors")
+        table[aid] = mine
+        payload = _block_bytes(AuthorIdsBlock(author_uuids=table))[8:]
+        new_author = len(payload).to_bytes(4, "little") + data[a_start + 4:a_start + 8] + payload
+    tree = read_tree(io.BytesIO(data))
+    ids: list = []
+    for b in parsed:
+        _crdt_ids(b, ids)
+    c = max([i.part2 for i in ids if i.part1 == aid] + [0]) + 1
+    root_id = CrdtId(0, 1)
+    keys = tree.root.children.keys()
+    layer = CrdtId(aid, c)
+    new_tree = _block_bytes(SceneTreeBlock(tree_id=layer, node_id=CrdtId(0, 0), is_update=True, parent_id=root_id))
+    new_node = _block_bytes(TreeNodeBlock(si.Group(node_id=layer, label=LwwValue(timestamp=CrdtId(aid, c + 1), value=label))))
+    new_item = _block_bytes(SceneGroupItemBlock(parent_id=root_id, item=CrdtSequenceItem(
+        item_id=CrdtId(aid, c + 2), left_id=keys[-1] if keys else CrdtId(0, 0), right_id=CrdtId(0, 0),
+        deleted_length=0, value=layer)))
+    lines, prev = [], CrdtId(0, 0)
+    for n, s in enumerate(strokes):
+        iid = CrdtId(aid, c + 3 + n)
+        lines.append(_block_bytes(SceneLineItemBlock(parent_id=layer, item=CrdtSequenceItem(
+            item_id=iid, left_id=prev, right_id=CrdtId(0, 0), deleted_length=0, value=stroke_line(n, s)))))
+        prev = iid
+
+    def after(kinds: set, floor: int) -> int:
+        return max([e for _, e, t in blocks if t in kinds] + [floor])
+    head = after({0x09, 0x00, 0x0A, 0x0D}, len(HEADER_V6))   # author table, migration, page info, scene info
+    p_tree = after({SceneTreeBlock.BLOCK_TYPE}, head)
+    p_node = after({TreeNodeBlock.BLOCK_TYPE}, p_tree)
+    p_item = after({SceneGroupItemBlock.BLOCK_TYPE}, p_node)
+    inserts = sorted([(p_tree, 0, new_tree), (p_node, 1, new_node), (p_item, 2, new_item)]
+                     + [(len(data), 3 + n, b) for n, b in enumerate(lines)])
+    assert inserts[0][0] >= a_end
+    pieces, pos = [], 0
+    for p, _, b in inserts:
+        pieces += [data[pos:p], b]
+        pos = p
+    pieces.append(data[pos:])
+    new = b"".join(pieces)
+    if new_author is not None:
+        new = new[:a_start] + new_author + new[a_end:]
+    # Read it back before anything leaves the machine.
+    got = read_tree(io.BytesIO(new))
+    old_lines = [(g, _line_sig(ln)) for g, ln in scene_lines(tree)]
+    new_lines = scene_lines(got)
+    if [(g, _line_sig(ln)) for g, ln in new_lines if g != layer] != old_lines:
+        raise Fail("verify: the existing strokes would change; nothing was written")
+    ours = [ln for g, ln in new_lines if g == layer]
+    want = [stroke_line(n, s) for n, s in enumerate(strokes)]
+    if len(ours) != len(want) or any(len(a.points) != len(b.points) or any(
+            abs(p.x - q.x) > 0.01 or abs(p.y - q.y) > 0.01 for p, q in zip(a.points, b.points))
+            for a, b in zip(ours, want)):
+        raise Fail("verify: the new layer does not hold the new strokes; nothing was written")
+    if layer not in got or got[layer].label is None or got[layer].label.value != label:
+        raise Fail("verify: the new layer has no name; nothing was written")
+    return new
+
+
+# ---------------------------------------------------------------------------------------------
+# the pen app round trip (Xournal++ .xopp)
+
+FRAME = (-702.0, 0.0, 1404.0, 1872.0)   # x0, y0, width, height: a page in page units (reMarkable 2 size)
+PT = 72.0 / 226                           # page units to PDF points (rmc's scale)
+PALETTE = {"black": (0, 0, 0), "gray": (128, 128, 128), "white": (255, 255, 255), "yellow": (250, 230, 30),
+           "green": (40, 160, 60), "pink": (230, 80, 160), "blue": (40, 90, 210), "red": (210, 40, 40)}
+XOPP_NAMED = {"black": "#000000", "blue": "#3333cc", "red": "#ff0000", "green": "#008000", "gray": "#808080",
+              "lightblue": "#00c0ff", "lightgreen": "#00ff00", "magenta": "#ff00ff", "orange": "#ff8000",
+              "yellow": "#ffff00", "white": "#ffffff"}
+
+
+def page_frame(rm: bytes | None) -> tuple:
+    """The part of the page the pen app shows: a reMarkable 2 sized page, grown to take in ink
+    that lies outside it (Paper Pro pages, scrolled notebooks)."""
+    x0, y0, w, h = FRAME
+    x1, y1 = x0 + w, y0 + h
+    if rm:
+        from rmscene import read_tree
+        for _, line in scene_lines(read_tree(io.BytesIO(rm))):
+            for p in line.points:
+                x0, x1 = min(x0, p.x - 20), max(x1, p.x + 20)
+                y0, y1 = min(y0, p.y - 20), max(y1, p.y + 20)
+    return (round(x0, 2), round(y0, 2), round(x1 - x0, 2), round(y1 - y0, 2))
+
+
+def frame_svg(rm: bytes, frame: tuple) -> str:
+    """The page drawn over exactly `frame` (so pen-app points map back to page units): rmc's
+    drawing with its viewBox replaced, or plain lines when rmc cannot draw the page."""
+    from rmscene import read_tree
+    x0, y0, w, h = (v * PT for v in frame)
+    tag = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.3f}" height="{h:.3f}" '
+           f'viewBox="{x0:.3f} {y0:.3f} {w:.3f} {h:.3f}">'
+           f'<rect x="{x0:.3f}" y="{y0:.3f}" width="{w:.3f}" height="{h:.3f}" fill="white"/>')
+    tree = read_tree(io.BytesIO(rm))
+    try:
+        from rmc.exporters.svg import tree_to_svg
+        buf = io.StringIO()
+        tree_to_svg(tree, buf)
+        svg, n = re.subn(r"<svg\b[^>]*>", lambda _: tag, buf.getvalue(), count=1)
+        if n == 1:
+            return svg
+    except Exception as e:  # noqa: BLE001  (fall back on any rmc failure)
+        warn(f"rmc could not draw the page ({type(e).__name__}: {e}); using plain lines")
+    paths = []
+    for _, ln in scene_lines(tree):
+        pts = " ".join(f"{p.x * PT:.2f},{p.y * PT:.2f}" for p in ln.points)
+        paths.append(f'<polyline fill="none" stroke="black" stroke-width="{max(ln.thickness_scale, 1) * 0.6:.2f}" '
+                     f'stroke-linecap="round" stroke-linejoin="round" points="{pts}"/>')
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + tag + "\n" + "\n".join(paths) + "\n</svg>\n"
+
+
+def make_xopp(pages: list[tuple[float, float, Path | None]]) -> bytes:
+    """A Xournal++ file (gzipped XML): one page per (width pt, height pt, background PDF or None),
+    each with one empty layer for the new strokes."""
+    out = ['<?xml version="1.0" standalone="no"?>',
+           f'<xournal creator="omarkable-rmsync {VERSION}" fileversion="4">',
+           "<title>Xournal++ document - see https://xournalpp.github.io/</title>"]
+    for w, h, bg in pages:
+        out.append(f'<page width="{w:.4f}" height="{h:.4f}">')
+        if bg is not None:
+            out.append(f'<background type="pdf" domain="absolute" filename={quoteattr(str(bg))} pageno="1"/>')
+        else:
+            out.append('<background type="solid" color="#ffffffff" style="plain"/>')
+        out += ["<layer>", "</layer>", "</page>"]
+    out.append("</xournal>\n")
+    return gzip.compress("\n".join(out).encode(), mtime=0)
+
+
+def read_xopp(data: bytes) -> list[dict]:
+    """The pages of a Xournal++ file: size and every pen or highlighter stroke on any layer.
+    Text, images and LaTeX are counted as skipped (only strokes become reMarkable ink)."""
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError as e:
+        raise Fail(f"not a Xournal++ file ({e})")
+    if root.tag != "xournal":
+        raise Fail("not a Xournal++ file")
+    pages = []
+    for pg in root.iter("page"):
+        strokes, skipped = [], 0
+        for layer in pg.iter("layer"):
+            for el in layer:
+                if el.tag != "stroke":
+                    skipped += 1
+                    continue
+                tool = el.get("tool", "pen")
+                if tool == "eraser":
+                    continue
+                nums = [float(v) for v in (el.text or "").split()]
+                widths = [float(v) for v in (el.get("width") or "1.41").split()]
+                strokes.append({"tool": tool, "color": el.get("color", "#000000ff"), "widths": widths,
+                                "points": list(zip(nums[0::2], nums[1::2]))})
+        pages.append({"width": float(pg.get("width")), "height": float(pg.get("height")),
+                      "strokes": strokes, "skipped": skipped})
+    return pages
+
+
+def _rgb(c: str) -> tuple:
+    c = XOPP_NAMED.get(c.strip().lower(), c.strip())
+    if re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", c):
+        return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
+    return (0, 0, 0)
+
+
+def xopp_strokes(page: dict, frame: tuple) -> list[dict]:
+    """A pen-app page's strokes in omarkable's stroke JSON, in page units: the page shows `frame`,
+    so x = x0 + x_pt * width / page width. Pen strokes become fineliner lines (rmc draws a
+    fineliner 1.8 times its width setting), highlighter strokes highlighter lines; each color
+    becomes the nearest of the tablet's eight, pressure comes from Xournal++'s per-point widths."""
+    x0, y0, fw, fh = frame
+    sx, sy = fw / page["width"], fh / page["height"]
+    out = []
+    for s in page["strokes"]:
+        pts = s["points"]
+        if not pts:
+            continue
+        if len(pts) == 1:
+            pts = pts * 2
+        w0 = s["widths"][0] if s["widths"] and s["widths"][0] > 0 else 1.41
+        per = s["widths"][1:]
+        hl = s["tool"] == "highlighter"
+        width = max(0.3, min((w0 * sx) / (1.0 if hl else 1.8), 40.0))
+        rgb = _rgb(s["color"])
+        color = min(PALETTE, key=lambda k: sum((a - b) ** 2 for a, b in zip(PALETTE[k], rgb)))
+        q = []
+        for i, (x, y) in enumerate(pts):
+            pr = per[min(i, len(per) - 1)] / w0 if per else 0.63
+            q.append([round(x0 + x * sx, 3), round(y0 + y * sy, 3), int(round(max(0.0, min(pr, 1.0)) * 255))])
+        out.append({"tool": "highlighter" if hl else "fineliner", "color": color, "width": round(width, 3), "points": q})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# state
+
+def load_state() -> dict:
+    try:
+        st = json.loads(STATE.read_text())
+        if st.get("version") == 1:
+            return st
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {"version": 1, "host": current_host(), "last_sync": 0, "last_attempt": 0, "docs": {}}
+
+
+def save_state(st: dict) -> None:
+    private_dir(STATE_DIR)
+    atomic_write(STATE, (json.dumps(st, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+
+
+@contextlib.contextmanager
+def lock():
+    private_dir(STATE_DIR)
+    with open(STATE_DIR / "lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Fail(f"another omarkable-rmsync is running (a sync in the background? its log: {BGLOG})")
+        yield
+
+
+def auto_mode() -> str:
+    try:
+        return "off" if AUTOFILE.read_text().strip() == "off" else "daily"
+    except FileNotFoundError:
+        return "daily"
+
+
+def mirror_ready() -> bool:
+    """Whether the library is on this tablet: anything in the mirror besides the removed-files folder."""
+    try:
+        return any(p.name != REMOVED.name for p in MIRROR.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def online() -> bool:
+    """A default route that is up (Wi-Fi): the USB cable's own network has none."""
+    try:
+        lines = Path(os.environ.get("OMK_RMSYNC_ROUTE", "/proc/net/route")).read_text().splitlines()[1:]
+    except OSError:
+        return False
+    for line in lines:
+        f = line.split()
+        try:
+            if len(f) > 3 and f[0] != "lo" and f[1] == "00000000" and int(f[3], 16) & 1:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def battery_low() -> int | None:
+    """The battery's percentage while it runs on battery below LOW_BATTERY, else None."""
+    for d in sorted(Path(os.environ.get("OMK_RMSYNC_POWER_DIR", "/sys/class/power_supply")).glob("*")):
+        try:
+            if (d / "type").read_text().strip() != "Battery":
+                continue
+            cap = int((d / "capacity").read_text().strip())
+            status = (d / "status").read_text().strip()
+        except (OSError, ValueError):
+            continue
+        if cap < LOW_BATTERY and status not in ("Charging", "Full"):
+            return cap
+    return None
+
+
+def start_first_sync() -> None:
+    """Right after a new pairing: the first sync, in the background (OMK_RMSYNC_AUTOSYNC=0: not)."""
+    if os.environ.get("OMK_RMSYNC_AUTOSYNC", "1") == "0":
+        return
+    with contextlib.suppress(OSError):
+        subprocess.Popen([os.path.abspath(__file__), "background", "--first"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# commands
+
+def cmd_pair(a) -> int:
+    if a.host:
+        if not re.match(r"^https?://[^\s/]+", a.host):
+            raise Fail("--host wants a URL such as https://cloud.example.org")
+        private_dir(CONF)
+        atomic_write(HOSTFILE, (a.host.rstrip("/") + "\n").encode(), 0o600)
+    host = current_host()
+    if paired() and not a.force:
+        say(f"already paired ({host or 'reMarkable cloud'}); --force pairs again")
+        return 0
+    where = (f"{host}: log in to its web page and generate a one-time code" if host
+             else f"{CODE_URL} (log in with your reMarkable account)")
+    say("Pair omarkable with your reMarkable account:")
+    say(f"  1. Open {where}.")
+    say("  2. Type the 8-letter one-time code here. It works once, within a few minutes.")
+    code = a.code if a.code is not None else input("one-time code: ")
+    code = code.strip().lower()
+    if not re.fullmatch(r"[a-z]{8}", code):
+        raise Fail("a one-time code is 8 letters")
+    if a.force and TOKENS.exists():
+        TOKENS.unlink()
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(CACHE / "rmapi-cache")
+    # rmapi asks for the code on stdin when it has no device token, registers this device
+    # (POST /token/json/2/device/new), gets a user token and lists the root to prove it works.
+    finished = pair_rmapi(code)
+    if not paired():
+        raise Fail("rmapi finished but stored no device token")
+    os.chmod(TOKENS, 0o600)
+    st = load_state()
+    st["host"] = host
+    save_state(st)
+    if finished and getattr(a, "background", True):
+        start_first_sync()
+        say(f"paired: the device token is in {TOKENS} (mode 0600). The first sync of your library runs in "
+            f"the background now (log: {BGLOG}); omarkable-rmsync status shows when it is done.")
+    elif finished:
+        say(f"paired: the device token is in {TOKENS} (mode 0600).")
+    else:
+        say(f"paired: the device token is in {TOKENS} (mode 0600), but the first download of the "
+            f"account's index did not finish in {COLD_TIMEOUT} s. omarkable-rmsync sync starts it again "
+            "(OMK_RMSYNC_COLD_TIMEOUT raises the limit).")
+    return 0
+
+
+def _tail(p: Path, n: int = 4096) -> str:
+    try:
+        with open(p, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - n))
+            return f.read().decode(errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def pair_rmapi(code: str) -> bool:
+    """Give rmapi the one-time code and wait while it registers this device and downloads the
+    account's index. Watches rmapi instead of only waiting on it: when the cloud does not accept
+    the new device, rmapi asks for a code again and, on a closed stdin, prints "Code has the
+    wrong length" in an endless loop. Returns False when the device token is stored but the index
+    download did not finish within COLD_TIMEOUT (the pairing itself worked)."""
+    cmd, env = rmapi_setup(["ls", "/"], ask=True)
+    old = os.umask(0o077)
+    try:
+        with tempfile.TemporaryDirectory(prefix="pair-", dir=private_dir(CACHE)) as t:
+            out_p, err_p = Path(t) / "out", Path(t) / "err"
+            with open(out_p, "w") as out, open(err_p, "w") as err:
+                p = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=out, stderr=err, text=True)
+                try:
+                    p.stdin.write(code + "\n")
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+                t0, told = time.monotonic(), False
+                try:
+                    while True:
+                        try:
+                            rc = p.wait(timeout=0.5)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                        spent = time.monotonic() - t0
+                        if "wrong length" in _tail(err_p) + _tail(out_p):
+                            raise Fail("rmapi asked for a code again: the cloud did not accept this device. "
+                                       "Get a new code and pair again")
+                        if paired():
+                            if not told:
+                                say("registered this device; now downloading the account's index once "
+                                    "(about a second per document) ...")
+                                told = True
+                        elif spent > PAIR_REGISTER_LIMIT:
+                            raise Fail(f"no device token after {PAIR_REGISTER_LIMIT} s; get a new code and pair again")
+                        if spent > COLD_TIMEOUT:
+                            if paired():
+                                return False
+                            raise Fail(f"rmapi did not finish in {COLD_TIMEOUT} s")
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+            text = redact(_tail(err_p) or _tail(out_p))
+    finally:
+        os.umask(old)
+    if rc != 0:
+        lines = text.strip().splitlines()
+        raise Fail(f"rmapi failed: {lines[-1] if lines else f'exit status {rc}'}")
+    return True
+
+
+def cmd_unpair(a) -> int:
+    for f in (TOKENS, HOSTFILE):
+        with contextlib.suppress(FileNotFoundError):
+            f.unlink()
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(CACHE / "rmapi-cache")
+    say("unpaired on this side. Also remove the device from your account at "
+        "https://my.remarkable.com (Device management), or it keeps a valid token there.")
+    say(f"The mirror in {MIRROR} is left as it is.")
+    return 0
+
+
+def cmd_status(a) -> int:
+    st = load_state()
+    if getattr(a, "json", False):   # for Settings: quick, asks the cloud and rmapi nothing
+        docs = st.get("docs", {})
+        print(json.dumps({"paired": paired(), "cloud": current_host(), "last_sync": int(st.get("last_sync") or 0),
+                          "documents": len(docs), "errors": sum(1 for d in docs.values() if d.get("error")),
+                          "mirror": str(MIRROR), "mirror_ready": mirror_ready(), "auto": auto_mode()}))
+        return 0
+    host = current_host() or "reMarkable cloud"
+    say(f"omarkable-rmsync {VERSION}")
+    say(f"cloud:     {host}")
+    say(f"paired:    {'yes (token in ' + str(TOKENS) + ', mode ' + oct(TOKENS.stat().st_mode & 0o777)[2:] + ')' if paired() else 'no (omarkable-rmsync pair)'}")
+    last = st.get("last_sync") or 0
+    say(f"last sync: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last)) if last else 'never'}")
+    say(f"mirror:    {MIRROR} ({len(st.get('docs', {}))} documents)")
+    if not mirror_ready():
+        say("library:   not on this tablet yet (sync it first: omarkable-rmsync sync)")
+    say(f"auto:      {auto_mode()} (omarkable-rmsync auto on|off)")
+    errs = [d for d in st.get("docs", {}).values() if d.get("error")]
+    if errs:
+        say(f"errors:    {len(errs)} documents did not render (see omarkable-rmsync sync)")
+    try:
+        v = subprocess.run([rmapi_bin(), "version"], capture_output=True, text=True, timeout=20).stdout.strip()
+        say(f"rmapi:     {v or 'unknown'}")
+    except (Fail, OSError, subprocess.TimeoutExpired):
+        say("rmapi:     not installed")
+    return 0
+
+
+def cmd_ls(a) -> int:
+    nodes = json_out(rmapi_json(["ls", a.path]))
+    if a.json:
+        print(json.dumps(nodes, indent=1))
+        return 0
+    nodes = [n for n in nodes if n.get("id") != "trash"]
+    for n in sorted(nodes, key=lambda n: (n.get("type") != "CollectionType", n.get("name", "").lower())):
+        kind = "/" if n.get("type") == "CollectionType" else ""
+        say(f"{n.get('name', '')}{kind}\t{n.get('modifiedClient', '')[:16]}\t{n.get('id', '')}")
+    return 0
+
+
+def resolve(doc: str, tree: dict[str, dict]) -> dict:
+    if UUID_RE.match(doc):
+        e = tree.get(doc)
+        if e:
+            return dict(e, id=doc)
+        raise Fail(f"no document with id {doc}")
+    want = "/" + doc.strip("/")
+    hits = [dict(e, id=i) for i, e in tree.items() if e["path"] == want and e["kind"] == "doc"]
+    if not hits:
+        raise Fail(f"no document at {want} (omarkable-rmsync ls)")
+    if len(hits) > 1:
+        raise Fail(f"{len(hits)} documents are called {want}; use the id: " + ", ".join(h["id"] for h in hits))
+    return hits[0]
+
+
+def download(docid: str) -> Path:
+    """Fetch one document as .rmdoc into the cache (one rmapi run). Returns its path."""
+    private_dir(DOCS)
+    with tempfile.TemporaryDirectory(prefix="get-", dir=private_dir(CACHE)) as t:
+        rmapi(["get", "--id", docid], cwd=Path(t))
+        got = [p for p in Path(t).iterdir() if p.suffix == ".rmdoc"]
+        if len(got) != 1:
+            raise Fail(f"rmapi get left {len(got)} files for {docid}")
+        dst = DOCS / f"{docid}.rmdoc"
+        os.replace(got[0], dst)
+        os.chmod(dst, 0o600)
+        return dst
+
+
+def cmd_get(a) -> int:
+    tree = build_tree(cloud_nodes())
+    e = resolve(a.doc, tree)
+    rmdoc = download(e["id"])
+    out_dir = Path(a.out) if a.out else (MIRROR / e["rel"]).parent
+    base = out_dir / Path(e["rel"]).name
+    files = render(rmdoc, base, keep_svg=a.svg)
+    for f in files:
+        say(str(f))
+    if not files:
+        say(f"{e['path']}: nothing to render (empty document); the archive is {rmdoc}")
+    return 0
+
+
+def cmd_put(a) -> int:
+    f = Path(a.file)
+    if not f.is_file():
+        raise Fail(f"{f}: no such file")
+    ext = f.suffix.lower()
+    if ext not in (".pdf", ".epub", ".rmdoc"):
+        raise Fail("put takes a .pdf, .epub or .rmdoc file")
+    args = ["put", str(f.resolve())] + ([a.folder] if a.folder else [])
+    # rmapi put refuses a name that already exists in the folder; we never pass --force, so an
+    # upload can only ever add a document.
+    p = rmapi(args, timeout=1800)
+    say((p.stdout.strip().splitlines() or ["uploaded"])[-1])
+    return 0
+
+
+def cmd_new(a) -> int:
+    if a.strokes:
+        try:
+            spec = json.loads(Path(a.strokes).read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            raise Fail(f"{a.strokes}: {e}")
+    else:
+        spec = DEMO_STROKES
+    pages = spec.get("pages") or [spec]
+    data = [page_bytes(p.get("strokes") or []) for p in pages]
+    docid, z = notebook_rmdoc(a.name, data)
+    name = safe_name(a.name)
+    if a.out:
+        out = Path(a.out)
+        atomic_write(out, z)
+        say(f"wrote {out} ({len(data)} page{'s' if len(data) != 1 else ''}, id {docid})")
+    if a.no_upload:
+        return 0
+    with tempfile.TemporaryDirectory(prefix="new-", dir=private_dir(CACHE)) as t:
+        f = Path(t) / f"{name}.rmdoc"   # rmapi names the document after the file
+        f.write_bytes(z)
+        rmapi(["put", str(f)] + ([a.folder] if a.folder else []), timeout=600)
+    say(f"uploaded new notebook '{a.name}' ({len(data)} page{'s' if len(data) != 1 else ''}, id {docid})")
+    return 0
+
+
+# in-place write commands ----------------------------------------------------------------------
+
+def _resolve_doc(doc: str) -> dict:
+    return resolve(doc, build_tree(cloud_nodes()))
+
+
+def _load_strokes(path: str | None) -> list[dict]:
+    if not path:
+        return []
+    try:
+        spec = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise Fail(f"{path}: {e}")
+    if isinstance(spec, dict) and isinstance(spec.get("pages"), list):
+        if len(spec["pages"]) != 1:
+            raise Fail(f"{path}: give the strokes of one page")
+        spec = spec["pages"][0]
+    strokes = spec.get("strokes") if isinstance(spec, dict) else None
+    if not isinstance(strokes, list):
+        raise Fail(f'{path}: expected {{"strokes": [...]}}')
+    return strokes
+
+
+def _report(op: str, r: dict) -> None:
+    g0, g1 = r["generation"]
+    say(f"{op}: '{r['name']}' written in place (root generation {g0} -> {g1}); the cloud's copy matches "
+        f"what was written byte for byte ({r['checked']} files checked, {r['requests']} requests)")
+    say(f"backup: {r['backup']}")
+    say(f"undo:   omarkable-rmsync restore {r['backup']}")
+
+
+def cmd_append_page(a) -> int:
+    e = _resolve_doc(a.doc)
+    strokes, me = _load_strokes(a.strokes), author_id()
+
+    def edit(files, meta, ctx):
+        changed, _ = edit_append_page(files, e["id"], strokes, me)
+        changed.update(touched_meta(files, e["id"]))
+        return changed, set()
+    _report("append-page", write_doc(e["id"], edit, op="append-page"))
+    return 0
+
+
+def cmd_add_layer(a) -> int:
+    e = _resolve_doc(a.doc)
+    strokes, me = _load_strokes(a.strokes), author_id()
+    if not strokes:
+        raise Fail("--strokes has no strokes")
+
+    def edit(files, meta, ctx):
+        changed = edit_add_layer(files, e["id"], a.page, strokes, me)
+        changed.update(touched_meta(files, e["id"]))
+        return changed, set()
+    _report("add-layer", write_doc(e["id"], edit, op="add-layer"))
+    return 0
+
+
+def cmd_rename(a) -> int:
+    new = a.name.strip()
+    if not new or "/" in new or re.search(r"[\x00-\x1f\x7f]", new):
+        raise Fail("a name needs at least one character and no / or control characters")
+    e = _resolve_doc(a.doc)
+
+    def edit(files, meta, ctx):
+        if meta.get("visibleName") == new:
+            raise Fail("the document already has that name")
+        return touched_meta(files, e["id"], visibleName=new), set()
+    _report("rename", write_doc(e["id"], edit, op="rename"))
+    return 0
+
+
+def cmd_move(a) -> int:
+    tree = build_tree(cloud_nodes())
+    e = resolve(a.doc, tree)
+    want = "/" + a.folder.strip("/")
+    if want == "/":
+        fid = ""
+    else:
+        hits = [i for i, x in tree.items() if x["kind"] == "folder" and x["path"] == want]
+        if len(hits) != 1:
+            raise Fail(f"{len(hits)} folders are at {want} (omarkable-rmsync ls; mkdir makes one)")
+        fid = hits[0]
+
+    def edit(files, meta, ctx):
+        if fid:    # the folder must still be a folder, outside the trash, in the cloud right now
+            fe = _find(ctx["entries"], fid)
+            if fe is None:
+                raise Fail(f"the folder {want} is no longer in the cloud")
+            _, ff = ctx["cloud"].doc(fe)
+            fm = json.loads(ff.get(f"{fid}.metadata", b"{}"))
+            if fm.get("type") != "CollectionType" or fm.get("parent") == "trash":
+                raise Fail(f"{want} is not a folder outside the trash")
+        if (meta.get("parent") or "") == fid:
+            raise Fail("the document is already in that folder")
+        return touched_meta(files, e["id"], parent=fid), set()
+    _report("move", write_doc(e["id"], edit, op="move"))
+    return 0
+
+
+def cmd_mkdir(a) -> int:
+    rmapi(["mkdir", "/" + a.folder.strip("/")])
+    say(f"made folder /{a.folder.strip('/')}")
+    return 0
+
+
+def cmd_restore(a) -> int:
+    d = Path(a.backup)
+    try:
+        info = json.loads((d / "backup.json").read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise Fail(f"{d}: not a backup ({e})")
+    if info.get("host", "") != current_host():
+        raise Fail("this backup belongs to another cloud")
+    files = _read_tree(d / "files")
+    if set(files) != set(info["files"]) or any(sha256(files[k]) != h for k, h in info["files"].items()):
+        raise Fail(f"{d}: the backup's files do not match its record; nothing was written")
+    after = (info.get("after") or {}).get("doc_hash")
+    if not after and not a.force:
+        raise Fail(f"this backup's write did not finish ({info.get('result', 'unknown')}), so the cloud still has "
+                   "the backed-up version; --force restores it anyway")
+    docid = info["doc"]
+
+    def edit(cur, meta, ctx):
+        return {k: v for k, v in files.items() if cur.get(k) != v}, {k for k in cur if k not in files}
+    r = write_doc(docid, edit, op="restore", expect=None if a.force else after,
+                  expect_hint="--force restores the backup over those later changes too")
+    _report("restore", r)
+    return 0
+
+
+def cmd_backups(a) -> int:
+    rows = []
+    for f in sorted(BACKUPS.glob("*/*/backup.json")):
+        try:
+            info = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if a.doc and not info.get("doc", "").startswith(a.doc):
+            continue
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(info.get("created", 0)))
+        rows.append(f"{when}  {info.get('doc', '')[:8]}  {info.get('op', ''):12} {info.get('result', 'started'):10} {f.parent}")
+    for r in rows:
+        say(r)
+    if not rows:
+        say("no backups yet")
+    return 0
+
+
+# the pen app ------------------------------------------------------------------------------------
+
+def cmd_edit(a) -> int:
+    e = _resolve_doc(a.doc)
+    docid = e["id"]
+    cloud = Cloud()
+    rh, _ = cloud.root()
+    entry = _find(cloud.root_entries(rh), docid)
+    if entry is None:
+        raise Fail(f"document {docid[:8]} is not in the cloud")
+    _, files = cloud.doc(entry)
+    meta = json.loads(files[f"{docid}.metadata"])
+    check_allowed(docid, meta)
+    order = page_ids(files, docid)
+    if a.new_page or not order:
+        page, pid, rm = 0, "", None
+    else:
+        page = a.page or len(order)
+        if not 1 <= page <= len(order):
+            raise Fail(f"page {page}: the notebook has {len(order)} pages")
+        pid = order[page - 1]
+        rm = files.get(f"{docid}/{pid}.rm")
+        if rm is not None:
+            rm_blocks(rm)    # refuses pages from firmware before 3.0 before the pen app opens
+    frame = page_frame(rm)
+    d = private_dir(EDITS) / f"{docid}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    d.mkdir(mode=0o700, exist_ok=True)
+    bg = None
+    if rm is not None:
+        bg = d / "page.pdf"
+        if not svgs_to_pdf([frame_svg(rm, frame)], bg, d):
+            bg = None
+    xopp = make_xopp([(frame[2] * PT, frame[3] * PT, bg)])
+    atomic_write(d / "page.xopp", xopp, 0o600)
+    session = {"version": 1, "doc": docid, "name": meta.get("visibleName", ""), "page": page, "page_id": pid,
+               "frame": list(frame), "doc_hash": entry.hash, "xopp": "page.xopp", "xopp_sha256": sha256(xopp),
+               "created": int(time.time()), "written": []}
+    atomic_write(d / "session.json", (json.dumps(session, indent=1) + "\n").encode(), 0o600)
+    where = f"page {page} of {len(order)}" if page else "a new page"
+    say(f"'{session['name']}', {where}, is ready to write on: {d / 'page.xopp'}")
+    if a.no_wait:
+        say(f"after saving it in the pen app: omarkable-rmsync write-back {d}")
+        return 0
+    app = a.app or os.environ.get("OMK_RMSYNC_PEN_APP") or "xournalpp"
+    say(f"opening it in {app}; save (Ctrl+S) and close the window to write it back")
+    try:
+        subprocess.run(shlex.split(app) + [str(d / "page.xopp")], check=False)
+    except FileNotFoundError:
+        raise Fail(f"{app} is not installed; the page is in {d / 'page.xopp'}")
+    if sha256((d / "page.xopp").read_bytes()) == session["xopp_sha256"]:
+        say("the page was not saved in the pen app; nothing was written")
+        return 0
+    return cmd_write_back(argparse.Namespace(session=str(d), yes=a.yes, rebase=False))
+
+
+def cmd_write_back(a) -> int:
+    d = Path(a.session)
+    if d.suffix == ".xopp":
+        d = d.parent
+    try:
+        s = json.loads((d / "session.json").read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise Fail(f"{d}: not an edit session ({e})")
+    data = (d / s["xopp"]).read_bytes()
+    digest = sha256(data)
+    if digest == s["xopp_sha256"]:
+        say("the page was not changed in the pen app; nothing to write")
+        return 0
+    if digest in s.get("written", []):
+        say("this version of the page was already written back")
+        return 0
+    if s.get("written"):
+        raise Fail("this page was already written back once and saved again since; open it again with "
+                   "omarkable-rmsync edit to add more (so nothing is written twice)")
+    pages = read_xopp(data)
+    if not pages:
+        raise Fail("the pen-app file has no pages")
+    first = xopp_strokes(pages[0], tuple(s["frame"]))
+    extra = [xopp_strokes(p, (FRAME[0], FRAME[1], p["width"] / PT, p["height"] / PT)) for p in pages[1:]]
+    extra = [x for x in extra if x]
+    skipped = sum(p["skipped"] for p in pages)
+    if not first and not extra:
+        say("no pen strokes in the file; nothing to write")
+        return 0
+    target = f"page {s['page']}" if s["page"] else "a new page"
+    say(f"{len(first)} stroke{'s' if len(first) != 1 else ''} for {target} of '{s['name']}'"
+        + (f", plus {len(extra)} new page{'s' if len(extra) != 1 else ''}" if extra else "")
+        + (f" ({skipped} text or image items are not converted; only pen strokes are)" if skipped else ""))
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise Fail("add --yes to write without asking")
+        if input("write them to the cloud? [y/N] ").strip().lower() not in ("y", "yes"):
+            say("nothing was written; the page stays in " + str(d))
+            return 0
+    docid, me = s["doc"], author_id()
+
+    def edit(files, meta, ctx):
+        changed: dict[str, bytes] = {}
+        work = dict(files)
+        if s["page"] == 0:
+            if first:
+                c, _ = edit_append_page(work, docid, first, me)
+                changed.update(c)
+                work.update(c)
+        elif first:
+            order = page_ids(work, docid)     # by id: pages may have moved since the page was opened
+            if s["page_id"] not in order:
+                raise Fail("the page was deleted in the meantime; nothing was written")
+            c = edit_add_layer(work, docid, order.index(s["page_id"]) + 1, first, me)
+            changed.update(c)
+            work.update(c)
+        for strokes in extra:
+            c, _ = edit_append_page(work, docid, strokes, me)
+            changed.update(c)
+            work.update(c)
+        changed.update(touched_meta(work, docid))
+        return changed, set()
+    r = write_doc(docid, edit, op="write-back", expect=None if a.rebase else s["doc_hash"],
+                  expect_hint="write back with --rebase to add your strokes on top of the current version")
+    s["written"].append(digest)
+    atomic_write(d / "session.json", (json.dumps(s, indent=1) + "\n").encode(), 0o600)
+    _report("write-back", r)
+    return 0
+
+
+def _rm_tree_if_empty(d: Path) -> None:
+    while d != MIRROR and MIRROR in d.parents:
+        try:
+            d.rmdir()
+        except OSError:
+            return
+        d = d.parent
+
+
+def cmd_sync(a) -> int:
+    if not paired():
+        raise Fail("not paired yet: run omarkable-rmsync pair")
+    with lock():
+        st = load_state()
+        now = time.time()
+        if st.get("host", "") != current_host() and st.get("docs"):
+            raise Fail("the mirror belongs to another cloud; unpair and move ~/reMarkable away first")
+        wait = MIN_INTERVAL - (now - st.get("last_attempt", 0))
+        if wait > 0 and not a.force and not a.dry_run:
+            say(f"synced {int(now - st['last_attempt'])} s ago; next sync allowed in {int(wait)} s "
+                f"(--force to sync now)")
+            return 0
+        nodes = cloud_nodes()
+        if not a.dry_run:
+            st["last_attempt"] = now
+            save_state(st)
+        tree = build_tree(nodes)
+        docs = {i: e for i, e in tree.items() if e["kind"] == "doc"}
+        known = st.setdefault("docs", {})
+        plan = {"new": [], "changed": [], "moved": [], "removed": [], "same": []}
+        for i, e in docs.items():
+            key = f"{e['version']}:{e['modified']}"
+            old = known.get(i)
+            if old is None:
+                plan["new"].append(i)
+            elif old.get("key") != key or old.get("error") or any(
+                    not (MIRROR / rel).exists() for rel in old.get("files", {})):
+                plan["changed"].append(i)   # also when its files are gone (a restored state, no mirror)
+            elif old.get("rel") != e["rel"]:
+                plan["moved"].append(i)
+            else:
+                plan["same"].append(i)
+        plan["removed"] = [i for i in known if i not in docs]
+        say(f"cloud: {len(docs)} documents; new {len(plan['new'])}, changed {len(plan['changed'])}, "
+            f"moved {len(plan['moved'])}, removed {len(plan['removed'])}, unchanged {len(plan['same'])}")
+        if a.dry_run:
+            for k in ("new", "changed", "moved", "removed"):
+                for i in plan[k]:
+                    say(f"  would {k[:-1] if k.endswith('d') else k}: {(docs.get(i) or known[i]).get('path', i)}")
+            return 0
+        failed = 0
+        for i in plan["moved"]:
+            e, old = docs[i], known[i]
+            files = {}
+            for rel, digest in old.get("files", {}).items():
+                src = MIRROR / rel
+                dst_rel = e["rel"] + rel[len(old["rel"]):] if rel.startswith(old["rel"]) else rel
+                dst = MIRROR / dst_rel
+                if src.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(src, dst)
+                    _rm_tree_if_empty(src.parent)
+                files[dst_rel] = digest
+            known[i] = dict(old, rel=e["rel"], path=e["path"], files=files)
+            say(f"moved   {e['path']}")
+        fetched, total = 0, len(plan["new"]) + len(plan["changed"])
+        if total:
+            say(f"downloading {total} documents (about a second each) ...")
+        for i in plan["new"] + plan["changed"]:
+            e = docs[i]
+            if fetched and PAUSE > 0:
+                time.sleep(PAUSE)
+            fetched += 1
+            try:
+                rmdoc = download(i)
+                old = known.get(i, {})
+                written = render(rmdoc, MIRROR / e["rel"])
+                files = {str(p.relative_to(MIRROR)): sha256_file(p) for p in written}
+                for rel in old.get("files", {}):   # outputs of the old version that are gone now
+                    if rel not in files:
+                        _retire(rel, old["files"][rel])
+                known[i] = {"key": f"{e['version']}:{e['modified']}", "rel": e["rel"], "path": e["path"],
+                            "type": read_rmdoc(rmdoc)["type"], "files": files}
+                say(f"{'new    ' if i in plan['new'] else 'updated'} {e['path']}  [{fetched}/{total}]")
+            except (Fail, subprocess.CalledProcessError, zipfile.BadZipFile, ValueError, OSError) as ex:
+                failed += 1
+                known.setdefault(i, {"rel": e["rel"], "path": e["path"], "files": {}})
+                known[i].update(error=str(ex)[:300], key="")
+                warn(f"{e['path']}: {ex}  [{fetched}/{total}]")
+            save_state(st)
+        for i in plan["removed"]:
+            old = known.pop(i)
+            for rel, digest in old.get("files", {}).items():
+                _retire(rel, digest)
+            with contextlib.suppress(FileNotFoundError):
+                (DOCS / f"{i}.rmdoc").unlink()
+            say(f"removed {old.get('path', i)}")
+        if failed == 0:
+            st["last_sync"] = now
+        save_state(st)
+        say(f"sync: {fetched} downloaded, {len(plan['moved'])} moved, {len(plan['removed'])} removed, "
+            f"{failed} failed" + ("; nothing to transfer" if fetched == 0 and not plan["moved"]
+                                  and not plan["removed"] else ""))
+        return 1 if failed else 0
+
+
+def cmd_auto(a) -> int:
+    if a.what in ("on", "off"):
+        private_dir(CONF)
+        atomic_write(AUTOFILE, (("daily" if a.what == "on" else "off") + "\n").encode(), 0o600)
+    if auto_mode() == "daily":
+        say("Sync reMarkable library: daily (once a day, and at session start when the last sync is older "
+            "than a day; on Wi-Fi, not on battery below 20 percent; it only downloads)")
+    else:
+        say("Sync reMarkable library: off (omarkable-rmsync sync, or Sync now in Settings > USB, syncs by hand)")
+    return 0
+
+
+# The quiet sync (background --first, --session, --daily): never asks, prints nothing (everything goes to
+# BGLOG), skips quietly when it should not run, and only a failure shows: one notification.
+SKIPPED = 0
+
+
+def notify_failure(text: str) -> None:
+    cmd = os.environ.get("OMK_RMSYNC_NOTIFY") or shutil.which("notify-send")
+    if not cmd:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([cmd, "-a", "reMarkable", "reMarkable sync failed",
+                        f"{text}. Open reMarkable and press ctrl-s to try again."],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+
+def lower_priority() -> None:
+    """Below everything else on the tablet: nice 19 and idle I/O (the systemd unit sets both too)."""
+    if os.environ.get("OMK_RMSYNC_NICE", "1") == "0":
+        return
+    with contextlib.suppress(OSError):
+        os.nice(max(0, 19 - os.nice(0)))
+    ionice = shutil.which("ionice")
+    if ionice:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([ionice, "-c", "3", "-p", str(os.getpid())], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+
+
+def background_run(why: str) -> int:
+    """One quiet sync; why is first (right after a pairing), session (the session's start) or daily
+    (the timer). Returns 0 when it synced or skipped, 1 when the sync failed (and notified)."""
+    if why == "session":
+        time.sleep(int(os.environ.get("OMK_RMSYNC_SESSION_DELAY", "90")))   # let Wi-Fi and the session settle
+    if not paired():
+        say("skipped: not paired")
+        return SKIPPED
+    st = load_state()
+    first = not mirror_ready() or not st.get("last_sync")
+    if why == "first" and not first:
+        say("skipped: the library is already on this tablet")
+        return SKIPPED
+    if why != "first":
+        if auto_mode() == "off":
+            say("skipped: Sync reMarkable library is off")
+            return SKIPPED
+        age = time.time() - (st.get("last_sync") or 0)
+        if not first and age < int(os.environ.get("OMK_RMSYNC_STALE", str(20 * 3600))):
+            say(f"skipped: synced {int(age // 3600)} h ago")
+            return SKIPPED
+    if not online():
+        say("skipped: offline (no Wi-Fi)")
+        return SKIPPED
+    low = battery_low()
+    if low is not None:
+        say(f"skipped: battery at {low} percent (below {LOW_BATTERY}, not charging)")
+        return SKIPPED
+    lower_priority()
+    try:
+        rc = cmd_sync(argparse.Namespace(force=first, dry_run=False))
+    except Fail as e:
+        if "another omarkable-rmsync is running" in str(e):
+            say("skipped: another omarkable-rmsync is running")
+            return SKIPPED
+        say(f"failed: {e}")
+        notify_failure(str(e))
+        return 1
+    if rc != 0:
+        notify_failure("Some documents did not download")
+        return 1
+    return 0
+
+
+def cmd_background(a) -> int:
+    private_dir(STATE_DIR)
+    with contextlib.suppress(OSError):
+        if BGLOG.stat().st_size > 256 * 1024:   # keep the newest half
+            BGLOG.write_bytes(BGLOG.read_bytes()[-128 * 1024:])
+    with open(BGLOG, "a") as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+        say(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} background --{a.why}")
+        try:
+            return background_run(a.why)
+        except Exception as e:   # noqa: BLE001  (a background run must end in the log, not a traceback)
+            say(f"failed: {e!r}")
+            notify_failure(str(e) or type(e).__name__)
+            return 1
+
+
+def _retire(rel: str, digest: str) -> None:
+    """Remove a file the mirror wrote, unless the user changed it since: then move it aside."""
+    p = MIRROR / rel
+    if not p.exists():
+        return
+    if sha256_file(p) == digest:
+        p.unlink()
+    else:
+        dst = REMOVED / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(p, dst)
+        warn(f"kept your changed copy of {rel} in {REMOVED}")
+    _rm_tree_if_empty(p.parent)
+
+
+# The TUI is black on white like the rest of the desktop, whatever the terminal's own colors (a foot
+# started without omarkable's foot.ini draws light gray on near-black, the worst look on e-ink): OSC 10
+# and 11 set the terminal's default text and page colors while the TUI runs, before the first line, and
+# OSC 110 and 111 give the terminal its own colors back at the end. fzf keeps --color=bw, so it draws
+# with those defaults. Only on a terminal; OMK_RMSYNC_LIGHT=0 leaves the terminal's colors alone.
+TUI_LIGHT = "\033]10;#000000\033\\\033]11;#ffffff\033\\"
+TUI_RESET = "\033]110\033\\\033]111\033\\"
+
+
+def tui_colors(light: bool) -> None:
+    if os.environ.get("OMK_RMSYNC_LIGHT", "1") == "0":
+        return
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write(TUI_LIGHT if light else TUI_RESET)
+            sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def cmd_tui(a) -> int:
+    fzf = os.environ.get("OMK_RMSYNC_FZF") or shutil.which("fzf")
+    if not fzf and not getattr(a, "sync", False):
+        raise Fail("fzf is missing (pacman -S fzf)")
+    tui_colors(True)
+    try:
+        return tui_loop(a, fzf)
+    finally:
+        tui_colors(False)
+
+
+def tui_loop(a, fzf: str) -> int:
+    if not paired():
+        say("This tablet is not paired with a reMarkable account yet.")
+        try:
+            cmd_pair(argparse.Namespace(host=None, code=None, force=False, background=False))
+        except (Fail, EOFError, KeyboardInterrupt) as e:
+            warn(str(e))
+            input("Enter closes this window. ")
+            return 1
+        a.sync = True   # just paired: the first sync here, with its progress, instead of in the background
+    if getattr(a, "sync", False):   # Settings > USB > Sync now, or a new pairing: sync, then the library
+        say("Syncing your reMarkable library (read only: nothing changes on your reMarkable) ...")
+        try:
+            rc = cmd_sync(argparse.Namespace(force=True, dry_run=False))
+        except Fail as e:
+            warn(str(e))
+            rc = 1
+        if rc != 0 or not fzf:
+            input("Enter to go on. " if fzf else "Enter closes this window. ")
+        if not fzf:
+            raise Fail("fzf is missing (pacman -S fzf)")
+    write = bool(getattr(a, "write", False))   # the app grid's "Write on a notebook": notebooks only, Enter writes
+    while True:
+        st = load_state()
+        rows = []
+        for i, d in sorted(st.get("docs", {}).items(), key=lambda kv: kv[1].get("path", "").lower()):
+            if write and d.get("type") != "notebook":
+                continue
+            first = next(iter(sorted(d.get("files", {}))), "")
+            mark = "!" if d.get("error") else " "
+            rows.append(f"{mark} {d.get('path', i)}\t{first}\t{i}")
+        last = st.get("last_sync") or 0
+        synced = time.strftime('%H:%M', time.localtime(last)) if last else 'never'
+        header = (f"reMarkable: write on a notebook  {len(rows)} notebooks  last sync {synced}\n"
+                  "Enter write on it (pen app)   ctrl-s sync   Esc quit" if write else
+                  f"reMarkable  {len(rows)} documents  last sync {synced}\n"
+                  "Enter open   ctrl-e write on it   ctrl-s sync   ctrl-r download again   "
+                  "ctrl-u upload from ~/Downloads   Esc quit")
+        p = subprocess.run([fzf, "--color=bw", "--layout=reverse", "--no-mouse", "--delimiter=\t",
+                            "--with-nth=1", f"--header={header}", "--expect=ctrl-s,ctrl-r,ctrl-u,ctrl-e",
+                            "--prompt=reMarkable> "], input="\n".join(rows), capture_output=True, text=True)
+        if p.returncode != 0:   # Esc or Ctrl-C (130), or nothing matched (1)
+            return 0
+        out = p.stdout.splitlines()
+        key = out[0] if out else ""
+        sel = out[1].split("\t") if len(out) > 1 else None
+        if write and key == "" and sel:
+            key = "ctrl-e"
+        try:
+            if key == "ctrl-s":
+                cmd_sync(argparse.Namespace(force=True, dry_run=False))
+                input("Enter to go back. ")
+            elif key == "ctrl-e" and sel:
+                ans = input("page to write on (a number; Enter for the last page; n for a new page): ").strip().lower()
+                if ans and ans != "n" and not ans.isdigit():
+                    raise Fail("a page number, Enter or n")
+                cmd_edit(argparse.Namespace(doc=sel[2], page=int(ans) if ans.isdigit() else None,
+                                            new_page=ans == "n", app=None, no_wait=False, yes=False))
+                input("Enter to go back. ")
+            elif key == "ctrl-r" and sel:
+                cmd_get(argparse.Namespace(doc=sel[2], out=None, svg=False))
+                input("Enter to go back. ")
+            elif key == "ctrl-u":
+                dl = Path.home() / "Downloads"
+                files = [str(f) for f in sorted(dl.glob("*")) if f.suffix.lower() in (".pdf", ".epub")]
+                q = subprocess.run([fzf, "--color=bw", "--layout=reverse", "--prompt=upload> "],
+                                   input="\n".join(files), capture_output=True, text=True)
+                if q.returncode == 0 and q.stdout.strip():
+                    cmd_put(argparse.Namespace(file=q.stdout.strip(), folder=None))
+                    input("Enter to go back. ")
+            elif sel and sel[1]:
+                subprocess.Popen([os.environ.get("OMK_RMSYNC_OPENER", "xdg-open"), str(MIRROR / sel[1])],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        except Fail as e:
+            warn(str(e))
+            input("Enter to go back. ")
+
+
+def open_argv(write: bool = False, sync: bool = False) -> list[str]:
+    """The TUI in its own terminal window (foot, black on white: tui_colors)."""
+    term = os.environ.get("OMK_RMSYNC_TERMINAL", "foot")
+    tui = [os.path.abspath(__file__), "tui"] + (["--write"] if write else []) + (["--sync"] if sync else [])
+    return [term, "--app-id=org.omarkable.rmsync", "--title=reMarkable"] + tui if term == "foot" \
+        else [term, "-e"] + tui
+
+
+def cmd_open(a) -> int:
+    args = open_argv(getattr(a, "write", False), getattr(a, "sync", False))
+    os.execvp(args[0], args)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="omarkable-rmsync", description="the reMarkable cloud on omarkable")
+    ap.add_argument("--version", action="version", version=f"omarkable-rmsync {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pair", help="pair with a reMarkable account (one-time code)")
+    p.add_argument("--code", help="the 8-letter one-time code (asked for when left out)")
+    p.add_argument("--host", help="a self-hosted cloud (rmfakecloud) instead of reMarkable's")
+    p.add_argument("--force", action="store_true", help="pair again, replacing the stored token")
+    p.add_argument("--no-sync", dest="background", action="store_false",
+                   help="do not start the first sync in the background")
+    p.set_defaults(fn=cmd_pair)
+    sub.add_parser("unpair", help="forget the pairing on this side").set_defaults(fn=cmd_unpair)
+    p = sub.add_parser("status", help="pairing, last sync, mirror")
+    p.add_argument("--json", action="store_true", help="one JSON object (asks the cloud nothing)")
+    p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("auto", help="the quiet sync: daily (the default) or off")
+    p.add_argument("what", nargs="?", default="status", choices=["on", "off", "status"])
+    p.set_defaults(fn=cmd_auto)
+    p = sub.add_parser("background", help="one quiet sync (the timer, the session start, a new pairing)")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--first", dest="why", action="store_const", const="first",
+                   help="only when the library is not on this tablet yet (after a pairing)")
+    g.add_argument("--session", dest="why", action="store_const", const="session",
+                   help="at session start: the first sync, or one when the last is older than a day")
+    g.add_argument("--daily", dest="why", action="store_const", const="daily", help="the daily timer")
+    p.set_defaults(fn=cmd_background)
+    p = sub.add_parser("ls", help="list a cloud folder")
+    p.add_argument("path", nargs="?", default="/")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("get", help="download a document and render it to PDF")
+    p.add_argument("doc", help="cloud path (/Folder/Name) or document id")
+    p.add_argument("--out", help="write here instead of the mirror")
+    p.add_argument("--svg", action="store_true", help="also keep each page as SVG")
+    p.set_defaults(fn=cmd_get)
+    p = sub.add_parser("put", help="upload a PDF, EPUB or .rmdoc as a new document")
+    p.add_argument("file")
+    p.add_argument("folder", nargs="?", help="cloud folder (default: the top level)")
+    p.set_defaults(fn=cmd_put)
+    p = sub.add_parser("sync", help="mirror the cloud to ~/reMarkable (one way, incremental)")
+    p.add_argument("--force", action="store_true", help=f"ignore the {MIN_INTERVAL} s minimum interval")
+    p.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
+    p.set_defaults(fn=cmd_sync)
+    p = sub.add_parser("new", help="write a new notebook (v6 pages) and upload it")
+    p.add_argument("name")
+    p.add_argument("--strokes", help='JSON: {"strokes": [{"tool", "color", "width", "points": [[x, y], ...]}]} '
+                                     'or {"pages": [{"strokes": [...]}, ...]}; a demo page when left out')
+    p.add_argument("--folder", help="cloud folder (default: the top level)")
+    p.add_argument("--out", help="also save the .rmdoc here")
+    p.add_argument("--no-upload", action="store_true", help="only write the file (with --out)")
+    p.set_defaults(fn=cmd_new)
+    p = sub.add_parser("append-page", help="add a page at the end of a notebook (in place)")
+    p.add_argument("doc", help="cloud path (/Folder/Name) or document id")
+    p.add_argument("--strokes", help="JSON strokes for the new page (empty page when left out)")
+    p.set_defaults(fn=cmd_append_page)
+    p = sub.add_parser("add-layer", help="add strokes to a notebook page as a new layer (in place)")
+    p.add_argument("doc")
+    p.add_argument("--page", type=int, required=True, help="page number, from 1")
+    p.add_argument("--strokes", required=True, help='JSON: {"strokes": [...]} as for new')
+    p.set_defaults(fn=cmd_add_layer)
+    p = sub.add_parser("rename", help="rename a document (in place)")
+    p.add_argument("doc")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_rename)
+    p = sub.add_parser("move", help="move a document to a folder (in place; / is the top level)")
+    p.add_argument("doc")
+    p.add_argument("folder")
+    p.set_defaults(fn=cmd_move)
+    p = sub.add_parser("mkdir", help="make a cloud folder")
+    p.add_argument("folder")
+    p.set_defaults(fn=cmd_mkdir)
+    p = sub.add_parser("edit", help="write on a notebook page in the pen app, then write it back")
+    p.add_argument("doc")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--page", type=int, help="page number (default: the last page)")
+    g.add_argument("--new-page", action="store_true", help="a new page at the end")
+    p.add_argument("--app", help="pen app command (default: OMK_RMSYNC_PEN_APP or xournalpp)")
+    p.add_argument("--no-wait", action="store_true", help="only prepare the page; write back later")
+    p.add_argument("--yes", action="store_true", help="write back without asking")
+    p.set_defaults(fn=cmd_edit)
+    p = sub.add_parser("write-back", help="write a pen-app page (edit session) back to the cloud")
+    p.add_argument("session", help="the session folder (or its page.xopp)")
+    p.add_argument("--yes", action="store_true", help="do not ask")
+    p.add_argument("--rebase", action="store_true",
+                   help="write even if the notebook changed since the page was opened (adds on top)")
+    p.set_defaults(fn=cmd_write_back)
+    p = sub.add_parser("restore", help="put a document back the way a backup has it (in place)")
+    p.add_argument("backup", help="a backup folder (omarkable-rmsync backups)")
+    p.add_argument("--force", action="store_true", help="also over changes made after the backed-up write")
+    p.set_defaults(fn=cmd_restore)
+    p = sub.add_parser("backups", help="list the backups taken before in-place writes")
+    p.add_argument("doc", nargs="?", help="only this document id (or its start)")
+    p.set_defaults(fn=cmd_backups)
+    p = sub.add_parser("tui", help="browse the mirror (fzf)")
+    p.add_argument("--write", action="store_true", help="pick a notebook to write on in the pen app")
+    p.add_argument("--sync", action="store_true", help="sync first, showing its progress")
+    p.set_defaults(fn=cmd_tui)
+    p = sub.add_parser("open", help="the TUI in a terminal window")
+    p.add_argument("--write", action="store_true", help="straight to picking a notebook to write on")
+    p.add_argument("--sync", action="store_true", help="sync first (Settings > USB > Sync now)")
+    p.set_defaults(fn=cmd_open)
+    a = ap.parse_args(argv)
+    if a.cmd == "new" and a.no_upload and not a.out:
+        ap.error("--no-upload needs --out")
+    try:
+        return a.fn(a)
+    except Fail as e:
+        warn(str(e))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    _reexec_in_venv()
+    try:
+        try:
+            rc = main(sys.argv[1:])
+        except SystemExit as e:   # argparse (--help, usage errors) exits from inside main
+            rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        sys.stdout.flush()
+    except BrokenPipeError:   # the reader went away (omarkable-rmsync ls | head): stop quietly
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        rc = 141
+    sys.exit(rc)

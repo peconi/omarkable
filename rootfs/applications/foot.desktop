@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Foot
+Comment=Terminal (the grid shows it as Terminal; this entry is xdg-terminal-exec's default)
+Exec=foot
+Icon=foot
+NoDisplay=true
+Terminal=false
+Categories=System;TerminalEmulator;
+X-TerminalArgExec=--
+X-TerminalArgAppId=--app-id=
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--hold

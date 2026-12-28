@@ -1,0 +1,96 @@
+#!/usr/bin/bash
+# omarkable-nettui wifi|bluetooth|audio: Omarchy 3's Wi-Fi, Bluetooth and audio TUIs, impala, bluetui and
+# wiremix, the way upstream started them before Quattro replaced them with its panels (omarchy-launch-wifi,
+# -bluetooth and -audio at v3.8.4: `omarchy-launch-or-focus-tui impala`, `... bluetui`, `... wiremix`):
+# one org.omarchy.<tui> terminal, focused when it is already open.
+# They talk to this system's iwd, BlueZ and the session user's PipeWire, the same ones Settings and the
+# bar's panels use, so they need full mode; in light mode the reMarkable OS owns Wi-Fi and Bluetooth and
+# no PipeWire runs, and this says so in a small window instead.
+# Radio off: impala and bluetui quit at once with a radio switched off (bluetui: "The bluetooth device is
+# soft blocked"), so the window flashed and closed. Upstream's launchers ran `rfkill unblock` without
+# asking; this opens the same org.omarchy.<tui> window with a short note instead ("Bluetooth is off: turn
+# it on in the bar or Settings > Bluetooth"): o turns it on through the switch the bar and Settings use
+# (omarkable-bt on; omarkable-settings-root wifi on) and starts the TUI there, any other key closes.
+#   omarkable-nettui --off wifi|bluetooth    that note, run inside the window (internal)
+# Callers: Omarchy menu > Setup > Wi-Fi, Bluetooth and Audio, Settings > Network and Bluetooth, the Wi-Fi
+# dropdown, the keys Super+Ctrl+Shift+W, B and M, the launcher entries (apps/nettui).
+# Environment (tests): OMK_SYSFS (default /sys), OMK_NETTUI_WAIT (seconds to wait for the radio, 15), OMK_NETTUI_SETTLE (2).
+SYSFS=${OMK_SYSFS:-/sys}
+WIFI_HELPER=/usr/local/bin/omarkable-settings-root
+
+off=0
+[ "${1:-}" = --off ] && { off=1; shift; }
+case ${1:-} in
+  wifi) tui=impala svc=iwd.service what=Wi-Fi page=Network ;;
+  bluetooth) tui=bluetui svc=bluetooth.service what=Bluetooth page=Bluetooth ;;
+  # PipeWire is socket-activated: its socket alone is enough, wiremix starts the service by connecting
+  audio) tui=wiremix svc="pipewire.service pipewire.socket" what=Sound user=--user ;;
+  *) echo "usage: omarkable-nettui wifi|bluetooth|audio" >&2; exit 2 ;;
+esac
+kind=$1
+
+# radio_unblocked TYPE: a radio of that rfkill type is registered and neither soft- nor hard-blocked.
+radio_unblocked() {
+  local d
+  for d in "$SYSFS"/class/rfkill/*/; do
+    [ "$(cat "$d/type" 2>/dev/null)" = "$1" ] || continue
+    [ "$(cat "$d/soft" 2>/dev/null)" = 0 ] && [ "$(cat "$d/hard" 2>/dev/null)" != 1 ] && return 0
+  done
+  return 1
+}
+# radio_on: the radio the TUI needs is switched on. Wi-Fi: unblocked and iwd's device powered (the bar's
+# and Settings' switch, read through their helper; when the helper cannot answer, impala is left to tell).
+radio_on() {
+  case $kind in
+    bluetooth) radio_unblocked bluetooth ;;
+    wifi)
+      radio_unblocked wlan || return 1
+      local st
+      st=$(sudo -n "$WIFI_HELPER" wifi status 2>/dev/null) || return 0
+      case $st in *'"enabled": false'*) return 1 ;; esac ;;
+    *) return 0 ;;
+  esac
+}
+turn_on() {
+  case $kind in
+    bluetooth) omarkable-bt on ;;
+    wifi)
+      radio_unblocked wlan || rfkill unblock wlan
+      sudo -n "$WIFI_HELPER" wifi on ;;
+  esac
+}
+
+if [ "$off" = 1 ]; then
+  printf '%s is off: turn it on in the bar or Settings > %s.\n\n' "$what" "$page"
+  read -r -s -n 1 -p "Press o to turn it on now and open $tui, any other key to close. " k
+  echo
+  case $k in o|O) ;; *) exit 0 ;; esac
+  printf 'Turning %s on...\n' "$what"
+  err=$(turn_on 2>&1 >/dev/null)
+  i=0
+  until radio_on; do
+    i=$((i + 1))
+    if [ "$i" -gt "$((${OMK_NETTUI_WAIT:-15} * 2))" ]; then
+      printf '\n%s did not come on%s.\n\n' "$what" "${err:+: $err}"
+      read -r -s -n 1 -p "Press a key to close."
+      exit 1
+    fi
+    sleep 0.5
+  done
+  # bluetoothd powers the adapter a moment after the unblock; bluetui quits without one
+  [ "$kind" = bluetooth ] && sleep "${OMK_NETTUI_SETTLE:-2}"
+  exec "$tui"
+fi
+
+if ! command -v "$tui" >/dev/null 2>&1; then
+  msg="$tui is not installed (sudo pacman -S $tui)."
+elif ! systemctl ${user:-} is-active --quiet $svc 2>/dev/null; then
+  msg="$what in a terminal needs full mode: $tui talks to this system's ${svc%%.*}, and in light mode the reMarkable OS runs $what. Use the bar or Settings."
+elif ! radio_on; then
+  exec omarchy-launch-or-focus-tui --app-id="org.omarchy.$tui" omarkable-nettui --off "$kind"
+else
+  exec omarchy-launch-or-focus-tui "$tui"
+fi
+echo "omarkable-nettui: $msg" >&2
+[ -t 1 ] && exit 1
+exec foot --app-id omarkable-float -e bash -c 'printf "%s\n\n" "$1"; read -r -n 1 -p "Press a key to close."' _ "$msg"

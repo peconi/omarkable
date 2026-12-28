@@ -1,0 +1,68 @@
+# omarkable (rootfs/config/user/omarchy/hooks/post-update.d/omarkable-reboot): run by `omarchy update`
+# (upstream's omarchy-hook post-update) before its reboot phase (omarchy-update-restart --reboot-only).
+# That phase asks for a reboot when ~/.local/state/omarchy/reboot-required exists; this hook keeps that
+# file true for this device (docs/update.md section 6):
+#   - an old one goes: set before this boot, so the reboot it asked for happened. omarkable restarts
+#     through its own commands (omarkable-power, omarkable-reboot), which do not clear it the way
+#     upstream's omarchy-system reboot does, so it stayed and every later update asked again.
+#   - a new one is set when this update changed what only a restart picks up: systemd (the running
+#     manager's version differs from the installed one), the C library or sway (the running sway still
+#     maps a replaced binary or library: upstream asks the same for Hyprland, which sway stands in for),
+#     or firmware (a firmware package installed, upgraded or removed in pacman's log since this boot).
+#   The kernel is never a reason: omarkable's kernel is not a pacman package (rootfs/shims/pacman).
+# Test hooks: OMK_PROC (/proc), OMK_BOOT_TIME (seconds since 1970; default: btime of OMK_PROC/stat),
+# OMK_PACMAN_LOG (/var/log/pacman.log), OMK_FULL_MARK (full mode: /usr/lib/omarkable/full/boot-ok).
+state=$HOME/.local/state/omarchy/reboot-required
+proc=${OMK_PROC:-/proc}
+boot=${OMK_BOOT_TIME:-$(sed -n 's/^btime //p' "$proc/stat" 2>/dev/null)}
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
+if [ -f "$state" ] && [ -n "$boot" ]; then
+  t=$(mtime "$state")
+  if [ -n "$t" ] && [ "$t" -lt "$boot" ]; then
+    rm -f "$state" && echo "omarkable: the reboot an earlier update asked for has happened; not asking again for it."
+  fi
+fi
+
+reasons=""
+add() { reasons="${reasons:+$reasons, }$1"; }
+
+# systemd (full mode only: light mode's PID 1 is the reMarkable's own systemd, never the root's): the
+# manager that runs against the systemctl that is installed.
+if [ -x "${OMK_FULL_MARK:-/usr/lib/omarkable/full/boot-ok}" ]; then
+  inst=$(systemctl --version 2>/dev/null | sed -n '1s/^systemd [0-9]* (\(.*\))$/\1/p')
+  run=$(systemctl show -p Version --value 2>/dev/null)
+  if [ -n "$inst" ] && [ -n "$run" ] && [ "$inst" != "$run" ]; then add "systemd $run is running, $inst is installed"; fi
+fi
+
+# sway and the libraries it maps (the C library among them): replaced files show as (deleted).
+for pid in $(pgrep -x sway 2>/dev/null); do
+  case $(readlink "$proc/$pid/exe" 2>/dev/null) in *" (deleted)") add "sway was updated"; break ;; esac
+  if grep -q '/libc\.so[^ ]* (deleted)$' "$proc/$pid/maps" 2>/dev/null; then add "the C library (glibc) was updated"; break; fi
+done
+
+# firmware packages changed since this boot (pacman.log lines: [2026-12-26T21:15:03-0500] [ALPM] upgraded NAME (...)).
+if [ -n "$boot" ] && [ -r "${OMK_PACMAN_LOG:-/var/log/pacman.log}" ]; then
+  fw=$(python3 - "${OMK_PACMAN_LOG:-/var/log/pacman.log}" "$boot" <<'PY' 2>/dev/null
+import re, sys
+from datetime import datetime
+boot = int(sys.argv[2])
+names = []
+for line in open(sys.argv[1], errors="replace"):
+    m = re.match(r"\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4})\] \[ALPM\] (installed|upgraded|downgraded|removed) (\S+) ", line)
+    if not m or "firmware" not in m.group(3):
+        continue
+    if datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp() >= boot and m.group(3) not in names:
+        names.append(m.group(3))
+print(" ".join(names))
+PY
+)
+  if [ -n "$fw" ]; then add "firmware changed ($fw)"; fi
+fi
+
+if [ -n "$reasons" ]; then
+  if command -v omarchy-state >/dev/null 2>&1; then omarchy-state set reboot-required
+  else mkdir -p "${state%/*}" && : > "$state"; fi
+  echo "omarkable: a reboot finishes this update: $reasons."
+fi
+exit 0

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""fake-rmapi: stands in for rmapi in apps/rmsync's tests. A fake cloud lives in $OMK_FAKE_CLOUD:
+nodes.json (what `rmapi -json find /` prints), docs/<id>.rmdoc (what `get --id` downloads),
+puts.log (one line per upload), calls.log (one line per run). Pairing accepts the code
+'abcdefgh' and stores token-shaped strings built at run time."""
+import base64
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+cloud = Path(os.environ["OMK_FAKE_CLOUD"])
+args = sys.argv[1:]
+with open(cloud / "calls.log", "a") as f:
+    f.write(" ".join(args) + "\n")
+ni = "-ni" in args
+js = "-json" in args
+args = [a for a in args if a not in ("-ni", "-json")]
+conf = Path(os.environ.get("RMAPI_CONFIG", str(Path.home() / ".rmapi")))
+if args and args[0] == "version":
+    print("v0.0.35-fake")
+    sys.exit(0)
+
+
+def tok(kind):
+    part = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")  # noqa: E731
+    return f"{part({'alg': 'none'})}.{part({'kind': kind, 'pad': 'x' * 12})}.c2ln"
+
+
+text = conf.read_text() if conf.exists() else ""
+if "devicetoken: e" not in text:
+    if ni:
+        print("missing token, not asking, aborting", file=sys.stderr)
+        sys.exit(1)
+    code = sys.stdin.readline().strip()
+    print(f"Enter one-time code (go to {os.environ.get('RMAPI_HOST', 'https://my.remarkable.com')}/device/browser/connect): ")
+    if os.environ.get("OMK_FAKE_REASK") == "1":
+        # like rmapi when the cloud drops the new device: it asks again and, on a closed stdin,
+        # loops on "Code has the wrong length" for ever
+        while True:
+            if len(sys.stdin.readline().strip()) != 8:
+                print("Code has the wrong length, it should be 8", file=sys.stderr, flush=True)
+            time.sleep(0.01)
+    if code != "abcdefgh":
+        print("failed to create a new device token", file=sys.stderr)
+        sys.exit(1)
+    conf.write_text(f"devicetoken: {tok('device')}\nusertoken: {tok('user')}\n")
+    os.chmod(conf, 0o600)
+    # like the first run after pairing on a real account: the whole index downloads before any output
+    time.sleep(float(os.environ.get("OMK_FAKE_SLOW", "0")))
+if os.environ.get("OMK_FAKE_LEAK") == "1":  # like RMAPI_TRACE=1: rmapi then logs its tokens
+    print("trace: user token " + conf.read_text().split("usertoken: ")[1].strip(), file=sys.stderr)
+nodes = json.loads((cloud / "nodes.json").read_text()) if (cloud / "nodes.json").exists() else []
+cmd = args[0] if args else ""
+if cmd == "find":
+    print(json.dumps(nodes, indent=2))
+elif cmd == "ls":
+    path = args[1] if len(args) > 1 else "/"
+    parent = ""
+    for part in [p for p in path.split("/") if p]:
+        hit = [n for n in nodes if n["name"] == part and n["parent"] == parent]
+        if not hit:
+            print("directory doesn't exist", file=sys.stderr)
+            sys.exit(1)
+        parent = hit[0]["id"]
+    out = [n for n in nodes if n["parent"] == parent]
+    print(json.dumps(out) if js else "\n".join(n["name"] for n in out))
+elif cmd == "get":
+    docid = args[-1]
+    n = next((n for n in nodes if n["id"] == docid), None)
+    if n is None:
+        print("document with given ID doesn't exist", file=sys.stderr)
+        sys.exit(1)
+    shutil.copy(cloud / "docs" / f"{docid}.rmdoc", Path.cwd() / f"{n['name']}.rmdoc")
+    print(f"downloading: [{n['name']}]...\nOK")
+elif cmd == "put":
+    with open(cloud / "puts.log", "a") as f:
+        f.write(" ".join(args[1:]) + "\n")
+    shutil.copy(args[1], cloud / ("put-" + Path(args[1]).name))
+    print("uploading: [%s]...OK" % args[1])
+else:
+    print(f"fake-rmapi: unknown command {cmd}", file=sys.stderr)
+    sys.exit(1)

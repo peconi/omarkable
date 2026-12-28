@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=On-screen keyboard
+Comment=Show or hide the touch keyboard
+Exec=omarkable-osk toggle
+TryExec=wvkbd-mobintl
+Icon=input-keyboard
+Terminal=false
+Categories=System;

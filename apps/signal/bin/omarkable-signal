@@ -1,0 +1,81 @@
+#!/usr/bin/bash
+# omarkable-signal: Signal on the tablet, through gurk (a Signal client for the terminal) in its own
+# terminal window. The app grid's Signal tile runs it.
+#
+#   omarkable-signal             open Signal; when its window is open already, focus it
+#   omarkable-signal --linked    exit 0 when this tablet is linked (gurk's message store exists)
+#   omarkable-signal --command   print the window command it would run, one argument per line
+#
+# The first start (not linked yet) opens the link window, full screen and white on black: gurk asks
+# for a name (shown only on this tablet) and a passphrase (it encrypts the messages stored on the
+# tablet), then prints the QR code to scan with Signal on the phone (Settings > Linked devices >
+# Link new device). gurk draws its QR code for dark terminals (light squares as solid blocks), so
+# the inverted window shows the usual dark code on a white field that phone cameras read. Ctrl+C
+# cancels; nothing is linked until the phone scans the code. Later starts open the normal window,
+# black on white, at the bar's text size.
+set -u
+APP_ID=org.omarkable.signal
+FONT=${OMK_SIGNAL_FONT:-JetBrainsMono Nerd Font}
+# foot sizes are points at 96 dpi (dpi-aware=no): 15 pt = 20 px, the bar's status text size.
+SIZE=${OMK_SIGNAL_FONT_SIZE:-15}
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}/gurk
+GURK=${OMK_GURK:-gurk}
+
+linked() { [ -s "$DATA/gurk.sqlite" ]; }
+
+window_cmd() {
+  if linked; then
+    printf '%s\n' foot --app-id "$APP_ID" --title Signal -o "main.font=$FONT:size=$SIZE" -- "$GURK"
+  else
+    printf '%s\n' foot --app-id "$APP_ID" --title "Signal: link this tablet" --fullscreen \
+      -o "main.font=$FONT:size=$SIZE" -o main.initial-color-theme=dark \
+      -o colors-dark.background=000000 -o colors-dark.foreground=ffffff \
+      -- "$0" --link-screen
+  fi
+}
+
+link_screen() {
+  printf '\e[H\e[2J'
+  cat <<'EOF'
+Link Signal to this tablet
+
+  1. gurk asks for a name (only this tablet shows it) and a passphrase
+     (it encrypts your messages on the tablet; you type it at each start
+     unless you let gurk keep it in its config file).
+  2. On your phone: Signal > Settings > Linked devices > Link new device.
+  3. Scan the code that appears below.
+
+  Ctrl+C cancels. Nothing is linked until your phone scans the code.
+
+EOF
+  # Ctrl+C reaches gurk and this shell alike; the trap keeps the shell alive to clean up after gurk.
+  trap : INT
+  "$GURK"
+  rc=$?
+  trap - INT
+  # gurk keeps the code as a PNG in a temporary folder that it removes only on a clean exit; a
+  # cancelled link leaves it behind (seen on the tablet), so drop such folders of this user.
+  for d in "${TMPDIR:-/tmp}"/.tmp*; do
+    [ -d "$d" ] && [ -O "$d" ] && [ -f "$d/qrcode.png" ] && rm -rf "$d"
+  done
+  [ "$rc" = 130 ] && exit 130   # cancelled: close the window
+  if [ "$rc" != 0 ]; then
+    printf '\nSignal stopped (exit %s). Press a key to close.\n' "$rc"
+    IFS= read -r -s -n 1 _ || true
+  fi
+  exit "$rc"
+}
+
+case ${1:-} in
+  --linked) linked ;;
+  --command) window_cmd ;;
+  --link-screen) link_screen ;;
+  "")
+    if swaymsg -t get_tree 2>/dev/null | grep -q "\"app_id\": \"$APP_ID\""; then
+      exec swaymsg -q "[app_id=\"$APP_ID\"] focus"
+    fi
+    mapfile -t argv < <(window_cmd)
+    exec "${argv[@]}"
+    ;;
+  *) sed -n '2,9p' "$0" >&2; exit 2 ;;
+esac

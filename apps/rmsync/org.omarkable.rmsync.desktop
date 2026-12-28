@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=reMarkable
+GenericName=reMarkable cloud sync
+Comment=Your reMarkable notebooks and documents: pair, sync to ~/reMarkable, open, upload, write on them
+Exec=omarkable-rmsync open
+TryExec=omarkable-rmsync
+Icon=folder-sync
+Terminal=false
+Categories=Office;Network;FileTransfer;
+Keywords=remarkable;cloud;sync;notebook;notes;rmapi;pdf;epub;
+Actions=write;
+X-omarkable-app=rmsync
+
+[Desktop Action write]
+Name=Write on a notebook
+Exec=omarkable-rmsync open --write

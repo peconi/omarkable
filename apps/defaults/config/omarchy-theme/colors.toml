@@ -1,0 +1,11 @@
+# omarkable e-ink: black on white, in Omarchy's theme format. Omarchy apps read the current theme from
+# ~/.local/state/omarchy/current/theme/ (Omawrite: colors.toml; omarchy-nvim: neovim.lua), so this makes
+# them match the white e-ink desktop. Installed by apps/defaults/install.sh when the user has no theme.
+mode = "light"
+background = "#ffffff"
+foreground = "#000000"
+accent = "#1f3f66"
+cursor = "#000000"
+selection_background = "#c8c8c8"
+selection_foreground = "#000000"
+lighter_background = "#eeeeee"

@@ -1,0 +1,922 @@
+#!/usr/bin/python3
+"""omarkable-settings-root: the root half of the Settings screen (omarkable-grid settings).
+
+Runs as root inside the root through sudo (NOPASSWD rule /etc/sudoers.d/30-omarkable-settings,
+installed by setup-chroot.sh), so it accepts only fixed keys and values:
+
+  omarkable-settings-root set KEY VALUE [KEY VALUE ...]
+                                               merge settings into state/session.conf:
+        OMK_BRAND_STYLE  a style id from styles.json (main, omarchy)
+        OMK_MOD_KEY      meta | alt | capslock
+        OMK_CMD_STYLE    pc | mac
+        OMK_HANDEDNESS   right | left
+        OMK_REFRESH_LEVEL      calm | balanced | crisp
+        OMK_COLOR              off | bar | wallpaper | all (older builds' level, kept as a summary)
+        OMK_COLOR_ON           bar | wallpaper | all (older builds' memory for the bar's color item)
+        OMK_COLOR_BAR          on | off (the status bar in color)
+        OMK_COLOR_WALLPAPER    on | off (the wallpaper in color wherever no window covers it)
+        OMK_COLOR_APPS         auto | all | off (the color apps' windows; all = every window)
+        OMK_COLOR_LAST         bar+wallpaper+apps style words, or none (what `color toggle` brings back)
+        OMK_COLOR_APPS_ADD     app ids added to omarkable's list of color apps (comma separated)
+        OMK_COLOR_APPS_REMOVE  app ids taken off it
+        OMK_ROTATION           auto | locked
+        OMK_ROTATION_LOCKED    landscape | portrait | landscape-flipped | portrait-flipped
+        OMK_KEYBOARD_LANDSCAPE on | off
+        OMK_POWER_PROFILE      saver | balanced | performance
+        OMK_AUTOSLEEP          5 | 15 | 30 | 45 | 60 | off (minutes; off = never)
+        OMK_SCALE              1.5 | 1.75 | 2 (Interface size: sway's output scale)
+        OMK_MENU_TEXT          small | medium | large (Omarchy Shell's font base: menus and panels)
+        OMK_WAKE_NET           off | on (Wake from the network: Wake-on-WLAN armed for each sleep)
+        OMK_PALM               auto | on (palm rejection: touch paused while the pen is near, or
+                               touch off)
+        OMK_BAR_BACKGROUND     transparent | solid (Status bar: the wallpaper shows through, or the
+                               theme's background color behind the bar)
+  omarkable-settings-root profile NAME         apply a power profile's system part: CPU governor and
+                                               limits, Wi-Fi power save, Bluetooth off when unused
+                                               (JSON report on stdout)
+  omarkable-settings-root sensor read|watch    the motion sensor's orientation: one reading, or one
+                                               line per change from its orientation (4D) events
+  omarkable-settings-root suspend [--wake-after SECS]
+                                               suspend to RAM (full mode only) once the panel's power
+                                               IC is off; refuses while a wake lock other than the
+                                               session's own is held; SECS arms the RTC wake (tests)
+  omarkable-settings-root poweroff-request     ask the stock side to power off when the session
+                                               ends (state/requests/poweroff; the session then
+                                               leaves with `swaymsg exit`)
+  omarkable-settings-root reboot-request       the same for a reboot (state/requests/reboot)
+  omarkable-settings-root wakenet arm|disarm|status
+                                               Wake-on-WLAN around one sleep: runs omarkable-wakenet
+                                               from this script's own directory (full mode)
+  omarkable-settings-root wifi status          JSON: enabled, state, ssid, strength, ip (with iwd
+                                               also rssi in dBm, security, gateway, iface)
+  omarkable-settings-root wifi list [--no-scan]
+                                               JSON list: ssid, strength, secured, active, saved
+                                               (with iwd also security); scans first unless --no-scan
+  omarkable-settings-root wifi known           JSON list of saved networks, in range or not: ssid,
+                                               security, autoconnect, hidden, last, in_range
+  omarkable-settings-root wifi connect SSID    passphrase on stdin (empty: open or saved network);
+                                               with iwd a password that does not work puts back the
+                                               saved one (or none) it replaced
+  omarkable-settings-root wifi forget SSID     delete a saved network
+  omarkable-settings-root wifi on|off|disconnect
+  omarkable-settings-root update-auto on|off   the updater's daily check (Settings > Update): runs
+                                               `omarkable-update auto-check on|off`, nothing else
+
+Wi-Fi talks to iwd on the root's own system bus in full mode (when NetworkManager is not there),
+otherwise to the stock OS's NetworkManager over the host's system bus (omk-chroot binds
+/run/dbus read-only into the root); the host bus refuses the session user's uid, hence root.
+Callers: Settings > Network (omarkable-grid) and the bar's Wi-Fi panel (config/omarchy/plugins/
+omarkable.wifi).
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = os.environ.get("OMK_STATE_DIR", "/var/lib/omarkable/state")
+CONF = os.path.join(STATE, "session.conf")
+BRANDING = "/usr/local/share/omarkable/branding/styles.json"
+
+
+def die(msg, code=1):
+    print("omarkable-settings-root: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def allowed():
+    styles = ["main", "omarchy"]
+    try:
+        with open(BRANDING, encoding="utf-8") as f:
+            styles = [s["id"] for s in json.load(f)["styles"] if re.fullmatch(r"[a-z0-9_-]+", s["id"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    orients = ["landscape", "portrait", "landscape-flipped", "portrait-flipped"]
+    return {"OMK_BRAND_STYLE": styles, "OMK_MOD_KEY": ["meta", "alt", "capslock"],
+            "OMK_CMD_STYLE": ["pc", "mac"], "OMK_HANDEDNESS": ["right", "left"],
+            "OMK_REFRESH_LEVEL": ["calm", "balanced", "crisp"], "OMK_COLOR": ["off", "bar", "wallpaper", "all"],
+            "OMK_COLOR_ON": ["bar", "wallpaper", "all"], "OMK_COLOR_APPS": ["auto", "all", "off"],
+            "OMK_COLOR_BAR": ["on", "off"], "OMK_COLOR_WALLPAPER": ["on", "off"],
+            "OMK_ROTATION": ["auto", "locked"],
+            "OMK_ROTATION_LOCKED": orients, "OMK_KEYBOARD_LANDSCAPE": ["on", "off"],
+            "OMK_POWER_PROFILE": list(PROFILES), "OMK_AUTOSLEEP": ["5", "15", "30", "45", "60", "off", "10"],
+            "OMK_SCALE": ["1.5", "1.75", "2"], "OMK_MENU_TEXT": ["small", "medium", "large"],
+            "OMK_WAKE_NET": ["off", "on"], "OMK_PALM": ["auto", "on"],
+            "OMK_BAR_BACKGROUND": ["transparent", "solid"]}
+
+
+# Settings whose value is a list rather than a choice: the whole value must match.
+APP_IDS = r"(|[a-z0-9][a-z0-9._-]{0,63}(,[a-z0-9][a-z0-9._-]{0,63}){0,63})"
+PATTERNS = {"OMK_COLOR_APPS_ADD": APP_IDS, "OMK_COLOR_APPS_REMOVE": APP_IDS,
+            "OMK_COLOR_LAST": r"none|(bar|wallpaper|apps|all-apps)(\+(bar|wallpaper|apps|all-apps)){0,3}"}
+
+
+def cmd_set(pairs):
+    ok = allowed()
+    for key, value in pairs:
+        if value not in ok.get(key, []) and not (key in PATTERNS and re.fullmatch(PATTERNS[key], value)):
+            die("not allowed: %s=%s" % (key, value), 2)
+    # One writer at a time (omarkable-firstrun-root takes the same lock): Settings and the display
+    # daemon start a helper per choice, and two of them reading the file at once each wrote it back
+    # from their own copy, so one choice was lost (an Interface size went back to the old one).
+    with open(os.path.join(STATE, ".session.conf.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merge(pairs)
+
+
+def merge(pairs):
+    lines = []
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        pass
+    out = lines
+    for key, value in pairs:
+        cur, out, done = out, [], False
+        for line in cur:
+            if re.match(r"\s*%s=" % key, line):
+                if not done:
+                    out.append("%s=%s" % (key, value))
+                    done = True
+                continue
+            out.append(line)
+        if not done:
+            out.append("%s=%s" % (key, value))
+    fd, tmp = tempfile.mkstemp(prefix=".session.conf.", dir=STATE)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF)
+
+
+def cmd_request(what):
+    """state/requests/<what>: the light-mode launcher acts on it after the session has ended."""
+    d = os.path.join(STATE, "requests")
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    with open(os.path.join(d, what), "w", encoding="utf-8") as f:
+        f.write("%d\n" % int(time.time()))
+
+
+# --- NetworkManager over D-Bus (GDBus from PyGObject; no NetworkManager package in the root) ---
+NM = "org.freedesktop.NetworkManager"
+NMP = "/org/freedesktop/NetworkManager"
+
+
+class Bus:
+    def __init__(self):
+        import gi  # noqa: F401
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        if not os.path.exists("/run/dbus/system_bus_socket"):
+            die("no system bus in the root (/run/dbus is bound by omk-chroot mount)")
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(self, path, iface, method, args=None, timeout=20000):
+        v = self.bus.call_sync(NM, path, iface, method, args, None, self.Gio.DBusCallFlags.NONE, timeout, None)
+        return v.unpack() if v is not None else ()
+
+    def get(self, path, iface, name):
+        return self.call(path, "org.freedesktop.DBus.Properties", "Get",
+                         self.GLib.Variant("(ss)", (iface, name)))[0]
+
+    def set(self, path, iface, name, variant):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set",
+                  self.GLib.Variant("(ssv)", (iface, name, variant)))
+
+    def wifi_device(self):
+        for d in self.call(NMP, NM, "GetDevices")[0]:
+            if self.get(d, NM + ".Device", "DeviceType") == 2:
+                return d
+        die("no Wi-Fi device in NetworkManager")
+
+    def ap(self, path):
+        i = NM + ".AccessPoint"
+        ssid = bytes(self.get(path, i, "Ssid"))
+        secured = bool(self.get(path, i, "Flags") & 1 or self.get(path, i, "WpaFlags") or self.get(path, i, "RsnFlags"))
+        return {"ssid": ssid.decode("utf-8", "replace"), "raw": ssid, "strength": int(self.get(path, i, "Strength")),
+                "secured": secured, "path": path}
+
+    def saved(self):
+        res = {}
+        sp = NMP + "/Settings"
+        for c in self.call(sp, NM + ".Settings", "ListConnections")[0]:
+            try:
+                s = self.call(c, NM + ".Settings.Connection", "GetSettings")[0]
+            except self.GLib.Error:
+                continue
+            w = s.get("802-11-wireless")
+            if w and w.get("ssid") is not None:
+                res[bytes(w["ssid"])] = c
+        return res
+
+    def saved_all(self):
+        """Every saved connection per SSID (forget deletes all of them)."""
+        res = {}
+        for c in self.call(NMP + "/Settings", NM + ".Settings", "ListConnections")[0]:
+            try:
+                w = self.call(c, NM + ".Settings.Connection", "GetSettings")[0].get("802-11-wireless")
+            except self.GLib.Error:
+                continue
+            if w and w.get("ssid") is not None:
+                res.setdefault(bytes(w["ssid"]), []).append(c)
+        return res
+
+
+def ipv4(dev="wlan0"):
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", dev], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# --- iwd over D-Bus (full mode: omarkable's own root runs iwd, as upstream Omarchy did before 4.x) ---
+IWD = "net.connman.iwd"
+IWD_DIR = os.environ.get("OMK_IWD_DIR", "/var/lib/iwd")
+
+
+def iwd_name(ssid):
+    """iwd's file name for an SSID: the SSID when it has only letters, digits, space, - and _,
+    otherwise = and its bytes in hex (full/install-full.sh converts saved networks the same way)."""
+    if ssid and re.fullmatch(rb"[A-Za-z0-9 _-]+", ssid):
+        return ssid.decode()
+    return "=" + ssid.hex()
+
+
+def gateway(dev="wlan0"):
+    try:
+        out = subprocess.run(["ip", "-4", "route", "show", "default", "dev", dev], capture_output=True, text=True,
+                             timeout=5).stdout
+        m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def put_secret(path, data):
+    """Write a known-network file the way iwd keeps them (root only, 0600), replacing it in one step."""
+    fd = os.open(path + ".omk", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.rename(path + ".omk", path)
+
+
+class Iwd:
+    """iwd's own D-Bus API: Device (Name, Powered), Station on the same object (State,
+    ConnectedNetwork, Scanning, Scan, GetOrderedNetworks, Disconnect), Network (Name, Type psk | open
+    | 8021x, Connected, KnownNetwork, Connect) and KnownNetwork (Name, Type, AutoConnect,
+    LastConnectedTime, Forget). No NetworkManager: with NetworkManager running beside it, every iwd
+    restart deleted the saved network (apps/barpanels/install.sh, OMK_BARPANELS_NM)."""
+
+    def __init__(self, bus):
+        self.b = bus
+        self.V = bus.GLib.Variant
+
+    def call(self, path, iface, method, args=None, timeout=20000):
+        v = self.b.bus.call_sync(IWD, path, iface, method, args, None, self.b.Gio.DBusCallFlags.NONE, timeout, None)
+        return v.unpack() if v is not None else ()
+
+    def prop(self, path, iface, name):
+        return self.call(path, "org.freedesktop.DBus.Properties", "Get", self.V("(ss)", (iface, name)))[0]
+
+    def objects(self):
+        return self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+
+    def station(self):
+        """(device path, its properties, station properties or None, all objects) of the first Wi-Fi
+        device. The station is None while the device is powered off."""
+        objs = self.objects()
+        for path, ifaces in sorted(objs.items()):
+            if IWD + ".Device" in ifaces:
+                return path, ifaces[IWD + ".Device"], ifaces.get(IWD + ".Station"), objs
+        die("no Wi-Fi device in iwd")
+
+    @staticmethod
+    def pct(signal):  # iwd reports 100 * dBm
+        return max(0, min(100, int((signal / 100.0 + 100) * 2)))
+
+    def networks(self, dev):
+        try:
+            return self.call(dev, IWD + ".Station", "GetOrderedNetworks")[0]
+        except self.b.GLib.Error:
+            return []
+
+    def scan(self, dev, limit=8.0):
+        """Ask for a scan and wait until iwd says it is done (Scanning false), at most `limit` s."""
+        try:
+            self.call(dev, IWD + ".Station", "Scan")
+        except self.b.GLib.Error:
+            pass  # a scan is already running, or Wi-Fi is off
+        t0 = time.time()
+        time.sleep(1)
+        while time.time() - t0 < limit:
+            try:
+                if not self.prop(dev, IWD + ".Station", "Scanning"):
+                    return
+            except self.b.GLib.Error:
+                return
+            time.sleep(0.5)
+
+    def status(self):
+        dev, dp, st, objs = self.station()
+        iface = dp.get("Name") or "wlan0"
+        on = bool(dp.get("Powered"))
+        out = {"enabled": on, "state": (st or {}).get("State", "off") if on else "off", "ssid": "", "strength": 0,
+               "rssi": 0, "security": "", "ip": ipv4(iface), "gateway": "", "iface": iface}
+        cn = (st or {}).get("ConnectedNetwork")
+        if cn and cn in objs:
+            n = objs[cn].get(IWD + ".Network", {})
+            out["ssid"], out["security"] = n.get("Name", ""), n.get("Type", "")
+            for path, sig in self.networks(dev):
+                if path == cn:
+                    out["strength"], out["rssi"] = self.pct(sig), int(round(sig / 100.0))
+            out["gateway"] = gateway(iface)
+        return out
+
+    def list(self, scan=True):
+        dev, _dp, st, objs = self.station()
+        if st is not None and scan:
+            self.scan(dev)
+            objs = self.objects()
+        res = []
+        for path, sig in self.networks(dev):
+            n = objs.get(path, {}).get(IWD + ".Network", {})
+            if not n.get("Name"):
+                continue
+            res.append({"ssid": n["Name"], "strength": self.pct(sig), "secured": n.get("Type") != "open",
+                        "security": n.get("Type", ""), "active": bool(n.get("Connected")),
+                        "saved": n.get("KnownNetwork", "/") not in ("", "/")})
+        res.sort(key=lambda a: (not a["active"], -a["strength"]))
+        return res
+
+    def known(self):
+        """Saved networks, in range or not (iwd keeps one KnownNetwork object per file in its
+        storage), the most recently used first."""
+        objs = self.objects()
+        seen = {i[IWD + ".Network"].get("KnownNetwork") for i in objs.values() if IWD + ".Network" in i}
+        res = []
+        for path, ifaces in objs.items():
+            k = ifaces.get(IWD + ".KnownNetwork")
+            if not k or not k.get("Name"):
+                continue
+            res.append({"ssid": k["Name"], "security": k.get("Type", ""), "autoconnect": bool(k.get("AutoConnect", True)),
+                        "hidden": bool(k.get("Hidden", False)), "last": k.get("LastConnectedTime", ""),
+                        "in_range": path in seen})
+        res.sort(key=lambda a: (a["last"], a["ssid"]), reverse=True)
+        return res
+
+    def known_path(self, ssid, objs):
+        for path, ifaces in sorted(objs.items()):
+            k = ifaces.get(IWD + ".KnownNetwork")
+            if k and k.get("Name", "").encode("utf-8") == ssid:
+                return path
+        return None
+
+    def forget(self, ssid):
+        path = self.known_path(ssid, self.objects())
+        if not path:
+            die("%s is not a saved network" % ssid.decode("utf-8", "replace"), 3)
+        self.call(path, IWD + ".KnownNetwork", "Forget")
+
+    def connected(self, dev, wait):
+        for _ in range(int(wait * 2)):
+            try:
+                if self.prop(dev, IWD + ".Station", "State") == "connected":
+                    return True
+            except self.b.GLib.Error:
+                return False
+            time.sleep(0.5)
+        return False
+
+    def connect(self, ssid, psk):
+        dev, dp, st, objs = self.station()
+        if st is None:
+            die("Wi-Fi is off", 3)
+        target = None
+        for attempt in (0, 1):
+            for path, _sig in self.networks(dev):
+                n = objs.get(path, {}).get(IWD + ".Network", {})
+                if n.get("Name", "").encode("utf-8") == ssid:
+                    target = (path, n)
+            if target or attempt:
+                break
+            self.scan(dev)  # the list the user picked from can be older than iwd's last scan
+            objs = self.objects()
+        name = ssid.decode("utf-8", "replace")
+        if not target:
+            die("%s is not in range" % name, 3)
+        path, n = target
+        if n.get("Connected"):
+            print(json.dumps({"connected": True, "ip": ipv4(dp.get("Name") or "wlan0")}))
+            return
+        kind = n.get("Type", "psk")
+        known = n.get("KnownNetwork", "/") not in ("", "/")
+        if kind == "8021x" and not known:
+            die("%s is an enterprise network: it needs a provisioning file in %s" % (name, IWD_DIR), 3)
+        if kind == "psk" and not psk and not known:
+            die("%s needs a password" % name, 4)
+        f, before = None, None
+        if psk and kind == "psk":
+            # A known-network file, as the installer writes them; iwd reads it on Connect. What was
+            # there before comes back if this password does not work, so a mistyped password never
+            # replaces a saved one that did.
+            f = os.path.join(IWD_DIR, "%s.psk" % iwd_name(ssid))
+            try:
+                with open(f, "rb") as fh:
+                    before = fh.read()
+            except FileNotFoundError:
+                before = None
+            put_secret(f, ("[Security]\nPassphrase=%s\n" % psk).encode("utf-8"))
+        err = ""
+        try:
+            self.call(path, IWD + ".Network", "Connect", None, 40000)
+        except self.b.GLib.Error as e:
+            err = getattr(e, "message", str(e))
+        if not err and self.connected(dev, 20):
+            print(json.dumps({"connected": True, "ip": ipv4(dp.get("Name") or "wlan0")}))
+            return
+        if f:
+            if before is not None:
+                put_secret(f, before)
+            else:
+                try:
+                    kp = self.known_path(ssid, self.objects())
+                    if kp:
+                        self.call(kp, IWD + ".KnownNetwork", "Forget")
+                    elif os.path.exists(f):
+                        os.unlink(f)
+                except (OSError, self.b.GLib.Error):
+                    pass
+        hint = " (wrong password?)" if f else ""
+        die("could not connect to %s%s%s" % (name, hint, (": " + err) if err else ""), 5 if f else 1)
+
+    def run(self, args):
+        sub = args[0] if args else "status"
+        if sub in ("on", "off") and len(args) == 1:
+            dev = self.station()[0]
+            self.call(dev, "org.freedesktop.DBus.Properties", "Set",
+                      self.V("(ssv)", (IWD + ".Device", "Powered", self.V("b", sub == "on"))))
+        elif sub == "status" and len(args) == 1:
+            print(json.dumps(self.status()))
+        elif sub == "list" and args[1:] in ([], ["--no-scan"]):
+            print(json.dumps(self.list(scan=args[1:] != ["--no-scan"])))
+        elif sub == "known" and len(args) == 1:
+            print(json.dumps(self.known()))
+        elif sub == "disconnect" and len(args) == 1:
+            dev, _dp, st, _objs = self.station()
+            if st is not None:
+                self.call(dev, IWD + ".Station", "Disconnect")
+        elif sub == "forget" and len(args) == 2:
+            self.forget(ssid_arg(args[1]))
+        elif sub == "connect" and len(args) == 2:
+            self.connect(ssid_arg(args[1]), read_psk())
+        else:
+            die(WIFI_USAGE, 2)
+
+
+WIFI_USAGE = "usage: wifi status|list [--no-scan]|known|connect SSID|forget SSID|disconnect|on|off"
+
+
+def ssid_arg(text):
+    ssid = text.encode("utf-8")
+    if not 1 <= len(ssid) <= 32:
+        die("SSID must be 1 to 32 bytes", 2)
+    return ssid
+
+
+def read_psk():
+    """The passphrase from stdin's first line (never from the command line, which ps shows)."""
+    psk = sys.stdin.readline().rstrip("\n") if not sys.stdin.isatty() else ""
+    if psk and not 8 <= len(psk) <= 63:
+        die("the Wi-Fi password must be 8 to 63 characters", 2)
+    return psk
+
+
+def wifi(args):
+    b = Bus()
+    owner = lambda name: b.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",  # noqa: E731
+                                          "NameHasOwner", b.GLib.Variant("(s)", (name,)), None,
+                                          b.Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    if not owner(NM) and owner(IWD):
+        Iwd(b).run(args)
+        return
+    sub = args[0] if args else "status"
+    if sub in ("on", "off") and len(args) == 1:
+        b.set(NMP, NM, "WirelessEnabled", b.GLib.Variant("b", sub == "on"))
+        return
+    if sub == "known" and len(args) == 1:
+        print(json.dumps([{"ssid": s.decode("utf-8", "replace"), "security": "", "autoconnect": True, "hidden": False,
+                           "last": "", "in_range": False} for s in sorted(b.saved())]))
+        return
+    if sub == "forget" and len(args) == 2:
+        ssid = ssid_arg(args[1])
+        conns = b.saved_all().get(ssid)
+        if not conns:
+            die("%s is not a saved network" % args[1], 3)
+        for c in conns:
+            b.call(c, NM + ".Settings.Connection", "Delete")
+        return
+    dev = b.wifi_device()
+    if sub == "status" and len(args) == 1:
+        st = {"enabled": bool(b.get(NMP, NM, "WirelessEnabled")), "state": int(b.get(dev, NM + ".Device", "State")),
+              "ssid": "", "strength": 0, "ip": ipv4()}
+        act = b.get(dev, NM + ".Device.Wireless", "ActiveAccessPoint")
+        if act and act != "/":
+            a = b.ap(act)
+            st["ssid"], st["strength"] = a["ssid"], a["strength"]
+        print(json.dumps(st))
+    elif sub == "list" and args[1:] in ([], ["--no-scan"]):
+        if args[1:] != ["--no-scan"]:
+            try:
+                b.call(dev, NM + ".Device.Wireless", "RequestScan", b.GLib.Variant("(a{sv})", ({},)))
+                time.sleep(4)
+            except b.GLib.Error:
+                pass  # scanned recently, or Wi-Fi off: list what NetworkManager has
+        act = b.get(dev, NM + ".Device.Wireless", "ActiveAccessPoint")
+        saved = b.saved()
+        best = {}
+        for p in b.call(dev, NM + ".Device.Wireless", "GetAllAccessPoints")[0]:
+            try:
+                a = b.ap(p)
+            except b.GLib.Error:
+                continue
+            if not a["raw"]:
+                continue
+            a["active"] = p == act
+            a["saved"] = a["raw"] in saved
+            k = a["raw"]
+            if k not in best or a["active"] or (a["strength"] > best[k]["strength"] and not best[k]["active"]):
+                best[k] = a
+        out = sorted(best.values(), key=lambda a: (not a["active"], -a["strength"]))
+        print(json.dumps([{k: v for k, v in a.items() if k in ("ssid", "strength", "secured", "active", "saved")} for a in out]))
+    elif sub == "disconnect" and len(args) == 1:
+        b.call(dev, NM + ".Device", "Disconnect")
+    elif sub == "connect" and len(args) == 2:
+        ssid = ssid_arg(args[1])
+        psk = read_psk()
+        saved = b.saved()
+        V = b.GLib.Variant
+        if ssid in saved and not psk:
+            b.call(NMP, NM, "ActivateConnection", V("(ooo)", (saved[ssid], dev, "/")))
+        else:
+            ap = "/"
+            for p in b.call(dev, NM + ".Device.Wireless", "GetAllAccessPoints")[0]:
+                if bytes(b.get(p, NM + ".AccessPoint", "Ssid")) == ssid:
+                    ap = p
+                    break
+            s = {"connection": {"id": V("s", args[1]), "type": V("s", "802-11-wireless")},
+                 "802-11-wireless": {"ssid": V("ay", ssid), "mode": V("s", "infrastructure")}}
+            if psk:
+                s["802-11-wireless-security"] = {"key-mgmt": V("s", "wpa-psk"), "psk": V("s", psk)}
+            b.call(NMP, NM, "AddAndActivateConnection", V("(a{sa{sv}}oo)", (s, dev, ap)))
+        for _ in range(60):  # NM_DEVICE_STATE_ACTIVATED = 100, FAILED = 120, DISCONNECTED = 30
+            time.sleep(0.5)
+            st = b.get(dev, NM + ".Device", "State")
+            if st == 100:
+                print(json.dumps({"connected": True, "ip": ipv4()}))
+                return
+            if st == 120:
+                break
+        die("could not connect to %s" % args[1])
+    else:
+        die(WIFI_USAGE, 2)
+
+
+# --- power profiles: the system part (the session part is omarkable-display) ---
+# cpufreq: the i.MX 8M Mini's operating points are 600, 1200 and 1800 MHz (docs/hardware.md 8.3).
+PROFILES = {
+    "saver": {"governor": "schedutil", "min": 600000, "max": 1200000, "wifi_powersave": "on", "bluetooth": "off"},
+    "balanced": {"governor": "schedutil", "min": 600000, "max": 1800000, "wifi_powersave": "on", "bluetooth": "unused-off"},
+    "performance": {"governor": "schedutil", "min": 1200000, "max": 1800000, "wifi_powersave": "off", "bluetooth": "keep"},
+}
+# Bluetooth per profile: off (saver) switches the radio off; unused-off (balanced) only while nothing is
+# paired or connected, so a paired keyboard can still reconnect after a restart; keep (performance)
+# leaves the user's own on or off. A profile never switches the radio ON: that is the user's choice
+# (the bar's Bluetooth panel or Settings > Bluetooth), kept by systemd-rfkill in full mode.
+CPUFREQ = os.environ.get("OMK_CPUFREQ_DIR", "/sys/devices/system/cpu/cpufreq")
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def bluetooth_profile_action(policy, paired, connected):
+    """What a profile does to the Bluetooth radio's rfkill switch: "block", or None to leave it."""
+    if policy == "off":
+        return "block"
+    if policy == "unused-off" and not paired and not connected:
+        return "block"
+    return None
+
+
+# BlueZ's pairing records (/var/lib/bluetooth/ADAPTER/DEVICE/info); in light mode the reMarkable's own,
+# seen from the chroot through PID 1's root.
+BT_STORAGE = ["/var/lib/bluetooth", "/proc/1/root/var/lib/bluetooth"]
+
+
+def bluetooth_paired(dirs=None):
+    """True when BlueZ keeps a pairing (a device directory with an info file under an adapter)."""
+    for base in BT_STORAGE if dirs is None else dirs:
+        try:
+            adapters = os.listdir(base)
+        except OSError:
+            continue
+        for a in adapters:
+            try:
+                devs = os.listdir(os.path.join(base, a))
+            except OSError:
+                continue
+            for d in devs:
+                if re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", d) and os.path.isfile(os.path.join(base, a, d, "info")):
+                    return True
+    return False
+
+
+def bluetooth_in_use():
+    """True when a Bluetooth device is connected (BlueZ over D-Bus), so it must stay on."""
+    try:
+        out = subprocess.run(["busctl", "--system", "--json=short", "call", "org.bluez", "/",
+                              "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return '"Connected":{"type":"b","data":true}' in out.replace(" ", "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def cmd_profile(name):
+    if name not in PROFILES:
+        die("unknown profile %s (saver, balanced, performance)" % name, 2)
+    p = PROFILES[name]
+    rep = {"profile": name, "cpufreq": [], "wifi_powersave": None, "bluetooth": None}
+    try:
+        policies = sorted(d for d in os.listdir(CPUFREQ) if d.startswith("policy"))
+    except OSError:
+        policies = []
+    for pol in policies:
+        d = os.path.join(CPUFREQ, pol)
+        avail = read(os.path.join(d, "scaling_available_governors")).split()
+        gov = p["governor"] if p["governor"] in avail else read(os.path.join(d, "scaling_governor"))
+        write(os.path.join(d, "scaling_governor"), gov)
+        # Lower the floor first, so the ceiling never goes below it (the kernel refuses that).
+        write(os.path.join(d, "scaling_min_freq"), read(os.path.join(d, "cpuinfo_min_freq")) or p["min"])
+        write(os.path.join(d, "scaling_max_freq"), p["max"])
+        write(os.path.join(d, "scaling_min_freq"), p["min"])
+        rep["cpufreq"].append({"policy": pol, "governor": read(os.path.join(d, "scaling_governor")),
+                               "min": int(read(os.path.join(d, "scaling_min_freq"), "0") or 0),
+                               "max": int(read(os.path.join(d, "scaling_max_freq"), "0") or 0)})
+    # Wi-Fi power save (802.11 PS), through nl80211 with iw when it is installed.
+    try:
+        devs = [d for d in os.listdir("/sys/class/net") if os.path.isdir("/sys/class/net/%s/wireless" % d)]
+    except OSError:
+        devs = []
+    for dev in devs:
+        try:
+            r = subprocess.run(["iw", "dev", dev, "set", "power_save", p["wifi_powersave"]],
+                               capture_output=True, text=True, timeout=5)
+            got = subprocess.run(["iw", "dev", dev, "get", "power_save"], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+            rep["wifi_powersave"] = got or (r.stderr.strip() or "unknown")
+        except (OSError, subprocess.SubprocessError) as e:
+            rep["wifi_powersave"] = "iw missing: %s" % e
+    # Bluetooth: an rfkill soft block when the profile says off, or (balanced) while nothing is paired
+    # or connected; otherwise the user's own on or off stays (never unblocked here).
+    bt = [d for d in sorted(os.listdir("/sys/class/rfkill")) if read("/sys/class/rfkill/%s/type" % d) == "bluetooth"] \
+        if os.path.isdir("/sys/class/rfkill") else []
+    if not bt:
+        rep["bluetooth"] = "no bluetooth radio registered"
+    elif bluetooth_profile_action(p["bluetooth"], bluetooth_paired(), bluetooth_in_use()) == "block":
+        for d in bt:
+            write("/sys/class/rfkill/%s/soft" % d, "1")
+        rep["bluetooth"] = "blocked"
+    else:
+        rep["bluetooth"] = "kept " + ("off" if all(read("/sys/class/rfkill/%s/soft" % d) == "1" for d in bt) else "on")
+    print(json.dumps(rep))
+
+
+# --- the motion sensor (ST LIS2DW12, docs/hardware.md 4.8) ---
+IIO = "/sys/bus/iio/devices"
+# reMarkable's driver reports the chip's 4D orientation as the event direction
+# (st_lis2dw12_embfunc.c): XH "Normal" EITHER (0), XL "Bottom up" RISING (1), YH "Right up"
+# FALLING (2), YL "Left up" NONE (3), after its mount matrix. Device X points to the panel's right
+# edge (the top of the Type Folio landscape), Y to the panel's top.
+EVENT_DIR = {0: "landscape", 1: "landscape-flipped", 2: "portrait", 3: "portrait-flipped"}
+
+
+def iio_by_name(name):
+    try:
+        for d in sorted(os.listdir(IIO)):
+            if read(os.path.join(IIO, d, "name")) == name:
+                return d
+    except OSError:
+        pass
+    return None
+
+
+def orientation_from_raw():
+    """(orientation or "flat", raw dict) from one reading of the accelerometer's axes."""
+    d = iio_by_name("lis2dw12_accel")
+    if not d:
+        return None, {}
+    p = os.path.join(IIO, d)
+    try:
+        raw = [int(read(os.path.join(p, "in_accel_%s_raw" % a), "0")) for a in "xyz"]
+    except ValueError:
+        return None, {}
+    m = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    mm = read(os.path.join(p, "in_accel_mount_matrix"))
+    try:
+        rows = [[float(v) for v in r.split(",")] for r in mm.split(";")]
+        if len(rows) == 3 and all(len(r) == 3 for r in rows):
+            m = rows
+    except ValueError:
+        pass
+    dev = [sum(m[i][k] * raw[k] for k in range(3)) for i in range(3)]
+    x, y, z = dev
+    g = (x * x + y * y + z * z) ** 0.5 or 1.0
+    o = "flat"
+    # Like the chip's own 4D detector: an axis in the screen plane at least 30 degrees off level.
+    if max(abs(x), abs(y)) / g >= 0.5:
+        if abs(x) >= abs(y):
+            o = "landscape" if x > 0 else "landscape-flipped"
+        else:
+            o = "portrait" if y > 0 else "portrait-flipped"
+    return o, {"raw": raw, "device": [round(v) for v in dev]}
+
+
+def cmd_sensor(args):
+    sub = args[0] if args else "read"
+    o, info = orientation_from_raw()
+    if sub == "read":
+        print(json.dumps({"orientation": o, **info}))
+        return
+    if sub != "watch":
+        die("usage: sensor read|watch", 2)
+    import fcntl
+    import select
+    import signal
+    import struct
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    print("orientation %s" % (o or "none"), flush=True)
+    d = iio_by_name("lis2dw12_orientation")
+    if not d:
+        print("error no orientation device", flush=True)
+        sys.exit(1)
+    en = os.path.join(IIO, d, "events", "in_rot0_change_either_en")
+    fd = os.open("/dev/" + d, os.O_RDONLY | os.O_CLOEXEC)
+    buf = bytearray(4)
+    fcntl.ioctl(fd, 0x80046990, buf, True)  # IIO_GET_EVENT_FD_IOCTL
+    efd = struct.unpack("i", bytes(buf))[0]
+    os.close(fd)
+    write(en, "1")
+    try:
+        while True:
+            r, _, _ = select.select([efd, sys.stdin], [], [], 3600)
+            if sys.stdin in r and not sys.stdin.read(1):
+                break  # the session daemon went away
+            if efd in r:
+                data = os.read(efd, 16 * 16)
+                for i in range(0, len(data) - 15, 16):
+                    code, _ts = struct.unpack("<Qq", data[i:i + 16])
+                    direction = (code >> 48) & 0x7F
+                    print("orientation %s" % EVENT_DIR.get(direction, "unknown"), flush=True)
+    finally:
+        write(en, "0")
+
+
+# --- suspend to RAM (full mode) ---
+OWN_LOCKS = {"omarkable", "omarkable-panel"}
+
+
+def epd_pmic_wait(limit_s=45):
+    """Wait until the e-paper power IC has powered down. After every panel update reMarkable's
+    engine keeps its rails up for the power-down delay (vpdd_length, 30 s), and the G2194 driver
+    refuses to suspend until then ("Can't suspend, vpdd timer running", -EAGAIN). vpdd_timeout_ms
+    reads the remaining time, the full delay while the panel updates, 0 once it is off.
+    Returns the seconds waited."""
+    import glob
+    f = next(iter(glob.glob("/sys/bus/i2c/devices/*/vpdd_timeout_ms")), None)
+    t0 = time.time()
+    while f and time.time() - t0 < limit_s:
+        try:
+            left = int(read(f, "0") or 0)
+        except ValueError:
+            break
+        if left <= 0:
+            break
+        time.sleep(min(2.0, left / 1000.0 + 0.2))
+    return round(time.time() - t0, 1)
+
+
+def write_once(path, value):
+    """Exactly one write(2): /sys/power/state returns after the wake. A buffered file object (write()
+    above) flushes a refused write again when it closes, so the G2194's EAGAIN was followed by a second,
+    successful suspend that still counted as a failure, and the helper suspended once more after the
+    wake."""
+    try:
+        fd = os.open(path, os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        return os.write(fd, value.encode()) == len(value)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def cmd_suspend(args):
+    """suspend [--wake-after SECS]: SECS arms the RTC alarm right before the suspend (tests)."""
+    full = os.path.exists("/usr/lib/omarkable/full/boot-ok") and not os.path.exists("/home/root/omarkable")
+    if not full and os.environ.get("OMK_SUSPEND_ANY") != "1":
+        die("suspend is supported in full mode only (light mode: the reMarkable OS owns sleep)", 3)
+    wake_after = 0
+    if args[:1] == ["--wake-after"] and len(args) == 2 and args[1].isdigit():
+        wake_after = int(args[1])
+    elif args:
+        die("usage: suspend [--wake-after SECS]", 2)
+    locks = set(read("/sys/power/wake_lock").split()) - OWN_LOCKS
+    if locks:
+        die("wake lock held, not suspending: %s" % " ".join(sorted(locks)), 4)
+    if "mem" not in read("/sys/power/state").split():
+        die("the kernel offers no suspend to RAM", 3)
+    waited = epd_pmic_wait()
+    subprocess.run(["sync"], timeout=30)
+    t0 = time.time()
+    tries, ok = 0, False
+    while tries < 4 and not ok:
+        tries += 1
+        if set(read("/sys/power/wake_lock").split()) - OWN_LOCKS:
+            die("a wake lock appeared, not suspending", 4)
+        if wake_after:
+            write("/sys/class/rtc/rtc0/wakealarm", "0")
+            write("/sys/class/rtc/rtc0/wakealarm", "+%d" % wake_after)
+        ok = write_once("/sys/power/state", "mem")  # returns after the wake
+        if not ok:
+            time.sleep(3)  # a device refused (the panel PMIC once more): try again
+            epd_pmic_wait(10)
+    if not ok:
+        die("suspend failed %d times (kernel log: PM: ... failed to suspend)" % tries, 1)
+    print(json.dumps({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waited, "tries": tries,
+                      "wakeup_irq": read("/sys/power/pm_wakeup_irq"), "mem_sleep": read("/sys/power/mem_sleep")}))
+
+
+def cmd_wakenet(what):
+    """wakenet arm|disarm|status: omarkable-wakenet from this script's own directory (the session's
+    bin folder, which /usr/local/bin links into), never a path from the caller."""
+    if what not in ("arm", "disarm", "status"):
+        die("usage: wakenet arm|disarm|status", 2)
+    helper = os.path.join(os.path.dirname(os.path.realpath(__file__)), "omarkable-wakenet")
+    os.execv(helper, [helper, what])
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() != 0:
+        die("must run as root (sudo)", 2)
+    if len(a) >= 3 and a[0] == "set" and len(a) % 2 == 1:
+        cmd_set(list(zip(a[1::2], a[2::2])))
+    elif len(a) == 2 and a[0] == "profile":
+        cmd_profile(a[1])
+    elif a and a[0] == "sensor":
+        cmd_sensor(a[1:])
+    elif a and a[0] == "suspend":
+        cmd_suspend(a[1:])
+    elif a == ["poweroff-request"]:
+        cmd_request("poweroff")
+    elif a == ["reboot-request"]:
+        cmd_request("reboot")
+    elif len(a) == 2 and a[0] == "update-auto" and a[1] in ("on", "off"):
+        os.execv("/usr/local/bin/omarkable-update", ["omarkable-update", "auto-check", a[1]])
+    elif len(a) == 2 and a[0] == "wakenet":
+        cmd_wakenet(a[1])
+    elif a and a[0] == "wifi":
+        try:
+            wifi(a[1:])
+        except Exception as e:  # GLib.Error from D-Bus: report it in one line
+            die("wifi: %s" % getattr(e, "message", e))
+    else:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

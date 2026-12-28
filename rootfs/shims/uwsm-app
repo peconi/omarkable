@@ -1,0 +1,42 @@
+#!/usr/bin/bash
+# omarkable shim for uwsm-app, first on the session's PATH (/usr/local/bin). Under Hyprland
+# (HYPRLAND_INSTANCE_SIGNATURE set) or outside sway it runs the real /usr/bin/uwsm-app unchanged.
+#
+# Omarchy starts apps through uwsm-app, which hands them to uwsm's app daemon in the systemd user
+# manager of a uwsm session. omarkable's sway session has neither (light mode has no systemd at all,
+# full mode starts sway from a system unit), so every Omarchy menu row that runs
+# `uwsm-app -- CMD` (the floating terminal of Install, Remove, Setup and Update, web apps, the
+# editor) failed. On sway this shim accepts uwsm-app's options, then starts the command detached in
+# the session, the way uwsm-app returns once the unit has started:
+#   uwsm-app [-s ...] [-t scope|service] [-a NAME] [-u UNIT] [-d TEXT] [-p PROP=VALUE] [-S ...] [-T] [--] CMD [ARGS]
+#   -T runs CMD in the default terminal (xdg-terminal-exec); a CMD ending in .desktop (an action
+#   after a colon is ignored) is started with gtk-launch. `uwsm-app ping` answers "pong", `stop` does nothing.
+if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || [ -z "${SWAYSOCK:-}" ]; then
+  exec /usr/bin/uwsm-app "$@"
+fi
+terminal=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break ;;
+    -T) terminal=1; shift ;;
+    -s|-t|-a|-u|-d|-p|-S) shift 2 ;;
+    -s*|-t*|-a*|-u*|-d*|-p*|-S*) shift ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    ping) echo pong; exit 0 ;;
+    stop) exit 0 ;;
+    -*) echo "uwsm-app (omarkable shim): unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "uwsm-app (omarkable shim): no command" >&2; exit 2; }
+case $1 in
+  *.desktop|*.desktop:*)
+    id=${1%%:*}   # gtk-launch has no desktop actions: the entry's main command
+    shift
+    exec setsid -f gtk-launch "$id" "$@" < /dev/null > /dev/null 2>&1 ;;
+esac
+command -v "$1" > /dev/null 2>&1 || { echo "uwsm-app (omarkable shim): command not found: $1" >&2; exit 1; }
+if [ "$terminal" = 1 ]; then
+  exec setsid -f xdg-terminal-exec "$@" < /dev/null > /dev/null 2>&1
+fi
+exec setsid -f "$@" < /dev/null > /dev/null 2>&1

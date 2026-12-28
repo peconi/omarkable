@@ -1,0 +1,2 @@
+# apps/tailscale: packages beside tailscale itself (in apps/defaults/default.txt)
+qrencode     # the sign-in window's QR code (upstream Omarchy's base set has it too)

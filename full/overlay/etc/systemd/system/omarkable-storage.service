@@ -1,0 +1,23 @@
+# omarkable full mode: the session user's home on the reMarkable's data partition (docs/storage.md).
+# Opens the partition with the reMarkable's own key and binds omarkable/full-home/omk to /home/omk
+# and the large apps of data-apps.txt to their places (storage.md section 11); never fails the
+# start: without the partition the desktop gets a small temporary home and the bar
+# says so. At shutdown it unmounts and closes the partition again.
+# The desktop (omarkable-session.service) starts beside this unit and waits for it in its own script
+# before it reads /home/omk; omarkable-session-home.target orders the desktop's stop before this
+# unit's (docs/full-mode.md section 4a).
+[Unit]
+Description=omarkable user data on the reMarkable's data partition
+Documentation=file:///usr/share/doc/omarkable/storage.md
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/omarkable-storage boot
+ExecStop=/usr/bin/omarkable-storage shutdown
+TimeoutStartSec=150
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

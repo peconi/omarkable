@@ -1,0 +1,17 @@
+# omarkable full mode: the front light level across restarts (restored at start, saved at shutdown).
+[Unit]
+Description=omarkable front light level
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Before=omarkable-session.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omarkable/full/frontlight restore
+ExecStop=/usr/lib/omarkable/full/frontlight save
+TimeoutSec=30
+
+[Install]
+WantedBy=multi-user.target

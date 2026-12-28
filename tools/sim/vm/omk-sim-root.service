@@ -1,0 +1,32 @@
+# omarkable session simulator: the full-mode root booted in a container (docs/simulator.md).
+# Modeled on systemd-nspawn@.service, with the host's network (sshd listens on 46622), no user namespace
+# (the input nodes keep their owners), the VM's input devices and udev data, and the simulated panel's
+# output directory, whose interrupts file stands in for /proc/interrupts (the simulated LCDIF frames; the
+# root's omk-sim-interrupts.service binds it there: nspawn's own --bind could not reach that file).
+[Unit]
+Description=omarkable session simulator: the full-mode root
+Requires=omk-sim-input.service
+After=omk-sim-input.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --boot --link-journal=no --console=passive \
+  --directory=/var/lib/omk-sim/root --machine=omk-sim --hostname=omarkable --private-users=no \
+  --resolv-conf=replace-host --timezone=off \
+  --bind=/dev/input --bind=/dev/uinput --bind-ro=/run/udev \
+  --bind=/var/lib/omk-sim/out:/var/lib/omarkable/sim
+KillMode=mixed
+Type=notify
+RestartForceExitStatus=133
+SuccessExitStatus=133
+Slice=machine.slice
+Delegate=yes
+DelegateSubgroup=supervisor
+TasksMax=16384
+DevicePolicy=closed
+DeviceAllow=char-pts rw
+DeviceAllow=char-input rwm
+DeviceAllow=/dev/uinput rwm
+
+[Install]
+WantedBy=multi-user.target

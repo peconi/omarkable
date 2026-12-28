@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Xournal++
+GenericName=Pen notes and PDF annotation
+Comment=Write by hand with the pen, annotate PDFs, export to PDF
+Keywords=pen;notes;handwriting;notebook;draw;sketch;pdf;annotate;markup;
+Exec=xournalpp %f
+Icon=com.github.xournalpp.xournalpp
+Terminal=false
+StartupWMClass=com.github.xournalpp.xournalpp
+Categories=Office;
+MimeType=application/x-xoj;application/x-xojpp;application/x-xopp;application/x-xopt;application/pdf;

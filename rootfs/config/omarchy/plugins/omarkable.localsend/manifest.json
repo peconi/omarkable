@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omarkable.localsend",
+  "name": "LocalSend",
+  "version": "1.0.0",
+  "author": "omarkable",
+  "description": "LocalSend's receiver: requests, received files, on and off",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "LocalSend",
+    "description": "LocalSend's receiver: requests, received files, on and off",
+    "category": "System",
+    "allowMultiple": false
+  }
+}

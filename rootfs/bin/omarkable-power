@@ -1,0 +1,63 @@
+#!/usr/bin/bash
+# omarkable-power: the power menu's actions, shared by the Omarchy menu (System), Settings
+# (omarkable-grid) and the keys. The menus ask for the confirmation; this command does not.
+#
+#   omarkable-power lock         lock the session (omarkable-lock: the PIN screen)
+#   omarkable-power reboot       restart the tablet
+#   omarkable-power remarkable   go to the reMarkable software
+#   omarkable-power poweroff     power the tablet off
+#   omarkable-power mode         print light or full
+#
+# Light mode (the chroot beside the stock OS): reboot and poweroff leave a request for the stock-side
+# launcher (state/requests/, written by omarkable-settings-root) and end the session, and the launcher
+# reboots or powers off once the session has stopped; remarkable ends the session, after which the
+# launcher starts the reMarkable UI again (what `omarkable stop` does). Light mode never needs a
+# reboot to get back to the reMarkable software.
+# Full mode (omarkable booted from its own slot): the full-mode commands below through sudo
+# (/etc/sudoers.d/20-omarkable-full allows exactly these for the session user).
+set -u
+OMK_FULL_REBOOT_CMD=${OMK_FULL_REBOOT_CMD:-/usr/bin/omarkable-reboot}
+OMK_FULL_RETURN_CMD=${OMK_FULL_RETURN_CMD:-/usr/bin/omarkable-reboot-to-remarkable}
+ROOT_HELPER=/usr/local/bin/omarkable-settings-root
+STATE=/var/lib/omarkable/state
+
+mode() {
+  if [ -d /usr/lib/omarkable/full ] && [ -x "$OMK_FULL_RETURN_CMD" ]; then echo full; else echo light; fi
+}
+
+log() {
+  local d=$STATE/logs/user
+  [ -w "$d" ] || d=${XDG_RUNTIME_DIR:-/tmp}
+  printf '%s omarkable-power: %s\n' "$(date '+%F %T')" "$*" >> "$d/power.log" 2>/dev/null || true
+}
+
+# End the session; the grid first leaves the lock screen artwork on the panel when asked (e-ink keeps
+# the last frame while the tablet is off).
+leave() { # [goodbye]
+  if [ "${1:-}" = goodbye ] && omarkable-grid goodbye 2>/dev/null; then
+    return 0   # the grid arms `swaymsg exit` itself after drawing the artwork
+  fi
+  swaymsg exit >/dev/null 2>&1
+}
+
+act=${1:-}
+case "$act" in
+  mode) mode ;;
+  lock)
+    log "lock"
+    setsid -f omarkable-lock >/dev/null 2>&1 < /dev/null ;;
+  reboot|poweroff)
+    log "$act ($(mode) mode)"
+    if [ "$(mode)" = full ]; then
+      if [ "$act" = reboot ]; then exec sudo -n "$OMK_FULL_REBOOT_CMD" --yes; fi
+      sudo -n "$ROOT_HELPER" poweroff-request && leave goodbye
+      exit
+    fi
+    sudo -n "$ROOT_HELPER" "$act-request" || { log "$act request refused by sudo"; exit 1; }
+    if [ "$act" = poweroff ]; then leave goodbye; else leave; fi ;;
+  remarkable)
+    log "remarkable ($(mode) mode)"
+    if [ "$(mode)" = full ]; then exec sudo -n "$OMK_FULL_RETURN_CMD" --yes; fi
+    leave ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

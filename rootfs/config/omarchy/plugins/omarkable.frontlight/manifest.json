@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omarkable.frontlight",
+  "name": "Front light",
+  "version": "1.0.0",
+  "author": "omarkable",
+  "description": "Front light level: a slider and steps",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Front light",
+    "description": "Front light level: a slider and steps",
+    "category": "System",
+    "allowMultiple": false
+  }
+}

@@ -1,0 +1,184 @@
+#!/usr/bin/bash
+# omarkable-pacman: this root's package sources, the way upstream Omarchy sets them on aarch64: its
+# pacman.conf and mirrorlist for a channel (stable by default: Omarchy's tested snapshot of Arch Linux
+# ARM on arm-stable-mirror.omarchy.org and its own packages at pkgs.omarchy.org/stable; rc and edge
+# selectable), rendered from upstream's templates (rootfs/config/pacman/omarchy-aarch64, copied from the
+# pinned submodule by tools/pacman-templates.sh) plus omarkable's lines in [options]:
+#   - pacman's download sandbox off (reMarkable's kernel has no Landlock)
+#   - full mode's guard (NoExtract, IgnorePkg: the kernel, modules and firmware stay the stock slot's),
+#     carried over from the conf it replaces, and put back in full mode when that conf lost it (an Omarchy
+#     migration that rewrote pacman.conf from upstream's template; `omarchy update` runs omarkable's
+#     post-update hook, which runs `omarkable-pacman apply`)
+# Signature checks stay upstream's (SigLevel Required DatabaseOptional; archlinuxarm-keyring, Omarchy's key).
+#
+#   omarkable-pacman render CHANNEL OUTDIR [CURRENT_CONF]   write OUTDIR/pacman.conf and OUTDIR/mirrorlist
+#   omarkable-pacman apply [CHANNEL]        install them when they differ (keeps .omk-bak copies); the
+#                                           channel defaults to the recorded one, else stable
+#   omarkable-pacman channel [stable|rc|edge]   show, or switch (apply and record)
+#   omarkable-pacman repair                 put omarkable's [options] lines back into /etc/pacman.conf when
+#                                           they are missing (the sandbox lines; full mode's guard), changing
+#                                           nothing else: never the template, the mirrors or the channel
+#   omarkable-pacman status                 the channel and whether /etc/pacman.conf is the rendered one
+#   omarkable-pacman keyring                trust Omarchy's packaging key in pacman's keyring when it is not
+#                                           (only the pinned fingerprint, fetched from the Web Key Directory of
+#                                           pkgs@omarchy.org, keys.openpgp.org as the fallback, then signed
+#                                           locally, as upstream's omarchy-update-keyring does). A fresh root needs
+#                                           it before its first transaction: the [omarchy] repository signs
+#                                           packages the stable channel takes (expat, wlroots)
+# Exit: 0 done, 1 failed, 2 usage or unknown channel. OMK_PACMAN_TEMPLATES and OMK_UPDATE_TEST_ROOT: tests.
+set -u
+export LC_ALL=C
+TR=${OMK_UPDATE_TEST_ROOT:-}
+S=$TR/usr/local/share/omarkable
+TEMPL=${OMK_PACMAN_TEMPLATES:-$S/config/pacman/omarchy-aarch64}
+ETC=$TR/etc
+SETTINGS=$TR/var/lib/omarkable/update/settings.env
+log() { printf 'omarkable-pacman: %s\n' "$*" >&2; }
+die() { local rc=$1; shift; log "$*"; exit "$rc"; }
+valid() { case $1 in stable | rc | edge) return 0 ;; esac; return 1; }
+# Full mode's guard, the lines full/install-full.sh writes into the slot's pacman.conf (device/tests/test-update.sh
+# checks that both say the same).
+GUARD_COMMENT='# omarkable full mode: the kernel, modules and firmware come from the stock slot; docs stay out (4 GiB slot)'
+GUARD_NOEXTRACT='NoExtract = boot/* usr/lib/modules/* usr/lib/firmware/* usr/share/doc/* usr/share/man/* usr/share/gtk-doc/* usr/share/help/*'
+GUARD_IGNOREPKG='IgnorePkg = linux-aarch64 linux-firmware* mkinitcpio uboot-*'
+OMARCHY_KEY=40DFB630FF42BCFFB047046CF0134EE680CAC571
+GNUPG=$ETC/pacman.d/gnupg
+recorded() { local c; c=$(sed -n 's/^OMK_SYSTEM_CHANNEL=//p' "$SETTINGS" 2>/dev/null | tail -n 1); valid "${c:-x}" && echo "$c" || echo stable; }
+
+render() { # CHANNEL OUTDIR [CURRENT_CONF]
+  local ch=$1 out=$2 cur=${3:-}
+  valid "$ch" || die 2 "no channel '$ch' (stable, rc or edge)"
+  [ -f "$TEMPL/pacman-$ch.conf" ] && [ -f "$TEMPL/mirrorlist-$ch" ] || die 1 "no templates for $ch in $TEMPL"
+  [ -d "$out" ] || die 1 "no folder $out"
+  # Lines omarkable keeps from the conf it replaces: full mode's guard and its comment.
+  : > "$out/carried"
+  if [ -n "$cur" ] && [ -f "$cur" ]; then
+    awk '/^\[options\]/ { o = 1; next } /^\[/ { o = 0 }
+      o && (/^# omarkable full mode/ || /^NoExtract/ || /^IgnorePkg/ || /^NoUpgrade/) { print }' "$cur" > "$out/carried"
+  fi
+  if [ -x "$TR/usr/lib/omarkable/full/boot-ok" ]; then
+    grep -q '^NoExtract' "$out/carried" || { echo "$GUARD_COMMENT"; echo "$GUARD_NOEXTRACT"; } >> "$out/carried"
+    grep -q '^IgnorePkg' "$out/carried" || echo "$GUARD_IGNOREPKG" >> "$out/carried"
+  fi
+  awk -v carried="$out/carried" '
+    { print }
+    $0 == "[options]" && !done {
+      print "# omarkable: pacman'"'"'s download sandbox off (reMarkable'"'"'s kernel has no Landlock)"
+      print "DisableSandboxFilesystem"
+      print "DisableSandboxSyscalls"
+      while ((getline line < carried) > 0) print line
+      done = 1
+    }
+    END { exit done ? 0 : 1 }' "$TEMPL/pacman-$ch.conf" > "$out/pacman.conf" || die 1 "pacman-$ch.conf has no [options] section"
+  rm -f "$out/carried"
+  cp "$TEMPL/mirrorlist-$ch" "$out/mirrorlist"
+}
+
+# same_file A B: both files exist and hold the same bytes. Not cmp: it comes with diffutils, which is
+# not in every root (the first light install's kernel step removes it with mkinitcpio, and a rerun
+# after a failed first run printed "omarkable-pacman: line 85: cmp: command not found").
+same_file() {
+  [ -f "$1" ] && [ -f "$2" ] || return 1
+  [ "$(wc -c < "$1")" = "$(wc -c < "$2")" ] || return 1
+  [ "$(sha256_of "$1")" = "$(sha256_of "$2")" ]
+}
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
+
+apply() { # [CHANNEL]
+  local ch=${1:-$(recorded)} tmp changed=0
+  valid "$ch" || die 2 "no channel '$ch' (stable, rc or edge)"
+  [ -n "$TR" ] || [ "$(id -u)" = 0 ] || die 1 "run as root"
+  [ -f "$ETC/pacman.conf" ] || { log "no $ETC/pacman.conf; nothing to do"; return 0; }
+  tmp=$(mktemp -d) || die 1 "no temporary folder"
+  render "$ch" "$tmp" "$ETC/pacman.conf"
+  mkdir -p "$ETC/pacman.d"
+  if ! same_file "$tmp/pacman.conf" "$ETC/pacman.conf"; then
+    cp -p "$ETC/pacman.conf" "$ETC/pacman.conf.omk-bak"
+    # Copied over the existing file: it keeps its owner and mode, as upstream's refresh does.
+    cp -f "$tmp/pacman.conf" "$ETC/pacman.conf" && changed=1
+  fi
+  if ! same_file "$tmp/mirrorlist" "$ETC/pacman.d/mirrorlist"; then
+    [ -f "$ETC/pacman.d/mirrorlist" ] && cp -p "$ETC/pacman.d/mirrorlist" "$ETC/pacman.d/mirrorlist.omk-bak"
+    cp -f "$tmp/mirrorlist" "$ETC/pacman.d/mirrorlist" && changed=1
+  fi
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$SETTINGS")"
+  { [ -f "$SETTINGS" ] && grep -v '^OMK_SYSTEM_CHANNEL=' "$SETTINGS"; echo "OMK_SYSTEM_CHANNEL=$ch"; } > "$SETTINGS.new" && mv -f "$SETTINGS.new" "$SETTINGS"
+  if [ "$changed" = 1 ]; then echo "Package sources: Omarchy's $ch channel (the previous files are kept as .omk-bak)"
+  else echo "Package sources: Omarchy's $ch channel (unchanged)"; fi
+}
+
+repair() {
+  local c=$ETC/pacman.conf add tmp
+  [ -n "$TR" ] || [ "$(id -u)" = 0 ] || die 1 "run as root"
+  [ -f "$c" ] || { log "no $c; nothing to do"; return 0; }
+  add=$(mktemp) && tmp=$(mktemp) || die 1 "no temporary file"
+  if ! grep -q '^DisableSandboxFilesystem' "$c" || ! grep -q '^DisableSandboxSyscalls' "$c"; then
+    echo "# omarkable: pacman's download sandbox off (reMarkable's kernel has no Landlock)" >> "$add"
+    grep -q '^DisableSandboxFilesystem' "$c" || echo DisableSandboxFilesystem >> "$add"
+    grep -q '^DisableSandboxSyscalls' "$c" || echo DisableSandboxSyscalls >> "$add"
+  fi
+  if [ -x "$TR/usr/lib/omarkable/full/boot-ok" ]; then
+    grep -q '^NoExtract' "$c" || { echo "$GUARD_COMMENT"; echo "$GUARD_NOEXTRACT"; } >> "$add"
+    grep -q '^IgnorePkg' "$c" || echo "$GUARD_IGNOREPKG" >> "$add"
+  fi
+  if [ ! -s "$add" ]; then rm -f "$add" "$tmp"; echo "pacman.conf: omarkable's lines are there (unchanged)"; return 0; fi
+  awk -v add="$add" '{ print } $0 == "[options]" && !done { while ((getline l < add) > 0) print l; done = 1 }
+    END { exit done ? 0 : 1 }' "$c" > "$tmp" || { rm -f "$add" "$tmp"; die 1 "$c has no [options] section"; }
+  cp -p "$c" "$c.omk-bak" && cp -f "$tmp" "$c"
+  rm -f "$add" "$tmp"
+  echo "pacman.conf: omarkable's lines put back (the previous file is kept as .omk-bak)"
+}
+
+key_valid() { # FINGERPRINT: trusted (signed locally or ultimately) in pacman's keyring
+  local k
+  k=$(gpg --homedir "$GNUPG" --no-permission-warning --batch --with-colons --list-keys "$1" 2>/dev/null) || return 1
+  [[ $k =~ (^|$'\n')pub:[fu]: ]]
+}
+
+keyring() {
+  local tmp
+  [ -n "$TR" ] || [ "$(id -u)" = 0 ] || die 1 "run as root"
+  if key_valid "$OMARCHY_KEY"; then echo "Omarchy's packaging key: trusted (unchanged)"; return 0; fi
+  tmp=$(mktemp -d) || die 1 "no temporary folder"
+  mkdir -m 700 "$tmp/gpg"
+  # A private keyring, like upstream: only the pinned fingerprint is exported, so a different key at the
+  # Web Key Directory makes the export empty and nothing is trusted.
+  if ! GNUPGHOME=$tmp/gpg gpg --batch --quiet --auto-key-locate clear,nodefault,wkd --locate-external-keys pkgs@omarchy.org >/dev/null 2>&1; then
+    log "the Web Key Directory of pkgs@omarchy.org did not answer; trying keys.openpgp.org"
+    if ! GNUPGHOME=$tmp/gpg gpg --batch --quiet --keyserver hkps://keys.openpgp.org --recv-keys "$OMARCHY_KEY" >/dev/null 2>&1; then
+      GNUPGHOME=$tmp/gpg gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$tmp"
+      die 1 "could not fetch Omarchy's packaging key $OMARCHY_KEY (is the tablet online?)"
+    fi
+  fi
+  GNUPGHOME=$tmp/gpg gpg --batch --export "$OMARCHY_KEY" > "$tmp/omarchy.gpg" 2>/dev/null
+  GNUPGHOME=$tmp/gpg gpgconf --kill all >/dev/null 2>&1 || true
+  if [ ! -s "$tmp/omarchy.gpg" ]; then rm -rf "$tmp"; die 1 "the key that was fetched is not Omarchy's $OMARCHY_KEY; nothing trusted"; fi
+  if ! pacman-key --gpgdir "$GNUPG" --add "$tmp/omarchy.gpg" >/dev/null 2>&1 ||
+    ! pacman-key --gpgdir "$GNUPG" --lsign-key "$OMARCHY_KEY" >/dev/null 2>&1; then
+    rm -rf "$tmp"; die 1 "pacman-key could not add or sign Omarchy's packaging key"
+  fi
+  rm -rf "$tmp"
+  key_valid "$OMARCHY_KEY" || die 1 "Omarchy's packaging key is still not trusted"
+  echo "Omarchy's packaging key: added and signed locally ($OMARCHY_KEY)"
+}
+
+status() {
+  local tmp same=no
+  tmp=$(mktemp -d) || die 1 "no temporary folder"
+  if render "$(recorded)" "$tmp" "$ETC/pacman.conf" 2>/dev/null && same_file "$tmp/pacman.conf" "$ETC/pacman.conf" &&
+    same_file "$tmp/mirrorlist" "$ETC/pacman.d/mirrorlist"; then same=yes; fi
+  rm -rf "$tmp"
+  echo "channel: $(recorded)"
+  echo "configured: $same"
+}
+
+case ${1:-} in
+  render) [ $# -ge 3 ] || die 2 "render CHANNEL OUTDIR [CURRENT_CONF]"; render "$2" "$3" "${4:-}" ;;
+  apply) apply "${2:-}" ;;
+  channel) if [ -z "${2:-}" ]; then recorded; else apply "$2"; fi ;;
+  status) status ;;
+  repair) repair ;;
+  keyring) keyring ;;
+  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

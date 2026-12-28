@@ -1,0 +1,527 @@
+#!/bin/sh
+# omarkable: light-mode session launcher (runs on the stock reMarkable OS as root).
+#
+#   omarkable start [--timeout SECS]   stop the reMarkable UI (xochitl) and start the desktop
+#   omarkable stop                     end the desktop and give the reMarkable UI back
+#   omarkable status                   session, xochitl and chroot state
+#   omarkable exec CMD [ARGS...]       run CMD in the running session as the session user
+#                                      (screenshots: omarkable exec grim /tmp/shot.png)
+#   omarkable test-headless [SECS]     start sway off-screen (xochitl keeps running), open a
+#                                      terminal, take a screenshot, measure memory, stop again
+#                                      (exit 3 = skipped because another sway runs in the chroot)
+#   omarkable --version                the omarkable version in the root (v1.0.612-3eae645)
+#   omarkable update [OPTIONS]         update omarkable with the root's updater (omarkable-update:
+#                                      --yes, --channel C, --from FILE, --rollback, --system;
+#                                      docs/update.md); restarts a running session when needed
+#   omarkable --update [OPTIONS]       the same
+#   omarkable pin reset|restore|status forget a forgotten PIN: the lock screen asks for a new one at
+#   omarkable pinreset, resetpin       once (the root's omarkable pin; restore undoes it)
+#   omarkable keys list|remove N       the SSH keys that may log in as root here
+#
+# The session runs as the transient systemd unit omarkable-session.service. Its ExecStopPost
+# restarts xochitl after systemd has killed every process of the session, so the reMarkable UI
+# comes back on a clean exit, on any crash and on `omarkable stop`, also if this script itself
+# is killed. Settings: $OMK_HOME/state/session.conf (see docs/rootfs.md).
+set -eu
+# --help first: it needs no installed omarkable (tools/render-commands.py runs it on a computer).
+case ${1:-} in -h | --help | help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+_self=$(readlink -f "$0")
+_dir=$(dirname "$_self")
+. "$_dir/../lib/omk-common.sh"
+# Palm rejection's runtime udev rule and the stock power state the session gives back.
+. "$_dir/../lib/omk-light.sh"
+omk_check_home
+R=$OMK_ROOT
+if [ -x "$_dir/omk-chroot" ]; then CHROOT_TOOL=$_dir/omk-chroot; else CHROOT_TOOL=$_dir/../omk-chroot.sh; fi
+# Tests stand in a fake chroot tool for the update verb.
+CHROOT_TOOL=${OMK_CHROOT_TOOL:-$CHROOT_TOOL}
+RUNDIR=$R/run/user/$OMK_UID
+
+# Session settings (defaults; state/session.conf overrides them).
+OMK_OUTPUT_MODE=2160x1620   # landscape for the Type Folio; 1620x2160 for portrait
+OMK_SCALE=1.75
+OMK_ROTATE=90               # bridge --rotate: how the output image is turned onto the portrait panel
+OMK_TOUCH_MATRIX=""         # libinput calibration matrix for touch; empty = derived from OMK_ROTATE
+OMK_PEN_MATRIX=""           # the same for the pen; empty = same as touch
+OMK_PANEL_ARGS=""           # extra arguments for omarkable-panel
+OMK_SESSION_TIMEOUT=0       # seconds; 0 = no limit
+OMK_SWAY_ARGS=""            # extra sway arguments, e.g. -d (debug log in state/logs/sway.log)
+OMK_POWEROFF_DRY=0          # 1: a power-off request from Settings returns to the reMarkable UI instead (tests)
+# shellcheck disable=SC1091
+[ -f "$OMK_STATE/session.conf" ] && . "$OMK_STATE/session.conf"
+
+log() {
+  printf '%s omarkable: %s\n' "$(date '+%H:%M:%S')" "$*" >&2
+  mkdir -p "$OMK_LOGS" 2>/dev/null && printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$OMK_LOGS/session.log" 2>/dev/null || true
+}
+die() { log "error: $*"; exit 1; }
+
+need_installed() {
+  [ "$(id -u)" = 0 ] || die "must run as root"
+  [ -f "$OMK_STATE/installed" ] || die "light mode is not installed (run install-light.sh)"
+}
+
+# Matrix that maps the panel-oriented digitizer onto an output turned by OMK_ROTATE degrees
+# clockwise onto the portrait panel. To be confirmed on the panel; override in session.conf.
+derived_matrix() {
+  case "$OMK_ROTATE" in
+    0) echo "1 0 0 0 1 0" ;;
+    90) echo "0 1 0 -1 0 1" ;;
+    180) echo "-1 0 1 0 -1 1" ;;
+    270) echo "0 -1 1 1 0 0" ;;
+    *) die "OMK_ROTATE must be 0, 90, 180 or 270" ;;
+  esac
+}
+
+write_session_conf() { # with_input (1 = real session, 0 = headless test)
+  # The root's own generator (state/session.conf, visible in the chroot as
+  # /var/lib/omarkable/state/session.conf) also adds the wallpaper and the keyboard mapping.
+  _gen=$OMK_SHARE_IN_ROOT/libexec/omarkable-session-conf
+  if [ -x "$R$_gen" ]; then
+    _hl=""; [ "$1" = 1 ] || _hl=--headless
+    mkdir -p "$R/etc/omarkable"
+    # shellcheck disable=SC2086
+    if chroot "$R" /usr/bin/env -i PATH="$OMK_CHROOT_PATH" "$_gen" $_hl > "$R/etc/omarkable/session.conf.new"; then
+      mv -f "$R/etc/omarkable/session.conf.new" "$R/etc/omarkable/session.conf"
+      return 0
+    fi
+    log "warning: $_gen failed; using the built-in settings"
+  fi
+  _tm=${OMK_TOUCH_MATRIX:-$(derived_matrix)}
+  _pm=${OMK_PEN_MATRIX:-$_tm}
+  mkdir -p "$R/etc/omarkable"
+  {
+    echo "# Written by omarkable before each session; edit state/session.conf on the tablet instead."
+    echo "output HEADLESS-1 mode $OMK_OUTPUT_MODE scale $OMK_SCALE"
+    if [ "$1" = 1 ]; then
+      echo "input type:touch {"
+      echo "    map_to_output HEADLESS-1"
+      echo "    calibration_matrix $_tm"
+      echo "}"
+      echo "input type:tablet_tool {"
+      echo "    map_to_output HEADLESS-1"
+      echo "    calibration_matrix $_pm"
+      echo "}"
+    fi
+  } > "$R/etc/omarkable/session.conf"
+}
+
+# state/logs/user/: logs written by the session user's programs (bar supervisor, session init);
+# inside the chroot /var/lib/omarkable/state/logs/user.
+user_logs() {
+  mkdir -p "$OMK_LOGS/user"
+  chown "$OMK_UID:$OMK_UID" "$OMK_LOGS/user"
+}
+
+# The session's locale: the root's /etc/locale.conf (en_US.UTF-8 once generated), else C.UTF-8.
+session_lang() {
+  _l=$(sed -n 's/^LANG=//p' "$R/etc/locale.conf" 2>/dev/null | tr -d '"' | head -n 1)
+  echo "${_l:-C.UTF-8}"
+}
+
+# Start sway as the session user inside the chroot; sets SWAY_PID. $1 = WLR_BACKENDS, $2 = log.
+# GLYCIN_DISABLE_SANDBOX=1: GTK's image loader (glycin) runs its decoders under bwrap, which cannot
+# set up its sandbox in a chroot (pivot_root: Invalid argument), so GTK 4 apps failed on their first
+# image (docs/pen.md). Full mode boots a real root, where bwrap works.
+# The session gets its own UTS namespace named omarkable (prompt, hostname); the stock OS keeps
+# its host name. unshare and sh exec in place, so SWAY_PID is sway's own PID.
+start_sway() {
+  _be=$1; _log=$2; shift 2
+  _seat=""
+  case "$_be" in *libinput*) _seat="LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock" ;; esac
+  rm -f "$RUNDIR"/wayland-* "$RUNDIR"/sway-ipc.* 2>/dev/null || true
+  # shellcheck disable=SC2016  # $@ is expanded by the inner sh
+  if [ -x "$R/usr/bin/unshare" ]; then
+    set -- /usr/bin/unshare --uts /usr/bin/sh -c 'echo omarkable > /proc/sys/kernel/hostname; exec "$@"' sh
+  else
+    set --
+  fi
+  # A D-Bus session bus for the session (Omarchy Shell's notification server, tray and portals):
+  # dbus-run-session runs sway as its child and exits with sway's status.
+  _dbus=""
+  [ -x "$R/usr/bin/dbus-run-session" ] && _dbus="/usr/bin/dbus-run-session --"
+  # The user's groups in the root plus the stock gid of /dev/input (omk_session_groups): the
+  # gesture helper reads the touch screen and the pen itself.
+  _rg=$(chroot "$R" /usr/bin/id -G "$OMK_USER" 2>/dev/null || true)
+  if [ -n "$_rg" ]; then _gopt="--groups=$(omk_session_groups "$_rg")"; else _gopt=--init-groups; fi
+  # shellcheck disable=SC2086
+  chroot "$R" "$@" /usr/bin/setpriv --reuid="$OMK_USER" --regid="$OMK_USER" "$_gopt" -- \
+    /usr/bin/env -i -C "/home/$OMK_USER" HOME="/home/$OMK_USER" USER="$OMK_USER" LOGNAME="$OMK_USER" SHELL=/usr/bin/bash \
+    LANG="$(session_lang)" NO_AT_BRIDGE=1 GTK_A11Y=none GLYCIN_DISABLE_SANDBOX=1 PATH="$OMK_CHROOT_PATH" XDG_RUNTIME_DIR="/run/user/$OMK_UID" \
+    XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway TERMINAL=foot OMARCHY_PATH=/usr/share/omarchy \
+    WLR_BACKENDS="$_be" WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 $_seat \
+    $_dbus /usr/bin/sway $OMK_SWAY_ARGS >> "$_log" 2>&1 &
+  SWAY_PID=$!
+}
+
+wait_for_socket() { # sets WL_SOCK (stock-side absolute path)
+  _i=0
+  while [ "$_i" -lt 60 ]; do
+    for _s in "$RUNDIR"/wayland-[0-9]; do
+      if [ -S "$_s" ]; then WL_SOCK=$_s; return 0; fi
+    done
+    kill -0 "$SWAY_PID" 2>/dev/null || return 1
+    sleep 0.5; _i=$((_i + 1))
+  done
+  return 1
+}
+
+# Run a command inside the chroot as the session user, connected to the running sway.
+as_user() {
+  _ipc=$(ls "$RUNDIR"/sway-ipc.*.sock 2>/dev/null | head -n 1 || true)
+  chroot "$R" /usr/bin/setpriv --reuid="$OMK_USER" --regid="$OMK_USER" --init-groups -- \
+    /usr/bin/env -i HOME="/home/$OMK_USER" USER="$OMK_USER" LANG="$(session_lang)" PATH="$OMK_CHROOT_PATH" \
+    XDG_RUNTIME_DIR="/run/user/$OMK_UID" WAYLAND_DISPLAY="$(basename "$WL_SOCK")" \
+    SWAYSOCK="${_ipc#"$R"}" "$@"
+}
+
+# PIDs of processes whose root directory is the chroot (optionally only those named $1).
+chroot_pids() {
+  for _p in /proc/[0-9]*; do
+    [ "$(readlink "$_p/root" 2>/dev/null || true)" = "$R" ] || continue
+    if [ -n "${1:-}" ] && [ "$(cat "$_p/comm" 2>/dev/null || true)" != "$1" ]; then continue; fi
+    echo "${_p#/proc/}"
+  done
+}
+
+# PIDs of this session's processes (the transient unit's cgroup) named $1; other parts' test
+# sessions in the same root do not count.
+session_pids() {
+  for _p in /proc/[0-9]*; do
+    _c=""; read -r _c < "$_p/comm" 2>/dev/null || true
+    [ "$_c" = "$1" ] || continue
+    grep -q "/$OMK_UNIT.service" "$_p/cgroup" 2>/dev/null && echo "${_p#/proc/}"
+  done
+  return 0
+}
+
+stop_pid() { # pid [seconds]: TERM, wait, then KILL
+  [ -n "${1:-}" ] || return 0
+  kill -TERM "$1" 2>/dev/null || return 0
+  _n=0
+  while kill -0 "$1" 2>/dev/null && [ "$_n" -lt "$(( ${2:-5} * 4 ))" ]; do sleep 0.25; _n=$((_n + 1)); done
+  kill -KILL "$1" 2>/dev/null || true
+}
+
+rss_kb() { awk '/^VmRSS:/ { print $2 }' "/proc/$1/status" 2>/dev/null || echo 0; }
+
+xochitl_up() {
+  [ "$(systemctl is-active xochitl.service 2>/dev/null || true)" = active ]
+}
+
+give_ui_back() {
+  # Never start xochitl while a panel engine of ours still runs: two engines on one panel crash it.
+  for _p in $(pidof omarkable-panel 2>/dev/null || true); do kill -KILL "$_p" 2>/dev/null || true; done
+  rm -f /tmp/epframebuffer.lock
+  echo omarkable > /sys/power/wake_unlock 2>/dev/null || true
+  # The bridge's own lock: it drops it only at a normal exit (not on its shutdown timeout or a KILL),
+  # and a lock left here keeps the reMarkable OS from ever sleeping again.
+  echo omarkable-panel > /sys/power/wake_unlock 2>/dev/null || true
+  # The stock side as it was: no palm rule in its udev data, its CPU, Bluetooth and Wi-Fi settings.
+  omk_palm_rule_off
+  omk_power_restore
+  if ! xochitl_up; then
+    systemctl reset-failed xochitl.service 2>/dev/null || true
+    systemctl --no-block start xochitl.service || log "could not start xochitl"
+  fi
+}
+
+# --- the session (main process of omarkable-session.service) ---
+# The reMarkable's keyboard settings for the first-run wizard (InputFlavor=Apple: Mac-style
+# shortcuts; InputLocale: the layout), read from xochitl.conf at every start: only those two keys,
+# checked, into state/remarkable.env (the chroot's /var/lib/omarkable/state). The full-mode installer
+# writes the same file into the slot.
+OMK_XOCHITL_CONF=${OMK_XOCHITL_CONF:-/home/root/.config/remarkable/xochitl.conf}
+write_rm_prefs() {
+  [ -r "$OMK_XOCHITL_CONF" ] || return 0
+  awk -F= '
+    $1 == "InputFlavor" && f == "" && $2 ~ /^[A-Za-z]+$/ { f = $2 }
+    $1 == "InputLocale" && l == "" && $2 ~ /^[a-z][a-z]_[A-Z][A-Z]$/ { l = $2 }
+    END {
+      print "# The reMarkable'"'"'s keyboard settings (xochitl.conf), read by the omarkable launcher for the first-run wizard"
+      if (f != "") print "RM_INPUT_FLAVOR=" f
+      if (l != "") print "RM_INPUT_LOCALE=" l
+    }' "$OMK_XOCHITL_CONF" > "$OMK_STATE/remarkable.env.new" 2>/dev/null &&
+    mv -f "$OMK_STATE/remarkable.env.new" "$OMK_STATE/remarkable.env" || rm -f "$OMK_STATE/remarkable.env.new"
+}
+
+cmd_run() {
+  SWAY_PID=""; SEATD_PID=""; PANEL_PID=""; WL_SOCK=""
+  teardown() {
+    trap - EXIT INT TERM HUP
+    log "session teardown"
+    stop_pid "$PANEL_PID" 5
+    stop_pid "$SWAY_PID" 5
+    # Clients (foot, waybar, ...) in this unit's cgroup; never other chroot shells.
+    for _p in /proc/[0-9]*; do
+      _p=${_p#/proc/}
+      [ "$_p" = "$$" ] && continue
+      grep -q "/$OMK_UNIT.service" "/proc/$_p/cgroup" 2>/dev/null || continue
+      [ "$_p" = "$SEATD_PID" ] && continue
+      kill -TERM "$_p" 2>/dev/null || true
+    done
+    stop_pid "$SEATD_PID" 3
+    rm -f "$OMK_STATE/session.env"
+    echo omarkable > /sys/power/wake_unlock 2>/dev/null || true
+  }
+  trap teardown EXIT
+  trap 'exit 143' INT TERM HUP
+  need_installed
+  [ -x "$OMK_PANEL_BIN" ] || die "panel daemon not found: $OMK_PANEL_BIN"
+  mkdir -p "$OMK_LOGS"
+  rm -f "$OMK_STATE/requests/poweroff" "$OMK_STATE/requests/reboot"   # only a request made during this session counts
+  log "session start (output $OMK_OUTPUT_MODE scale $OMK_SCALE rotate $OMK_ROTATE)"
+  echo omarkable > /sys/power/wake_lock || die "cannot take the wake lock"
+  omk_power_save
+  systemctl stop xochitl.service || die "could not stop xochitl"
+  rm -f /tmp/epframebuffer.lock
+  # Palm rejection: pen and touch in one libinput device group, in the stock udev data that
+  # light mode's libinput reads; set before sway opens the devices, removed by give_ui_back.
+  omk_palm_rule_on
+  "$CHROOT_TOOL" mount
+  user_logs
+  write_rm_prefs
+  write_session_conf 1
+  rm -f "$R/run/seatd.sock"
+  chroot "$R" /usr/bin/seatd -g seat -l info >> "$OMK_LOGS/seatd.log" 2>&1 &
+  SEATD_PID=$!
+  _i=0; while [ ! -S "$R/run/seatd.sock" ] && [ "$_i" -lt 20 ]; do sleep 0.25; _i=$((_i + 1)); done
+  [ -S "$R/run/seatd.sock" ] || die "seatd did not start (see $OMK_LOGS/seatd.log)"
+  start_sway headless,libinput "$OMK_LOGS/sway.log"
+  wait_for_socket || die "sway did not start (see $OMK_LOGS/sway.log)"
+  printf 'XDG_RUNTIME_DIR=%s\nWAYLAND_DISPLAY=%s\n' "$RUNDIR" "$WL_SOCK" > "$OMK_STATE/session.env"
+  log "sway up on $WL_SOCK"
+  # sway draws black until the wallpaper client (swaybg) has drawn: start the bridge once this
+  # session's swaybg runs (at most 8 s) and has had a moment for its first frame, so the panel goes
+  # from the reMarkable screen straight to the white desktop instead of flashing black first.
+  _i=0
+  while [ -z "$(session_pids swaybg)" ] && [ "$_i" -lt 32 ]; do sleep 0.25; _i=$((_i + 1)); done
+  sleep 0.5
+  log "wallpaper client $([ -n "$(session_pids swaybg)" ] && echo up || echo missing) after $(( (_i + 2) / 4 )) s"
+  # shellcheck disable=SC2086
+  env XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$WL_SOCK" OMK_VENDOR_DIR="$OMK_HOME/vendor" \
+    "$OMK_PANEL_BIN" --rotate "$OMK_ROTATE" $OMK_PANEL_ARGS >> "$OMK_LOGS/panel.log" 2>&1 &
+  PANEL_PID=$!
+  log "panel daemon started (pid $PANEL_PID)"
+  while :; do
+    if ! kill -0 "$PANEL_PID" 2>/dev/null; then _rc=0; wait "$PANEL_PID" || _rc=$?; log "panel daemon exited ($_rc)"; exit 1; fi
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then _rc=0; wait "$SWAY_PID" || _rc=$?; log "sway exited ($_rc)"; [ "$_rc" = 0 ] && exit 0; exit 1; fi
+    if ! kill -0 "$SEATD_PID" 2>/dev/null; then log "seatd exited"; exit 1; fi
+    sleep 1
+  done
+}
+
+# Power off and Reboot from the session (Settings, the Omarchy menu: omarkable-power):
+# omarkable-settings-root (root in the chroot) writes state/requests/poweroff or state/requests/reboot
+# and the session leaves with `swaymsg exit`; the panel keeps showing the lock screen the grid drew.
+power_requested() {
+  _what=""
+  if [ -f "$OMK_STATE/requests/poweroff" ]; then _what=poweroff
+  elif [ -f "$OMK_STATE/requests/reboot" ]; then _what=reboot
+  fi
+  rm -f "$OMK_STATE/requests/poweroff" "$OMK_STATE/requests/reboot"
+  [ -n "$_what" ] || return 1
+  if [ "$OMK_POWEROFF_DRY" = 1 ]; then
+    log "$_what requested from the session (OMK_POWEROFF_DRY=1: reMarkable UI instead)"
+    return 1
+  fi
+  log "$_what requested from the session"
+  for _p in $(pidof omarkable-panel 2>/dev/null || true); do kill -KILL "$_p" 2>/dev/null || true; done
+  rm -f /tmp/epframebuffer.lock
+  "$CHROOT_TOOL" umount 2>/dev/null || true
+  echo omarkable > /sys/power/wake_unlock 2>/dev/null || true
+  sync
+  systemctl --no-block "$_what" && return 0
+  log "$_what failed; restarting the reMarkable UI"
+  return 1
+}
+
+cmd_poststop() {
+  power_requested && return 0
+  give_ui_back
+  "$CHROOT_TOOL" umount 2>/dev/null || log "chroot still in use; left mounted"
+  log "session ended; reMarkable UI restarted"
+}
+
+# The reMarkable-side files (this launcher, omk-chroot, the libraries, the panel bridge) as the
+# root's share has them (share/stock/, docs/update.md section 4): an update changes the root, and
+# these live outside it. Prints what it replaced; a failure only warns.
+refresh_stock_side() {
+  _rs=$R$OMK_SHARE_IN_ROOT/stock
+  [ -f "$_rs/omk-light-refresh.sh" ] || return 0
+  sh "$_rs/omk-light-refresh.sh" "$_rs" "$OMK_HOME" || log "warning: the reMarkable-side files were not all refreshed from $_rs"
+}
+
+cmd_start() {
+  # A newer launcher from the root takes over before anything starts (once).
+  if [ -z "${OMK_REFRESHED:-}" ] && [ "$(id -u)" = 0 ]; then
+    _rf=$(refresh_stock_side)
+    [ -z "$_rf" ] || log "$(echo "$_rf" | tr '\n' ' ')"
+    case $_rf in *"refreshed: $OMK_HOME/bin/omarkable"*) export OMK_REFRESHED=1; exec sh "$OMK_HOME/bin/omarkable" start "$@" ;; esac
+  fi
+  _timeout=$OMK_SESSION_TIMEOUT
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --timeout) _timeout=${2:?--timeout needs seconds}; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  need_installed
+  [ -x "$OMK_PANEL_BIN" ] || die "panel daemon not found: $OMK_PANEL_BIN (install the bridge first)"
+  omk_session_active && die "a session is already running (omarkable stop)"
+  systemctl reset-failed "$OMK_UNIT.service" 2>/dev/null || true
+  set -- --unit="$OMK_UNIT" --description="omarkable light-mode session" --collect \
+    --property=KillMode=mixed --property=TimeoutStopSec=20 \
+    --property=ExecStopPost="$OMK_HOME/bin/omarkable _poststop" \
+    --setenv=OMK_HOME="$OMK_HOME"
+  [ "$_timeout" -gt 0 ] && set -- "$@" --property=RuntimeMaxSec="$_timeout"
+  systemd-run "$@" "$OMK_HOME/bin/omarkable" _run
+  log "session starting; logs in $OMK_LOGS, 'omarkable stop' returns to the reMarkable UI"
+}
+
+cmd_stop() {
+  [ "$(id -u)" = 0 ] || die "must run as root"
+  if omk_session_active; then
+    systemctl stop "$OMK_UNIT.service" || true
+  fi
+  give_ui_back
+  if [ -n "$(omk_mounts_under "$R")" ]; then
+    "$CHROOT_TOOL" umount 2>/dev/null || log "chroot still in use (an omk-chroot shell?); left mounted"
+  fi
+  log "stopped; reMarkable UI is $(systemctl is-active xochitl.service 2>/dev/null || true)"
+}
+
+cmd_status() {
+  echo "session: $(systemctl is-active "$OMK_UNIT.service" 2>/dev/null || true)"
+  echo "xochitl: $(systemctl is-active xochitl.service 2>/dev/null || true)"
+  echo "installed: $([ -f "$OMK_STATE/installed" ] && cat "$OMK_STATE/installed" || echo no)"
+  echo "panel daemon: $([ -x "$OMK_PANEL_BIN" ] && echo "$OMK_PANEL_BIN" || echo missing)"
+  echo "chroot mounts: $(omk_mounts_under "$R" | wc -l)"
+  [ -f "$OMK_STATE/session.env" ] && cat "$OMK_STATE/session.env"
+  return 0
+}
+
+# omarkable update [OPTIONS]: the root's updater (omarkable-update in the chroot, the same one full
+# mode and the session's menu run). A --from FILE on this side is copied into the root first. When
+# the update needs the desktop restarted and a session runs, it is restarted from here.
+cmd_update() {
+  need_installed
+  _inc=/var/lib/omarkable/update/incoming
+  _n=$#; _i=0; _from=0
+  while [ "$_i" -lt "$_n" ]; do
+    _a=$1; shift; _i=$((_i + 1))
+    if [ "$_from" = 1 ]; then
+      _from=0
+      if [ ! -e "$R$_a" ] && [ -e "$_a" ]; then
+        mkdir -p "$R$_inc"
+        _b=$(basename "$_a")
+        rm -rf "${R:?}$_inc/$_b"
+        cp -R "$_a" "$R$_inc/$_b" || die "cannot copy $_a into the root"
+        _a=$_inc/$_b
+      fi
+    fi
+    [ "$_a" = --from ] && _from=1
+    set -- "$@" "$_a"
+  done
+  mkdir -p "$OMK_LOGS"
+  _out=$OMK_LOGS/update.out
+  # The updater's exit status goes to a file of its own, never into the output the user reads.
+  _rcf=$OMK_LOGS/update.rc
+  rm -f "$_rcf"
+  { "$CHROOT_TOOL" run /usr/local/bin/omarkable-update update "$@" 2>&1 || echo "$?" > "$_rcf"; } | tee "$_out"
+  _rc=$(cat "$_rcf" 2>/dev/null || true)
+  rm -f "$_rcf"
+  _need=$(sed -n 's/^restart: //p' "$_out" | tail -n 1)
+  [ -n "$_rc" ] || refresh_stock_side
+  if [ "$_need" = session ] && omk_session_active; then
+    log "restarting the session for the update"
+    cmd_stop
+    cmd_start
+  fi
+  [ -z "$_rc" ] || exit "$_rc"
+}
+
+# Off-screen smoke test: never touches xochitl or the panel.
+cmd_test_headless() {
+  _secs=${1:-4}
+  need_installed
+  omk_session_active && die "a session is running; stop it first"
+  if [ -n "$(chroot_pids sway)" ]; then log "a sway already runs in the chroot; test skipped"; exit 3; fi
+  _was_mounted=0; omk_is_mounted "$R/proc" && _was_mounted=1
+  "$CHROOT_TOOL" mount
+  SWAY_PID=""; WL_SOCK=""
+  _before=" $(chroot_pids | tr '\n' ' ') "
+  cleanup_test() {
+    # Everything the test session started (bar, its supervisor, autostart services such as the
+    # LocalSend receiver), never processes that were already in the chroot before the test.
+    for _p in $(chroot_pids); do
+      case "$_before" in *" $_p "*) continue ;; esac
+      [ "$_p" = "$SWAY_PID" ] && continue
+      kill -TERM "$_p" 2>/dev/null || true
+    done
+    for _p in $(chroot_pids foot) $(chroot_pids waybar) $(chroot_pids quickshell) $(chroot_pids wvkbd-mobintl) $(chroot_pids swaybg); do
+      stop_pid "$_p" 2
+    done
+    stop_pid "$SWAY_PID" 5
+    if [ "$_was_mounted" = 0 ]; then "$CHROOT_TOOL" umount >/dev/null 2>&1 || true; fi
+  }
+  trap cleanup_test EXIT
+  mkdir -p "$OMK_LOGS"
+  : > "$OMK_LOGS/test-headless-sway.log"
+  user_logs
+  write_session_conf 0
+  _avail_before=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+  _t0=$(date +%s)
+  start_sway headless "$OMK_LOGS/test-headless-sway.log"
+  wait_for_socket || { tail -n 20 "$OMK_LOGS/test-headless-sway.log" >&2; die "sway did not start"; }
+  _t1=$(date +%s)
+  as_user swaymsg -q exec foot
+  sleep "$_secs"
+  rm -f "$R/tmp/omk-test-headless.png"
+  as_user grim /tmp/omk-test-headless.png || die "grim failed"
+  cp "$R/tmp/omk-test-headless.png" "$OMK_STATE/test-headless.png"
+  rm -f "$R/tmp/omk-test-headless.png"
+  _avail_after=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+  echo "sway up in $((_t1 - _t0)) s on $WL_SOCK"
+  echo "outputs: $(as_user swaymsg -t get_outputs -r | tr -d ' \n' | grep -o '"current_mode":{[^}]*}' | head -n 1)"
+  for _n in sway foot waybar quickshell swaybg wvkbd-mobintl; do
+    for _p in $(chroot_pids "$_n"); do echo "rss $_n pid $_p: $(rss_kb "$_p") kB"; done
+  done
+  echo "MemAvailable: before $((_avail_before / 1024)) MB, during $((_avail_after / 1024)) MB"
+  echo "screenshot: $OMK_STATE/test-headless.png"
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  start) cmd_start "$@" ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  test-headless) cmd_test_headless "$@" ;;
+  update|--update) cmd_update "$@" ;;
+  pin|resetpin|pinreset)
+    [ "$(id -u)" = 0 ] || die "must run as root"
+    case $cmd in resetpin|pinreset) set -- reset ;; esac
+    need_installed
+    "$CHROOT_TOOL" run /usr/local/bin/omarkable pin "$@" ;;
+  keys)
+    OMK_AUTHORIZED_KEYS=${OMK_AUTHORIZED_KEYS:-/home/root/.ssh/authorized_keys} OMK_STATE_DIR=$OMK_STATE \
+      exec sh "$R$OMK_SHARE_IN_ROOT/bin/omarkable-keys" "$@" ;;
+  exec)
+    [ "$(id -u)" = 0 ] || die "must run as root"
+    [ -f "$OMK_STATE/session.env" ] || die "no session is running"
+    WL_SOCK=$(sed -n 's/^WAYLAND_DISPLAY=//p' "$OMK_STATE/session.env")
+    [ $# -gt 0 ] || die "usage: omarkable exec CMD [ARGS...]"
+    as_user "$@" ;;
+  _run) cmd_run ;;
+  _poststop) cmd_poststop ;;
+  -V|--version|version)
+    # The root's VERSION file (tools/version.sh's line, written by install-light.sh and the dev
+    # loop), else the payload's copy on this side.
+    _v=$(head -n 1 "$R$OMK_SHARE_IN_ROOT/VERSION" 2>/dev/null || true)
+    [ -n "$_v" ] || _v=$(head -n 1 "$OMK_PAYLOAD/VERSION" 2>/dev/null || true)
+    echo "omarkable ${_v:-(version unknown)}" ;;
+  -h|--help|help) sed -n '2,24p' "$_self" ;;
+  *) sed -n '2,24p' "$_self" >&2; exit 2 ;;
+esac

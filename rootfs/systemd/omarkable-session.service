@@ -1,0 +1,21 @@
+[Unit]
+# omarkable session for booted (full) mode: this root runs as the system on the inactive slot,
+# so there is no xochitl to stop. Installed by setup-chroot.sh, enabled only by the full-mode
+# installer (light mode never boots this root). docs/rootfs.md "Booted mode".
+Description=omarkable desktop session (sway + panel bridge)
+After=systemd-udevd.service systemd-user-sessions.service
+Wants=systemd-udevd.service
+ConditionPathExists=/usr/local/share/omarkable/libexec/omarkable-session-booted
+
+[Service]
+Type=simple
+ExecStart=/usr/local/share/omarkable/libexec/omarkable-session-booted
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target

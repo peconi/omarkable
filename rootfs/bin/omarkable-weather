@@ -1,0 +1,4 @@
+#!/usr/bin/bash
+# One short weather line for the bar (wttr.in, location from the IP). Empty when offline.
+out=$(curl -fsS -m 10 'https://wttr.in/?format=%t+%C' 2>/dev/null | head -c 40)
+case "$out" in *"<"*|"") echo "" ;; *) echo "$out" ;; esac

@@ -1,0 +1,62 @@
+omarkable patch for Radio Atlas 52424dd (github.com/AksharP5/omarchy-radio-atlas), applied by
+apps/radio/install.sh to the pinned plugin; drop it once upstream ships a fix and the pin moves past it.
+
+Upstream issue (text for github.com/AksharP5/omarchy-radio-atlas/issues/new):
+
+Title: radio-run drops the end of a large result when the shell reads slowly ("Station data was not valid")
+
+On a slow machine (a reMarkable Paper Pro running Omarchy Shell on sway, aarch64, 4 KiB pages)
+opening the panel shows "Station data was not valid" although the world cache is valid (500
+stations, 255 KiB) and Radio Browser answers fine.
+
+radio-run gives a helper 0.1 s after it exits to drain its pipes (drain_deadline). The time radio-run
+spends blocked writing a chunk to the shell counts against that window: when the shell is busy
+(drawing the globe) and reads slowly, the window ends while the helper's pipe still holds output,
+radio-run stops forwarding and returns the helper's exit code 0. RadioProcess passes the cut JSON
+on and JSON.parse fails. On the tablet `radio-fetch world` exited with two 64 KiB chunks of
+world.json still unread (cat splices from the page cache, so the pipe held more than 64 KiB), and
+the shell got 196608 of 261496 bytes.
+
+Reproduce: `python3 radio-run 60 radio-fetch world | python3 -c 'import os,time
+b=b""
+while c := os.read(0, 16384): b += c; time.sleep(0.03)
+print(len(b))'` prints 196608 instead of the cache's size, with exit code 0.
+
+Fix: restart the drain window whenever a chunk was forwarded, so the window only ends a drain that
+has gone quiet (a leftover process holding the pipes open without writing, which is what it is
+for); the overall deadline and the output limit still bound everything. Upstream's
+tests/commands.test.py gives the same results before and after (8 of 9 pass on the tablet; the
+native QML launch test fails there both ways).
+
+---
+diff --git a/radio-run b/radio-run
+index d2d1a18..25d9c91 100644
+--- a/radio-run
++++ b/radio-run
+@@ -68,11 +68,13 @@ def main(expected_parent):
+                     diagnostic("Radio Atlas command timed out")
+                     result = 124
+                     break
++                forwarded = False
+                 for key, _ in selector.select(0.025):
+                     chunk = os.read(key.fd, 65_536)
+                     if not chunk:
+                         selector.unregister(key.fileobj)
+                         continue
++                    forwarded = True
+                     destination, remaining = key.data
+                     if len(chunk) > remaining:
+                         diagnostic("Radio Atlas command output exceeded its limit")
+@@ -93,7 +95,11 @@ def main(expected_parent):
+                             return 125
+                 code = child.poll()
+                 if code is not None:
+-                    if drain_deadline is None:
++                    # The short drain is for a leftover process that holds the pipes open
++                    # without writing. Output still arriving restarts it: a slow reader
++                    # stalls the writes above, and a helper's last chunks must not be
++                    # dropped under its success exit code.
++                    if drain_deadline is None or forwarded:
+                         drain_deadline = time.monotonic() + 0.1
+                     if not selector.get_map() or time.monotonic() >= drain_deadline:
+                         result = code if code >= 0 else 128 - code

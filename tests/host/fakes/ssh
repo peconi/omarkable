@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Fake ssh for the host tests. Records argv, simulates a reMarkable Paper Pro over USB (network state,
+# pinned host key, key and password login), then runs the remote command locally under a POSIX sh
+# inside $FAKE_DEV with the device paths rewritten. Never forwards the caller's environment secrets.
+# The tablet runs one of two systems ($FAKE_DEVCFG/os: stock, the default, or full; down = no
+# answer): full mode answers with its own host key ($FAKE_DEVCFG/full_hostkey) from the tree
+# $FAKE_DEV_FULL and accepts no password. Like ssh, the first -o value of an option wins.
+set -u
+# ssh -Q kex lists the key exchanges this client knows ($FAKE_SSH_KEX, comma-separated; classic ones by default);
+# ssh -G only checks the options (FAKE_SSH_NO_CARET=1: an ssh without the ^ form). Neither connects.
+if [ "${1:-}" = -Q ]; then
+  printf '%s\n' $(printf '%s' "${FAKE_SSH_KEX:-curve25519-sha256,diffie-hellman-group14-sha256}" | tr ',' ' ')
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = -G ]; then
+    case "$*" in *KexAlgorithms=^*) [ "${FAKE_SSH_NO_CARET:-0}" = 1 ] && { echo "command-line line 0: Bad SSH2 KexAlgorithms" >&2; exit 255; } ;; esac
+    exit 0
+  fi
+done
+: "${FAKE_LOG_DIR:?}" "${FAKE_DEV:?}" "${FAKE_DEVBIN:?}"
+mkdir -p "$FAKE_LOG_DIR/cmds"
+n=$(($(cat "$FAKE_LOG_DIR/ssh.count" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$FAKE_LOG_DIR/ssh.count"
+{
+  printf 'ssh'
+  for a in "$@"; do printf ' [%s]' "$a"; done
+  printf '\n'
+} >>"$FAKE_LOG_DIR/argv.log"
+
+key='' kh='' strict='' batch=no pubkey=yes host='' alias=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -F | -p | -l | -E | -c | -m | -b) shift 2 ;;
+    -i) key=$2; shift 2 ;;
+    -o)
+      case $2 in
+        UserKnownHostsFile=*) kh=${2#*=} ;;
+        StrictHostKeyChecking=*) [ -n "$strict" ] || strict=${2#*=} ;;
+        HostKeyAlias=*) [ -n "$alias" ] || alias=${2#*=} ;;
+        BatchMode=*) batch=${2#*=} ;;
+        PubkeyAuthentication=*) pubkey=${2#*=} ;;
+      esac
+      shift 2
+      ;;
+    -t | -tt | -T | -n | -q | -4 | -6 | -C | -A | -a | -x) shift ;;
+    -*) echo "fake ssh: unsupported option $1" >&2; exit 98 ;;
+    *) host=$1; shift; break ;;
+  esac
+done
+[ -n "$strict" ] || strict=ask
+cmd="$*"
+hn=${host#*@}
+system=$(cat "${FAKE_DEVCFG:-/nonexistent}/os" 2>/dev/null || echo stock)
+[ "$system" = down ] && FAKE_NET=down
+case ${FAKE_NET:-up} in
+  down) echo "ssh: connect to host $hn port 22: Operation timed out" >&2; exit 255 ;;
+  refused) echo "ssh: connect to host $hn port 22: Connection refused" >&2; exit 255 ;;
+esac
+[ -n "$kh" ] || { echo "fake ssh: the installer must pass UserKnownHostsFile" >&2; exit 98; }
+if [ "$system" = full ]; then
+  hk=$(cat "$FAKE_DEVCFG/full_hostkey" 2>/dev/null || echo "ssh-ed25519 AAAAC3NzaFAKEFULLKEY")
+  root=${FAKE_DEV_FULL:?}
+else
+  hk=${FAKE_HOSTKEY:-ssh-ed25519 AAAAC3NzaFAKEHOSTKEYONE}
+  root=$FAKE_DEV
+fi
+name=${alias:-$hn}
+echo "$system" >>"$FAKE_LOG_DIR/systems.log"
+line=$(awk -v h="$name" '$1 == h' "$kh" 2>/dev/null)
+if [ -n "$line" ]; then
+  if [ "$line" != "$name $hk" ]; then
+    printf '%s\n' '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' \
+      '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' \
+      '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' 'Host key verification failed.' >&2
+    exit 255
+  fi
+else
+  case $strict in
+    accept-new | no) echo "$name $hk" >>"$kh" ;;
+    *) echo "Host key verification failed." >&2; exit 255 ;;
+  esac
+fi
+ak=$FAKE_DEV/home/root/.ssh/authorized_keys
+authed=no
+if [ "$pubkey" = yes ] && [ -n "$key" ] && [ -f "$key.pub" ] && [ -f "$ak" ] && grep -qxF "$(cat "$key.pub")" "$ak"; then
+  authed=key
+fi
+if [ "$authed" = no ]; then
+  if [ "$batch" = yes ] || [ "$system" = full ]; then echo "root@$hn: Permission denied (publickey)." >&2; exit 255; fi
+  if [ -z "${SSH_ASKPASS:-}" ] || [ "${SSH_ASKPASS_REQUIRE:-}" != force ]; then
+    echo "fake ssh: would prompt for a password on the terminal (no askpass)" >&2
+    exit 97
+  fi
+  pw=$("$SSH_ASKPASS" "root@$hn's password: ")
+  if [ "$pw" = "${FAKE_ROOT_PW:-}" ]; then
+    echo password-auth:ok >>"$FAKE_LOG_DIR/auth.log"
+    authed=password
+  else
+    echo password-auth:fail >>"$FAKE_LOG_DIR/auth.log"
+    echo "root@$hn: Permission denied (publickey,password)." >&2
+    exit 255
+  fi
+fi
+unset pw OMK_ASKPASS_SECRET SSH_ASKPASS SSH_ASKPASS_REQUIRE
+printf '%s\n' "$cmd" >"$FAKE_LOG_DIR/cmds/$n.cmd"
+rw() {
+  # /proc/ goes through a placeholder first, so /proc/sys/... is not rewritten twice by the /sys/ rule.
+  # /root/.ssh (full mode's root) through a placeholder too, so /home/root/.ssh is rewritten once.
+  sed -e "s#/home/root#@OMKHOMEROOT@#g" -e "s#/root/\\.ssh#$root/root/.ssh#g" -e "s#@OMKHOMEROOT@#$root/home/root#g" \
+    -e "s#/var/lib/omarkable/state#$root/var/lib/omarkable/state#g" -e "s#/proc/#@OMKPROC@#g" \
+    -e "s#/sys/#$root/sys/#g" -e "s#@OMKPROC@#$root/proc/#g" -e "s#/etc/os-release#$root/etc/os-release#g" \
+    -e "s#/run/#$root/run/#g" -e "s#/usr/bin/omarkable-#$root/usr/bin/omarkable-#g"
+}
+devsh=/bin/sh
+[ -x /bin/dash ] && devsh=/bin/dash
+mkdir -p "$root/home/root"
+cd "$root/home/root" || exit 99
+PATH=$FAKE_DEVBIN:$PATH
+export PATH
+if [ "$cmd" = "sh -s" ]; then
+  script=$(cat)
+  printf '%s\n' "$script" >"$FAKE_LOG_DIR/cmds/$n.stdin"
+  printf '%s\n' "$script" | rw | "$devsh" -s
+else
+  rcmd=$(printf '%s' "$cmd" | rw)
+  "$devsh" -c "$rcmd"
+fi

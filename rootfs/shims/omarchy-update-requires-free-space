@@ -1,0 +1,61 @@
+#!/bin/bash
+# omarchy-update-requires-free-space (omarkable shim): upstream's free-space check before `omarchy update`,
+# with thresholds that fit this tablet. Linked into /usr/local/bin, which comes before /usr/bin on PATH,
+# so upstream's omarchy-update finds it in place of its own; upstream's file stays as it ships.
+#
+# Upstream asks for 10 GiB free on / (room for a Snapper snapshot on a desktop's btrfs root and for the
+# downloads in pacman's cache on that same root). This device has no Snapper (omarchy-snapshot answers
+# 127 and the update goes on), full mode's root is a 4 GiB slot with about 1.2 GiB free, and pacman's
+# cache is bound from the reMarkable's data partition (omarkable-storage, docs/storage.md), so the 10 GiB
+# rule refuses every update. What an update needs here, measured (docs/update.md section 6):
+#   - on /: room for the upgraded files. pacman's own CheckSpace refuses a transaction that does not fit
+#     before it changes anything; this check is the early, readable answer: 500 MiB.
+#   - where pacman keeps its downloads (CacheDir): every package of the tablet downloaded again came to
+#     1555 MiB, so 2 GiB.
+#   - when the cache is on / itself (the data partition is not mounted, or light mode, whose root lives on
+#     the reMarkable's data partition anyway): both on /, 2.5 GiB.
+# OMARCHY_UPDATE_FORCE=1 skips the check, as upstream's does. OMK_UPDATE_ROOT_MIN_MB and
+# OMK_UPDATE_CACHE_MIN_MB change the thresholds (MiB). Exit 0 enough space (or it cannot be measured, as
+# upstream), 1 not enough.
+set -u
+
+[[ ${OMARCHY_UPDATE_FORCE:-0} == 1 ]] && exit 0
+
+root_min=${OMK_UPDATE_ROOT_MIN_MB:-500}
+cache_min=${OMK_UPDATE_CACHE_MIN_MB:-2048}
+[[ $root_min =~ ^[0-9]+$ ]] || root_min=500
+[[ $cache_min =~ ^[0-9]+$ ]] || cache_min=2048
+
+# "MOUNTPOINT AVAIL_MIB" of the filesystem holding PATH (the nearest existing folder).
+fs_of() {
+  local p=$1
+  while [[ ! -e $p && $p == /?* ]]; do p=${p%/*}; [[ -n $p ]] || p=/; done
+  df --output=target,avail --block-size=1M -- "$p" 2>/dev/null | tail -n 1 | awk 'NF == 2 && $2 ~ /^[0-9]+$/ { print $1, $2 }'
+}
+mib() { if (( $1 >= 1024 )); then awk -v m="$1" 'BEGIN { printf "%.1f GiB", m / 1024 }'; else echo "$1 MiB"; fi; }
+
+cache=$(pacman-conf CacheDir 2>/dev/null | head -n 1)
+cache=${cache:-/var/cache/pacman/pkg/}
+read -r root_mp root_free < <(fs_of /) || true
+read -r cache_mp cache_free < <(fs_of "$cache") || true
+# Cannot measure: let the update go on, as upstream does; pacman's CheckSpace still guards the transaction.
+[[ -n ${root_free:-} && -n ${cache_free:-} ]] || exit 0
+
+if [[ $cache_mp == "$root_mp" ]]; then
+  need=$((root_min + cache_min))
+  (( root_free >= need )) && exit 0
+  echo "You need at least $(mib "$need") free to safely update Omarchy: $(mib "$root_min") for the system and $(mib "$cache_min") for pacman's downloads, which are on the system's own partition here ($cache). Free now: $(mib "$root_free")."
+  if [[ -x /usr/lib/omarkable/full/boot-ok ]]; then
+    echo "In full mode the downloads belong on the reMarkable's data partition, which is not mounted now: see omarkable-storage status (docs/storage.md)."
+  fi
+  echo "Make room with: sudo paccache -rk0 (the downloaded packages), or remove packages you do not need."
+  exit 1
+fi
+
+short=""
+(( root_free >= root_min )) || short+="$(mib "$root_min") on the system partition (/, free now: $(mib "$root_free")). "
+(( cache_free >= cache_min )) || short+="$(mib "$cache_min") where pacman keeps its downloads ($cache, free now: $(mib "$cache_free")). "
+[[ -z $short ]] && exit 0
+echo "You need at least ${short% }"
+echo "Make room with: sudo paccache -rk0 (the downloaded packages), or remove packages you do not need."
+exit 1

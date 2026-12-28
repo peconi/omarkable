@@ -1,0 +1,236 @@
+#!/usr/bin/bash
+# omarkable-sysinfo FIELD: one line of tablet information for fastfetch (apps/fastfetch).
+# Every value is read at run time from sysfs, procfs and omarkable's own files; the panel's size
+# and the GPU's name come from a table keyed on the device-tree model and SoC id, because the stock
+# kernel exposes neither (the panel sits behind the e-ink engine, the GPU node is absent).
+#
+# Fields: tablet soc gpu display light battery pen keyboard wifi emmc os mode kernel theme installed
+#         all (every field as "field: value", for checking by hand)
+# Prints nothing (exit 0) when a value is unknown, so fastfetch hides the row.
+# OMK_SYSFS / OMK_PROCFS / OMK_ROOTDIR point the reads elsewhere (tests).
+set -u
+SYS=${OMK_SYSFS:-/sys}
+PROC=${OMK_PROCFS:-/proc}
+ROOTDIR=${OMK_ROOTDIR:-}
+SHARE=$ROOTDIR/usr/local/share/omarkable
+STATE=$ROOTDIR/var/lib/omarkable/state
+
+rd() { local v=; IFS= read -r v 2>/dev/null < "$1" || [ -n "$v" ] || return 1; printf '%s' "$v"; }
+model() { local m; m=$(tr -d '\0' < "$PROC/device-tree/model" 2>/dev/null) || m=; [ -n "$m" ] || m=$(rd "$SYS/devices/soc0/machine") || m=; printf '%s' "$m"; }
+is_paper_pro() { [ "$(model)" = "reMarkable Ferrari" ]; }
+pct() { [ -n "$1" ] && [ -n "$2" ] && [ "$2" -gt 0 ] 2>/dev/null && echo $(( $1 * 100 / $2 )); }
+
+f_tablet() {
+  local m; m=$(model)
+  case $m in
+    "reMarkable Ferrari") echo "reMarkable Paper Pro" ;;
+    "") return 0 ;;
+    *) echo "$m" ;;
+  esac
+}
+
+f_soc() {
+  local id name n part core max out
+  id=$(rd "$SYS/devices/soc0/soc_id") || id=
+  case $id in
+    i.MX8MM) name="NXP i.MX 8M Mini" ;;
+    i.MX8MN) name="NXP i.MX 8M Nano" ;;
+    i.MX8MP) name="NXP i.MX 8M Plus" ;;
+    i.MX8MQ) name="NXP i.MX 8M Quad" ;;
+    "") name=$(awk -F': ' '/^(Hardware|model name)/ { print $2; exit }' "$PROC/cpuinfo" 2>/dev/null) ;;
+    *) name=$id ;;
+  esac
+  n=$(grep -c '^processor' "$PROC/cpuinfo" 2>/dev/null) || n=0
+  part=$(awk -F': ' '/^CPU part/ { print $2; exit }' "$PROC/cpuinfo" 2>/dev/null)
+  case $part in
+    0xd03) core=Cortex-A53 ;; 0xd04) core=Cortex-A35 ;; 0xd05) core=Cortex-A55 ;;
+    0xd07) core=Cortex-A57 ;; 0xd08) core=Cortex-A72 ;; 0xd09) core=Cortex-A73 ;;
+    *) core=${part:+core $part} ;;
+  esac
+  max=$(rd "$SYS/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") || max=
+  out=$name
+  if [ "$n" -gt 0 ]; then out="${out:+$out, }${n}x ${core:-core}"; fi
+  [ -n "$max" ] && out="$out @ $(awk -v k="$max" 'BEGIN { printf "%.2f GHz", k / 1e6 }')"
+  [ -n "$out" ] && echo "$out"
+}
+
+f_gpu() {
+  local id d drv used=0
+  id=$(rd "$SYS/devices/soc0/soc_id") || id=
+  # A GPU driver would show up as the Vivante kernel driver's device or an etnaviv DRM node.
+  [ -e "$ROOTDIR/dev/galcore" ] && used=1
+  for d in "$SYS"/class/drm/renderD* "$SYS"/class/drm/card*; do
+    [ -e "$d/device/driver" ] || continue
+    drv=$(basename "$(readlink "$d/device/driver")")
+    [ "$drv" = etnaviv ] && used=1
+  done
+  case $id in
+    i.MX8MM) [ "$used" = 1 ] && echo "Vivante GC600 (GCNanoUltra)" || echo "Vivante GC600, not used (software rendering)" ;;
+    *) [ "$used" = 1 ] && echo "Vivante (etnaviv)" ;;
+  esac
+}
+
+f_display() {
+  is_paper_pro && echo '11.8" Gallery 3 color e-ink, 2160x1620, 229 ppi'
+}
+
+f_light() {
+  local d=$SYS/class/backlight/rm_frontlight b m
+  [ -d "$d" ] || d=$(ls -d "$SYS"/class/backlight/*frontlight* 2>/dev/null | head -n 1)
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  b=$(rd "$d/actual_brightness") || b=$(rd "$d/brightness") || return 0
+  m=$(rd "$d/max_brightness") || return 0
+  # Same rounding as the top bar (omarkable-status light), so the two agree on a screenshot.
+  if [ "$b" = 0 ]; then echo "off"; else echo "$(pct "$b" "$m")%"; fi
+}
+
+f_battery() {
+  local b=$SYS/class/power_supply/max1726x_battery c cap st on cst out
+  [ -d "$b" ] || b=$(grep -l '^Battery$' "$SYS"/class/power_supply/*/type 2>/dev/null | head -n 1 | xargs -r dirname)
+  [ -n "$b" ] && [ -r "$b/capacity" ] || return 0
+  cap=$(rd "$b/capacity") || return 0
+  st=$(rd "$b/status") || st=Unknown
+  on=0 cst=
+  for c in "$SYS"/class/power_supply/*charger*; do
+    [ -r "$c/online" ] || continue
+    [ "$(rd "$c/online")" = 1 ] && on=1 && cst=$(rd "$c/status")
+  done
+  case $st in
+    Charging) out="$cap%, charging" ;;
+    Full) out="$cap%, full" ;;
+    *) if [ "$on" = 1 ]; then
+         if [ "$cst" = Full ] || [ "$cap" -ge 100 ]; then out="$cap%, full, on USB power"; else out="$cap%, on USB power"; fi
+       else out="$cap%, on battery"; fi ;;
+  esac
+  echo "$out"
+}
+
+f_pen() {
+  local p cap st
+  for p in "$SYS"/class/power_supply/elants-marker-battery "$SYS"/class/power_supply/*marker-battery; do
+    [ -r "$p/present" ] || continue
+    [ "$(rd "$p/present")" = 1 ] || continue
+    cap=$(rd "$p/capacity") || cap=
+    st=$(rd "$p/status") || st=
+    case $st in Charging) st=", charging" ;; Full) st=", full" ;; *) st= ;; esac
+    echo "Marker${cap:+ $cap%}$st"
+    return 0
+  done
+  ls -d "$SYS"/class/power_supply/*marker-battery >/dev/null 2>&1 && echo "Marker not connected"
+}
+
+f_keyboard() {
+  if grep -q '^N: Name="rM_Keyboard"' "$PROC/bus/input/devices" 2>/dev/null; then
+    echo "reMarkable Type Folio"
+  elif is_paper_pro; then
+    echo "Type Folio not attached"
+  fi
+}
+
+f_wifi() {
+  local n d id chip drv st
+  for n in "$SYS"/class/net/*; do
+    [ -d "$n/wireless" ] || [ -d "$n/phy80211" ] || continue
+    d=$n/device
+    id=$(sed -n 's/^SDIO_ID=//p' "$d/uevent" 2>/dev/null)
+    # SDIO ids as in Linux's include/linux/mmc/sdio_ids.h.
+    case $id in
+      0471:0205) chip="NXP IW612, Wi-Fi 6" ;;
+      "") chip=$(sed -n 's/^SDIO_INFO1=//p' "$d/uevent" 2>/dev/null) ;;
+      *) chip="SDIO $id" ;;
+    esac
+    [ -n "$chip" ] || { drv=$(basename "$(readlink "$d/driver" 2>/dev/null)"); chip=${drv:-$(basename "$n")}; }
+    st=$(rd "$n/operstate") || st=
+    case $st in up) st="connected" ;; down|dormant) st="not connected" ;; *) st= ;; esac
+    echo "$chip${st:+, $st}"
+    return 0
+  done
+}
+
+f_emmc() {
+  local b s
+  for b in "$SYS"/block/mmcblk[0-9]; do
+    [ "$(rd "$b/device/type")" = MMC ] || continue
+    s=$(rd "$b/size") || continue
+    awk -v s="$s" -v n="$(rd "$b/device/name")" 'BEGIN { printf "%.2f GiB eMMC%s\n", s * 512 / 1073741824, (n != "" ? " (" n ")" : "") }'
+    return 0
+  done
+}
+
+# Light mode: the root is a directory of the tablet's /home, seen through a bind mount, so the
+# mount at / has a non-/ root field in mountinfo. Full mode boots this root from its own slot.
+in_chroot() { awk '$5 == "/" { r = $4 } END { exit !(r != "" && r != "/") }' "$PROC/self/mountinfo" 2>/dev/null; }
+mode() {
+  local m
+  m=$(cut -d' ' -f1 "$STATE/installed" 2>/dev/null) || m=
+  # The booted slot first: full mode's state/ is a copy of light mode's, so its installed marker
+  # still says light.
+  if in_chroot; then echo light
+  elif [ -e "$ROOTDIR/usr/lib/omarkable/full/boot-ok" ]; then echo full
+  elif [ -n "$m" ]; then echo "$m"; else echo full; fi
+}
+f_mode() {
+  case $(mode) in
+    light) echo "light, beside the stock reMarkable OS" ;;
+    full) echo "full, on the spare system slot" ;;
+    *) mode ;;
+  esac
+}
+
+installed_date() {
+  local t
+  t=$(stat -c %Y "$SHARE" 2>/dev/null) || return 1
+  date -d "@$t" +%F
+}
+f_os() {
+  local v base
+  # The VERSION file (vTRAIN.N-SHA7 from tools/version.sh, written by the installer and the dev loop).
+  v=$(rd "$SHARE/VERSION" 2>/dev/null) || v=
+  [ -n "$v" ] || v="(version unknown)"
+  # The base system as its filesystem package ships it: /etc/os-release can be rewritten by
+  # packages installed on top (Omarchy's settings package names the system Omarchy there).
+  base=$(. "$ROOTDIR/usr/lib/os-release" 2>/dev/null && echo "${NAME:-}")
+  [ -n "$base" ] || base=$(. "$ROOTDIR/etc/os-release" 2>/dev/null && echo "${NAME:-}")
+  echo "omarkable $v on ${base:-Linux}"
+}
+
+f_installed() {
+  local d days
+  d=$(installed_date) || return 0
+  days=$(( ($(date +%s) - $(date -d "$d" +%s)) / 86400 ))
+  case $days in 0) echo "$d (today)" ;; 1) echo "$d (yesterday)" ;; *) echo "$d ($days days ago)" ;; esac
+}
+
+f_kernel() {
+  local r; r=$(uname -r)
+  case $r in
+    *imx8mm-ferrari*) echo "Linux ${r%%+*} (reMarkable's stock kernel)" ;;
+    *) echo "Linux $r" ;;
+  esac
+}
+
+f_theme() {
+  local t name style sname
+  t=$(readlink "${HOME:-/nonexistent}/.local/state/omarchy/current/theme" 2>/dev/null) || t=
+  case $t in
+    */omarkable-theme/eink) name="omarkable e-ink" ;;
+    "") name= ;;
+    *) name=$(basename "$t") ;;
+  esac
+  sname=
+  if command -v omarkable-brand >/dev/null 2>&1; then
+    style=$(omarkable-brand style 2>/dev/null)
+    sname=$(omarkable-brand styles 2>/dev/null | awk -F'\t' -v s="$style" '$1 == s { print $2; exit }')
+  fi
+  if [ -n "$name" ] && [ -n "${sname:-}" ]; then echo "$name, $sname"
+  elif [ -n "$name$sname" ]; then echo "$name$sname"; fi
+}
+
+FIELDS="tablet soc gpu display light battery pen keyboard wifi emmc os mode kernel theme installed"
+# fastfetch shows stderr too, so nothing goes there except the usage line.
+case ${1:-} in
+  all) for f in $FIELDS; do printf '%-9s %s\n' "$f:" "$("f_$f" 2>/dev/null)"; done ;;
+  tablet|soc|gpu|display|light|battery|pen|keyboard|wifi|emmc|os|mode|kernel|theme|installed) "f_$1" 2>/dev/null || true ;;
+  *) echo "usage: omarkable-sysinfo {$(echo "$FIELDS" | tr ' ' '|')|all}" >&2; exit 2 ;;
+esac
+exit 0

@@ -1,0 +1,1502 @@
+{
+  "schema": 1,
+  "project": "omarkable",
+  "device": "reMarkable Paper Pro (i.MX 8M Mini QuadLite, 4x Cortex-A53, 2 GB LPDDR4, eMMC, NXP IW611 Wi-Fi 6, color e-ink 2160x1620 at 229 ppi)",
+  "software": {
+    "mode": "full mode",
+    "kernel": "6.12.49-omarkable-3.29.1.0",
+    "os_version": "1.0.246",
+    "panel_bridge": "omarkable-panel 0.4.0"
+  },
+  "generated_by": "tools/bench/perf/perf-report.py from tools/bench/results/2026-12-25-perf/results.jsonl",
+  "metrics": [
+    {
+      "id": "start_to_os",
+      "group": "Start to OS",
+      "metric": "Restart to the usable desktop (start to OS)",
+      "value": 32.94,
+      "unit": "s",
+      "runs": [
+        32.94,
+        33.71,
+        32.28
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "A real restart from the omarkable desktop: `systemctl reboot` over SSH, timed on the computer from the command until the panel image (the bridge's `dump`, polled about 5 times a second from the moment SSH answers) shows the bar. Tablet times are put on the computer's clock with SYNC lines (CLOCK_BOOTTIME read on the tablet, stamped on arrival; the smallest offset wins). Includes the old system's shutdown and the firmware, so a start from power-off is shorter by the shutdown time. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "start_to_bar_first",
+      "group": "Start to OS",
+      "metric": "Restart to the first bar items on the panel",
+      "value": 28.73,
+      "unit": "s",
+      "runs": [
+        28.02,
+        29.43,
+        28.89,
+        29.48,
+        28.33,
+        28.58
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "A real restart from the omarkable desktop: `systemctl reboot` over SSH, timed on the computer from the command until the panel image (the bridge's `dump`, polled about 5 times a second from the moment SSH answers) shows the bar. Tablet times are put on the computer's clock with SYNC lines (CLOCK_BOOTTIME read on the tablet, stamped on arrival; the smallest offset wins). Includes the old system's shutdown and the firmware, so a start from power-off is shorter by the shutdown time. Here the first panel image with any of the bar's items (more than 3000 dark pixels along its edge).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "poweron_to_desktop",
+      "group": "Start to OS",
+      "metric": "Power-on to the usable desktop (ESTIMATE)",
+      "value": 28.88,
+      "unit": "s",
+      "runs": [
+        28.95,
+        28.88,
+        28.61
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "Firmware and kernel loading plus the kernel start to the usable desktop, per restart: what a start from power-off takes once the power key is pressed (the key's own hold time not counted). An estimate because a cold start was not timed (nobody at the tablet to press the key).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "kernel_to_desktop",
+      "group": "Start to OS",
+      "metric": "Kernel start to the usable desktop",
+      "value": 24.71,
+      "unit": "s",
+      "runs": [
+        24.78,
+        24.71,
+        24.42
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "CLOCK_BOOTTIME on the tablet (0 = the kernel's clock starts) when the panel image first showed the bar, same runs as the restart. Firmware (SPL, Arm Trusted Firmware, OP-TEE, U-Boot) and loading the kernel come before it.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "firmware",
+      "group": "Start to OS",
+      "metric": "Firmware and kernel loading (ESTIMATE)",
+      "value": 4.17,
+      "unit": "s",
+      "runs": [
+        4.17,
+        4.17,
+        4.17,
+        4.17,
+        4.21,
+        4.19
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "The time from the restart command to the kernel's clock starting (SYNC lines), minus the shutdown part below: SPL, Arm Trusted Firmware, OP-TEE, U-Boot, loading and unpacking the kernel (plus systemd's last shutdown steps after journald stops).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "shutdown",
+      "group": "Start to OS",
+      "metric": "Shutdown part of the restart",
+      "value": 3.88,
+      "unit": "s",
+      "runs": [
+        3.44,
+        4.6,
+        3.98,
+        4.83,
+        3.78,
+        3.67
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "The previous boot's last journal entry (`journalctl -b -1`), on the computer's clock through SYNC lines taken before the restart, minus the restart command's time (systemd's last steps after journald stops are not in it).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "start_to_os_from_remarkable",
+      "group": "Start to OS",
+      "metric": "From the reMarkable software to the usable omarkable desktop",
+      "value": 57.68,
+      "unit": "s",
+      "runs": [
+        57.68,
+        57.37,
+        58.1
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "switch_plan",
+      "group": "Start to OS",
+      "metric": "Switch: the dry run (plan)",
+      "value": 12.87,
+      "unit": "s",
+      "runs": [
+        12.85,
+        12.92,
+        12.87
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "switch_execute",
+      "group": "Start to OS",
+      "metric": "Switch: performing the plan until the reMarkable side goes down",
+      "value": 14.55,
+      "unit": "s",
+      "runs": [
+        14.55,
+        14.36,
+        14.7
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "switch_kernel_to_desktop",
+      "group": "Start to OS",
+      "metric": "Switch: kernel start to the usable desktop",
+      "value": 24.86,
+      "unit": "s",
+      "runs": [
+        24.86,
+        24.64,
+        25.06
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "CLOCK_BOOTTIME on the tablet (0 = the kernel's clock starts) when the panel image first showed the bar, same runs as the restart. Firmware (SPL, Arm Trusted Firmware, OP-TEE, U-Boot) and loading the kernel come before it.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "to_remarkable",
+      "group": "Start to OS",
+      "metric": "Restart into the reMarkable software (until xochitl runs)",
+      "value": 21.65,
+      "unit": "s",
+      "runs": [
+        21.9,
+        21.4
+      ],
+      "stat": "median of 2",
+      "headline": false,
+      "method": "`omarkable-reboot-to-remarkable --yes` in full mode, timed on the computer until `systemctl is-active xochitl` answers active on the reMarkable side (polled once a second; xochitl then still draws its own first screen).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "systemd_kernel",
+      "group": "Start to OS",
+      "metric": "systemd-analyze: kernel",
+      "value": 0.31,
+      "unit": "s",
+      "runs": [
+        0.31,
+        0.3,
+        0.33,
+        0.32,
+        0.31,
+        0.31
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "`systemd-analyze time` after each restart (kernel and userspace; no firmware figure on this board).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "systemd_userspace",
+      "group": "Start to OS",
+      "metric": "systemd-analyze: userspace",
+      "value": 19.53,
+      "unit": "s",
+      "runs": [
+        19.42,
+        19.55,
+        19.61,
+        19.43,
+        19.62,
+        19.51
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "`systemd-analyze time` after each restart (kernel and userspace; no firmware figure on this board).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "sd_session_start",
+      "group": "Start to OS",
+      "metric": "systemd: the desktop service starts",
+      "value": 9.19,
+      "unit": "s",
+      "runs": [
+        9.14,
+        9.23,
+        9.29,
+        9.11,
+        9.29,
+        9.03
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "`systemd-analyze critical-chain omarkable-session.service` and `blame` after each restart (raw output in `tools/bench/results/2026-12-25-perf/raw/systemd-analyze.txt`): the desktop service waits for omarkable-storage, which opens the home on the reMarkable's data partition with the reMarkable's own key (OP-TEE) and is the longest step before it; userspace times count from systemd's start.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "sd_storage",
+      "group": "Start to OS",
+      "metric": "systemd: opening the home (omarkable-storage)",
+      "value": 5.28,
+      "unit": "s",
+      "runs": [
+        5.27,
+        5.35,
+        5.29,
+        5.29,
+        5.23,
+        5.21
+      ],
+      "stat": "median of 6",
+      "headline": false,
+      "method": "`systemd-analyze critical-chain omarkable-session.service` and `blame` after each restart (raw output in `tools/bench/results/2026-12-25-perf/raw/systemd-analyze.txt`): the desktop service waits for omarkable-storage, which opens the home on the reMarkable's data partition with the reMarkable's own key (OP-TEE) and is the longest step before it; userspace times count from systemd's start.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_seq_read",
+      "group": "Storage",
+      "metric": "Sequential read (home, encrypted)",
+      "value": 300.6,
+      "unit": "MB/s",
+      "runs": [
+        300.6,
+        301.4,
+        300.1
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "fio 3 on a 512 MiB file in a scratch folder of the home (`/home/omk`, on the reMarkable's data partition, ext4 inside its dm-crypt mapping, so encryption is included), O_DIRECT, libaio. Sequential: 1 MiB blocks, queue depth 8, the page cache dropped first, the write with an fsync at the end. Random: 4 KiB blocks, 20 s each at queue depth 32 (15 s at depth 1). The file and folder are deleted after each run.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_seq_write",
+      "group": "Storage",
+      "metric": "Sequential write (home, encrypted)",
+      "value": 189.8,
+      "unit": "MB/s",
+      "runs": [
+        190.9,
+        189.8,
+        181.6
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "fio 3 on a 512 MiB file in a scratch folder of the home (`/home/omk`, on the reMarkable's data partition, ext4 inside its dm-crypt mapping, so encryption is included), O_DIRECT, libaio. Sequential: 1 MiB blocks, queue depth 8, the page cache dropped first, the write with an fsync at the end. Random: 4 KiB blocks, 20 s each at queue depth 32 (15 s at depth 1). The file and folder are deleted after each run.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_rand_read_qd32",
+      "group": "Storage",
+      "metric": "Random 4K read, queue depth 32",
+      "value": 9586,
+      "unit": "IOPS",
+      "runs": [
+        9588,
+        9586,
+        9417
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "fio 3 on a 512 MiB file in a scratch folder of the home (`/home/omk`, on the reMarkable's data partition, ext4 inside its dm-crypt mapping, so encryption is included), O_DIRECT, libaio. Sequential: 1 MiB blocks, queue depth 8, the page cache dropped first, the write with an fsync at the end. Random: 4 KiB blocks, 20 s each at queue depth 32 (15 s at depth 1). The file and folder are deleted after each run.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_rand_write_qd32",
+      "group": "Storage",
+      "metric": "Random 4K write, queue depth 32",
+      "value": 4018,
+      "unit": "IOPS",
+      "runs": [
+        4018,
+        3812,
+        4018
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "fio 3 on a 512 MiB file in a scratch folder of the home (`/home/omk`, on the reMarkable's data partition, ext4 inside its dm-crypt mapping, so encryption is included), O_DIRECT, libaio. Sequential: 1 MiB blocks, queue depth 8, the page cache dropped first, the write with an fsync at the end. Random: 4 KiB blocks, 20 s each at queue depth 32 (15 s at depth 1). The file and folder are deleted after each run.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_rand_read_qd1",
+      "group": "Storage",
+      "metric": "Random 4K read, queue depth 1",
+      "value": 3187,
+      "unit": "IOPS",
+      "runs": [
+        3187,
+        3260,
+        3157
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "fio 3 on a 512 MiB file in a scratch folder of the home (`/home/omk`, on the reMarkable's data partition, ext4 inside its dm-crypt mapping, so encryption is included), O_DIRECT, libaio. Sequential: 1 MiB blocks, queue depth 8, the page cache dropped first, the write with an fsync at the end. Random: 4 KiB blocks, 20 s each at queue depth 32 (15 s at depth 1). The file and folder are deleted after each run.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "disk_raw_read",
+      "group": "Storage",
+      "metric": "Sequential read (raw eMMC)",
+      "value": 247.2,
+      "unit": "MB/s",
+      "runs": [
+        244.0,
+        274.9,
+        247.2
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "`dd if=/dev/mmcblk0 of=/dev/null bs=1M count=512 skip=2048 iflag=direct`: the eMMC itself, read only, with no file system and no encryption in between.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "wifi_down",
+      "group": "Network",
+      "metric": "Wi-Fi download (LAN peer to tablet)",
+      "value": 300.3,
+      "unit": "Mbit/s",
+      "runs": [
+        330.9,
+        300.3,
+        238.7
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "iperf3 3 between the tablet (client) and a Mac mini on the same home network (server; the mini wired to the router), 10 s per direction, one TCP stream, default window; the receiver's figure. The tablet's signal and bit rate from `iw dev wlan0 link` around the runs.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "wifi_signal_dbm": [
+          -55.0,
+          -59.0
+        ],
+        "wifi_freq_mhz": 5180.0,
+        "wifi_tx_mode": "HE-MCS 11",
+        "wifi_width_mhz": 80,
+        "wifi_power_save": "off"
+      }
+    },
+    {
+      "id": "wifi_up",
+      "group": "Network",
+      "metric": "Wi-Fi upload (tablet to LAN peer)",
+      "value": 177.3,
+      "unit": "Mbit/s",
+      "runs": [
+        169.4,
+        177.3,
+        209.5
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "iperf3 3 between the tablet (client) and a Mac mini on the same home network (server; the mini wired to the router), 10 s per direction, one TCP stream, default window; the receiver's figure. The tablet's signal and bit rate from `iw dev wlan0 link` around the runs.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "wifi_signal_dbm": [
+          -55.0,
+          -59.0
+        ],
+        "wifi_freq_mhz": 5180.0,
+        "wifi_tx_mode": "HE-MCS 11",
+        "wifi_width_mhz": 80,
+        "wifi_power_save": "off"
+      }
+    },
+    {
+      "id": "internet_download",
+      "group": "Network",
+      "metric": "Internet download (one file from a CDN)",
+      "value": 30.55,
+      "unit": "MB/s",
+      "runs": [
+        32.05,
+        30.55,
+        26.4
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "One `curl` download of 99 MB from Cloudflare's speed test endpoint (`https://speed.cloudflare.com/__down?bytes=99000000`; it refuses 100 MB and more) over Wi-Fi to /dev/null, curl's own average speed, so it includes the connection setup and TCP's ramp-up. The home's own internet link, not only the tablet, sets this number.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all, then off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "wifi_signal_dbm": [
+          -55.0,
+          -59.0
+        ],
+        "wifi_freq_mhz": 5180.0,
+        "wifi_tx_mode": "HE-MCS 11",
+        "wifi_width_mhz": 80,
+        "wifi_power_save": "off"
+      }
+    },
+    {
+      "id": "wifi_signal",
+      "group": "Network",
+      "metric": "Wi-Fi signal during the tests",
+      "value": -57,
+      "unit": "dBm",
+      "runs": [
+        -55,
+        -59
+      ],
+      "stat": "median of 2",
+      "headline": false,
+      "method": "`iw dev wlan0 link` signal before and after the iperf3 runs.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "wifi_signal_dbm": [
+          -55.0,
+          -59.0
+        ],
+        "wifi_freq_mhz": 5180.0,
+        "wifi_tx_mode": "HE-MCS 11",
+        "wifi_width_mhz": 80,
+        "wifi_power_save": "off"
+      }
+    },
+    {
+      "id": "usb_to_tablet",
+      "group": "Network",
+      "metric": "USB cable: scp to the tablet",
+      "value": 30.4,
+      "unit": "MB/s",
+      "runs": [
+        24.9,
+        30.4,
+        31.1
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`scp` of a 100 MB file of random bytes between the computer (a MacBook) and the tablet over the USB-C cable (the USB Ethernet gadget), to the tablet's RAM (`/tmp`) and back, timed on the computer; SSH's cipher in the conditions.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "ssh_cipher": "chacha20-poly1305@openssh.com"
+      }
+    },
+    {
+      "id": "usb_from_tablet",
+      "group": "Network",
+      "metric": "USB cable: scp from the tablet",
+      "value": 27.5,
+      "unit": "MB/s",
+      "runs": [
+        26.4,
+        27.5,
+        28.0
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`scp` of a 100 MB file of random bytes between the computer (a MacBook) and the tablet over the USB-C cable (the USB Ethernet gadget), to the tablet's RAM (`/tmp`) and back, timed on the computer; SSH's cipher in the conditions.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "ssh_cipher": "chacha20-poly1305@openssh.com"
+      }
+    },
+    {
+      "id": "launch_foot",
+      "group": "App launch",
+      "metric": "Terminal (foot): first frame on the panel",
+      "value": 0.51,
+      "unit": "s",
+      "runs": [
+        0.51,
+        0.51,
+        0.51
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_foot_settled",
+      "group": "App launch",
+      "metric": "Terminal (foot): panel settled",
+      "value": 5.85,
+      "unit": "s",
+      "runs": [
+        5.43,
+        5.85,
+        8.41
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "Same runs: the last LCDIF frame before 3 s without one, so the app's own drawing, the bridge's fast updates and its gray cleanup pass (1 s after the last change) are all done.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_brave",
+      "group": "App launch",
+      "metric": "Brave: first frame on the panel",
+      "value": 2.7,
+      "unit": "s",
+      "runs": [
+        2.75,
+        2.7,
+        2.65
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_xournalpp",
+      "group": "App launch",
+      "metric": "Xournal++: first frame on the panel",
+      "value": 2.03,
+      "unit": "s",
+      "runs": [
+        2.03,
+        2.04,
+        2.02
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_xournalpp_settled",
+      "group": "App launch",
+      "metric": "Xournal++: panel settled",
+      "value": 7.81,
+      "unit": "s",
+      "runs": [
+        7.78,
+        7.81,
+        7.81
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "Same runs: the last LCDIF frame before 3 s without one, so the app's own drawing, the bridge's fast updates and its gray cleanup pass (1 s after the last change) are all done.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_koreader",
+      "group": "App launch",
+      "metric": "KOReader: first frame on the panel",
+      "value": 1.28,
+      "unit": "s",
+      "runs": [
+        1.29,
+        1.28,
+        1.24
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_koreader_settled",
+      "group": "App launch",
+      "metric": "KOReader: panel settled",
+      "value": 8.35,
+      "unit": "s",
+      "runs": [
+        8.32,
+        8.35,
+        9.62
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "Same runs: the last LCDIF frame before 3 s without one, so the app's own drawing, the bridge's fast updates and its gray cleanup pass (1 s after the last change) are all done.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_grid",
+      "group": "App launch",
+      "metric": "App grid: first frame on the panel",
+      "value": 0.43,
+      "unit": "s",
+      "runs": [
+        0.43,
+        0.43,
+        0.43
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_grid_settled",
+      "group": "App launch",
+      "metric": "App grid: panel settled",
+      "value": 13.93,
+      "unit": "s",
+      "runs": [
+        17.5,
+        13.93,
+        5.86
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "Same runs: the last LCDIF frame before 3 s without one, so the app's own drawing, the bridge's fast updates and its gray cleanup pass (1 s after the last change) are all done.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_settings",
+      "group": "App launch",
+      "metric": "Settings: first frame on the panel",
+      "value": 0.94,
+      "unit": "s",
+      "runs": [
+        0.95,
+        0.94,
+        0.92
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The app started the way the session starts it (`swaymsg exec`, or the resident grid for the app grid and Settings) on an empty workspace after the panel had driven no frame for 2.5 s and away from the bar clock's minute change; timed to the first display-controller (LCDIF) frame after the start, which is when the panel starts to show the app (/proc/interrupts polled every 5 ms; for an app window, the first frame after sway mapped it, so a bar item drawn meanwhile does not count). One warm-up start first, so the files are in the page cache (a warm start). Brave with a scratch profile and a Wikipedia article; KOReader and Xournal++ with the user's own settings, killed without saving.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "launch_settings_settled",
+      "group": "App launch",
+      "metric": "Settings: panel settled",
+      "value": 11.07,
+      "unit": "s",
+      "runs": [
+        11.07,
+        9.07,
+        13.94
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "Same runs: the last LCDIF frame before 3 s without one, so the app's own drawing, the bridge's fast updates and its gray cleanup pass (1 s after the last change) are all done.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)",
+        "page_cache": "warm (one start before the measured runs)"
+      }
+    },
+    {
+      "id": "pen_latency_p50",
+      "group": "Pen and panel",
+      "metric": "Pen to ink, median (p50)",
+      "value": 68.8,
+      "unit": "ms",
+      "runs": [
+        68.8,
+        68.8,
+        73.9
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`apps/pen/tests/pen-panel.py write` (docs/pen.md): 4 handwriting-like strokes, 724 synthetic pen reports at 240 Hz written into the real pen node, so they take the real path (the bridge's pen reader, libinput, sway, Xournal++, screencopy). The bridge's own latency per report, evdev event to the swap that holds its ink; the panel starts driving about 70 to 130 ms after the swap (docs/pen.md). Higher than the 55.8 ms (p50) of docs/pen.md, which was measured at interface scale 2 and color off; which of the differences (scale 1.75 here, color all) costs the time was not isolated.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "pen_latency_p90",
+      "group": "Pen and panel",
+      "metric": "Pen to ink, p90",
+      "value": 89.0,
+      "unit": "ms",
+      "runs": [
+        88.9,
+        89.0,
+        103.9
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`apps/pen/tests/pen-panel.py write` (docs/pen.md): 4 handwriting-like strokes, 724 synthetic pen reports at 240 Hz written into the real pen node, so they take the real path (the bridge's pen reader, libinput, sway, Xournal++, screencopy). The bridge's own latency per report, evdev event to the swap that holds its ink; the panel starts driving about 70 to 130 ms after the swap (docs/pen.md). Higher than the 55.8 ms (p50) of docs/pen.md, which was measured at interface scale 2 and color off; which of the differences (scale 1.75 here, color all) costs the time was not isolated.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "refresh_pen",
+      "group": "Pen and panel",
+      "metric": "Panel update: pen (mode 0)",
+      "value": 0.36,
+      "unit": "s",
+      "runs": [
+        0.36,
+        0.36,
+        0.36
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "refresh_mono",
+      "group": "Pen and panel",
+      "metric": "Panel update: fast mono (mode 1)",
+      "value": 0.46,
+      "unit": "s",
+      "runs": [
+        0.46,
+        0.46,
+        0.46
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "refresh_fast",
+      "group": "Pen and panel",
+      "metric": "Panel update: fast, typing (mode 2)",
+      "value": 0.5,
+      "unit": "s",
+      "runs": [
+        0.5,
+        0.51,
+        0.48
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "refresh_gray",
+      "group": "Pen and panel",
+      "metric": "Panel update: gray (mode 3)",
+      "value": 0.62,
+      "unit": "s",
+      "runs": [
+        0.63,
+        0.62,
+        0.62
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "refresh_color",
+      "group": "Pen and panel",
+      "metric": "Panel update: color (mode 4)",
+      "value": 1.07,
+      "unit": "s",
+      "runs": [
+        1.07,
+        1.07,
+        1.07
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "refresh_full",
+      "group": "Pen and panel",
+      "metric": "Panel update: full refresh",
+      "value": 1.1,
+      "unit": "s",
+      "runs": [
+        1.1,
+        1.1,
+        1.1
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "The panel bridge's `--test-pattern` with the session stopped (only one display engine may run): reMarkable's engine's own completion wait (`sync()`) for one update, the waveform time on the glass. Full: the whole panel with the full-refresh flag. Partial updates: a 300 x 300 box in the fast modes (2 Animation, the default for typing; 1 Mono; 0 Pen), a 300 x 300 gray box in mode 3 (UI, the gray cleanup), color bars 1047 x 200 in mode 4 (Content, color).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "off",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "session": "stopped for the test (only one display engine may drive the panel)"
+      }
+    },
+    {
+      "id": "mem_total",
+      "group": "Memory and CPU",
+      "metric": "Memory the kernel manages",
+      "value": 1962,
+      "unit": "MB",
+      "runs": [
+        1962,
+        1962,
+        1962
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "`/proc/meminfo` MemTotal (2 GB fitted; the rest is reserved by firmware and the kernel).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)"
+      }
+    },
+    {
+      "id": "mem_available_idle",
+      "group": "Memory and CPU",
+      "metric": "Free memory at the idle desktop",
+      "value": 1288,
+      "unit": "MB",
+      "runs": [
+        1289,
+        1288,
+        1288
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`/proc/meminfo` MemAvailable (memory programs can still get without swapping) at the idle desktop after a restart, 3 readings 20 s apart.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "mem_available_brave",
+      "group": "Memory and CPU",
+      "metric": "Free memory with Brave open",
+      "value": 918,
+      "unit": "MB",
+      "runs": [
+        911,
+        918,
+        918
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "MemAvailable 30 s after Brave was started with a Wikipedia article (the launch runs), and the proportional set size (PSS, shared pages split between the processes that use them) of all of Brave's processes from `/proc/PID/smaps_rollup`. With Brave open the panel did not settle within 30 s (about 80 display frames a second went on), so Brave has no settled time.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "brave_pss",
+      "group": "Memory and CPU",
+      "metric": "Brave's memory (all processes, PSS)",
+      "value": 468,
+      "unit": "MB",
+      "runs": [
+        468,
+        468,
+        468
+      ],
+      "stat": "median of 3",
+      "headline": false,
+      "method": "MemAvailable 30 s after Brave was started with a Wikipedia article (the launch runs), and the proportional set size (PSS, shared pages split between the processes that use them) of all of Brave's processes from `/proc/PID/smaps_rollup`. With Brave open the panel did not settle within 30 s (about 80 display frames a second went on), so Brave has no settled time.",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    },
+    {
+      "id": "cpu_idle",
+      "group": "Memory and CPU",
+      "metric": "CPU idle at the desktop",
+      "value": 99.0,
+      "unit": "%",
+      "runs": [
+        99.0,
+        99.0,
+        98.9
+      ],
+      "stat": "median of 3",
+      "headline": true,
+      "method": "`/proc/stat`: idle plus iowait share of all four cores over 60 s at the idle desktop (the minute clock and the SSH session that measured included).",
+      "date": "2026-12-25",
+      "conditions": {
+        "mode": "full mode (root_b)",
+        "kernel": "6.12.49-omarkable-3.29.1.0",
+        "os_version": "1.0.246",
+        "power_profile": "balanced",
+        "refresh_level": "calm",
+        "color_level": "all",
+        "interface_scale": "1.75",
+        "renderer": "pixman (CPU)",
+        "on_cable": true,
+        "memory_bus": "on the USB cable (the memory bus held at its high set point, 3000 MT/s; on battery it scales)"
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+# omarkable-stock-launcher.service: the omarkable chord on the reMarkable side (docs/stock-launcher.md).
+# `install-full.sh launcher install` puts it in /run/systemd/system (a runtime unit, gone at the next
+# reMarkable start); `launcher install --persist` also writes it to the running reMarkable root as
+# /etc/systemd/system/omarkable-stock-launcher.service with its multi-user.target.wants link, so it
+# starts at every reMarkable start. It orders itself after nothing the reMarkable software needs
+# (only after /home is mounted, where its script lives) and nothing waits for it, so it cannot hold
+# up or fail the stock start; without its script (omarkable removed) it does not start at all.
+[Unit]
+Description=omarkable: Ctrl + Alt + reMarkable key twice switches to omarkable full mode
+Documentation=https://github.com/peconi/omarkable/blob/main/docs/stock-launcher.md
+ConditionPathExists=/home/root/omarkable/full/launcher/omarkable-stock-launcher
+RequiresMountsFor=/home/root
+After=home.mount
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /home/root/omarkable/full/launcher/omarkable-stock-launcher run
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

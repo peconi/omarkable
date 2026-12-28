@@ -1,0 +1,16 @@
+# omarkable session simulator: the tablet's input devices as uinput devices in the VM (docs/simulator.md).
+# Pen, touch, power key, Hall sensors and the Type Folio, named and shaped like the reMarkable Paper Pro's;
+# the simulated root sees them through its /dev/input bind and the VM's udev data.
+[Unit]
+Description=omarkable session simulator: tablet input devices (uinput)
+After=systemd-udevd.service
+Before=omk-sim-root.service
+
+[Service]
+ExecStartPre=/usr/sbin/modprobe uinput
+ExecStart=/usr/bin/python3 /usr/local/lib/omk-sim/omk-sim-input.py serve --ctl /var/lib/omk-sim/out/input.ctl
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

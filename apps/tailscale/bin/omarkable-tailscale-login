@@ -1,0 +1,139 @@
+#!/usr/bin/bash
+# omarkable-tailscale-login URL: Tailscale's sign-in link as a QR code and as text, in a small floating
+# window, with a notification (apps/tailscale, docs/guide/tailscale.md). Upstream's Tailscale panel opens
+# the link in the browser (omarchy-launch-browser); on the tablet the browser is the heaviest app there is,
+# and the sign-in happens on a phone anyway: scan the code, sign in there, and the tablet joins the tailnet.
+# B, or a tap on the link, opens it in the browser here after all. Q or Esc closes the window; it closes by
+# itself once the tablet is signed in (and says so in a notification), or after 30 minutes.
+# Started outside a terminal (the tailscale wrapper, the omarchy-launch-browser shim) it opens its own foot
+# window; one window at a time: a second call brings the open one forward.
+set -u
+url=${1:-}
+TITLE="Tailscale sign-in"
+APPID=omarkable-float                              # floating (rootfs/config/sway/config)
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/omarkable-tailscale-login.lock
+BROWSER=${OMK_TS_BROWSER:-/usr/bin/omarchy-launch-browser}   # upstream's, past omarkable's shim
+TS=${OMK_TS_WRAPPER:-tailscale}
+POLL=${OMK_TS_LOGIN_POLL:-2}
+TIMEOUT=${OMK_TS_LOGIN_TIMEOUT:-1800}
+case $url in https://*) ;; *) echo "usage: omarkable-tailscale-login https://login.tailscale.com/a/..." >&2; exit 2 ;; esac
+
+notify() { omarchy-notification-send "$@" > /dev/null 2>&1 || notify-send "$@" > /dev/null 2>&1 || true; }
+
+if ! [ -t 0 ] || ! [ -t 1 ]; then
+  if command -v flock > /dev/null && ! flock -n "$LOCK" true 2> /dev/null; then
+    swaymsg "[app_id=\"$APPID\" title=\"^$TITLE\$\"] focus" > /dev/null 2>&1 || true
+    exit 0
+  fi
+  notify "Tailscale sign-in" "Scan the code on the screen with your phone, or open the link shown there."
+  exec foot -a "$APPID" -T "$TITLE" -W 52x34 -o pad=16x12 -D "${HOME:-/}" -- "$0" "$url"
+fi
+
+exec 9> "$LOCK"
+if command -v flock > /dev/null; then flock -n 9 || exit 0; fi
+B=$'\e[1m' N=$'\e[0m'
+# The code always black on white, whatever the theme, with a quiet zone of two modules.
+QRC=$'\e[38;2;0;0;0;48;2;255;255;255m'
+cleanup() { printf '\e[?1000l\e[?1006l\e[?25h%s' "$N"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# qr URL: qrencode's text matrix ("#" dark) as half blocks, two module rows per line.
+qr() {
+  qrencode -t ASCII -m 2 -l L -o - "$1" 2> /dev/null | awk -v pre="$QRC" -v post="$N" '
+    { rows[n++] = $0 }
+    END {
+      if (n == 0) exit 1
+      for (r = 0; r < n; r += 2) {
+        top = rows[r]; bot = (r + 1 < n) ? rows[r + 1] : ""
+        w = length(top) / 2; line = ""
+        for (c = 0; c < w; c++) {
+          t = substr(top, 2 * c + 1, 1) == "#"; b = substr(bot, 2 * c + 1, 1) == "#"
+          line = line (t && b ? "█" : t ? "▀" : b ? "▄" : " ")
+        }
+        print "  " pre line post
+      }
+    }'
+}
+
+link_from=0 link_to=0
+draw() {
+  local code rows
+  printf '\e[?25l\e[H\e[2J'
+  printf '\n  %sTailscale sign-in%s\n\n' "$B" "$N"
+  code=$(qr "$url")
+  if [ -n "$code" ]; then
+    printf '  Scan this code with your phone to sign in:\n\n%s\n' "$code"
+    rows=$(printf '%s\n' "$code" | wc -l)
+  else
+    printf '  (No QR code: qrencode is not installed.)\n'
+    rows=-1
+  fi
+  printf '\n  Or open this link on any device:\n'
+  # Rows (1-based, as taps report them): the "Or open" line, the link (it may wrap) and the B line.
+  link_from=$((rows + 7)); link_to=$((link_from + 3))
+  printf '  %s%s%s\n\n' "$B" "$url" "$N"
+  printf '  B, or tap the link: open it in the browser here\n'
+  printf '  Q or Esc: close. It closes by itself once you are\n  signed in.\n'
+  printf '\e[?1000h\e[?1006h'   # taps arrive as mouse reports
+}
+
+open_browser() {
+  # In the session, as the Omarchy menu starts apps (omarkable's uwsm-app shim). Upstream's
+  # omarchy-launch-browser hands the browser to the systemd user manager, which lacks the session's
+  # Wayland variables in full mode, so the browser died there; it stays the fallback.
+  local app
+  app=$(omarchy-cmd-default-browser 2> /dev/null)
+  if [ -n "$app" ] && command -v uwsm-app > /dev/null && [ -n "${SWAYSOCK:-}" ]; then
+    setsid -f uwsm-app -- "$app" "$url" > /dev/null 2>&1 < /dev/null
+  else
+    setsid -f "$BROWSER" "$url" > /dev/null 2>&1 < /dev/null
+  fi
+  printf '\r\e[K  Opening the browser...'
+}
+
+# The daemon's state and its current link (a new one replaces an expired one).
+poll() {
+  local st
+  st=$("$TS" status --json --peers=false 2> /dev/null) || return 0
+  state=$(printf '%s\n' "$st" | sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
+  newurl=$(printf '%s\n' "$st" | sed -n 's/^ *"AuthURL": *"\(https:[^"]*\)".*/\1/p' | head -n 1)
+}
+
+draw
+start=$SECONDS last=$SECONDS
+while :; do
+  if IFS= read -rsn1 -t "$POLL" k; then
+    case $k in
+      q | Q) exit 0 ;;
+      b | B) open_browser ;;
+      $'\e')
+        IFS= read -rsn1 -t 0.1 k2 || exit 0   # Esc alone
+        [ "$k2" = "[" ] || continue
+        IFS= read -rsn1 -t 0.1 k3 || continue
+        [ "$k3" = "<" ] || continue
+        rep=""
+        while IFS= read -rsn1 -t 0.2 ch; do
+          case $ch in M | m) break ;; *) rep=$rep$ch ;; esac
+        done
+        # SGR report: button;column;row, M on press; a tap on the link's rows opens it.
+        IFS=';' read -r btn _col row <<< "$rep"
+        if [ "$ch" = M ] && [ "${btn:-1}" = 0 ] && [ "${row:-0}" -ge "$link_from" ] && [ "${row:-0}" -le "$link_to" ]; then
+          open_browser
+        fi
+        ;;
+    esac
+  fi
+  if (( SECONDS - last >= POLL )); then
+    last=$SECONDS state="" newurl=""
+    poll
+    if [ "$state" = Running ]; then
+      printf '\e[?1000l\e[?1006l\e[H\e[2J\n  %sSigned in. Tailscale is connected.%s\n' "$B" "$N"
+      notify "Tailscale connected" "This tablet is on your tailnet."
+      sleep 3
+      exit 0
+    fi
+    if [ -n "$newurl" ] && [ "$newurl" != "$url" ]; then url=$newurl; draw; fi
+  fi
+  (( SECONDS - start < TIMEOUT )) || exit 0
+done

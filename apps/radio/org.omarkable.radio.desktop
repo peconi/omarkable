@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Radio Atlas
+Comment=Live radio from around the world on a globe (an Omarchy Shell plugin); its globe is on the bar while it plays
+Exec=omarkable-radio open
+Icon=radio
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=radio;globe;world;stations;music;
+X-omarkable-app=radio

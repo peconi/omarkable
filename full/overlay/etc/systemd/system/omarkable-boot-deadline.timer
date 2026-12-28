@@ -1,0 +1,10 @@
+# Verified on the tablet 2026-12-25 (docs/full-mode.md section 11).
+[Unit]
+Description=omarkable: reboot if this start is not good within 10 minutes
+
+[Timer]
+OnBootSec=10min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

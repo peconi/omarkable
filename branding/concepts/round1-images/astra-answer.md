@@ -1,0 +1,4 @@
+- [img-1.png](./img-1.png) — Interlocking `[oM]` monogram with a rounded **oMarkable** wordmark.
+- [img-2.png](./img-2.png) — Stacked `[omar]` monogram with **omarKable** and a terminal block cursor.
+- [img-3.png](./img-3.png) — Bracketed **cK** ligature echoed in the **omarcKable** wordmark.
+- [img-4.png](./img-4.png) — Winking terminal mascot with a folded paper corner and bold **omar** lettering.

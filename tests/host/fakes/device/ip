@@ -1,0 +1,8 @@
+#!/bin/sh
+# Fake ip: wlan0 address and default route from the test's device config (empty file = no Wi-Fi).
+w=$(cat "$FAKE_DEVCFG/wifi_addr" 2>/dev/null)
+case "$*" in
+  *-br*addr*) [ -n "$w" ] && printf 'wlan0            UP             %s \n' "$w" ;;
+  *route*) [ -n "$w" ] && printf 'default via 192.168.1.1 dev wlan0 proto dhcp src %s metric 600 \n' "${w%%/*}" ;;
+esac
+exit 0

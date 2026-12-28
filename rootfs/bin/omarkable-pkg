@@ -1,0 +1,57 @@
+#!/usr/bin/bash
+# omarkable-pkg: install and remove packages from the Omarchy menu (Install > Package, Remove >
+# Package, Update > Packages) the Omarchy way, with what this tablet has.
+#
+#   omarkable-pkg install    refresh the package lists, then upstream's omarchy-pkg-install (fzf over
+#                            every package in the repositories, the selection installed with pacman)
+#   omarkable-pkg remove     fzf over the explicitly installed packages, minus the ones the desktop
+#                            itself needs; the selection removed with pacman -Rns
+#   omarkable-pkg update     hands over to omarchy update, Omarchy's supported update of Omarchy and every
+#                            system package (a bare pacman -Syu is refused by Omarchy's update guard)
+#
+# Why not upstream's commands unchanged: omarchy-pkg-install reads the local package lists, which on
+# a tablet that has not updated for a while name versions the mirrors no longer have (every download
+# then fails with 404), and omarchy-pkg-remove lists packages with yay, which is not installed here.
+# The repositories are the root's own (Arch Linux ARM and Omarchy's aarch64 repository, pacman.conf).
+set -u
+S=/usr/local/share/omarkable
+# Never offered for removal: the session itself (rootfs/packages.txt), Omarchy Shell and the
+# full-mode slot's required apps (full/keep.txt names the same).
+protected() {
+  { sed -e 's/#.*//' "$S/packages.txt" 2>/dev/null
+    printf '%s\n' omarchy omarchy-settings quickshell brave-bin claude-code sudo pacman bash systemd \
+      linux-firmware filesystem glibc python python-gobject gtk3 gtk-layer-shell xdg-terminal-exec fzf
+  } | tr -s ' \t' '\n' | grep -v '^$' | sort -u
+}
+
+# The downloaded package files stay in pacman's cache, which in full mode is the 4 GiB slot itself:
+# drop them after a transaction (pacman -Scc asks twice and defaults to no, hence the yes).
+clean_cache() { yes | sudo pacman -Scc > /dev/null 2>&1 || true; }
+
+done_prompt() { # status
+  if command -v omarchy-show-done >/dev/null 2>&1; then omarchy-show-done "$1"; else
+    echo; [ "$1" = 0 ] && echo "Done." || echo "Failed (status $1)."; read -r -n 1 -s -p "Press any key to close."; fi
+}
+
+case "${1:-}" in
+  install)
+    echo "Refreshing the package lists..."
+    sudo pacman -Sy || { done_prompt $?; exit 1; }
+    omarchy-pkg-install
+    clean_cache ;;
+  remove)
+    keep=$(mktemp) || exit 1
+    protected > "$keep"
+    pkgs=$(pacman -Qqe | grep -vxF -f "$keep" | fzf --multi --preview 'pacman -Qi {1}' \
+      --preview-label='tab: select more, return: remove' --preview-label-pos=bottom \
+      --preview-window 'down:65%:wrap' --color 'pointer:red,marker:red')
+    rm -f "$keep"
+    [ -n "$pkgs" ] || exit 0
+    # shellcheck disable=SC2086
+    sudo pacman -Rns --noconfirm $pkgs
+    done_prompt $? ;;
+  update)
+    echo "Omarchy and the system packages update with Omarchy's own update: omarchy update (Omarchy menu > Update > Omarchy)."
+    exec omarchy-update ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

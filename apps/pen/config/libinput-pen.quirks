@@ -1,0 +1,4 @@
+[omarkable Paper Pro pen]
+MatchUdevType=tablet
+MatchName=*Elan marker input
+AttrTabletSmoothing=0

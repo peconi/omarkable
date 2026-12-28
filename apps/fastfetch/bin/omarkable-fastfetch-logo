@@ -1,0 +1,242 @@
+#!/usr/bin/python3
+"""omarkable-fastfetch-logo: the omarkable mark as a fastfetch logo.
+
+  omarkable-fastfetch-logo sixel SIZE [--ink RRGGBB] [--accent RRGGBB] [--out FILE]
+      the mark as a SIZE x SIZE pixel sixel image on a transparent background: the ink color, and the
+      dog-ear and the wink in the accent color (without --accent, or the same as the ink: all ink)
+  omarkable-fastfetch-logo text [--size N] [--out FILE]
+      the mark drawn with Unicode half blocks: N pixels wide = N columns, N / 2 rows (default 30), as a
+      fastfetch logo file: $1 before ink, $2 before the dog-ear and the wink (logo colors 1 and 2)
+
+Source: the brand's accent mark (branding/dist/mark-accent.svg, black with the green dog-ear and wink;
+both styles share it), rendered with rsvg-convert. A pixel is drawn when the mark covers at least half
+of it, and is accent when it is green, so the output is pure ink and accent on paper, no gray edges.
+Environment: OMK_FASTFETCH_MARK=/path/to/mark-accent.svg overrides the source.
+"""
+import os
+import struct
+import subprocess
+import sys
+import zlib
+from itertools import accumulate
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MARKS = [
+    os.environ.get("OMK_FASTFETCH_MARK", ""),
+    "/usr/local/lib/omarkable/fastfetch/mark-accent.svg",
+    os.path.join(HERE, "..", "logo", "mark-accent.svg"),
+]
+INK, ACCENT = 1, 2     # pixel classes; 0 = transparent
+
+
+def die(msg):
+    print(f"omarkable-fastfetch-logo: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def mark_path():
+    for p in MARKS:
+        if p and os.path.isfile(p):
+            return p
+    die("mark-accent.svg not found")
+
+
+def render_png(size):
+    """The mark at size x size pixels, as rsvg-convert's PNG."""
+    try:
+        return subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size), "-f", "png", mark_path()],
+                              check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f"rsvg-convert failed: {e}")
+
+
+def png_alpha(data, channel=-1):
+    """One channel (default: alpha; 0, 1 = red, green) of an 8-bit, non-interlaced RGBA or grey+alpha
+    PNG (what rsvg-convert writes): a list of rows, each a bytes object. Grey+alpha has no red or
+    green: those read as 0, like black."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        die("not a PNG")
+    pos, idat, hdr = 8, [], None
+    while pos + 8 <= len(data):
+        n, typ = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        pos += 12 + n
+        if typ == b"IHDR":
+            hdr = struct.unpack(">IIBBBBB", body)
+        elif typ == b"IDAT":
+            idat.append(body)
+        elif typ == b"IEND":
+            break
+    if not hdr:
+        die("PNG without IHDR")
+    w, h, depth, ctype, _, _, interlace = hdr
+    bpp = {6: 4, 4: 2}.get(ctype)
+    if depth != 8 or interlace or not bpp:
+        die(f"unsupported PNG (depth {depth}, color type {ctype}, interlace {interlace})")
+    if channel >= 0 and bpp == 2:
+        return [bytes(w) for _ in range(h)]
+    ch = channel % bpp
+    raw = zlib.decompress(b"".join(idat))
+    stride = w * bpp
+    # PNG filters work per channel (each byte looks at the same channel of its neighbours),
+    # so one channel can be unfiltered on its own.
+    prev = bytes(w)
+    rows = []
+    for y in range(h):
+        off = y * (stride + 1)
+        ftype = raw[off]
+        a = raw[off + 1 + ch:off + 1 + stride:bpp]
+        if ftype == 0:
+            cur = bytes(a)
+        elif ftype == 1:
+            cur = bytes(v & 255 for v in accumulate(a))
+        elif ftype == 2:
+            cur = bytes((x + u) & 255 for x, u in zip(a, prev))
+        elif ftype == 3:
+            out, left = bytearray(w), 0
+            for i in range(w):
+                left = (a[i] + ((left + prev[i]) >> 1)) & 255
+                out[i] = left
+            cur = bytes(out)
+        elif ftype == 4:
+            out, left, upleft = bytearray(w), 0, 0
+            for i in range(w):
+                up = prev[i]
+                p = left + up - upleft
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - upleft)
+                pred = left if pa <= pb and pa <= pc else (up if pb <= pc else upleft)
+                left = (a[i] + pred) & 255
+                out[i] = left
+                upleft = up
+            cur = bytes(out)
+        else:
+            die(f"bad PNG filter {ftype}")
+        rows.append(cur)
+        prev = cur
+    return rows
+
+
+def ink_rows(size):
+    """Rows of pixel classes: 0 transparent, INK, or ACCENT (green: the brand's accent is #678549, so
+    its green exceeds its red by 30; black and its edges by nothing)."""
+    png = render_png(size)
+    alpha, red, green = png_alpha(png), png_alpha(png, 0), png_alpha(png, 1)
+    return [[0 if a < 128 else ACCENT if g - r >= 12 else INK for a, r, g in zip(ar, rr, gr)]
+            for ar, rr, gr in zip(alpha, red, green)]
+
+
+def sixel_color(name, value):
+    try:
+        if len(value) != 6:
+            raise ValueError
+        return tuple(int(value[i:i + 2], 16) * 100 // 255 for i in (0, 2, 4))
+    except ValueError:
+        die(f"bad {name} color {value!r}")
+
+
+def sixel_run(bits_row):
+    """One color's sixel characters for a band, run-length encoded (!<count><char>), transparent tail dropped."""
+    line, i = [], 0
+    s = "".join(chr(63 + b) for b in bits_row).rstrip("?")
+    while i < len(s):
+        j = i
+        while j < len(s) and s[j] == s[i]:
+            j += 1
+        n = j - i
+        line.append(f"!{n}{s[i]}" if n > 3 else s[i] * n)
+        i = j
+    return "".join(line)
+
+
+def sixel(size, ink="000000", accent=None):
+    """DCS sixel: P2=1 leaves unset pixels transparent; raster attributes give the exact size. Color 1 is
+    the ink; color 2 the accent, drawn over the same band after a graphics carriage return ($)."""
+    ink_rgb = sixel_color("ink", ink)
+    acc_rgb = sixel_color("accent", accent) if accent else None
+    two = acc_rgb is not None and accent.lower() != ink.lower()
+    px = ink_rows(size)
+    head = f'\x1bP0;1;0q"1;1;{size};{size}#1;2;{ink_rgb[0]};{ink_rgb[1]};{ink_rgb[2]}'
+    if two:
+        head += f"#2;2;{acc_rgb[0]};{acc_rgb[1]};{acc_rgb[2]}"
+    out = [head]
+    for y0 in range(0, size, 6):
+        band = px[y0:y0 + 6]
+        ink_bits, acc_bits = [0] * size, [0] * size
+        for k, row in enumerate(band):
+            for x, c in enumerate(row):
+                if c == INK or (c == ACCENT and not two):
+                    ink_bits[x] |= 1 << k
+                elif c == ACCENT:
+                    acc_bits[x] |= 1 << k
+        parts = ["#1" + sixel_run(ink_bits)]
+        acc = sixel_run(acc_bits) if two else ""
+        if acc:
+            parts.append("#2" + acc)
+        out.append("$".join(parts) + "-")
+    out.append("\x1b\\")
+    return "".join(out)
+
+
+def text(size=30):
+    """Half blocks: each column is one pixel, each row two (top and bottom half). A cell with any accent
+    pixel is drawn in logo color 2, the others in color 1; the switch ($2, $1) goes right before the
+    first character that needs it, so blanks and line ends carry none."""
+    px = ink_rows(size)
+    lines, cur = [], 1
+    for y in range(0, size, 2):
+        top = px[y]
+        bot = px[y + 1] if y + 1 < size else [0] * size
+        cells = []
+        for t, b in zip(top, bot):
+            ch = "\u2588" if t and b else "\u2580" if t else "\u2584" if b else " "
+            cells.append((ch, 2 if ACCENT in (t, b) else 1))
+        while cells and cells[-1][0] == " ":
+            cells.pop()
+        line = []
+        for ch, col in cells:
+            if ch != " " and col != cur:
+                line.append(f"${col}")
+                cur = col
+            line.append(ch)
+        lines.append("".join(line))
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    mode, rest = argv[0], argv[1:]
+    opts, pos = {}, []
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("--ink", "--accent", "--out", "--size") and i + 1 < len(rest):
+            opts[rest[i]] = rest[i + 1]
+            i += 2
+        else:
+            pos.append(rest[i])
+            i += 1
+    if mode == "sixel":
+        if len(pos) != 1 or not pos[0].isdigit() or not 6 <= int(pos[0]) <= 2000:
+            die("usage: sixel SIZE (6..2000 pixels)")
+        data = sixel(int(pos[0]), opts.get("--ink", "000000"), opts.get("--accent"))
+    elif mode == "text":
+        size = opts.get("--size", "30")
+        if not size.isdigit() or not 4 <= int(size) <= 200:
+            die("--size must be 4..200")
+        data = text(int(size))
+    else:
+        die(f"unknown mode {mode!r} (sixel or text)")
+    out = opts.get("--out")
+    if out:
+        tmp = f"{out}.tmp{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, out)
+    else:
+        sys.stdout.write(data)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

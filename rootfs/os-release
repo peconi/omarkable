@@ -1,0 +1,10 @@
+NAME="omarkable"
+PRETTY_NAME="omarkable"
+ID=omarkable
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;0;0;0"
+HOME_URL="https://github.com/peconi/omarkable"
+DOCUMENTATION_URL="https://github.com/peconi/omarkable/tree/main/docs"
+BUG_REPORT_URL="https://github.com/peconi/omarkable/issues"
+LOGO=omarkable

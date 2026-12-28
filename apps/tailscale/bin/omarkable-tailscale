@@ -1,0 +1,169 @@
+#!/usr/bin/bash
+# omarkable-tailscale: Tailscale's daemon on the tablet (apps/tailscale, docs/guide/tailscale.md).
+# Full mode (a booted slot): upstream's tailscaled.service as root, as Omarchy runs it, on the kernel's TUN
+# device when the kernel allows it (omarkable's kernel), else in userspace-networking mode; the session user
+# is its operator, so the bar's toggle and 'tailscale up' need no sudo. Started on demand: the first
+# 'tailscale up' (the bar's toggle) enables and starts it, and systemd starts it at every boot after that.
+# Light mode (the root beside the stock OS: no systemd, reMarkable's kernel has no TUN): tailscaled in
+# userspace-networking mode as the session user (that mode needs no root), state in ~/.local/state/tailscale.
+# In userspace-networking mode outbound apps reach tailnet hosts through the SOCKS5 and HTTP proxy on
+# localhost:1055 (ALL_PROXY=socks5h://localhost:1055, or ssh -o ProxyCommand='nc -X 5 -x localhost:1055 %h %p');
+# incoming tailnet connections reach the tablet's own localhost ports.
+#   start            make sure tailscaled runs (full mode: enable --now tailscaled.service through its one sudo
+#                    rule; light mode: the session user's daemon). The tailscale wrapper runs it for up and login
+#   autostart        light mode: start it if this tablet has logged in to a tailnet before (sway autostart);
+#                    full mode: nothing (systemd starts an enabled tailscaled.service)
+#   stop             stop the session user's daemon (in full mode, a leftover of light mode's way)
+#   status           the mode, the daemon's state, the socket
+#   mode             full or light
+#   socket           the socket the CLI talks to
+#   up-args ARGS...  the arguments the wrapper hands to the real 'tailscale up' or 'login' (NUL-separated)
+#   daemon ARGS...   tailscaled.service's ExecStart (root): TUN or userspace networking, then exec tailscaled
+#   post-start       tailscaled.service's ExecStartPost (root): the session user as operator; netfilter off
+#                    where the kernel lacks what tailscaled's firewall rules need
+set -euo pipefail
+U=${OMK_USER:-omk}
+FULL_MARK=${OMK_TS_FULL_MARK:-/usr/lib/omarkable/full/boot-ok}   # only a booted slot (full mode) has it
+SYSD=${OMK_TS_SYSTEMD_DIR:-/run/systemd/system}
+REAL=${OMK_TS_CLI:-/usr/bin/tailscale}
+TSD=${OMK_TS_DAEMON:-$(command -v tailscaled || echo /usr/bin/tailscaled)}
+SYSRUN=${OMK_TS_RUNDIR:-/run/tailscale}                # tailscaled.service's RuntimeDirectory
+SYS_SOCK=$SYSRUN/tailscaled.sock
+NETF=$SYSRUN/omarkable-netfilter                       # "off" when the kernel lacks the mark target
+TUN=${OMK_TS_TUN:-/dev/net/tun}
+LEGACY=${OMK_TS_LEGACY_DIR:-/usr/local/lib/omarkable/tailscale/iptables-legacy}
+SYSTEMCTL=${OMK_TS_SYSTEMCTL:-/usr/bin/systemctl}
+SUDO=${OMK_TS_SUDO:-/usr/bin/sudo}
+PROXY=${OMK_TAILSCALE_PROXY:-localhost:1055}
+UID_U=${OMK_TS_UID:-$(id -u "$U" 2>/dev/null || echo 1000)}
+RT=${OMK_TS_USER_RUNDIR:-/run/user/$UID_U/tailscale}
+SOCK=$RT/tailscaled.sock
+STATE=${OMK_TS_USER_STATE:-/home/$U/.local/state/tailscale}
+
+log() { echo "omarkable-tailscale: $*" >&2; }
+full_mode() { [ -e "$FULL_MARK" ] && [ -d "$SYSD" ]; }
+
+# --- light mode: the session user's userspace daemon -------------------------------------------------
+# One tailscaled per session user; found by name, since setsid may fork away from the pid we started.
+pid() { pgrep -u "$UID_U" -x tailscaled | head -n 1; }
+running() { [ -n "$(pid)" ]; }
+as_user() { if [ "$(id -u)" = "$UID_U" ]; then "$@"; else setpriv --reuid="$U" --regid="$U" --init-groups -- "$@"; fi; }
+
+start_user() {
+  running && return 0
+  [ "$(id -u)" = 0 ] || [ "$(id -u)" = "$UID_U" ] || { log "run as $U or root"; exit 1; }
+  as_user mkdir -p "$RT" "$STATE"
+  as_user chmod 700 "$RT" "$STATE"
+  rm -f "$SOCK" 2>/dev/null || true
+  # setsid: a daemon of its own, not tied to the terminal that ran 'tailscale up'.
+  as_user setsid -f "$TSD" --tun=userspace-networking --statedir="$STATE" --socket="$SOCK" \
+    --socks5-server="$PROXY" --outbound-http-proxy-listen="$PROXY" \
+    >> "$STATE/tailscaled.log" 2>&1 < /dev/null
+  for _ in $(seq 1 50); do [ -S "$SOCK" ] && running && return 0; sleep 0.2; done
+  log "tailscaled did not start; see $STATE/tailscaled.log"
+  tail -n 5 "$STATE/tailscaled.log" >&2 || true
+  exit 1
+}
+
+stop_user() {
+  if running; then pkill -u "$UID_U" -x tailscaled || true; for _ in $(seq 1 25); do running || break; sleep 0.2; done; fi
+  if running; then pkill -9 -u "$UID_U" -x tailscaled || true; fi
+}
+
+# --- full mode: upstream's tailscaled.service --------------------------------------------------------
+start_system() {
+  # A daemon of light mode's way, started in this session by an older wrapper, holds nothing the system
+  # daemon needs; it only costs memory.
+  if [ "$(id -u)" = 0 ] || [ "$(id -u)" = "$UID_U" ]; then stop_user; fi
+  "$SYSTEMCTL" is-active --quiet tailscaled.service && return 0
+  # The step of upstream's Install > Service > Tailscale (sudo systemctl enable --now tailscaled.service);
+  # the session user may run exactly this command without a password (/etc/sudoers.d/omarkable-tailscale).
+  if [ "$(id -u)" = 0 ]; then "$SYSTEMCTL" enable --now tailscaled.service
+  else "$SUDO" -n "$SYSTEMCTL" enable --now tailscaled.service
+  fi || { log "could not start tailscaled.service; try: sudo systemctl enable --now tailscaled.service"; return 1; }
+}
+
+# iptables that works on this kernel: the system's (nftables-based on Arch), else the legacy one.
+ipt_works() { "$1" -t filter -S >/dev/null 2>&1; }
+# Can tailscaled's firewall rules load? They mark forwarded packets (the MARK target, the mark match).
+can_mark() {
+  local ipt=$1 c=omk-ts-probe rc=0
+  "$ipt" -t filter -N "$c" >/dev/null 2>&1 || return 1
+  { "$ipt" -t filter -A "$c" -j MARK --set-xmark 0x40000/0xff0000 && "$ipt" -t filter -A "$c" -m mark --mark 0x40000/0xff0000 -j ACCEPT; } >/dev/null 2>&1 || rc=1
+  "$ipt" -t filter -F "$c" >/dev/null 2>&1 || true
+  "$ipt" -t filter -X "$c" >/dev/null 2>&1 || true
+  return $rc
+}
+
+daemon() {
+  local a ipt="" why=""
+  # FLAGS in /etc/default/tailscaled that name a --tun choose for themselves (the way to force userspace).
+  for a in "$@"; do case $a in --tun=*) log "as /etc/default/tailscaled asks: $a"; exec "$TSD" "$@" ;; esac; done
+  rm -f "$NETF"
+  if ! [ -e "$TUN" ] || ! { : <> "$TUN"; } 2>/dev/null; then
+    why="no TUN device in this kernel"
+  elif ipt_works iptables; then
+    ipt=iptables
+  elif ipt_works "$LEGACY/iptables"; then
+    # Arch's iptables speaks nftables, which omarkable's kernel lacks; its legacy iptables works.
+    ipt=$LEGACY/iptables
+    export PATH="$LEGACY:$PATH"
+  else
+    why="no iptables in this kernel"
+  fi
+  if [ -n "$why" ]; then
+    log "userspace networking ($why): proxy on $PROXY"
+    exec "$TSD" "$@" --tun=userspace-networking --socks5-server="$PROXY" --outbound-http-proxy-listen="$PROXY"
+  fi
+  if can_mark "$ipt"; then
+    log "kernel TUN device ($ipt)"
+  else
+    echo off > "$NETF"
+    log "kernel TUN device ($ipt), netfilter off: the kernel lacks the mark target tailscaled's firewall rules use"
+  fi
+  exec "$TSD" "$@"
+}
+
+post_start() {
+  local args=(--operator="$U")
+  [ "$(cat "$NETF" 2>/dev/null)" = off ] && args+=(--netfilter-mode=off)
+  for _ in $(seq 1 40); do
+    if "$REAL" --socket="$SYS_SOCK" set "${args[@]}" 2>/dev/null; then log "set ${args[*]}"; return 0; fi
+    sleep 0.25
+  done
+  log "could not set ${args[*]}"
+  return 0   # the daemon runs either way
+}
+
+# 'tailscale up' and 'login' apply every setting they are not given at its default, and the default
+# netfilter mode is on: on a kernel without the mark target the first login would switch it back on and
+# the router would fail. So while this tablet is not logged in, they carry --netfilter-mode=off there.
+# Logged in, a plain 'tailscale up' changes no setting, so nothing is added.
+backend_state() { "$REAL" status --json --peers=false 2>/dev/null | sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1; }
+up_args() {
+  local a
+  if full_mode && [ "$(cat "$NETF" 2>/dev/null)" = off ]; then
+    for a in "$@"; do case $a in --netfilter-mode|--netfilter-mode=*|--reset|--reset=*) printf '%s\0' "$@"; return 0 ;; esac; done
+    case $(backend_state) in NeedsLogin|NoState|"") set -- "$@" --netfilter-mode=off ;; esac
+  fi
+  printf '%s\0' "$@"
+}
+
+case "${1:-status}" in
+  start) if full_mode; then start_system; else start_user; fi ;;
+  # The state file appears with the first 'tailscale up'; "_current-profile" only after a login.
+  autostart) if ! full_mode && grep -q '_current-profile' "$STATE/tailscaled.state" 2>/dev/null; then start_user; fi ;;
+  stop) stop_user ;;
+  status)
+    if full_mode; then
+      nf=""; [ "$(cat "$NETF" 2>/dev/null)" = off ] && nf=", netfilter off"
+      echo "full mode: tailscaled.service $("$SYSTEMCTL" is-active tailscaled.service 2>/dev/null || true), socket $SYS_SOCK$nf"
+    elif running; then echo "light mode: running (pid $(pid)), socket $SOCK, proxy $PROXY"
+    else echo "light mode: stopped"; fi ;;
+  mode) if full_mode; then echo full; else echo light; fi ;;
+  socket) if full_mode; then echo "$SYS_SOCK"; else echo "$SOCK"; fi ;;
+  up-args) shift; up_args "$@" ;;
+  daemon) shift; daemon "$@" ;;
+  post-start) post_start ;;
+  *) echo "usage: omarkable-tailscale start|stop|status|autostart|mode|socket" >&2; exit 2 ;;
+esac

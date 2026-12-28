@@ -1,0 +1,33 @@
+# Never commit reMarkable's files: they are read from the user's own tablet at install time.
+*.eink
+*.bit
+*.im4p
+vendor/
+cache/
+out/
+*.tar.gz
+*.tar.xz
+*.img
+.DS_Store
+# The version the installer writes for the payload (tools/version.sh --write VERSION); generated.
+/VERSION
+# The session simulator's bridge (make -C bridge sim); built in the simulator's VM, never committed.
+/bridge/build-sim/
+# Private keys never belong here: the installer's key lives in ~/.ssh (tools/check-no-keys.sh checks
+# the content too). Public keys are personal as well.
+*_ed25519
+*_ed25519.pub
+*_ecdsa
+*_ecdsa.pub
+*_rsa
+*_rsa.pub
+*_sk
+*_sk.pub
+id_*
+*.key
+*.pem
+*.ppk
+keys/
+# saved tablet state (tools/dev/devstate.sh): link keys, Wi-Fi passphrases, tokens; never in a repository
+devstate/
+*.devstate

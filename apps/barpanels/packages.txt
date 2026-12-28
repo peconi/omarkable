@@ -1,0 +1,6 @@
+# apps/barpanels: what upstream Omarchy's bar panels read in full mode, beyond the base session.
+# pacman names from Arch Linux ARM [extra]; installed by install.sh; one per line, '#' starts a comment.
+# upower is 1.1 MB installed (its polkit comes with quickshell); networkmanager costs nothing new (see below).
+upower           # the battery panel (omarchy.power): UPower reads max1726x_battery from power_supply
+networkmanager   # the Wi-Fi panel (omarchy.network): Quickshell's NetworkManager backend and nmcli; iwd stays its Wi-Fi
+                 # backend. Already in every root as a dependency of upstream's omarchy package; listed for a root without it

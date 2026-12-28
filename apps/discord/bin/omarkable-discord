@@ -1,0 +1,100 @@
+#!/usr/bin/bash
+# omarkable-discord: Discord on the tablet, through discordo (a Discord client for the terminal) in
+# its own terminal window, black on white. The app grid's Discord tile runs it.
+#
+#   omarkable-discord             open Discord; when its window is open already, focus it
+#   omarkable-discord --command   print the window command it would run, one argument per line
+#   omarkable-discord --config    print the configuration file discordo will read
+#
+# The first start shows a notice before discordo: third-party clients are against Discord's Terms
+# of Service and Discord can limit or ban an account that uses one; Enter goes on (and the notice
+# is not shown again), q closes. discordo then shows its login screen: the "Login with QR" tab
+# draws a code to scan with the Discord app on the phone (Settings > Scan QR Code), which is the
+# easy way on a tablet; email and password, or a token the user pastes, work too. discordo keeps
+# the login token in the session's keyring (Secret Service), never in a file of omarkable's.
+set -u
+APP_ID=org.omarkable.discord
+FONT=${OMK_DISCORD_FONT:-JetBrainsMono Nerd Font}
+# foot sizes are points at 96 dpi (dpi-aware=no): 15 pt = 20 px, the bar's status text size.
+SIZE=${OMK_DISCORD_FONT_SIZE:-15}
+DISCORDO=${OMK_DISCORDO:-discordo}
+SHIPPED=${OMK_DISCORD_CONFIG:-/usr/local/share/omarkable/discord/config.toml}
+OWN=${XDG_CONFIG_HOME:-$HOME/.config}/discordo/config.toml
+ACCEPTED=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/discord-notice-accepted
+
+config() { # the user's own file wins; otherwise omarkable's e-ink configuration
+  if [ -f "$OWN" ]; then printf '%s\n' "$OWN"; else printf '%s\n' "$SHIPPED"; fi
+}
+
+window_cmd() {
+  # bell.system=no: nothing in this window makes a sound (discordo itself plays none)
+  printf '%s\n' foot --app-id "$APP_ID" --title Discord -o "main.font=$FONT:size=$SIZE" \
+    -o bell.system=no -o bell.urgent=no -- "$0" --run
+}
+
+notice() {
+  local cols
+  cols=$(tput cols 2>/dev/null) || cols=80
+  [ "${cols:-0}" -ge 20 ] 2>/dev/null || cols=80
+  printf '\e[H\e[2J'
+  # one paragraph per line, folded to the window (a half-width tile is about 50 columns)
+  fold -s -w "$cols" <<'EOF'
+Discord on omarkable (discordo)
+
+discordo is a third-party Discord client. Discord's Terms of Service do not allow third-party clients, and Discord can limit or ban an account it sees using one. Many people use discordo without trouble, but the risk is yours: use an account you can afford to lose if that matters.
+
+Logging in: choose "Login with QR" (Ctrl+L moves to it), then on your phone open the Discord app > Settings > Scan QR Code and scan the code. Email and password, or a token you paste yourself, work too.
+
+Enter: go on (this notice is not shown again)
+q: close
+EOF
+  local ans=
+  IFS= read -r -n 1 ans || exit 0
+  case $ans in q|Q) exit 0 ;; esac
+  mkdir -p "$(dirname "$ACCEPTED")" && : > "$ACCEPTED"
+}
+
+keyring_on() { # BUS: the Secret Service answers on that bus within a few seconds
+  DBUS_SESSION_BUS_ADDRESS=$1 busctl --user --timeout=4 get-property org.freedesktop.secrets \
+    /org/freedesktop/secrets org.freedesktop.Secret.Service Collections >/dev/null 2>&1
+}
+
+# discordo waits for the Secret Service with no time limit, so find a bus where it answers first: the
+# user bus (where systemd starts gnome-keyring, Omarchy's keyring), then the session's own bus, which
+# can be another one that only queues the call (seen on the tablet: a blank window, nothing logged).
+pick_keyring_bus() {
+  command -v busctl >/dev/null || return 0
+  local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} b
+  for b in "unix:path=$rt/bus" "${DBUS_SESSION_BUS_ADDRESS:-}"; do
+    [ -n "$b" ] || continue
+    if [ "${b#unix:path=}" != "$b" ] && [ ! -S "${b#unix:path=}" ]; then continue; fi
+    if keyring_on "$b"; then export DBUS_SESSION_BUS_ADDRESS=$b; return 0; fi
+  done
+  return 1
+}
+
+run() {
+  [ -f "$ACCEPTED" ] || notice
+  if ! pick_keyring_bus; then
+    printf '\nThe keyring (Secret Service) does not answer. discordo keeps its login there and would\n'
+    printf 'wait for it forever. Log out and back in (omarkable then sets up Omarchy'"'"'s default\n'
+    printf 'keyring), and open Discord again. Press a key to close.\n'
+    IFS= read -r -n 1 _ || true
+    exit 1
+  fi
+  exec "$DISCORDO" -config-path "$(config)"
+}
+
+case ${1:-} in
+  --command) window_cmd ;;
+  --config) config ;;
+  --run) run ;;
+  "")
+    if swaymsg -t get_tree 2>/dev/null | grep -q "\"app_id\": \"$APP_ID\""; then
+      exec swaymsg -q "[app_id=\"$APP_ID\"] focus"
+    fi
+    mapfile -t argv < <(window_cmd)
+    exec "${argv[@]}"
+    ;;
+  *) sed -n '2,8p' "$0" >&2; exit 2 ;;
+esac

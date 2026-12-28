@@ -1,0 +1,355 @@
+#!/usr/bin/python3
+"""omarkable-bt-pairwindow: the pairing agent while Bluetooth is on, pairable only while looking for devices.
+
+Full mode runs upstream Omarchy's own pairing agent: bt-agent from bluez-tools, through upstream's
+user unit bt-agent.service (NoInputNoOutput, so a headset or mouse pairs with no code). This guard
+starts that unit whenever the adapter is powered, however Bluetooth was switched on (the bar,
+Settings, omarchy-bluetooth-power, rfkill, at boot), lets it idle while Bluetooth is off (nothing can
+pair then; bt-agent ignores SIGTERM, so a stop would hang until systemd kills it), and restarts it
+when bluetoothd comes back (an agent's registration dies with bluetoothd). Upstream's
+unit says the adapter is pairable only while the user scans in the Bluetooth panel. BlueZ does not
+work that way: it makes the adapter pairable as soon as a default agent registers
+(src/adapter.c, adapter_set_io_capability) and keeps it so, and the kernel accepts a Just Works
+pairing by itself while the tablet's capability is NoInputNoOutput. Any device in range could bond.
+
+This guard makes upstream's statement true, from outside upstream's files:
+
+  - Pairable is on while the adapter discovers (the bar's Bluetooth panel scans while it is open,
+    bluetui, omarchy-bluetooth scan, omarkable-bt scan) and for GRACE seconds after discovery stops,
+    so a headset that finishes pairing after the panel closed still bonds; then it goes off.
+  - omarkable-bt pair (Settings) opens the window for its own pairing through MARKER, a file holding
+    the time (seconds since the epoch) until which it pairs; only root can write its folder.
+  - Pairable turned on by anything else outside the window (an agent registering, bt-agent restarting)
+    is switched off again at once.
+  - PairableTimeout is TIMEOUT seconds: should this guard die, BlueZ closes the window by itself.
+  - A device that pairs while the window is open is marked Trusted, as upstream's
+    omarchy-bluetooth pair does, so it reconnects by itself; one that pairs outside it is left as is.
+  - When the window closes, devices that are neither paired, trusted, connected nor blocked are taken
+    off the adapter's list (scan results a connect attempt made permanent).
+
+Usage: omarkable-bt-pairwindow [--grace SECONDS] [--timeout SECONDS] [--once]
+  (AGENT_UNIT: the agent's user unit, bt-agent.service; OMK_BT_AGENT_UNIT overrides it)
+  --once   apply the rules once (closes a window nobody holds open) and exit
+Runs as the session user (user unit omarkable-bt-pairwindow.service, started with the session).
+Docs: docs/bluetooth.md, "Pairing in full mode".
+"""
+import os
+import sys
+import time
+
+BLUEZ = "org.bluez"
+ADAPTER = "org.bluez.Adapter1"
+DEVICE = "org.bluez.Device1"
+GRACE = 120          # seconds the window stays open after discovery stops
+TIMEOUT = 300        # BlueZ's own PairableTimeout: the backstop
+MARKER = os.environ.get("OMK_BT_PAIR_MARKER", "/run/omarkable/bt-pairable-until")
+MARKER_CAP = 600     # a marker further in the future than this is not believed
+AGENT_UNIT = os.environ.get("OMK_BT_AGENT_UNIT", "bt-agent.service")
+
+
+def log(msg):
+    print("omarkable-bt-pairwindow: %s" % msg, file=sys.stderr, flush=True)
+
+
+def short(path):
+    """A device path for the log without its address: only the last octet."""
+    return "device ..%s" % path[-2:] if "/dev_" in path else path
+
+
+class BluezError(Exception):
+    pass
+
+
+class PairWindow:
+    """The rules, against any object with the methods of GioBluez below (tests use a fake BlueZ)."""
+
+    def __init__(self, bz, clock=time.monotonic, wall=time.time, grace=GRACE, timeout=TIMEOUT,
+                 marker=MARKER, say=log, agent=None):
+        self.bz, self.clock, self.wall, self.say, self.agent = bz, clock, wall, say, agent
+        self.agent_on = False       # we started the agent and bluetoothd still has its registration
+        self.agent_lost = False     # bluetoothd went away while it ran: restart it to register again
+        self.grace, self.timeout, self.marker = grace, timeout, marker
+        self.discovering = False
+        self.grace_until = None
+        self.opened = False
+
+    def marker_left(self):
+        try:
+            with open(self.marker) as f:
+                until = float(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return 0
+        left = until - self.wall()
+        return left if 0 < left <= MARKER_CAP else 0
+
+    def grace_left(self):
+        if self.grace_until is None:
+            return 0
+        return max(0, self.grace_until - self.clock())
+
+    def wanted(self):
+        return self.discovering or self.grace_left() > 0 or self.marker_left() > 0
+
+    def next_wake(self):
+        """Seconds until the window may close by itself, or None."""
+        waits = [w for w in (self.grace_left(), self.marker_left()) if w > 0]
+        return min(waits) if waits else None
+
+    def _adapter(self):
+        try:
+            return self.bz.adapter()
+        except BluezError as e:
+            self.say("no adapter: %s" % e)
+            return None
+
+    def sync(self):
+        a = self._adapter()
+        if not a:
+            return
+        path, props = a
+        self.follow_power(bool(props.get("Powered")))
+        disc = bool(props.get("Discovering"))
+        if self.discovering and not disc:
+            self.grace_until = self.clock() + self.grace
+        self.discovering = disc
+        want = self.wanted()
+        try:
+            if props.get("PairableTimeout") != self.timeout:
+                self.bz.set_adapter(path, "PairableTimeout", self.timeout)
+            if bool(props.get("Pairable")) != want:
+                self.bz.set_adapter(path, "Pairable", want)
+                self.say("pairable %s" % ("on (looking for devices)" if want else "off"))
+        except BluezError as e:
+            self.say("could not set the adapter: %s" % e)
+        if self.opened and not want:
+            self.grace_until = None
+            self.prune(path)
+        self.opened = want
+
+    def follow_power(self, powered):
+        if self.agent is None or powered == self.agent_on:
+            return
+        if not powered:
+            self.agent_on = False     # it idles; the next power on makes sure it runs
+            self.say("Bluetooth off: pairing agent idle")
+            return
+        try:
+            if self.agent_lost:
+                self.agent.restart()
+            else:
+                self.agent.start()    # a no-op when it already runs
+            self.say("Bluetooth on: pairing agent %s" % ("restarted" if self.agent_lost else "running"))
+            self.agent_on, self.agent_lost = True, False
+        except (OSError, BluezError) as e:
+            self.say("could not start the pairing agent: %s" % e)
+
+    def prune(self, adapter_path):
+        try:
+            devs = self.bz.devices()
+        except BluezError:
+            return
+        gone = 0
+        for p, d in devs.items():
+            if any(d.get(k) for k in ("Paired", "Bonded", "Trusted", "Connected", "Blocked")):
+                continue
+            try:
+                self.bz.remove(adapter_path, p)
+                gone += 1
+            except BluezError:
+                pass
+        if gone:
+            self.say("took %d unpaired devices off the list" % gone)
+
+    # events
+    def start(self):
+        self.sync()
+
+    def adapter_added(self):
+        self.sync()
+
+    def bluez_gone(self):
+        """bluetoothd left the bus: every agent's registration went with it."""
+        if self.agent_on:
+            self.agent_on, self.agent_lost = False, True
+        self.discovering, self.grace_until, self.opened = False, None, False
+
+    def adapter_changed(self, changed):
+        if "Discovering" in changed or "Pairable" in changed or "Powered" in changed:
+            self.sync()
+
+    def device_changed(self, path, changed):
+        if not (changed.get("Paired") or changed.get("Bonded")):
+            return
+        if not (self.opened or self.wanted()):
+            self.say("%s paired outside the pairing window: not trusted" % short(path))
+            return
+        try:
+            d = self.bz.device(path)
+            if d is not None and not d.get("Trusted"):
+                self.bz.set_trusted(path)
+                self.say("%s paired: trusted, it reconnects by itself" % short(path))
+        except BluezError as e:
+            self.say("could not trust %s: %s" % (short(path), e))
+
+    def tick(self):
+        self.sync()
+
+
+class AgentUnit:
+    """Upstream's bt-agent.service in the session user's manager."""
+
+    def __init__(self, unit=AGENT_UNIT):
+        self.unit = unit
+
+    def _ctl(self, verb):
+        import subprocess
+        r = subprocess.run(["systemctl", "--user", "--no-block", verb, self.unit], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True, timeout=15)
+        if r.returncode != 0:
+            raise OSError("systemctl --user %s %s: %s" % (verb, self.unit, r.stderr.strip()))
+
+    def start(self):
+        self._ctl("start")
+
+    def restart(self):
+        self._ctl("restart")
+
+
+class GioBluez:
+    """bluetoothd on the system bus, through Gio (python-gobject, in upstream's base set)."""
+
+    def __init__(self, Gio, GLib):
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(self, path, iface, method, args=None):
+        try:
+            v = self.bus.call_sync(BLUEZ, path, iface, method, args, None, self.Gio.DBusCallFlags.NONE,
+                                   10000, None)
+            return v.unpack() if v is not None else None
+        except self.GLib.Error as e:
+            raise BluezError(e.message)
+
+    def objects(self):
+        return self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+
+    def adapter(self):
+        objs = self.objects()
+        paths = sorted(p for p, i in objs.items() if ADAPTER in i)
+        if not paths:
+            return None
+        p = "/org/bluez/hci0" if "/org/bluez/hci0" in paths else paths[0]
+        return p, objs[p][ADAPTER]
+
+    def set_adapter(self, path, name, value):
+        v = self.GLib.Variant("b", value) if name == "Pairable" else self.GLib.Variant("u", value)
+        self.call(path, "org.freedesktop.DBus.Properties", "Set", self.GLib.Variant("(ssv)", (ADAPTER, name, v)))
+
+    def devices(self):
+        return {p: i[DEVICE] for p, i in self.objects().items() if DEVICE in i}
+
+    def device(self, path):
+        return self.call(path, "org.freedesktop.DBus.Properties", "GetAll", self.GLib.Variant("(s)", (DEVICE,)))[0]
+
+    def set_trusted(self, path):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set",
+                  self.GLib.Variant("(ssv)", (DEVICE, "Trusted", self.GLib.Variant("b", True))))
+
+    def remove(self, adapter_path, path):
+        self.call(adapter_path, ADAPTER, "RemoveDevice", self.GLib.Variant("(o)", (path,)))
+
+
+def main(argv):
+    grace, timeout, once = GRACE, TIMEOUT, False
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--once":
+            once = True
+        elif a in ("--grace", "--timeout") and args and args[0].isdigit():
+            v = int(args.pop(0))
+            if a == "--grace":
+                grace = max(10, min(600, v))
+            else:
+                timeout = max(30, min(3600, v))
+        else:
+            print("usage: omarkable-bt-pairwindow [--grace SECONDS] [--timeout SECONDS] [--once]", file=sys.stderr)
+            return 2
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    try:
+        bz = GioBluez(Gio, GLib)
+    except GLib.Error as e:
+        log("no system bus: %s" % e.message)
+        return 1
+    w = PairWindow(bz, grace=grace, timeout=timeout, agent=AgentUnit())
+    if once:
+        w.start()
+        return 0
+    loop = GLib.MainLoop()
+    timer = [0]
+
+    def resched():
+        if timer[0]:
+            GLib.source_remove(timer[0])
+            timer[0] = 0
+        s = w.next_wake()
+        if s is not None:
+            timer[0] = GLib.timeout_add(int(s * 1000) + 100, on_timer)
+
+    def on_timer():
+        timer[0] = 0
+        w.tick()
+        resched()
+        return False
+
+    def on_props(_c, _s, path, _i, _n, params, _d):
+        iface, changed, _inv = params.unpack()
+        if iface == ADAPTER:
+            w.adapter_changed(changed)
+        elif iface == DEVICE:
+            w.device_changed(path, changed)
+        resched()
+
+    def on_added(_c, _s, _p, _i, _n, params, _d):
+        _obj, ifaces = params.unpack()
+        if ADAPTER in ifaces:
+            w.adapter_added()
+            resched()
+
+    def on_owner(_c, _s, _p, _i, _n, params, _d):
+        _name, old, new = params.unpack()
+        if old:
+            w.bluez_gone()
+        if new:
+            GLib.timeout_add(1000, lambda: (w.adapter_added(), resched(), False)[-1])
+
+    flags = Gio.DBusSignalFlags.NONE
+    for iface in (ADAPTER, DEVICE):
+        bz.bus.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged", None, iface,
+                                flags, on_props, None)
+    bz.bus.signal_subscribe(None, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", "/", None,
+                            flags, on_added, None)
+    bz.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                            "/org/freedesktop/DBus", BLUEZ, flags, on_owner, None)
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ValueError, ImportError):
+        signal_add = GLib.unix_signal_add
+    for sig in (2, 15):
+        signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: (loop.quit(), False)[-1])
+    w.start()
+    resched()
+    log("watching (window: while discovering and %d s after; BlueZ backstop %d s)" % (grace, timeout))
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

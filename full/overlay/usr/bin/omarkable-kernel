@@ -1,0 +1,16 @@
+#!/bin/sh
+# omarkable-kernel: which kernel this omarkable slot starts (reMarkable's stock kernel,
+# omarkable's own, or omarkable's own with the GPU switched on), and changing it. The same
+# command as install-full.sh kernel on the reMarkable side; docs/full-mode.md section 14.
+#   omarkable-kernel status
+#   omarkable-kernel set stock|omarkable|omarkable-gpu   the plan (writes nothing)
+#   omarkable-kernel set omarkable --execute --plan-id ID --confirm "KERNEL root_b"
+#     changes /boot/fitImage and the module tree, records them in the slot's manifests, arms one
+#     attempt and restarts: a kernel that does not come up falls back to the reMarkable software.
+# omarkable-gpu is omarkable's kernel started with the device trees that switch the GPU on
+# (fitImage-gpu of the same release, the same modules); omarkable-gpu switches between it and
+# the plain kernel from Settings > Graphics acceleration.
+# omarkable's kernel files must be in /var/lib/omarkable/kernel/<tag> (or --artifacts DIR);
+# going back to the stock kernel needs nothing else (the slot keeps it as /boot/fitImage.stock).
+case ${1:-} in -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+exec sh /usr/lib/omarkable/full/install-full.sh kernel "$@"

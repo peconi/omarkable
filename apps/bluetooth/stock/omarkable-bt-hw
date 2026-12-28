@@ -1,0 +1,185 @@
+#!/bin/sh
+# omarkable-bt-hw: Bluetooth hardware on the reMarkable Paper Pro, run as root on the STOCK side
+# (light mode: /home/root/omarkable/bt/omarkable-bt-hw, called by omarkable-bt from the chroot
+# through /proc/1/root; booted root: /usr/local/lib/omarkable/bluetooth/omarkable-bt-hw).
+#
+#   omarkable-bt-hw up [--session]   load the stock btnxpuart driver (it powers the NXP IW612's
+#                                    Bluetooth core, downloads nxp/uartspi_n61x_v1.bin.se over
+#                                    UART3 and registers hci0), wait for the stock bluetoothd that
+#                                    systemd starts for hci0. --session: tie Bluetooth to the
+#                                    running omarkable session (it goes down with the session).
+#   omarkable-bt-hw down             stop what `up` started (bluetoothd, the session tie) and
+#                                    unload the modules `up` loaded; leaves Wi-Fi alone
+#   omarkable-bt-hw reset            back to the stock state whoever loaded Bluetooth: stop the tie,
+#                                    bluetoothd and bluetooth.target, unload every unused BT module
+#   omarkable-bt-hw status           one line: hw=up|down bluetoothd=... tie=... wifi=...
+#   omarkable-bt-hw wifi-check       5 pings to the default gateway (loss and average, no address)
+#
+# The stock kernel ships everything as modules (bluetooth, btnxpuart, hci_uart, uhid, bnep) and the
+# device tree has the serdev node (nxp,88w8987-bt under serial@30880000, its own reset GPIO, the
+# shared WIFI_3V3 rail). reMarkable blacklists btnxpuart in /etc/modprobe.d/btnxpuart.conf, which
+# only stops alias autoloading at boot; loading it by name works. Nothing is written outside
+# /home/root/omarkable/bt (state) and no stock file changes. Busybox sh compatible.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+OMK_BT_DIR=${OMK_BT_DIR:-/home/root/omarkable/bt}
+[ -d /home/root/omarkable ] || OMK_BT_DIR=${OMK_BT_STATE:-/var/lib/omarkable/bt}
+ST=$OMK_BT_DIR/state
+FW=/lib/firmware/nxp/uartspi_n61x_v1.bin.se
+TIE_UNIT=omarkable-bluetooth.service
+SESSION_UNIT=${OMK_SESSION_UNIT:-omarkable-session.service}
+MODS="uhid crc8 bluetooth bnep btnxpuart"   # what `up` can pull in (rfkill is always loaded on the stock OS)
+SELF=$(readlink -f "$0")
+
+log() { printf 'omarkable-bt-hw: %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+loaded() { grep -q "^$1 " /proc/modules; }
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+hci_up() { [ -e /sys/class/bluetooth/hci0 ]; }
+unit_active() { systemctl is-active -q "$1" 2>/dev/null; }
+# Ask bluetoothd only while it runs: org.bluez is D-Bus activatable, a query would start it.
+adapter_powered() {
+  hci_up && unit_active bluetooth.service || return 1
+  busctl get-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered 2>/dev/null | grep -q '^b true'
+}
+wait_for() { # TENTHS CMD...: poll every 0.1 s
+  _n=$1; shift
+  while [ "$_n" -gt 0 ]; do "$@" && return 0; sleep 0.1; _n=$((_n - 1)); done
+  "$@"
+}
+
+check_device() {
+  [ "$(id -u)" = 0 ] || die "run as root"
+  if [ -r /proc/device-tree/model ]; then
+    tr -d '\0' < /proc/device-tree/model | grep -q 'reMarkable Ferrari' || log "warning: not a reMarkable Paper Pro ($(tr -d '\0' < /proc/device-tree/model))"
+  fi
+  [ -f "$FW" ] || die "no Bluetooth firmware at $FW"
+}
+
+do_up() {
+  check_device
+  mkdir -p "$ST"
+  # Remember what was there before the first `up` of this boot, so `down` undoes only our part
+  # (the record lives on the home partition; one from an earlier boot is stale).
+  [ -f "$ST/before" ] && [ "$(sed -n 's/^boot://p' "$ST/before")" != "$(boot_id)" ] && rm -f "$ST/before"
+  if [ ! -f "$ST/before" ]; then
+    {
+      echo "boot:$(boot_id)"
+      for m in $MODS; do loaded "$m" && echo "mod:$m"; done
+      unit_active bluetooth.service && echo "unit:bluetooth.service"
+      unit_active bluetooth.target && echo "unit:bluetooth.target"
+      hci_up && echo "hci0"
+    } > "$ST/before.new"
+    mv "$ST/before.new" "$ST/before"
+  fi
+  loaded uhid || modprobe uhid || log "warning: uhid did not load (HID devices will not get input nodes)"
+  if ! hci_up; then
+    modprobe btnxpuart || die "modprobe btnxpuart failed"
+    wait_for 150 hci_up || die "hci0 did not appear within 15 s (dmesg | grep -i bluetooth)"
+  fi
+  # udev tags hci0 with SYSTEMD_WANTS=bluetooth.target, which starts the stock bluetooth.service.
+  if ! wait_for 50 unit_active bluetooth.service; then
+    systemctl start bluetooth.service || die "bluetooth.service did not start"
+  fi
+  wait_for 150 adapter_powered || log "warning: hci0 is up but the adapter is not powered yet"
+  if [ "${1:-}" = --session ]; then tie_session; fi
+  log "up: $(status_line)"
+}
+
+# A transient unit on the stock systemd, bound to the session unit, whose ExecStop runs `down`:
+# Bluetooth then goes down however the session ends (sway exits, omarkable stop, a crash).
+# Created only while the session is active: BindsTo= would otherwise START the session.
+tie_session() {
+  unit_active "$TIE_UNIT" && return 0
+  if ! unit_active "$SESSION_UNIT"; then
+    log "no active $SESSION_UNIT: Bluetooth stays up until 'omarkable-bt off' or a reboot"
+    return 0
+  fi
+  systemd-run --quiet --unit="$TIE_UNIT" --collect --remain-after-exit \
+    --description="omarkable Bluetooth (down with the session)" \
+    --property=BindsTo="$SESSION_UNIT" --property=After="$SESSION_UNIT" \
+    --property=ExecStop="$SELF _down-from-unit" /bin/true \
+    || log "warning: could not tie Bluetooth to $SESSION_UNIT"
+}
+
+do_down() {
+  [ "$(id -u)" = 0 ] || die "run as root"
+  if [ "${1:-}" != --from-unit ] && unit_active "$TIE_UNIT"; then
+    # Its ExecStop calls back into `down --from-unit`.
+    systemctl stop "$TIE_UNIT"
+    return $?
+  fi
+  before=$(cat "$ST/before" 2>/dev/null || true)
+  [ "$(printf '%s\n' "$before" | sed -n 's/^boot://p')" = "$(boot_id)" ] || before=
+  had() { printf '%s\n' "$before" | grep -qx "$1"; }
+  if ! had unit:bluetooth.service; then
+    unit_active bluetooth.service && systemctl stop bluetooth.service
+  fi
+  if ! had unit:bluetooth.target; then
+    unit_active bluetooth.target && systemctl stop bluetooth.target
+  fi
+  rc=0
+  # Reverse dependency order; a module still in use by someone else stays.
+  for m in btnxpuart bnep bluetooth crc8 uhid; do
+    had "mod:$m" && continue
+    loaded "$m" || continue
+    if [ "$(awk -v m="$m" '$1 == m {print $3}' /proc/modules)" = 0 ]; then
+      rmmod "$m" || { log "warning: rmmod $m failed"; rc=1; }
+    else
+      log "keeping $m (in use: $(awk -v m="$m" '$1 == m {print $3, $4}' /proc/modules))"
+    fi
+  done
+  [ "$rc" = 0 ] && rm -f "$ST/before"
+  log "down: $(status_line)"
+  return "$rc"
+}
+
+do_reset() {
+  [ "$(id -u)" = 0 ] || die "run as root"
+  unit_active "$TIE_UNIT" && systemctl stop "$TIE_UNIT"
+  rm -f "$ST/before"
+  for u in bluetooth.service bluetooth.target; do unit_active "$u" && systemctl stop "$u"; done
+  for m in btnxpuart bnep bluetooth crc8 uhid; do
+    loaded "$m" || continue
+    [ "$(awk -v m="$m" '$1 == m {print $3}' /proc/modules)" = 0 ] && rmmod "$m"
+  done
+  log "reset: $(status_line)"
+}
+
+wifi_state() {
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli -t -f DEVICE,STATE dev 2>/dev/null | awk -F: '$1 == "wlan0" {print $2; f=1} END {if (!f) print "none"}'
+  else
+    cat /sys/class/net/wlan0/operstate 2>/dev/null || echo none
+  fi
+}
+
+status_line() {
+  if hci_up; then hw=up; else hw=down; fi
+  if adapter_powered; then pw=on; else pw=off; fi
+  bd=$(systemctl is-active bluetooth.service 2>/dev/null)
+  if unit_active "$TIE_UNIT"; then tie=session; else tie=none; fi
+  echo "hw=$hw powered=$pw bluetoothd=${bd:-unknown} tie=$tie wifi=$(wifi_state)"
+}
+
+wifi_check() {
+  gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+  [ -n "$gw" ] || { echo "wifi=$(wifi_state) gateway=none"; return 1; }
+  out=$(ping -c 5 -W 2 "$gw" 2>&1)
+  loss=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*%\) packet loss.*/\1/p')
+  avg=$(printf '%s\n' "$out" | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1|p')
+  echo "wifi=$(wifi_state) loss=${loss:-?} avg_ms=${avg:-?}"
+}
+
+case "${1:-}" in
+  up) shift; do_up "$@" ;;
+  down) do_down ;;
+  _down-from-unit) do_down --from-unit ;;
+  reset) do_reset ;;
+  status) status_line ;;
+  wifi-check) wifi_check ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

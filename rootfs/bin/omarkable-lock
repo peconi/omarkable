@@ -1,0 +1,147 @@
+#!/bin/sh
+# omarkable-lock: lock the desktop until the PIN (or passphrase) is entered, on the large number pad
+# (touch, pen) or the keyboard. Run it inside the sway session on start and on wake.
+#
+# - Nothing set up yet (no state/firstrun.done or no PIN): exits 0 at once.
+# - Already locked: exits 0 (one lock at a time).
+# - Switches sway to the mode "omarkable-locked" (config/firstrun/sway.conf, which has no desktop
+#   bindings) and shows a fullscreen foot window (app_id omarkable-lock); if that window dies it comes
+#   back. Only the right PIN ends the loop and returns sway to the "default" mode.
+# - Nothing covers it: sway draws layer-shell overlays (Omarchy Shell's menus, the bar's panels, the
+#   apps grid, notifications; fuzzel in the waybar fallback) above any fullscreen window, so while the
+#   lock is up it (1) writes its pid to $XDG_RUNTIME_DIR/omarkable-locked, which makes omarkable's
+#   omarchy-shell shim refuse every call that would open something; (2) closes what is open (Omarchy
+#   Shell's hideAll, fuzzel, wmenu) when it locks and whenever its window comes back; (3) turns on
+#   Omarchy Shell's Do Not Disturb, so notifications wait in the list instead of popping up over it,
+#   and turns it off again after the right PIN (only when it was off before; a mark in
+#   ~/.local/state/omarkable/lock-dnd survives a crash, so a later unlock still restores it); (4) every
+#   2 s closes what took the keyboard anyway (sway's seat focus is 0 while a layer surface holds it),
+#   and cancels Omarchy Shell's authentication dialog with Escape when it is what holds it.
+# - Never a way to lose the tablet: the lock lives inside the omarkable session only, and restarting
+#   the tablet always returns to the stock reMarkable software (the screen says so in small print).
+set -u
+case ${1:-} in -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
+self=$(readlink -f "$0")
+bin=$(dirname "$self")
+share=${OMK_SHARE:-$(dirname "$bin")}
+state=${OMK_STATE_DIR:-/var/lib/omarkable/state}
+ui=$bin/omarkable-firstrun-ui
+run=${XDG_RUNTIME_DIR:-/tmp}
+guard=$run/omarkable-locked
+dndmark=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/lock-dnd
+watch_every=${OMK_LOCK_WATCH_SECS:-2}
+# Never the caller's folder: started from a folder the session user cannot enter (an agent's relock
+# from /root over ssh), foot could not start the screen there and the lock looped with nothing on the
+# screen. The lock works from the user's home, whoever starts it.
+cd "${HOME:-/}" 2>/dev/null || cd /
+
+[ -e "$state/firstrun.done" ] || exit 0
+kind=$("$ui" status 2>/dev/null) || kind=error
+[ "$kind" = none ] && exit 0
+
+exec 9>"$run/omarkable-lock.lock"
+if ! flock -n 9; then
+  echo "omarkable-lock: already locked" >&2
+  exit 0
+fi
+
+# Close what is open over the screen.
+cover_off() {
+  omarchy-shell -q shell hideAll >/dev/null 2>&1 9>&-
+  pkill -x fuzzel 2>/dev/null; pkill -x wmenu 2>/dev/null
+  return 0
+}
+# sway's seat focus: 0 while a layer surface (a menu, a panel, the authentication dialog) holds the keyboard.
+seat_focus() {
+  swaymsg -t get_seats -r 2>/dev/null | grep -Eo '"focus": *[0-9]+' | head -n 1 | grep -Eo '[0-9]+$'
+}
+watcher=""
+pin_ok=0
+# Fail closed: only the right PIN unlocks. A TERM, INT or HUP does not end the lock (the loop shows the
+# window again); whatever ends this process otherwise (a crash, SIGKILL) leaves the guard file and sway's
+# locked mode in place, and the watcher below, or omarkable-display when the lock window closes with
+# the guard naming a dead lock, starts the lock again at once.
+unlocked() {
+  [ "$pin_ok" = 1 ] || return 0
+  if [ -n "$watcher" ]; then kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; fi
+  rm -f "$guard"
+  omarkable-display palm restore >/dev/null 2>&1 9>&- || true   # palm rejection's choice again
+  if [ -e "$dndmark" ]; then
+    omarchy-shell -q notifications setDnd off >/dev/null 2>&1 9>&-
+    rm -f "$dndmark"
+  fi
+}
+trap 'unlocked' EXIT
+trap ':' INT TERM HUP
+
+echo "$$" > "$guard"
+# Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
+# live lock; this covers a lock that comes up before the daemon).
+swaymsg -q input type:touch events enabled 2>/dev/null || true
+cover_off
+# The watcher: Do Not Disturb once the shell answers (at the session's start the lock comes up before
+# Omarchy Shell does), then every few seconds whatever took the keyboard is closed.
+(
+  exec 9>&-
+  dnd=0
+  while :; do
+    if ! kill -0 "$$" 2>/dev/null; then
+      # The lock died without the PIN (its guard still names it): close its orphaned window and
+      # start the lock again, never the unlocked desktop.
+      if [ "$(cat "$guard" 2>/dev/null)" = "$$" ]; then
+        pkill -u "$(id -u)" -f -- '-a omarkable-lock -T omarkable locked' 2>/dev/null
+        exec "$self"
+      fi
+      exit 0
+    fi
+    if [ "$dnd" = 0 ]; then
+      if [ -e "$dndmark" ]; then dnd=1
+      else
+        # without -q: upstream's -q drops the reply, and isDnd's answer is the reply
+        case $(omarchy-shell notifications isDnd 2>/dev/null) in
+          off) mkdir -p "$(dirname "$dndmark")" && : > "$dndmark" &&
+                 omarchy-shell -q notifications setDnd on >/dev/null 2>&1; dnd=1 ;;
+          on) dnd=1 ;;
+        esac
+      fi
+    fi
+    # A window that goes fullscreen while locked (an app started by a timer or over SSH) takes sway's
+    # fullscreen from the lock window, and with it the screen and the keyboard: sway's tree then holds
+    # the lock window but no global fullscreen. Put the lock back on top, on every output, focused.
+    tree=$(swaymsg -t get_tree -r 2>/dev/null)
+    if printf '%s' "$tree" | grep -q '"app_id": *"omarkable-lock"' &&
+      ! printf '%s' "$tree" | grep -Eq '"fullscreen_mode": *2'; then
+      swaymsg -q '[app_id="^omarkable-lock$"] fullscreen enable global, focus' 2>/dev/null
+    fi
+    if [ "$(seat_focus)" = 0 ]; then
+      cover_off
+      # Still a layer surface on the keyboard after that: one hideAll cannot close, Omarchy Shell's
+      # authentication dialog (the polkit agent, a service of the shell with no IPC; it takes the
+      # keyboard over this window). Escape is the dialog's own Cancel: a privilege prompt that comes
+      # while the lock is up is refused (the app can ask again after unlock), never left over the PIN
+      # screen, where a PIN typed to unlock would go into it and authorize whatever asked.
+      sleep 0.3
+      [ "$(seat_focus)" = 0 ] && wtype -k Escape >/dev/null 2>&1
+    fi
+    sleep "$watch_every"
+  done
+) &
+watcher=$!
+
+swaymsg -q mode omarkable-locked 2>/dev/null ||
+  echo "omarkable-lock: sway has no mode omarkable-locked (include config/firstrun/sway.conf)" >&2
+result=$run/omarkable-lock.result.$$
+tries=0
+while :; do
+  rm -f "$result"
+  cover_off
+  OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
+    -T "omarkable locked" -- "$ui" lock 9>&-
+  [ -s "$result" ] && { pin_ok=1; break; }
+  # The window closed or crashed without the PIN: show it again.
+  tries=$((tries + 1))
+  if [ "$tries" -gt 5 ]; then sleep 5; else sleep 1; fi
+done
+rm -f "$result"
+swaymsg -q mode default 2>/dev/null || true
+exit 0

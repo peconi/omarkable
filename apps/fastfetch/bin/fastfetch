@@ -1,0 +1,105 @@
+#!/usr/bin/bash
+# omarkable: fastfetch with the omarkable mark as an image (apps/fastfetch).
+# Runs /usr/bin/fastfetch unchanged, except on a terminal that shows sixel images (foot, or any
+# terminal that lists sixel in its device attributes): there the text logo of omarkable's config is
+# swapped for the mark drawn as a sixel image, sized to the terminal's cell size and drawn in its
+# foreground color, with the dog-ear and the wink in its color 2 (the theme's green), as the brand's
+# accent mark. Options that choose a logo, a config or a non-terminal output, a config of your
+# own (~/.config/fastfetch/config.jsonc), OMK_FASTFETCH_IMAGE=0 or no answer from the terminal
+# within half a second all leave fastfetch exactly as it is.
+REAL=/usr/bin/fastfetch
+LIB=/usr/local/lib/omarkable/fastfetch
+LOGO_ROWS=${OMK_FASTFETCH_LOGO_ROWS:-15}   # the text logo's height; the image matches it
+
+plain() { exec "$REAL" "$@"; }
+[ -x "$REAL" ] || { echo "fastfetch: $REAL is not installed" >&2; exit 127; }
+[ "${OMK_FASTFETCH_IMAGE:-1}" = 1 ] || plain "$@"
+for a in "$@"; do
+  case $a in
+    -l|--logo|--logo-*|-c|--config|--load-config|--pipe|--pipe=*|--json|--format|--format=*|-h|--help|-h*|--help=*|-v|--version|--list-*|--print-*|--gen-config*|--structure-disabled) plain "$@" ;;
+  esac
+done
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}/fastfetch
+[ -e "$cfg/config.jsonc" ] || [ -e "$cfg/config.json" ] || [ -e "$HOME/fastfetch/config.jsonc" ] && plain "$@"
+[ -t 0 ] && [ -t 1 ] && [ -x "$LIB/omarkable-fastfetch-logo" ] || plain "$@"
+case ${TERM:-dumb} in dumb|linux) plain "$@" ;; esac
+
+# A new window's first command starts before the window has its size: foot on the tablet first said
+# 40x104 cells of 39x18 px for About, about 80 ms later 39x109 cells of 35x15 px, and a mark sized
+# for the first answer was wider than its columns, so the text clipped it. So read the window size
+# (stty size: the terminal's TIOCGWINSZ) every 0.1 s until two reads agree, for about a second at
+# most, and only then ask the terminal for its cell size.
+settle() {
+  local a b i=0
+  a=$(stty size 2>/dev/null) || return 0
+  while [ $i -lt 10 ]; do
+    sleep 0.1
+    b=$(stty size 2>/dev/null) || return 0
+    [ "$b" = "$a" ] && [ "$b" != "0 0" ] && return 0
+    a=$b i=$((i + 1))
+  done
+  return 0
+}
+settle
+
+# Ask the terminal: cell size in pixels (XTWINOPS 16), text area in pixels (14, for terminals without
+# 16), foreground color (OSC 10), color 2 of its palette (OSC 4, the theme's green), then the device
+# attributes (DA1), which every terminal answers and which list 4 when it shows sixel images. The DA1
+# answer ends the reply.
+ask() {
+  local old ch
+  exec 3<>/dev/tty || return 1
+  old=$(stty -g <&3 2>/dev/null) || return 1
+  stty -echo -icanon min 0 time 0 <&3
+  printf '\e[16t\e[14t\e]10;?\e\\\e]4;2;?\e\\\e[c' >&3
+  REPLY_=
+  while IFS= read -r -s -N 1 -t 0.5 ch <&3; do
+    REPLY_+=$ch
+    [[ $REPLY_ =~ $'\e'\[\?[0-9\;]*c$ ]] && break
+    [ "${#REPLY_}" -gt 300 ] && break
+  done
+  stty "$old" <&3
+  exec 3>&-
+  [[ $REPLY_ =~ $'\e'\[\?[0-9\;]*c$ ]]
+}
+ask || plain "$@"
+re_da=$'\e\\[\\?([0-9;]*)c'
+[[ $REPLY_ =~ $re_da ]] && [[ ";${BASH_REMATCH[1]};" == *";4;"* ]] || plain "$@"
+ch=0 cw=0
+re16=$'\e\\[6;([0-9]+);([0-9]+)t'
+re14=$'\e\\[4;([0-9]+);([0-9]+)t'
+if [[ $REPLY_ =~ $re16 ]]; then
+  ch=${BASH_REMATCH[1]} cw=${BASH_REMATCH[2]}
+elif [[ $REPLY_ =~ $re14 ]]; then
+  read -r rows cols < <(stty size 2>/dev/null)
+  [ "${rows:-0}" -gt 0 ] && [ "${cols:-0}" -gt 0 ] && ch=$(( BASH_REMATCH[1] / rows )) cw=$(( BASH_REMATCH[2] / cols ))
+fi
+[ "$ch" -ge 8 ] && [ "$cw" -ge 4 ] && [ "$ch" -le 400 ] || plain "$@"
+ink=000000
+re10=$'\e\\]10;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})'
+[[ $REPLY_ =~ $re10 ]] && ink="${BASH_REMATCH[1]}${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+ink=${ink,,}
+# The accent: the terminal's color 2, else the ink (a mark all in ink, as before).
+acc=$ink
+re4=$'\e\\]4;2;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})[0-9a-fA-F]*/([0-9a-fA-F]{2})'
+[[ $REPLY_ =~ $re4 ]] && acc="${BASH_REMATCH[1]}${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+acc=${acc,,}
+
+# The mark at a whole multiple of 30 pixels: its 15-cell grid lands on whole pixels and its height
+# fills whole sixel bands (6 pixels), so nothing is resampled.
+px=$(( LOGO_ROWS * ch / 30 * 30 ))
+[ "$px" -ge 60 ] || plain "$@"
+w=$(( (px + cw - 1) / cw ))
+h=$(( (px + ch - 1) / ch ))
+img=$LIB/mark-$px-$ink-$acc.sixel
+if [ ! -s "$img" ]; then
+  # The user's cache, named after the mark too (install.sh's stamp), so a new mark renders anew.
+  stamp=
+  IFS= read -r stamp 2>/dev/null < "$LIB/mark.stamp"
+  cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarkable/fastfetch
+  img=$cache/mark-$px-$ink-$acc${stamp:+-$stamp}.sixel
+  if [ ! -s "$img" ]; then
+    mkdir -p "$cache" 2>/dev/null && "$LIB/omarkable-fastfetch-logo" sixel "$px" --ink "$ink" --accent "$acc" --out "$img" 2>/dev/null || plain "$@"
+  fi
+fi
+exec "$REAL" --logo-type raw --logo "$img" --logo-width "$w" --logo-height "$h" "$@"

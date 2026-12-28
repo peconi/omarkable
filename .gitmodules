@@ -1,0 +1,4 @@
+[submodule "upstream/omarchy"]
+	path = upstream/omarchy
+	url = https://github.com/omacom/omarchy.git
+	branch = quattro

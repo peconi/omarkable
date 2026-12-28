@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+# omarkable-screenshot: a screenshot of the whole desktop into ~/Pictures (and the clipboard).
+#
+#   omarkable-screenshot   save ~/Pictures/screenshot-YYYYmmdd-HHMMSS.png, copy it, print its path
+case ${1:-} in -h | --help) sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+mkdir -p "$HOME/Pictures"
+f=$HOME/Pictures/screenshot-$(date +%Y%m%d-%H%M%S).png
+grim "$f" && wl-copy --type image/png < "$f" 2>/dev/null
+echo "$f"

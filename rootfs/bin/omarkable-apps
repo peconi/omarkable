@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# omarkable-apps [--list]: the app launcher (older name; the bar and Super+Space call omarkable-grid).
+# Default: the touch grid (omarkable-grid apps). --list, or no grid: fuzzel with omarkable's e-ink
+# theme, a searchable list of the desktop entries; wmenu-run when fuzzel is missing too.
+# A second call closes it.
+S=/usr/local/share/omarkable
+if [ "${1:-}" != --list ] && command -v omarkable-grid >/dev/null 2>&1; then exec omarkable-grid apps; fi
+[ "${1:-}" = --list ] && shift
+if pkill -x fuzzel 2>/dev/null; then exit 0; fi
+if command -v fuzzel >/dev/null 2>&1; then
+  cfg=$HOME/.config/fuzzel/fuzzel.ini; [ -f "$cfg" ] || cfg=$S/config/fuzzel/fuzzel.ini
+  exec fuzzel --config "$cfg" "$@"
+fi
+exec wmenu-run -i -f "JetBrainsMono Nerd Font 13" -p run -N ffffff -n 000000 -M 000000 -m ffffff -S 000000 -s ffffff

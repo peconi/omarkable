@@ -1,0 +1,42 @@
+#!/bin/sh
+# Fake ssh-keygen: creates a recognisable fake key pair (-f FILE) or prints the public half (-y -f FILE).
+echo "ssh-keygen $*" >>"$FAKE_LOG_DIR/argv.log"
+echo "ssh-keygen $*" >>"$FAKE_LOG_DIR/keygen.log"
+f='' y=no l=no
+while [ $# -gt 0 ]; do
+  case $1 in
+    -f) f=$2; shift 2 ;;
+    -lf) l=yes; f=$2; shift 2 ;;
+    -t | -N | -C | -P) shift 2 ;;
+    -y) y=yes; shift ;;
+    -l) l=yes; shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$f" ] || exit 1
+if [ "$l" = yes ]; then
+  # -l: "BITS SHA256:... COMMENT (TYPE)" of the first public key line; RSA's size from the blob (RSA4096).
+  read -r t b c <"$f" || [ -n "${t:-}" ] || exit 1
+  case $t in
+    *PRIVATE* | -----*) exit 1 ;;
+    ssh-ed25519) bits=256 ty=ED25519 ;;
+    ecdsa-sha2-nistp256) bits=256 ty=ECDSA ;;
+    sk-ssh-ed25519@openssh.com) bits=256 ty=ED25519-SK ;;
+    ssh-mldsa44-ed25519) bits=256 ty=MLDSA44-ED25519 ;;
+    ssh-rsa) case $b in *RSA4096*) bits=4096 ;; *) bits=2048 ;; esac; ty=RSA ;;
+    *) exit 1 ;;
+  esac
+  echo "$bits SHA256:FAKEFP$(printf '%s' "$b" | tail -c 10) ${c:-no comment} ($ty)"
+  exit 0
+fi
+id=$(sed -n 's/^FAKE-PRIVATE-KEY-MATERIAL-//p' "$f" 2>/dev/null)
+if [ "$y" = yes ]; then
+  [ -n "$id" ] || exit 1
+  echo "ssh-ed25519 AAAAC3NzaFAKEPUB$id omarkable"
+  exit 0
+fi
+[ -e "$f" ] && { echo "fake ssh-keygen: $f exists" >&2; exit 1; }
+id=$$x$(date +%s)
+umask 077
+printf '%s\n' '-----BEGIN '"OPENSSH PRIVATE"' KEY-----' "FAKE-PRIVATE-KEY-MATERIAL-$id" '-----END OPENSSH PRIVATE KEY-----' >"$f"
+echo "ssh-ed25519 AAAAC3NzaFAKEPUB$id omarkable" >"$f.pub"

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Fake BusyBox wget: only --spider is allowed (a connectivity check must not download). Internet comes
+# up after FAKE_DEVCFG/internet_after calls when that file exists, otherwise per FAKE_DEVCFG/internet.
+echo "wget $*" >>"$FAKE_LOG_DIR/wget.log"
+case " $* " in *" --spider "*) ;; *) echo "fake wget: not a --spider call" >&2; exit 99 ;; esac
+if [ -f "$FAKE_DEVCFG/internet_after" ]; then
+  c=$(($(cat "$FAKE_DEVCFG/wget.count" 2>/dev/null || echo 0) + 1))
+  echo "$c" >"$FAKE_DEVCFG/wget.count"
+  [ "$c" -ge "$(cat "$FAKE_DEVCFG/internet_after")" ] && exit 0
+  exit 1
+fi
+[ "$(cat "$FAKE_DEVCFG/internet")" = ok ]

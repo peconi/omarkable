@@ -1,0 +1,31 @@
+#!/usr/bin/bash
+# System menu with waybar (Super+Escape; Omarchy Shell has its own System menu): big e-ink list in
+# fuzzel (wmenu if fuzzel is missing). The power entries ask once more before they act.
+S=/usr/local/share/omarkable
+items=("Apps" "Settings" "Refresh screen" "Refresh mode: next" "On-screen keyboard" "Key bindings" "Screenshot" "Keyboard mapping" "Restart bar" "Lock" "Reboot" "Go to reMarkable" "Power off")
+if pkill -x fuzzel 2>/dev/null; then exit 0; fi
+if command -v fuzzel >/dev/null 2>&1; then
+  cfg=$HOME/.config/fuzzel/fuzzel.ini; [ -f "$cfg" ] || cfg=$S/config/fuzzel/fuzzel.ini
+  choice=$(printf '%s\n' "${items[@]}" | fuzzel --config "$cfg" --dmenu --prompt "omarkable  " --placeholder "" --lines ${#items[@]} --width 28) || exit 0
+else
+  choice=$(printf '%s\n' "${items[@]}" | wmenu -i -l ${#items[@]} -f "JetBrainsMono Nerd Font 13" -p "omarkable" -N ffffff -n 000000 -M 000000 -m ffffff -S 000000 -s ffffff) || exit 0
+fi
+case "$choice" in
+  "Apps") exec omarkable-apps ;;
+  "Refresh screen") omarkable-refresh full ;;
+  "Refresh mode: next") omarkable-refresh cycle ;;
+  "On-screen keyboard") omarkable-osk toggle ;;
+  "Key bindings") omarkable-keybindings ;;
+  "Screenshot") omarkable-screenshot ;;
+  "Keyboard mapping") exec foot --app-id omarkable-float -e bash -c 'omarkable-keyboard show; echo; echo "Change it in the first-run wizard (omarkable-firstrun) or in state/session.conf."; read -r -n 1 -p "Press a key to close."' ;;
+  "Settings") exec omarkable-grid settings ;;
+  "Restart bar") omarkable-bar restart ;;
+  "Lock"|"Reboot"|"Go to reMarkable"|"Power off")
+    case "$choice" in Lock) act=lock ;; Reboot) act=reboot ;; "Power off") act=poweroff ;; *) act=remarkable ;; esac
+    if command -v fuzzel >/dev/null 2>&1; then
+      yes=$(printf '%s\n' "Yes: $choice" "Cancel" | fuzzel --config "$cfg" --dmenu --prompt "$choice?  " --placeholder "" --lines 2 --width 28) || exit 0
+    else
+      yes=$(printf '%s\n' "Yes: $choice" "Cancel" | wmenu -i -l 2 -f "JetBrainsMono Nerd Font 13" -p "$choice?") || exit 0
+    fi
+    [ "$yes" = "Yes: $choice" ] && exec omarkable-power "$act" ;;
+esac

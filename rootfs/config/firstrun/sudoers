@@ -1,0 +1,6 @@
+# Installed by omarkable-firstrun-root as /etc/sudoers.d/20-omarkable-firstrun (mode 0440, checked
+# with visudo first) when the first-run wizard finishes. Later lines win over earlier ones, and this
+# file sorts after 10-omarkable (the passwordless v0 rule), so from now on sudo asks for the PIN
+# (the session user's password since the wizard), except for the lock screen's own helper.
+omk ALL=(ALL:ALL) ALL
+omk ALL=(root) NOPASSWD: /usr/local/bin/omarkable-firstrun-root, /usr/local/share/omarkable/bin/omarkable-firstrun-root

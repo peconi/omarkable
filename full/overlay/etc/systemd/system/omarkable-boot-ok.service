@@ -1,0 +1,16 @@
+# Verified on the tablet 2026-12-25 (docs/full-mode.md section 11).
+# Starts once the desktop is on the panel (omarkable-session-ready.service, docs/full-mode.md section 4a).
+[Unit]
+Description=omarkable: tell the bootloader this start was good
+Documentation=file:///usr/share/doc/omarkable/full-mode.md
+After=multi-user.target omarkable-usb-gadget.service sshd.service omarkable-session-ready.service
+Wants=omarkable-usb-gadget.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omarkable/full/boot-ok
+TimeoutStartSec=6min
+
+[Install]
+WantedBy=multi-user.target

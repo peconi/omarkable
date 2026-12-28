@@ -1,0 +1,16 @@
+# omarkable (apps/bluetooth): installed as /etc/systemd/user/omarkable-bt-pairwindow.service in full mode.
+# Runs upstream Omarchy's own pairing agent (bt-agent.service from bluez-tools, unchanged) whenever
+# Bluetooth is on and keeps the adapter pairable only while someone looks for devices. Started with the session by
+# /etc/omarkable/autostart.d/61-bluetooth-agent.conf. Docs: docs/bluetooth.md, "Pairing in full mode".
+[Unit]
+Description=omarkable: Bluetooth pairing agent while on, pairable only while looking for devices
+ConditionPathIsDirectory=/sys/class/bluetooth
+After=dbus.socket
+
+[Service]
+Type=simple
+# No skip condition on bluetoothd: it waits for it and follows it (Bluetooth on: upstream's bt-agent.service
+# started; off: it idles; bluetoothd back: restarted). Light mode runs no user manager.
+ExecStart=/usr/local/bin/omarkable-bt-pairwindow
+Restart=on-failure
+RestartSec=2

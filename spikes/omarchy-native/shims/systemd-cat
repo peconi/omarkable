@@ -1,0 +1,18 @@
+#!/usr/bin/bash
+# Spike shim for systemd-cat: the spike root has no journald (systemd is not PID 1 there), and the
+# real systemd-cat exits without running its command when it cannot reach the journal. Omarchy's
+# bin/omarchy-launch-shell starts Quickshell through it, so this keeps the tag and writes the
+# command's output to $XDG_RUNTIME_DIR/<tag>.log instead, then execs the command.
+tag=systemd-cat
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--identifier) tag=$2; shift 2 ;;
+    --identifier=*) tag=${1#*=}; shift ;;
+    -p|--priority|--stderr-priority|--level-prefix) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || exec cat >> "${XDG_RUNTIME_DIR:-/tmp}/$tag.log"
+exec "$@" >> "${XDG_RUNTIME_DIR:-/tmp}/$tag.log" 2>&1

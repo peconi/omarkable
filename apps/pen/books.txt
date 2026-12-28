@@ -1,0 +1,29 @@
+# KOReader's starter library: public-domain classics that apps/pen/install.sh (through books.sh)
+# downloads into the session user's ~/Documents/Books, the folder KOReader opens on its first start.
+# Source: Standard Ebooks (https://standardebooks.org), carefully produced ebooks of public-domain texts,
+# each released under the CC0 1.0 Universal Public Domain Dedication (stated on every book's page and in
+# the book's colophon). The texts are in the public domain in the United States; check your local laws
+# if you live elsewhere. The EPUBs are never committed here: each is downloaded at install time and
+# must match the SHA-256 below before it appears in the folder.
+#
+# Format: <sha256> <URL of the "compatible epub" download> <file name in ~/Documents/Books (rest of line)>
+# Pinned 2026-12-26 from standardebooks.org. Standard Ebooks fixes a book now and then; its new
+# edition no longer matches, the installer skips that book with a log line, and the pin is refreshed
+# after checking the new edition: OMK_BOOKS_ONLINE=1 apps/pen/tests/test-books.sh shows which ones.
+# The Bible: Standard Ebooks has none, so the King James Bible comes from eBible.org
+# (https://ebible.org/find/details.php?id=eng-kjv2006): the King James Version, the standardized
+# text of 1769 with its 66 books, marked Public Domain by eBible.org.
+# The King James text is in the public domain everywhere except the United Kingdom, where the
+# Crown's letters patent still govern printing it. Same rules as the others: downloaded at install
+# time, pinned by SHA-256 (pinned 2026-12-27).
+# Sizes: Alice (John Tenniel's illustrations) 18.6 MB, the Bible 2.4 MB, the others 0.5 to 1.0 MB
+# each; 27 MB in all.
+48efffe10055f84d50441696778f2ed873fe98cfe99f19b498f8bbe14988ffd6 https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/henry-david-thoreau_walden.epub Walden - Henry David Thoreau.epub
+5ea413a356152cbb45e83231731e69f464a41b159285bb91522bdf3966621c94 https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/downloads/jane-austen_pride-and-prejudice.epub Pride and Prejudice - Jane Austen.epub
+5071d439c669e6dd4fe2726592313cb956ebd98e852b2b60d6725c90efb92edc https://standardebooks.org/ebooks/lewis-carroll/alices-adventures-in-wonderland/john-tenniel/downloads/lewis-carroll_alices-adventures-in-wonderland_john-tenniel.epub Alice's Adventures in Wonderland - Lewis Carroll.epub
+e8dc666d22624670e5fb6b008a3e6a14819a6a2253f8178f005566cbfac2f4c7 https://standardebooks.org/ebooks/mary-shelley/frankenstein/downloads/mary-shelley_frankenstein.epub Frankenstein - Mary Shelley.epub
+aece5b2fc17ec14516dbcb1cb32f18140f00483c97c28ba865ade9c2fcdfe295 https://standardebooks.org/ebooks/arthur-conan-doyle/the-adventures-of-sherlock-holmes/downloads/arthur-conan-doyle_the-adventures-of-sherlock-holmes.epub The Adventures of Sherlock Holmes - Arthur Conan Doyle.epub
+e27f560ac86ace1562b5bed6af83d80add46ce6afb97f951de2c3d04b9e2168c https://standardebooks.org/ebooks/h-g-wells/the-time-machine/downloads/h-g-wells_the-time-machine.epub The Time Machine - H. G. Wells.epub
+303e6b1ab03ec7e5fc0fd35c63f780458ccc7400da4fc27d159ad222f1f13d83 https://standardebooks.org/ebooks/marcus-aurelius/meditations/george-long/downloads/marcus-aurelius_meditations_george-long.epub Meditations - Marcus Aurelius.epub
+0c46bb80614cd89fa3bdd80fb11ff3779ab103ede05d0ef3eec097964a461a3a https://standardebooks.org/ebooks/sun-tzu/the-art-of-war/lionel-giles/downloads/sun-tzu_the-art-of-war_lionel-giles.epub The Art of War - Sun Tzu.epub
+20d39e76205c24b89d2b99159d30473d0e6643185fbae490fbde43da2e86a7d3 https://ebible.org/epub/eng-kjv2006.epub The King James Bible.epub

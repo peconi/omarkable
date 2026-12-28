@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Exit to reMarkable
+Comment=Leave the desktop and return to the reMarkable UI
+Exec=swaymsg exit
+Icon=system-log-out
+Terminal=false
+Categories=System;

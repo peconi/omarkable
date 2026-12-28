@@ -1,0 +1,73 @@
+#!/bin/sh
+# omarkable-firstrun: the first-run wizard, inside the sway session. Like reMarkable's own first
+# start it shows the omarkable logo, then asks a 6-digit PIN (or a passphrase, or no PIN for now),
+# the keyboard shortcut style (Mac: the Cmd key is Super, or PC: Ctrl plus a Super key), the Super key
+# (PC style), the keyboard layout, the writing hand and the time zone, then offers a short tour of the
+# shortcuts.
+#
+#   omarkable-firstrun --startup       session start: the wizard on the first start, else omarkable-lock
+#   omarkable-firstrun [--if-needed]   the wizard, only when state/firstrun.done is missing
+#   omarkable-firstrun --reconfigure   change the PIN and the answers (asks the current PIN first,
+#                                      or sets a first one when none was set)
+#   omarkable-firstrun --pin           only the PIN: set one, or change it after the current one
+#                                      (Settings > General > PIN, Omarchy menu > Setup > Change PIN)
+#   omarkable-firstrun --remove-pin    remove the PIN after the current one (Settings > General > PIN)
+#   omarkable-firstrun --tour          the shortcut tour again (Settings > Help, the Super+K screen)
+#   omarkable-firstrun --timezone      only the time zone question (Settings, the Omarchy menu)
+#   omarkable-firstrun --status        print "done" or "needed"
+#
+# The wizard opens its own fullscreen foot window (app_id omarkable-firstrun, config/firstrun/foot.ini).
+# Started from inside a terminal it runs in that terminal instead. Answers are saved by
+# omarkable-firstrun-root (through sudo) to state/ (/var/lib/omarkable/state in the chroot):
+# session.conf keys OMK_MOD_KEY, OMK_CMD_STYLE, OMK_HANDEDNESS, OMK_XKB_LAYOUT, OMK_TIMEZONE,
+# pin.hash (mode 0600, only when a PIN was chosen), firstrun.done.
+# Exit 0 when the answers were saved or nothing was needed, 1 otherwise.
+set -u
+self=$(readlink -f "$0")
+bin=$(dirname "$self")
+share=${OMK_SHARE:-$(dirname "$bin")}
+state=${OMK_STATE_DIR:-/var/lib/omarkable/state}
+ui=$bin/omarkable-firstrun-ui
+
+run_ui() { # $1 = wizard | reconfigure | pin | pin-remove | tour | timezone
+  if [ -t 0 ] && [ -t 1 ]; then
+    exec "$ui" "$1"
+  fi
+  result=${XDG_RUNTIME_DIR:-/tmp}/omarkable-firstrun.result.$$
+  rm -f "$result"
+  # The first run covers everything (app_id omarkable-firstrun: global fullscreen); a tour or a
+  # reconfigure started later is a normal fullscreen window (omarkable-tour).
+  app=omarkable-firstrun
+  [ "$1" = wizard ] || app=omarkable-tour
+  # Touch for these screens whatever palm rejection says, its choice back when they close.
+  held=${XDG_RUNTIME_DIR:-/tmp}/omarkable-firstrun.touch
+  echo "$$" > "$held"
+  trap 'rm -f "$held"; omarkable-display palm restore >/dev/null 2>&1 || true' EXIT
+  swaymsg -q input type:touch events enabled 2>/dev/null || true
+  OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a "$app" \
+    -T omarkable -- "$ui" "$1"
+  if [ -s "$result" ]; then
+    rm -f "$result"
+    exit 0
+  fi
+  echo "omarkable-firstrun: the wizard ended before the answers were saved" >&2
+  exit 1
+}
+
+case "${1:---if-needed}" in
+  --startup)
+    if [ -e "$state/firstrun.done" ]; then exec "$bin/omarkable-lock"; fi
+    run_ui wizard ;;
+  --if-needed)
+    if [ -e "$state/firstrun.done" ]; then exit 0; fi
+    run_ui wizard ;;
+  --reconfigure) run_ui reconfigure ;;
+  --pin) run_ui pin ;;
+  --remove-pin) run_ui pin-remove ;;
+  --tour) run_ui tour ;;
+  --timezone) run_ui timezone ;;
+  --status)
+    if [ -e "$state/firstrun.done" ]; then echo "done"; else echo "needed"; fi ;;
+  -h|--help) sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: omarkable-firstrun [--startup|--if-needed|--reconfigure|--pin|--remove-pin|--tour|--timezone|--status]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,11 @@
+# Nord, after Omarchy's nord theme (its colors.toml is read on the tablet).
+name = "Nord"
+folder = "nord-ink"
+upstream = "nord"
+order = 40
+accent = "cyan"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true

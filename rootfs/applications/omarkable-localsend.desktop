@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LocalSend
+Comment=Receive files from phones and computers
+Exec=omarkable-localsend open
+TryExec=omarkable-localsend
+Terminal=false
+Categories=Network;FileTransfer;

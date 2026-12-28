@@ -1,0 +1,129 @@
+#!/usr/bin/bash
+# omarchy-battery-status for omarkable (apps/barpanels, installed as /usr/local/bin/omarchy-battery-status,
+# ahead of upstream's on PATH): upstream Omarchy's own script, unchanged, run with omarkable's
+# `upower` first on its PATH. That one corrects the Paper Pro fuel gauge's energy figures, which
+# UPower works out from a 1S-equivalent charge times the pack's empty voltage (34 Wh for a pack of
+# about 21.6 Wh, and a time left 1.6 times too long; the reasons are in that file). Every line the
+# battery panel shows still comes from upstream's script.
+#
+# One thing is taken out of what upstream's script prints: a time to full or time left that is no
+# estimate. A full Paper Pro on its charger trickle-charges and flips between "charging" and
+# "discharging" at a few hundredths of a watt, and upstream then shows UPower's long-term guess
+# ("time to full 22h" beside "0.1W", or "44h left" with the charger in). So, for --shell (the
+# battery panel) and the one-line status alike:
+#   - at 98 % or more with a charger online (a Mains or USB supply; the Marker's holder reports a
+#     Wireless one, which does not count), unless the battery really drains (discharging at 0.5 W
+#     or more): the time reads upstream's own "Fully charged", --shell's rate "-" and its state
+#     "fully-charged", as the panel shows a full battery. The gauge stops charging at about 98 %, so
+#     UPower then says fully-charged (or pending-charge, or charging at 0.1 W) under 99 %, which
+#     upstream's battery panel takes for a charge limit holding the battery (header THRESHOLD,
+#     "Battery state Holding"); bar/TouchBar.qml (rootfs/config/omarchy) shows that panel's full
+#     state instead when this state reads fully-charged and there is no charge limit (bar/PowerFull.js);
+#   - under 0.5 W either way: no time (the panel shows its own dash for it);
+#   - a time over 24 hours: no time.
+# A charge limit's "holding" state and every other field pass through unchanged. --shell adds one line
+# of its own, "charger online" or "charger offline" (a Mains or USB supply online, as above): UPower
+# counts the Marker holder's Wireless supply as line power and so never says on battery on a Paper
+# Pro, and the battery panel (bar/PowerFull.js) reads on battery from this line instead.
+#   OMK_BATTERY_STATUS_REAL    upstream's script (default /usr/bin/omarchy-battery-status; tests)
+#   OMK_UPOWER_FIX_DIR         the folder holding omarkable's upower (default its installed place)
+#   OMARCHY_POWER_SUPPLY_PATH  the power supplies, read as upstream reads them (default /sys/class/power_supply)
+fix=${OMK_UPOWER_FIX_DIR:-/usr/local/lib/omarkable/barpanels/battery}
+real=${OMK_BATTERY_STATUS_REAL:-/usr/bin/omarchy-battery-status}
+[ -x "$fix/upower" ] && PATH=$fix:$PATH
+export PATH
+mode=${1:-}
+if [ $# -gt 1 ] || { [ -n "$mode" ] && [ "$mode" != --shell ]; }; then
+  exec "$real" "$@"      # upstream's usage message and exit status
+fi
+
+# Whether a charger is online: a Mains or USB supply.
+charger_online() {
+  local s t
+  for s in "${OMARCHY_POWER_SUPPLY_PATH:-/sys/class/power_supply}"/*; do
+    [ -r "$s/type" ] && [ -r "$s/online" ] || continue
+    t=$(<"$s/type")
+    case $t in Mains | USB*) [ "$(<"$s/online")" = 1 ] && return 0 ;; esac
+  done
+  return 1
+}
+
+# The minutes in a duration as upstream's script writes it (omarchy-i18n's battery.duration* in
+# the Omarchy language), or nothing when the text is not one of those forms.
+minutes_of() {
+  local t=$1 h m
+  if [[ $t =~ ^[^0-9]*([0-9]+)[^0-9]+([0-9]+)[^0-9]*$ ]]; then
+    h=${BASH_REMATCH[1]} m=${BASH_REMATCH[2]}
+    [ "$t" = "$(omarchy-i18n battery.durationHoursMinutes "$h" "$m" 2>/dev/null)" ] && echo $((10#$h * 60 + 10#$m))
+  elif [[ $t =~ ^[^0-9]*([0-9]+)[^0-9]*$ ]]; then
+    h=${BASH_REMATCH[1]}
+    if [ "$t" = "$(omarchy-i18n battery.durationHours "$h" 2>/dev/null)" ]; then
+      echo $((10#$h * 60))
+    elif [ "$t" = "$(omarchy-i18n battery.durationMinutes "$h" 2>/dev/null)" ]; then
+      echo $((10#$h))
+    fi
+  fi
+  return 0
+}
+
+out=$("$real" --shell)
+rc=$?
+if [ "$rc" != 0 ] || [ -z "$out" ]; then      # no battery, or upstream failed: upstream's answer as it is
+  [ -z "$mode" ] && exec "$real"
+  [ -n "$out" ] && printf '%s\n' "$out"
+  exit "$rc"
+fi
+
+field() { printf '%s\n' "$out" | awk -F '\t' -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }'; }
+pct=$(field percentage); pct=${pct%\%}; pct=${pct%%.*}
+state=$(field state)
+rate=$(field rate); rate=${rate%W}
+time=$(field time)
+
+verdict=keep      # keep | full (reads Fully charged) | none (no time)
+if [ "$state" != holding ]; then
+  slow=0
+  awk -v r="$rate" 'BEGIN { exit !(r ~ /^[0-9]+(\.[0-9]+)?$/ && r + 0 < 0.5) }' && slow=1
+  if [[ $pct =~ ^[0-9]+$ ]] && [ "$pct" -ge 98 ] && { [ "$state" != discharging ] || [ "$slow" = 1 ]; } && charger_online; then
+    verdict=full
+  elif [ -n "$time" ] && [ "$slow" = 1 ]; then
+    verdict=none
+  elif [ -n "$time" ]; then
+    mins=$(minutes_of "$time")
+    [ -n "$mins" ] && [ "$mins" -gt 1440 ] && verdict=none
+  fi
+fi
+full_text=""
+[ "$verdict" = full ] && full_text=$(omarchy-i18n battery.fullyCharged 2>/dev/null)
+
+if [ "$mode" = --shell ]; then
+  printf '%s\n' "$out" | while IFS= read -r ln; do
+    case $verdict:$ln in
+      full:time$'\t'*) printf 'time\t%s\n' "$full_text" ;;
+      full:rate$'\t'*) printf 'rate\t-\n' ;;
+      full:state$'\t'*) printf 'state\tfully-charged\n' ;;
+      none:time$'\t'*) printf 'time\t\n' ;;
+      *) printf '%s\n' "$ln" ;;
+    esac
+  done
+  if charger_online; then printf 'charger\tonline\n'; else printf 'charger\toffline\n'; fi
+  exit 0
+fi
+
+# The one-line status: upstream's line with its time part replaced by "Fully charged" or left out.
+line=$("$real")
+rc=$?
+sep="  ·  "
+if [ "$verdict" != keep ] && [ -n "$time" ]; then
+  for key in battery.toFull battery.timeLeft; do
+    part=$(omarchy-i18n "$key" "$time" 2>/dev/null)
+    [ -n "$part" ] || continue
+    case $line in *"$sep$part"*) ;; *) continue ;; esac
+    if [ -n "$full_text" ]; then line=${line/"$sep$part"/"$sep$full_text"}; else line=${line/"$sep$part"/}; fi
+    break
+  done
+elif [ -n "$full_text" ]; then
+  case $line in *"$full_text"*) ;; *"$sep"*) line=${line/"$sep"/"$sep$full_text$sep"} ;; *) line=$line$sep$full_text ;; esac
+fi
+printf '%s\n' "$line"
+exit "$rc"

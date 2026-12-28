@@ -1,0 +1,48 @@
+# omarkable session simulator: the Linux VM the simulated tablet runs in (docs/simulator.md).
+# A native arm64 Debian 13 guest under Apple's Virtualization framework (Lima, vz backend), CLI only.
+# The full-mode root itself runs inside it as a systemd-nspawn container (tools/sim/vm/omk-sim-vm.sh).
+# tools/sim/sim.sh creates it with:
+#   limactl create --name omk-sim tools/sim/lima/omk-sim.yaml --cpus N --memory M
+# Nothing of the host is shared with the guest: files go in over ssh, screenshots come back over ssh.
+minimumLimaVersion: 2.0.0
+
+# Debian's "generic" image, not the template's "genericcloud" one: the cloud kernel has no uinput
+# (CONFIG_INPUT_UINPUT is off), and the simulator's pen, touch and keyboard are uinput devices.
+# omk-sim-vm.sh setup swaps a cloud kernel for the generic one anyway (one VM restart).
+images:
+- location: https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-arm64.qcow2
+  arch: aarch64
+base:
+- template:_images/debian-13
+
+vmType: vz
+cpus: 4
+memory: 3GiB
+disk: 30GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    # Tools the simulator needs in the guest: systemd-nspawn for the root, a C compiler and zlib for the
+    # simulated panel bridge, Python for the input devices, libinput's udev rules (device groups).
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    command -v systemd-nspawn >/dev/null && command -v gcc >/dev/null && [ -f /usr/include/zlib.h ] \
+      && [ -e /usr/lib/udev/rules.d/80-libinput-device-groups.rules ] && exit 0
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends systemd-container python3 gcc make libc6-dev zlib1g-dev \
+      libinput-bin udev ca-certificates curl wget gzip tar rsync >/dev/null
+    echo uinput > /etc/modules-load.d/omk-sim.conf
+    modprobe uinput || true
+
+# The simulated tablet's SSH (the container's sshd, port 46622 in the guest) reaches the host's
+# 127.0.0.1:46622; sim.sh connects there (through the VM host when that is another machine).
+portForwards:
+- guestPort: 46622
+  hostIP: 127.0.0.1
+  hostPort: 46622

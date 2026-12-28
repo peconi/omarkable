@@ -1,0 +1,650 @@
+#!/usr/bin/bash
+# omarkable-usbmode: what the USB-C cable offers a Mac or PC. Full mode only (light mode leaves the
+# cable to the reMarkable system, and its kernel has no USB drive function); Drive and reMarkable
+# files need omarkable's kernel v6.12.49-omk3 or later, which has that function built in.
+#
+#   omarkable-usbmode status [--json]    the current mode, the time left before the automatic
+#                                        return, the drive and its files, the sizes that fit
+#   omarkable-usbmode network            the USB network (default; the 10.11.99.1 link SSH uses)
+#   omarkable-usbmode drive [--size MB]  a USB drive the computer can read and write: an exFAT image
+#                                        on the reMarkable's data partition, made on first use
+#                                        (1024, 4096, 8192 or 16384 MB; 8 GB by default, less when
+#                                        that would leave under 2 GB free); back in Network mode its
+#                                        files are in ~/Drive on the tablet
+#   omarkable-usbmode drive-resize MB [--plan|--yes]
+#                                        another size, keeping the files (Network mode): a new drive,
+#                                        the files copied and checked (count and sha256), then the
+#                                        old drive deleted; smaller only when the files fit, with --yes
+#   omarkable-usbmode drive-move         an older drive (FAT on the system slot) to an exFAT drive on
+#                                        the data partition, its files copied and checked (also at
+#                                        start and on the way back to Network)
+#   omarkable-usbmode files              the reMarkable mirror (~/reMarkable) as a read-only USB
+#                                        drive (a copy made in memory at each switch)
+#                                        (refused until omarkable-rmsync sync has put the
+#                                        library there: a restored pairing starts empty)
+#   omarkable-usbmode keep               keep Drive or reMarkable files (stops the automatic return)
+#   omarkable-usbmode drive-remove [--yes]
+#                                        delete the drive and ~/Drive's files (Network mode); without
+#                                        --yes it only says what it would delete
+#   omarkable-usbmode tui                the terminal menu (the same choices as Settings > USB)
+#   omarkable-usbmode boot               at start (omarkable-usbmode.service): ~/Drive mounted
+#   omarkable-usbmode auto-return        run by the timer: back to Network unless kept
+#
+# Drive and reMarkable files drop the USB network, so each switch arms a timer first (a systemd
+# timer, 120 s): unless Keep is tapped in Settings (or `keep` runs), the tablet goes back to Network
+# by itself. A switch whose timer cannot be armed is refused. Runs as root; the session user gets
+# here through sudo (/etc/sudoers.d/50-omarkable-usbmode). docs/usb.md has the design and tests.
+set -u
+SELF=$(readlink -f "$0")
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
+case ${1:-} in -h | --help) usage; exit 0 ;; esac   # before sudo: anyone may read the usage
+if [ "$(id -u)" != 0 ] && [ -z "${OMK_USBMODE_TEST:-}" ] && [ "${1:-}" != tui ]; then
+  exec sudo -n "$SELF" "$@"
+fi
+
+CFS=${OMK_USBMODE_CONFIGFS:-/sys/kernel/config/usb_gadget}
+G=$CFS/omarkable-drive
+UDC_DIR=${OMK_USBMODE_UDC_DIR:-/sys/class/udc}
+NET_GADGET=${OMK_USBMODE_NET_GADGET:-/usr/lib/omarkable/full/usb-gadget}
+NET_UNIT=omarkable-usb-gadget.service
+RUN=${OMK_USBMODE_RUN:-/run/omarkable-usbmode}
+LIB=${OMK_USBMODE_LIB:-/var/lib/omarkable/usbmode}        # the system slot: where older drives lived
+DATA=${OMK_USBMODE_DATA:-/run/omarkable/data/omarkable}    # omarkable/ on the reMarkable's data
+DATA_MARK=.omarkable-data                                  # partition (omarkable-storage, docs/storage.md)
+RAM=${OMK_USBMODE_RAM:-/tmp/omarkable-usbmode}
+SLOT_IMG=$LIB/drive.img
+DATA_IMG=$DATA/full-drive/drive.img
+FILES_IMG=$RAM/files.img
+RETURN_S=${OMK_USBMODE_RETURN_S:-120}
+TIMER=omarkable-usbmode-return
+DATA_KEEP_MB=${OMK_USBMODE_DATA_KEEP_MB:-2048}   # free space a drive always leaves on the data partition
+SIZES="1024 4096 8192 16384"
+DEFAULT_MB=8192
+LABEL=PAPERPRO
+U=${OMK_USER:-omk}
+H=$(getent passwd "$U" 2>/dev/null | cut -d: -f6)
+H=${OMK_USBMODE_HOME:-${H:-/home/$U}}
+MNT=$H/Drive
+MIRROR=$H/reMarkable
+
+log() { printf 'omarkable-usbmode: %s\n' "$*" >&2; }
+die() { log "$*"; exit 1; }
+now() { date +%s; }
+
+# --- state (in /run: a restart always comes back in Network mode) ---
+state_get() { sed -n "s/^$1=//p" "$RUN/state" 2>/dev/null | tail -n 1; }
+state_set() { # MODE DEADLINE
+  mkdir -p "$RUN"
+  printf 'MODE=%s\nDEADLINE=%s\n' "$1" "$2" > "$RUN/state.new" && mv -f "$RUN/state.new" "$RUN/state"
+}
+mode() { local m; m=$(state_get MODE); [ -d "$G" ] || m=network; echo "${m:-network}"; }
+
+# --- what this tablet can do ---
+# The USB drive function (configfs mass storage) comes with the running kernel: built in since
+# omarkable's kernel v6.12.49-omk3 (CONFIG_USB_CONFIGFS_MASS_STORAGE=y), or a module of that
+# kernel's own tree. A module loaded by hand from elsewhere (the scratch build docs/usb.md
+# section 5 tested with) does not count: it is gone at the next start and nothing records it.
+MS_KERNEL=v6.12.49-omk3
+KMODDIR=${OMK_USBMODE_KMODDIR:-/lib/modules/$(uname -r)}
+full_mode() { [ -x "$NET_GADGET" ]; }
+ms_available() {
+  [ -n "${OMK_USBMODE_MS:-}" ] && { [ "$OMK_USBMODE_MS" = 1 ]; return; }
+  grep -qs '/usb_f_mass_storage\.ko' "$KMODDIR/modules.builtin" && return 0
+  modprobe -q usb_f_mass_storage 2>/dev/null && return 0
+  return 1
+}
+# exFAT: no 4 GB limit per file, and Macs, Windows and Linux read and write it. omarkable's kernel
+# has it as a module (CONFIG_EXFAT_FS=m); mkfs.exfat comes from exfatprogs.
+exfat_ok() {
+  [ -n "${OMK_USBMODE_EXFAT:-}" ] && { [ "$OMK_USBMODE_EXFAT" = 1 ]; return; }
+  command -v mkfs.exfat >/dev/null 2>&1 || return 1
+  grep -qs 'exfat$' /proc/filesystems && return 0
+  grep -qs '/exfat\.ko' "$KMODDIR/modules.builtin" && return 0
+  modprobe -q exfat 2>/dev/null
+}
+data_ok() { [ -f "$DATA/$DATA_MARK" ]; }
+unavailable_reason() {
+  full_mode || { echo "USB modes need full mode; light mode keeps the reMarkable's USB network"; return 0; }
+  ms_available || { echo "this kernel has no USB drive function: Drive needs omarkable's kernel $MS_KERNEL or later (USB_CONFIGFS_MASS_STORAGE; docs/usb.md)"; return 0; }
+  return 1
+}
+# Why no new drive can be made here (empty: one can).
+drive_reason() {
+  data_ok || { echo "the drive lives on the data partition, which is not open (omarkable-storage status)"; return 0; }
+  exfat_ok || { echo "exFAT is missing: install exfatprogs (the kernel needs exFAT, omarkable's has it)"; return 0; }
+  return 1
+}
+
+# The drive: on the data partition; an older one on the system slot until drive-move moves it.
+IMG=$DATA_IMG
+pick_img() { if [ -f "$DATA_IMG" ]; then IMG=$DATA_IMG; elif [ -f "$SLOT_IMG" ]; then IMG=$SLOT_IMG; else IMG=$DATA_IMG; fi; }
+pick_img
+where() { [ "$1" = "$DATA_IMG" ] && echo data || echo slot; }
+size_of() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+mb_of() { [ -f "$1" ] && echo $(( $(size_of "$1") / 1048576 )) || echo 0; }
+img_mb() { mb_of "$IMG"; }
+# exFAT's boot sector has its name at byte 3; anything else here is FAT (mkfs.fat writes "mkfs.fat").
+fs_of() { [ "$(dd if="$1" bs=1 skip=3 count=8 2>/dev/null)" = "EXFAT   " ] && echo exfat || echo vfat; }
+free_mb() { # on the nearest existing folder
+  local d=$1
+  while [ ! -d "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
+  df -Pk "$d" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }'
+}
+room_mb() { local r; r=$(( $(free_mb "$DATA") - DATA_KEEP_MB )); [ "$r" -gt 0 ] || r=0; echo "$r"; }
+fits() { data_ok && [ "$(room_mb)" -ge "$1" ]; }
+size_ok() { case " $SIZES " in *" $1 "*) return 0 ;; esac; return 1; }
+# The first drive: 8 GB, or the largest size that leaves 2 GB free.
+default_mb() {
+  local s best=""
+  for s in $SIZES; do [ "$s" -le "$DEFAULT_MB" ] && fits "$s" && best=$s; done
+  echo "$best"
+}
+mem_mb() { awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' "${OMK_USBMODE_MEMINFO:-/proc/meminfo}"; }
+# The image the computer has now (Drive or reMarkable files), whatever paths this call was given.
+active_mb() { local f; f=$(cat "$G/functions/mass_storage.0/lun.0/file" 2>/dev/null); mb_of "$f"; }
+mirror_mb() { [ -d "$MIRROR" ] && du -sk "$MIRROR" 2>/dev/null | awk '{ printf "%d", $1 / 1024 }' || echo 0; }
+# The reMarkable library is on this tablet once omarkable-rmsync has put something in the mirror: a
+# pairing restored by a reinstall leaves no mirror (or an empty one) until the first sync.
+mirror_ready() {
+  local f
+  for f in "$MIRROR"/* "$MIRROR"/.[!.]*; do
+    [ -e "$f" ] && [ "${f##*/}" != .rmsync-removed ] && return 0
+  done
+  return 1
+}
+NO_LIBRARY="Your reMarkable library is not on this tablet yet. Sync it first: omarkable-rmsync sync (or Settings > USB > Sync now)"
+# The read-only copy: the mirror plus room for FAT's tables and cluster slack.
+files_img_mb() { local m; m=$(mirror_mb); echo $(( m + m / 8 + 32 )); }
+is_mnt() { grep -qs " $1 " "${OMK_USBMODE_MOUNTS:-/proc/mounts}"; }
+mounted() { is_mnt "$MNT"; }
+# What a folder holds: "FILES HIDDEN USED_MB" (hidden: names starting with a dot, such as the
+# .fseventsd a Mac writes).
+tally() {
+  local f h k
+  f=$(cd "$1" 2>/dev/null && find . -type f | wc -l)
+  h=$(cd "$1" 2>/dev/null && find . -type f | grep -c '/\.')
+  k=$(du -sk "$1" 2>/dev/null | awk '{ print $1 }')
+  echo "$(( ${f:-0} + 0 )) $(( ${h:-0} + 0 )) $(( (${k:-0} + 1023) / 1024 ))"
+}
+# The room files of USED MB need on a new drive (exFAT's tables and cluster slack).
+need_mb() { echo $(( $1 + $1 / 16 + 8 )); }
+files_text() { # N HIDDEN
+  local t; [ "$1" = 1 ] && t="1 file" || t="$1 files"
+  [ "$2" -gt 0 ] && t="$t, $2 of them hidden"
+  echo "$t"
+}
+
+# --- the automatic return ---
+arm_return() {
+  systemctl stop "$TIMER.timer" "$TIMER.service" >/dev/null 2>&1
+  systemctl reset-failed "$TIMER.timer" "$TIMER.service" >/dev/null 2>&1
+  systemd-run --quiet --unit="$TIMER" --on-active="${RETURN_S}s" --timer-property=AccuracySec=1s \
+    "$SELF" auto-return
+}
+disarm_return() { systemctl stop "$TIMER.timer" >/dev/null 2>&1; true; }
+
+# --- gadgets ---
+pick_udc() {
+  local d u
+  for d in "$UDC_DIR"/ci_hdrc.*; do
+    [ -e "$d" ] || continue
+    u=${d##*/}
+    if [ -e "/sys/bus/platform/devices/$u/of_node/port" ] || [ -n "${OMK_USBMODE_TEST:-}" ]; then echo "$u"; return 0; fi
+  done
+  for d in "$UDC_DIR"/*; do [ -e "$d" ] && { echo "${d##*/}"; return 0; }; done
+  return 1
+}
+
+drive_gadget_down() {
+  [ -d "$G" ] || return 0
+  echo "" > "$G/UDC" 2>/dev/null
+  rm -f "$G/configs/c.1/mass_storage.0"
+  rmdir "$G/configs/c.1/strings/0x409" "$G/configs/c.1" "$G/functions/mass_storage.0" \
+    "$G/strings/0x409" "$G" 2>/dev/null
+  [ -z "${OMK_USBMODE_TEST:-}" ] || rm -rf "$G"   # a fake tree has no kernel to drop lun.0
+  [ ! -d "$G" ] || { log "could not remove $G"; return 1; }
+}
+
+drive_gadget_up() { # image read-only(0|1)
+  local udc
+  udc=$(pick_udc) || { log "no USB device controller"; return 1; }
+  mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/mass_storage.0" || return 1
+  echo 0x1d6b > "$G/idVendor"     # Linux Foundation, as configfs gadgets use
+  echo 0x0104 > "$G/idProduct"    # multifunction composite gadget
+  echo 0x0100 > "$G/bcdDevice"
+  echo 0x0200 > "$G/bcdUSB"
+  echo omarkable > "$G/strings/0x409/manufacturer"
+  echo "Paper Pro Drive" > "$G/strings/0x409/product"
+  echo omarkable-drive > "$G/strings/0x409/serialnumber"
+  echo 500 > "$G/configs/c.1/MaxPower"
+  echo Drive > "$G/configs/c.1/strings/0x409/configuration"
+  local l=$G/functions/mass_storage.0/lun.0
+  mkdir -p "$l" 2>/dev/null   # the kernel makes lun.0 itself; a fake tree in the tests does not
+  echo 1 > "$l/removable"
+  echo "$2" > "$l/ro"
+  echo 1 > "$l/nofua"
+  # SCSI inquiry: vendor (8), product (16), revision (4)
+  printf '%-8s%-16s%-4s' omk "Paper Pro Drive" 0001 > "$l/inquiry_string" 2>/dev/null
+  echo "$1" > "$l/file" || return 1
+  ln -s "$G/functions/mass_storage.0" "$G/configs/c.1/" || return 1
+  echo "$udc" > "$G/UDC" || return 1
+}
+
+net_up() { systemctl restart "$NET_UNIT"; }
+net_down() { systemctl stop "$NET_UNIT"; }
+
+# --- the drive on the tablet ---
+mount_img() { # image dir ro|rw: owned by the session user, as ~/Drive always was
+  local fs uid gid o
+  fs=$(fs_of "$1")
+  uid=$(id -u "$U" 2>/dev/null || echo 1000); gid=$(id -g "$U" 2>/dev/null || echo 1000)
+  modprobe -q loop 2>/dev/null; modprobe -q "$fs" 2>/dev/null
+  o="loop,$3,uid=$uid,gid=$gid,umask=022"
+  [ "$fs" = vfat ] && o="$o,flush"
+  mkdir -p "$2"
+  mount -t "$fs" -o "$o" "$1" "$2"
+}
+umount_q() { is_mnt "$1" || return 0; sync; umount "$1" 2>/dev/null; }
+mount_drive() {
+  [ -f "$IMG" ] || return 0
+  mounted && return 0
+  local uid gid
+  uid=$(id -u "$U" 2>/dev/null || echo 1000); gid=$(id -g "$U" 2>/dev/null || echo 1000)
+  install -d -o "$uid" -g "$gid" -m 0755 "$MNT" 2>/dev/null || mkdir -p "$MNT"
+  mount_img "$IMG" "$MNT" rw || { log "warning: could not mount the drive image at $MNT"; return 1; }
+}
+unmount_drive() {
+  mounted || return 0
+  sync
+  umount "$MNT" || { log "$MNT is in use (close the apps showing its files) and stays mounted"; return 1; }
+}
+
+make_image() { # path size_mb [read-only source dir, copied with mtools] [vfat|exfat]
+  local tmp=$1.new fs=${4:-vfat}
+  rm -f "$tmp"
+  # Real blocks on disk (fallocate), so a computer filling the drive cannot run the partition out of
+  # space halfway and leave a broken file system; a sparse file only where fallocate is missing
+  # (memory, tests).
+  if ! fallocate -l "$2M" "$tmp" 2>/dev/null; then
+    dd if=/dev/zero of="$tmp" bs=1048576 count=0 seek="$2" 2>/dev/null || return 1
+  fi
+  if [ "$fs" = exfat ]; then
+    mkfs.exfat -L "$LABEL" "$tmp" >/dev/null || { rm -f "$tmp"; return 1; }
+  else
+    mkfs.fat -n "$LABEL" "$tmp" >/dev/null || { rm -f "$tmp"; return 1; }
+  fi
+  if [ -n "${3:-}" ]; then
+    # mtools copies without mounting anything; the source is only read.
+    local n
+    n=$(find "$3" -mindepth 1 -maxdepth 1 | wc -l)
+    if [ "$n" -gt 0 ]; then
+      LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 mcopy -s -Q -m -D a -i "$tmp" "$3"/* ::/ \
+        || { rm -f "$tmp"; log "copying $3 into the image failed"; return 1; }
+    fi
+  fi
+  mv -f "$tmp" "$1"
+}
+
+# A new exFAT drive of SIZE MB on the data partition holding exactly the current drive's files:
+# the old drive mounted read-only, the files copied, the new drive mounted read-only again and
+# compared (the same files and folders, every file's sha256), and only then the old drive deleted.
+# On any failure the old drive stays as it was, mounted at ~/Drive again.
+REB_SRC='' REB_DST='' REB_TMP=''
+rebuild_fail() {
+  log "$1; the drive keeps its old size and files"
+  umount_q "$REB_DST"; umount_q "$REB_SRC"
+  rm -f "$REB_TMP" "$REB_TMP.new"
+  rmdir "$REB_SRC" "$REB_DST" 2>/dev/null
+  mount_drive
+  return 1
+}
+sums() { ( cd "$1" && find . -type f -exec sha256sum {} + ) | LC_ALL=C sort -k 2; }
+dirs() { ( cd "$1" && find . -type d ) | LC_ALL=C sort; }
+rebuild_drive() { # SIZE_MB
+  local size=$1 n1 n2 tally_old
+  REB_SRC=$RUN/rebuild-old REB_DST=$RUN/rebuild-new REB_TMP=$DATA_IMG.rebuild
+  mkdir -p "$RUN" "$(dirname "$DATA_IMG")" && chmod 0700 "$(dirname "$DATA_IMG")"
+  unmount_drive || return 1
+  mount_img "$IMG" "$REB_SRC" ro || rebuild_fail "could not open the drive read-only" || return 1
+  tally_old=$(tally "$REB_SRC")
+  make_image "$REB_TMP" "$size" "" exfat || rebuild_fail "could not make the new $size MB drive" || return 1
+  mount_img "$REB_TMP" "$REB_DST" rw || rebuild_fail "could not open the new drive" || return 1
+  # GNU cp keeps the files' times; the BSD form is for the host tests.
+  cp -R --preserve=timestamps "$REB_SRC/." "$REB_DST/" 2>/dev/null || cp -Rp "$REB_SRC/." "$REB_DST/" \
+    || rebuild_fail "copying the files failed (is the new drive too small?)" || return 1
+  umount_q "$REB_DST" || rebuild_fail "could not close the new drive" || return 1
+  mount_img "$REB_TMP" "$REB_DST" ro || rebuild_fail "could not open the new drive to check it" || return 1
+  sums "$REB_SRC" > "$RUN/sums-old"; sums "$REB_DST" > "$RUN/sums-new"
+  n1=$(wc -l < "$RUN/sums-old"); n2=$(wc -l < "$RUN/sums-new")
+  if [ "$n1" != "$n2" ] || ! cmp -s "$RUN/sums-old" "$RUN/sums-new" || [ "$(dirs "$REB_SRC")" != "$(dirs "$REB_DST")" ]; then
+    rm -f "$RUN/sums-old" "$RUN/sums-new"
+    rebuild_fail "the copy did not check out ($((n1 + 0)) files on the old drive, $((n2 + 0)) on the new one)" || return 1
+  fi
+  rm -f "$RUN/sums-old" "$RUN/sums-new"
+  umount_q "$REB_DST"; umount_q "$REB_SRC"; rmdir "$REB_SRC" "$REB_DST" 2>/dev/null
+  local old=$IMG
+  if [ "$old" = "$DATA_IMG" ]; then
+    mv -f "$DATA_IMG" "$DATA_IMG.old" && mv -f "$REB_TMP" "$DATA_IMG" \
+      || { [ -f "$DATA_IMG" ] || mv -f "$DATA_IMG.old" "$DATA_IMG"; rebuild_fail "could not swap the drives" || return 1; }
+    rm -f "$DATA_IMG.old"
+  else
+    mv -f "$REB_TMP" "$DATA_IMG" || rebuild_fail "could not move the new drive into place" || return 1
+    rm -f "$old"
+  fi
+  IMG=$DATA_IMG
+  mount_drive
+  local n1f n1h; read -r n1f n1h _ <<< "$tally_old"
+  log "the drive is now $size MB (exFAT): $(files_text "$n1f" "$n1h") copied and checked (sha256); the old drive was deleted"
+}
+
+# --- commands ---
+cmd_status() {
+  local m d left=0 reason="" dreason="" tf=- th=- tu=- s
+  m=$(mode); d=$(state_get DEADLINE)
+  [ -n "$d" ] && left=$(( d - $(now) )) && [ "$left" -lt 0 ] && left=0
+  reason=$(unavailable_reason) || reason=""
+  dreason=$(drive_reason) || dreason=""
+  if [ -f "$IMG" ] && mounted; then read -r tf th tu <<< "$(tally "$MNT")"; fi
+  if [ "$WANT_JSON" = 1 ]; then
+    local sizes="" fm
+    for s in $SIZES; do
+      sizes="$sizes${sizes:+, }{\"mb\": $s, \"fits\": $(fits "$s" && echo true || echo false), \"resize\": $(can_resize "$s" "$tu" && echo true || echo false), \"files_fit\": $([ "$tu" != - ] && [ "$(need_mb "$tu")" -le "$s" ] && echo true || echo false)}"
+    done
+    fm=$(files_img_mb)
+    j() { [ "$1" = - ] && echo null || echo "$1"; }
+    printf '{"available": %s, "reason": "%s", "drive_reason": "%s", "mode": "%s", "deadline": %s, "remaining": %s, ' \
+      "$([ -z "$reason" ] && echo true || echo false)" "$reason" "$dreason" "$m" "${d:-0}" "$left"
+    printf '"drive": {"exists": %s, "size_mb": %s, "mounted": %s, "path": "%s", "where": "%s", "fs": "%s", "files": %s, "hidden": %s, "used_mb": %s}, "active_mb": %s, ' \
+      "$([ -f "$IMG" ] && echo true || echo false)" "$(img_mb)" "$(mounted && echo true || echo false)" "$MNT" \
+      "$(where "$IMG")" "$([ -f "$IMG" ] && fs_of "$IMG" || echo exfat)" "$(j "$tf")" "$(j "$th")" "$(j "$tu")" "$(active_mb)"
+    printf '"data": %s, "free_mb": %s, "reserve_mb": %s, "room_mb": %s, "default_mb": %s, "sizes": [%s], ' \
+      "$(data_ok && echo true || echo false)" "$(free_mb "$DATA")" "$DATA_KEEP_MB" "$(room_mb)" "$(j "$(default_mb | sed 's/^$/-/')")" "$sizes"
+    printf '"files": {"mirror": "%s", "ready": %s, "image_mb": %s, "fits": %s}, "return_s": %s}\n' \
+      "$MIRROR" "$(mirror_ready && echo true || echo false)" "$fm" "$([ "$fm" -le $(( $(mem_mb) / 2 )) ] && echo true || echo false)" "$RETURN_S"
+    return 0
+  fi
+  echo "mode: $m"
+  [ -n "$d" ] && echo "back to network in: ${left} s (unless kept)"
+  [ -n "$reason" ] && echo "unavailable: $reason"
+  if [ -f "$IMG" ]; then
+    echo "drive: $(img_mb) MB, $([ "$(fs_of "$IMG")" = exfat ] && echo exFAT || echo FAT), on the $([ "$(where "$IMG")" = data ] && echo "data partition" || echo "system slot (drive-move moves it)"), $(mounted && echo "mounted at $MNT" || echo "not mounted")"
+    [ "$tf" != - ] && echo "drive files: $(files_text "$tf" "$th"), $tu MB"
+  else
+    echo "drive: none"
+  fi
+  [ -n "$dreason" ] && echo "new drive: $dreason"
+  echo "room for a drive: $(room_mb) MB (keeping $DATA_KEEP_MB MB of the data partition free); first drive: $(default_mb | sed 's/^$/none fits/') MB"
+  echo "sizes (MB): $SIZES"
+  mirror_ready || echo "reMarkable library: not on this tablet yet (sync it first: omarkable-rmsync sync)"
+}
+# Whether a drive of SIZE MB could take the place of the current one now (USED: its files' MB, - unknown).
+can_resize() {
+  local cur; cur=$(img_mb)
+  [ "$(mode)" = network ] && [ -f "$IMG" ] && size_ok "$1" && [ "$1" != "$cur" ] && [ -z "$(drive_reason)" ] && fits "$1" || return 1
+  [ "$1" -gt "$cur" ] && return 0
+  [ "$2" != - ] && [ "$(need_mb "$2")" -le "$1" ]
+}
+
+switch_to() { # drive|files
+  local target=$1 size=${2:-} img ro reason
+  reason=$(unavailable_reason) && die "$reason"
+  mkdir -p "$RUN"
+  if [ "$target" = drive ]; then
+    # OMK_USBMODE_DRIVE_RO=1 offers the drive read-only (tests from a computer that must not write).
+    ro=${OMK_USBMODE_DRIVE_RO:-0}
+    if [ -f "$IMG" ]; then
+      [ -z "$size" ] || [ "$size" = "$(img_mb)" ] || die "the drive is $(img_mb) MB; to change its size and keep its files: omarkable-usbmode drive-resize $size (Settings > USB > Change size)"
+    else
+      reason=$(drive_reason) && die "no drive: $reason"
+      [ -n "$size" ] || size=$(default_mb)
+      [ -n "$size" ] || die "no room for a drive: $(room_mb) MB free (keeping $DATA_KEEP_MB MB of the data partition free)"
+      size_ok "$size" || die "size must be one of: $SIZES (MB)"
+      fits "$size" || die "no room for $size MB: $(room_mb) MB free (keeping $DATA_KEEP_MB MB of the data partition free)"
+    fi
+  else
+    ro=1
+    mirror_ready || die "$NO_LIBRARY"
+    local need; need=$(files_img_mb)
+    [ "$need" -le $(( $(mem_mb) / 2 )) ] || die "the mirror needs $need MB of memory, more than half of what is free"
+  fi
+  [ "$(mode)" = "$target" ] && { log "already in $target mode"; return 0; }
+
+  # Prepare everything that can fail before the network goes away.
+  if [ "$target" = drive ] && [ -f "$IMG" ]; then cmd_drive_move --auto; fi
+  if [ "$target" = drive ] && [ ! -f "$IMG" ]; then
+    log "making a $size MB drive (exFAT) on the data partition"
+    mkdir -p "$(dirname "$DATA_IMG")" && chmod 0700 "$(dirname "$DATA_IMG")"
+    make_image "$DATA_IMG" "$size" "" exfat || die "could not make the drive image"
+    IMG=$DATA_IMG
+  fi
+  if [ "$target" = drive ]; then img=$IMG; else img=$FILES_IMG; fi
+  if [ "$target" = files ]; then
+    mkdir -p "$RAM" && chmod 0700 "$RAM"
+    log "copying $MIRROR into a read-only image ($(files_img_mb) MB in memory)"
+    make_image "$FILES_IMG" "$(files_img_mb)" "$MIRROR" || die "could not copy the mirror"
+  fi
+  [ "$target" = drive ] && { unmount_drive || exit 1; }
+  arm_return || die "could not arm the automatic return to Network; not switching"
+  state_set "$target" $(( $(now) + RETURN_S ))
+
+  drive_gadget_down
+  net_down || log "warning: stopping the USB network failed"
+  if ! drive_gadget_up "$img" "$ro"; then
+    log "the USB drive did not come up; back to Network"
+    cmd_network
+    exit 1
+  fi
+  log "USB is now: $target; back to Network in $RETURN_S s unless kept (Settings > USB > Keep)"
+}
+
+cmd_network() {
+  disarm_return
+  drive_gadget_down
+  rm -f "$FILES_IMG" "$FILES_IMG.new"
+  local rc=0
+  if full_mode; then net_up || { log "the USB network did not come back"; rc=1; }; fi
+  state_set network ""
+  cmd_drive_move --auto
+  mount_drive
+  [ "$rc" = 0 ] && log "USB is now: network"
+  return "$rc"
+}
+
+cmd_keep() {
+  local m; m=$(mode)
+  [ "$m" != network ] || die "nothing to keep: USB is in network mode"
+  disarm_return
+  state_set "$m" ""
+  log "keeping $m mode (switch back to Network in Settings > USB)"
+}
+
+# An older drive (FAT, on the system slot) becomes an exFAT drive on the data partition, at the
+# first drive's size (8 GB) or its own when larger, its files copied and checked.
+cmd_drive_move() {
+  local auto=${1:-} size cur
+  if ! [ -f "$IMG" ] || { [ "$IMG" = "$DATA_IMG" ] && [ "$(fs_of "$IMG")" = exfat ]; }; then
+    [ "$auto" = --auto ] || log "nothing to move: $([ -f "$IMG" ] && echo "the drive is exFAT on the data partition" || echo "there is no drive")"
+    return 0
+  fi
+  [ "$(mode)" = network ] || { [ "$auto" = --auto ] && return 0; die "switch to Network first"; }
+  local why; why=$(drive_reason) && { log "the drive stays where it is: $why"; [ "$auto" = --auto ] && return 0; exit 1; }
+  cur=$(img_mb); size=$(default_mb)
+  # at least its own size: the smallest size that holds it when the first drive's size is smaller
+  if [ -z "$size" ] || [ "$size" -lt "$cur" ]; then
+    size=""
+    for s in $SIZES; do [ "$s" -ge "$cur" ] && { size=$s; break; }; done
+  fi
+  [ -n "$size" ] && fits "$size" || { log "no room on the data partition for the drive ($cur MB); it stays where it is"; [ "$auto" = --auto ] && return 0; exit 1; }
+  log "moving the $cur MB drive to an exFAT drive of $size MB on the data partition, keeping its files"
+  rebuild_drive "$size" || { [ "$auto" = --auto ] && return 0; exit 1; }
+}
+
+cmd_drive_resize() { # SIZE [--plan|--yes]
+  local size=${1:-} how=${2:-} cur plan
+  [ -n "$size" ] || die "usage: omarkable-usbmode drive-resize MB [--plan|--yes]"
+  case $how in '' | --plan | --yes) ;; *) die "usage: omarkable-usbmode drive-resize MB [--plan|--yes]" ;; esac
+  full_mode || die "USB modes need full mode"
+  [ "$(mode)" = network ] || die "switch to Network first (eject the drive on your computer, then tap Network)"
+  [ -f "$IMG" ] || die "there is no drive yet: omarkable-usbmode drive makes one"
+  size_ok "$size" || die "size must be one of: $SIZES (MB)"
+  local why; why=$(drive_reason) && die "$why"
+  cur=$(img_mb)
+  if [ "$size" = "$cur" ] && [ "$(where "$IMG")" = data ] && [ "$(fs_of "$IMG")" = exfat ]; then log "the drive is already $size MB"; return 0; fi
+  fits "$size" || die "no room for a $size MB drive: $(room_mb) MB free (keeping $DATA_KEEP_MB MB of the data partition free)"
+  mounted || mount_drive || die "could not open the drive to read its files"
+  local n hid used
+  read -r n hid used <<< "$(tally "$MNT")"
+  if [ "$size" -lt "$cur" ] && [ "$(need_mb "$used")" -gt "$size" ]; then
+    die "the files on the drive use $used MB and do not fit in $size MB: remove or move some files in ~/Drive first, or pick a larger size"
+  fi
+  if [ "$size" -gt "$cur" ]; then
+    plan="Grow the drive from $cur MB to $size MB: a new drive of $size MB is made, the $used MB of files on it ($(files_text "$n" "$hid")) are copied into it and checked, then the old drive is deleted. It uses $((size - cur)) MB more of the tablet's storage."
+  else
+    plan="Shrink the drive from $cur MB to $size MB: a new drive of $size MB is made, the $used MB of files on it ($(files_text "$n" "$hid")) are copied into it and checked, then the old drive is deleted. This frees $((cur - size)) MB; your computer will see a drive of $size MB."
+  fi
+  if [ "$how" = --plan ]; then echo "$plan"; return 0; fi
+  if [ "$size" -lt "$cur" ] && [ "$how" != --yes ]; then
+    echo "$plan"
+    log "shrinking needs a yes: omarkable-usbmode drive-resize $size --yes"
+    exit 3
+  fi
+  log "resizing the drive to $size MB"
+  rebuild_drive "$size" || exit 1
+}
+
+cmd_drive_remove() {
+  [ "$(mode)" = network ] || die "switch to Network first"
+  [ -f "$IMG" ] || { log "there is no drive"; return 0; }
+  mounted || mount_drive
+  local n="?" hid=0 used="?"
+  if mounted; then read -r n hid used <<< "$(tally "$MNT")"; fi
+  if [ "${YES:-}" != 1 ]; then
+    echo "This deletes the $(img_mb) MB drive and the $( [ "$n" = "?" ] && echo "files" || files_text "$n" "$hid") in it ($MNT, $used MB). They cannot be recovered."
+    log "to delete it: omarkable-usbmode drive-remove --yes"
+    exit 3
+  fi
+  unmount_drive || exit 1
+  rm -f "$IMG" "$IMG.new" "$DATA_IMG.rebuild" "$DATA_IMG.rebuild.new"
+  rmdir "$MNT" 2>/dev/null
+  log "drive removed: $( [ "$n" = "?" ] && echo "its files" || files_text "$n" "$hid") deleted"
+}
+
+# --- the terminal menu (Settings > USB's choices, for a keyboard) ---
+UI=${OMK_USBMODE_UI:-}
+[ -n "$UI" ] || { if command -v fzf >/dev/null 2>&1; then UI=fzf; else UI=plain; fi; }
+choose() { # HEADER ITEM...: prints the chosen item (a tap selects it), nothing on cancel
+  local header=$1 i n a
+  shift
+  if [ "$UI" = fzf ]; then
+    printf '%s\n' "$@" | fzf --layout=reverse --no-info --no-sort --no-multi --cycle --color=bw \
+      --pointer='>' --prompt='  ' --header="$header" --header-first --bind 'left-click:accept' \
+      --bind 'esc:abort' 2>/dev/null
+    return 0
+  fi
+  {
+    printf '%s\n\n' "$header"
+    n=0
+    for i in "$@"; do n=$((n + 1)); printf '  %d) %s\n' "$n" "$i"; done
+    printf '\nChoose a number: '
+  } >&2
+  IFS= read -r a || return 0
+  [ -t 0 ] || echo "$a" >&2
+  n=0
+  for i in "$@"; do
+    n=$((n + 1))
+    if [ "$a" = "$n" ] || { [ -n "$a" ] && [ "${i#"$a"}" != "$i" ]; }; then printf '%s\n' "$i"; return 0; fi
+  done
+  return 0
+}
+ask() { printf '%s ' "$1"; IFS= read -r REPLY || REPLY=""; [ -t 0 ] || echo "$REPLY"; }
+pause() { printf '\nPress Enter to go back. '; IFS= read -r _ || true; [ -t 0 ] || echo; }
+act() { bash "$SELF" "$@"; }
+size_label() { if [ "$1" -ge 1024 ]; then echo "$(( $1 / 1024 )) GB"; else echo "$1 MB"; fi; }
+cmd_tui() {
+  if [ "$UI" != plain ] && { ! [ -t 0 ] || ! [ -t 1 ]; }; then
+    # Opened from the menu: Omarchy's floating terminal, as omarkable-update's menu.
+    cd "${HOME:-/}" 2>/dev/null || cd /
+    if command -v xdg-terminal-exec >/dev/null 2>&1; then exec xdg-terminal-exec --app-id=org.omarchy.terminal --title="USB" "$SELF" tui; fi
+    exec foot -a org.omarchy.terminal -T "USB" -- "$SELF" tui
+  fi
+  local st m cur pick s out rc
+  while :; do
+    [ "$UI" = fzf ] && printf '\033[H\033[2J'
+    st=$(act status 2>&1)
+    m=$(printf '%s\n' "$st" | sed -n 's/^mode: //p')
+    cur=$(printf '%s\n' "$st" | sed -n 's/^drive: \([0-9][0-9]*\) MB.*/\1/p')
+    set -- "Use Network" "Use Drive" "Use reMarkable files"
+    printf '%s\n' "$st" | grep -q '^back to network in' && set -- "$@" "Keep"
+    [ -n "$cur" ] && set -- "$@" "Open the Drive folder (yazi)"
+    printf '%s\n' "$st" | grep -q '^reMarkable library: not on this tablet' && set -- "$@" "Sync the reMarkable library now"
+    [ -n "$cur" ] && [ "$m" = network ] && set -- "$@" "Change drive size" "Remove drive"
+    set -- "$@" "Close"
+    pick=$(choose "$(printf 'USB\n\n%s' "$st")" "$@")
+    case $pick in
+      "Use Network") act network; pause ;;
+      "Use Drive") act drive; pause ;;
+      "Use reMarkable files") act files; pause ;;
+      Keep) act keep; pause ;;
+      "Sync the reMarkable library now")
+        # The session user's own sync (this menu runs as that user): the progress shows here.
+        if command -v omarkable-rmsync >/dev/null 2>&1; then omarkable-rmsync sync --force
+        else echo "omarkable-rmsync is not installed (apps/rmsync)"; fi
+        pause ;;
+      "Open the Drive folder"*)
+        if [ "$m" != network ]; then echo "Your computer has the drive now: its files show in $MNT once you are back in Network."; pause
+        elif command -v yazi >/dev/null 2>&1; then yazi "$MNT"
+        else ls -la "$MNT"; pause; fi ;;
+      "Change drive size")
+        set --
+        for s in $SIZES; do
+          if [ "$s" = "$cur" ]; then set -- "$@" "$(size_label "$s") (now)"; else set -- "$@" "$(size_label "$s")"; fi
+        done
+        pick=$(choose "Drive size: now $(size_label "$cur")" "$@" "Back")
+        s=""
+        for x in $SIZES; do case $pick in "$(size_label "$x")"*) s=$x ;; esac; done
+        if [ -z "$s" ] || [ "$s" = "$cur" ]; then continue; fi
+        out=$(act drive-resize "$s" --plan 2>&1); rc=$?
+        printf '\n%s\n' "$out"
+        if [ "$rc" != 0 ]; then pause; continue; fi
+        if [ "$s" -gt "$cur" ]; then ask "Grow the drive? Type y and Enter:"; [ "$REPLY" = y ] || [ "$REPLY" = Y ] && act drive-resize "$s" --yes
+        else ask "Type yes and Enter to shrink the drive:"; [ "$REPLY" = yes ] && act drive-resize "$s" --yes; fi
+        pause ;;
+      "Remove drive")
+        out=$(act drive-remove 2>&1)
+        printf '\n%s\n' "$(printf '%s\n' "$out" | grep -v '^omarkable-usbmode: ')"
+        ask "Type DELETE and Enter to delete the drive and its files:"
+        if [ "$REPLY" = DELETE ]; then act drive-remove --yes; else echo "Nothing deleted."; fi
+        pause ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+WANT_JSON=0
+case ${1:-} in
+  status) [ "${2:-}" = --json ] && WANT_JSON=1; cmd_status ;;
+  network) cmd_network ;;
+  drive)
+    s=""
+    [ "${2:-}" = --size ] && s=${3:-}
+    [ -n "$s" ] || [ -z "${2:-}" ] || die "usage: omarkable-usbmode drive [--size MB]"
+    switch_to drive "$s" ;;
+  drive-resize) cmd_drive_resize "${2:-}" "${3:-}" ;;
+  drive-move) cmd_drive_move ;;
+  files) switch_to files ;;
+  keep) cmd_keep ;;
+  drive-remove)
+    case ${2:-} in --yes) YES=1 ;; '') YES=0 ;; *) die "usage: omarkable-usbmode drive-remove [--yes]" ;; esac
+    cmd_drive_remove ;;
+  tui) cmd_tui ;;
+  auto-return)
+    if [ -z "$(state_get DEADLINE)" ] || [ "$(mode)" = network ]; then exit 0; fi
+    log "not kept within $RETURN_S s: back to Network"
+    cmd_network ;;
+  boot)
+    state_set network ""
+    rm -f "$DATA_IMG.rebuild" "$DATA_IMG.rebuild.new" "$DATA_IMG.old"   # an interrupted resize
+    cmd_drive_move --auto
+    mount_drive; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac

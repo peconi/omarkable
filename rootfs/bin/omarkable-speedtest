@@ -1,0 +1,88 @@
+#!/usr/bin/bash
+# omarkable-speedtest [network|disk]: Omarchy's speed tests in a light window. Runs the same helpers
+# Omarchy Shell's Speed Test panels run (omarchy-network-speedtest down/up, omarchy-disk-speedtest),
+# and shows their numbers black on white in large type. Upstream's panels draw white dials on a dark
+# full-screen scrim, which the e-ink panel shows as a dark page that ghosts (docs/app-audit.md).
+# The Omarchy menu's Trigger > Speed Test rows call this (config/omarchy/extensions/omarchy-menu.jsonc).
+#
+# Started outside a terminal it opens its own floating foot window (app_id org.omarchy.speedtest).
+# R runs the test again; any other key, or a tap in the window, closes it.
+set -u
+mode=${1:-network}
+case "$mode" in network | disk) ;; *) echo "usage: omarkable-speedtest [network|disk]" >&2; exit 2 ;; esac
+
+if ! [ -t 0 ] || ! [ -t 1 ]; then
+  title="Network Speed Test"; [ "$mode" = disk ] && title="Disk Speed Test"
+  exec foot -a org.omarchy.speedtest -T "$title" -W 46x15 \
+    -o "font=JetBrainsMono Nerd Font:size=16" -o pad=24x16 -- "$0" "$mode"
+fi
+
+B=$'\e[1m' N=$'\e[0m'
+cleanup() { printf '\e[?1000l\e[?25h'; [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# show LABEL VALUE UNIT: one result row, rewritten in place (at most once a second: each rewrite is a
+# small panel update).
+show() { printf '\r\e[K  %-10s %s%9s%s %s' "$1" "$B" "$2" "$N" "$3"; }
+
+# phase CMD... LABEL-OF-LINE: run a helper, keep its last value. Network lines are one number each;
+# disk lines are "write N" / "read N" (and "disk NAME" first).
+network_phase() { # down|up label
+  local last="" t=0 now line
+  show "$2" "..." "Mbps"
+  exec 3< <(omarchy-network-speedtest "$1" 2> "${XDG_RUNTIME_DIR:-/tmp}/omk-speedtest.err")
+  pid=$!
+  while IFS= read -r line <&3; do
+    [[ $line =~ ^[0-9]+(\.[0-9]+)?$ ]] || continue
+    last=$line; now=$SECONDS
+    if (( now != t )); then t=$now; show "$2" "$(printf '%.1f' "$last")" "Mbps"; fi
+  done
+  exec 3<&-; wait "$pid" 2>/dev/null; pid=""
+  if [ -n "$last" ]; then show "$2" "$(printf '%.1f' "$last")" "Mbps"; else show "$2" "failed" ""; fi
+  printf '\n'
+}
+
+run_network() {
+  printf '\n  %sNetwork speed%s\n\n' "$B" "$N"
+  network_phase down Download
+  network_phase up Upload
+  if [ -s "${XDG_RUNTIME_DIR:-/tmp}/omk-speedtest.err" ]; then
+    printf '\n  %s\n' "$(tail -n 1 "${XDG_RUNTIME_DIR:-/tmp}/omk-speedtest.err" | cut -c1-40)"
+  fi
+}
+
+# One row per phase in the order the helper measures them (Omarchy 4.6.3 reads first, then writes;
+# older helpers wrote first), each row ending on its phase's last value.
+run_disk() {
+  local line kind val cur="" w="" r="" t=-1
+  disk_row() { case $1 in write) show Write "$(printf '%.0f' "$w")" "MB/s" ;; read) show Read "$(printf '%.0f' "$r")" "MB/s" ;; esac; }
+  printf '\n  %sDisk speed%s\n\n' "$B" "$N"
+  printf '  Writing a test file in ~/.cache/omarchy\n\n'
+  exec 3< <(omarchy-disk-speedtest 2>/dev/null)
+  pid=$!
+  while IFS= read -r line <&3; do
+    read -r kind val _ <<< "$line"
+    [[ ${val:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || continue
+    case $kind in write | read) ;; *) continue ;; esac
+    if [ "$kind" != "$cur" ]; then
+      if [ -n "$cur" ]; then disk_row "$cur"; printf '\n'; fi
+      cur=$kind t=-1
+    fi
+    if [ "$kind" = write ]; then w=$val; else r=$val; fi
+    if (( SECONDS != t )); then t=$SECONDS; disk_row "$kind"; fi
+  done
+  exec 3<&-; wait "$pid" 2>/dev/null; pid=""
+  if [ -n "$cur" ]; then disk_row "$cur"; else show Disk "failed" ""; fi
+  printf '\n'
+}
+
+while :; do
+  printf '\e[H\e[2J\e[?25l'
+  "run_$mode"
+  printf '\n\n  R: run again    any key or a tap: close\n'
+  printf '\e[?1000h'   # mouse reports: a tap arrives as input and closes the window
+  IFS= read -rsn1 k || exit 0
+  printf '\e[?1000l'
+  case $k in r | R) continue ;; *) exit 0 ;; esac
+done

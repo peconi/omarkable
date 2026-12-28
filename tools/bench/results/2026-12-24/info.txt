@@ -1,0 +1,54 @@
+== uname
+6.12.49+git-imx8mm-ferrari-geadc2c7b4701 aarch64
+== cpu
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid
+4
+== cpufreq
+schedutil
+600000 1200000 1800000 
+== mem
+MemTotal:        2009204 kB
+MemAvailable:    1542888 kB
+SwapTotal:       2553916 kB
+== emmc
+TY2964
+MMC
+== mounts
+/dev/root / ext4 ro,relatime 0 0
+/dev/mapper/home-encrypted-disk /home ext4 rw,relatime 0 0
+== stock home mapping (key elided)
+0 102055869 crypt capi:xts(aes)-plain64 <key> 0 179:5 0
+== crypto drivers
+aes aes-arm64 200
+aes aes-ce 250
+aes aes-generic 100
+cbc(aes) cbc-aes-caam 3000
+cbc(aes) cbc-aes-ce 300
+ecb(aes) ecb-aes-caam 3000
+ecb(aes) ecb-aes-ce 300
+sha256 sha256-arm64 125
+sha256 sha256-arm64-neon 150
+sha256 sha256-ce 200
+sha256 sha256-generic 100
+xts(aes) xts-aes-ce 300
+== cryptsetup
+cryptsetup 2.8.9 flags: UDEV BLKID KEYRING KERNEL_CAPI HW_OPAL 
+== cryptsetup defaults
+Default compiled-in metadata format is LUKS2 (for luksFormat action).
+
+LUKS2 external token plugin support is enabled.
+LUKS2 external token plugin path: /usr/lib/cryptsetup.
+
+Default compiled-in key and passphrase parameters:
+	Maximum keyfile size: 8192kB, Maximum interactive passphrase length 512 (characters)
+Default PBKDF for LUKS1: pbkdf2, iteration time: 2000 (ms)
+Default PBKDF for LUKS2: argon2id
+	Iteration time: 2000, Memory required: 1048576kB, Parallel threads: 4
+
+Default compiled-in device cipher parameters:
+	loop-AES: aes, Key 256 bits
+	plain: aes-xts-plain64, Key: 256 bits, Password hashing: sha256
+	LUKS: aes-xts-plain64, Key: 256 bits, LUKS header hashing: sha256, RNG: /dev/urandom
+	LUKS: Default keysize with XTS mode (two internal keys) will be doubled.
+== fio
+fio-3.43

@@ -1,0 +1,1060 @@
+#!/usr/bin/bash
+# omarkable-update: keep omarkable current on the tablet, in full and light mode. Runs inside the
+# omarkable root (the booted slot, or the light chroot through `omarkable update` on the stock side).
+#
+#   omarkable update [--yes] [--channel C] [--dry-run] [--reinstall]
+#                                  fetch the channel (default main: a branch name, or a tag), show the
+#                                  installed and the new version and the changelog, ask, then apply it
+#                                  the way the dev loop does (device/omk-apply.sh from the new tree), and
+#                                  restart what changed
+#   omarkable update --from FILE|DIR [--yes] [--allow-dirty]
+#                                  the same from a payload a computer copied here (tools/push-update.sh)
+#                                  or from a checkout; the way updates arrive with no network route to GitHub
+#   omarkable update --rollback [--yes]    back to the version before the last update (run it again
+#                                  to return); the previous files are kept until the next update
+#   omarkable update --system [--yes] [--refresh]   Omarchy and the system packages: runs `omarchy update`,
+#                                  Omarchy's supported update (as the desktop's user; root hands it to that user);
+#                                  --refresh first moves every package to the channel's versions (pacman -Syyuu,
+#                                  marked as Omarchy's), once after the package sources changed
+#   omarkable-update system-channel [stable|rc|edge]   the packages' channel (Omarchy's; default stable)
+#   omarkable update --kernel              a newly pinned kernel (full mode): the existing kernel choice,
+#                                  with its plan, the typed confirmation and one armed attempt
+#   omarkable-update check [--quiet]       is there a newer version? exit 0 yes, 1 no, 2 the check failed
+#                                  (also `omarkable update check`). Only a newer build of the channel is
+#                                  offered: when the installed build is newer (a branch build), it says
+#                                  so; going back takes `omarkable update --channel C` or --rollback
+#   omarkable-update status [--json]       installed version, channel, last check, rollback (no network)
+#   omarkable-update changelog             the changes the last check found
+#   omarkable-update channel [NAME]        show, or switch to NAME (checked against the repository)
+#   omarkable-update auto-check on|off|status   a daily check from the bar (on unless turned off; it never installs)
+#   omarkable-update tui [rollback]        the touch menu (Omarchy menu > Update > omarkable, Settings > Update);
+#                                  rollback goes straight to the rollback (Settings > Update > Roll back)
+#   omarkable-update bar                   the bar's notice (empty unless an update waits); starts a due check
+#
+# How an update is fetched: a partial git clone of the repository (blobs only for the folders the
+# tablet needs) kept in /var/lib/omarkable/update/repo, so git checks every object against its hash,
+# the commit is exact, the changelog and the version (tools/version.sh of the fetched tree) come
+# from the history, and the next fetch is small. The new tree is laid out by its own
+# device/omk-tree.sh, checked (layout, every script parses, the version), the files it replaces are
+# kept as /var/lib/omarkable/update/rollback, and only then does omk-apply swap them in. A failed
+# apply puts the kept files back. /home/omk is never touched.
+# Exit: 0 done (or up to date), 1 failed, 2 usage, 3 refused (not root, unknown or bad channel, a dirty
+# or broken payload, another update running), 4 the repository cannot be reached (offline, or private).
+# Test hooks: OMK_UPDATE_TEST_ROOT (prefix of every system path, no root needed), OMK_UPDATE_URL,
+# OMK_UPDATE_APPLY, OMK_UPDATE_KERNEL_CMD, OMK_UPDATE_KERNEL_URL, OMK_UPDATE_OMARCHY_CMD, OMK_UPDATE_UI=plain.
+set -u
+export LC_ALL=C
+umask 022
+
+TR=${OMK_UPDATE_TEST_ROOT:-}
+S=$TR/usr/local/share/omarkable
+UPD=$TR/var/lib/omarkable/update
+FULLDIR=$TR/usr/lib/omarkable/full
+KERNDIR=$TR/var/lib/omarkable/kernel
+SELF=/usr/local/bin/omarkable-update
+[ -n "$TR" ] && SELF=$0
+DEFAULT_URL=https://github.com/peconi/omarkable.git
+GL_UPDATE=$(printf '\363\260\232\260')   # U+F06B0 nf-md-update, as UTF-8 bytes
+
+log() { printf 'omarkable-update: %s\n' "$*" >&2; }
+die() { local rc=$1; shift; log "$*"; exit "$rc"; }
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+is_full() { [ -x "$FULLDIR/boot-ok" ]; }
+mode_name() { if is_full; then echo full; else echo light; fi; }
+have() { command -v "$1" >/dev/null 2>&1; }
+sha256_file() { if have sha256sum; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+need_root() {
+  [ -n "$TR" ] && return 0
+  [ "$(id -u)" = 0 ] || die 3 "this needs root: sudo omarkable-update $*"
+}
+
+# --- settings (channel, repository, automatic check) and state, KEY=value files ---
+kv_get() { # FILE KEY
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+kv_set() { # FILE KEY=VALUE...: rewrite FILE with those keys replaced, by a rename
+  local f=$1 kv k keys=""
+  shift
+  mkdir -p "$(dirname "$f")"
+  for kv in "$@"; do keys="$keys ${kv%%=*}"; done
+  {
+    [ -f "$f" ] && awk -v keys="$keys" 'BEGIN { n = split(keys, a, " "); for (i = 1; i <= n; i++) drop[a[i]] = 1 }
+      { k = $0; sub(/=.*/, "", k); if (!(k in drop)) print }' "$f"
+    for kv in "$@"; do
+      k=${kv%%=*}
+      printf '%s=%s\n' "$k" "$(printf '%s' "${kv#*=}" | tr -d '\n\r' | tr -cd 'A-Za-z0-9._:/+@ ,()=-')"
+    done
+  } > "$f.new" && chmod 0644 "$f.new" && mv -f "$f.new" "$f"
+}
+SETTINGS=$UPD/settings.env
+STATE=$UPD/state.env
+channel() { local c; c=$(kv_get "$SETTINGS" OMK_UPDATE_CHANNEL); echo "${c:-main}"; }
+repo_url() { local u; u=${OMK_UPDATE_URL:-$(kv_get "$SETTINGS" OMK_UPDATE_REPO)}; echo "${u:-$DEFAULT_URL}"; }
+# The daily check is on by default, also on an install that never chose (no OMK_UPDATE_AUTO line);
+# only an explicit Off (OMK_UPDATE_AUTO=0) turns it off.
+auto_on() { [ "$(kv_get "$SETTINGS" OMK_UPDATE_AUTO)" != 0 ]; }
+installed() { local v=""; [ -r "$S/VERSION" ] && IFS= read -r v < "$S/VERSION"; echo "${v:-unknown}"; }
+ver_sha() { # vT.N-SHA[-dirty] -> SHA
+  local s=${1#*-}
+  echo "${s%-dirty}"
+}
+ver_ok() { case $1 in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) return 0 ;; esac; return 1; }
+ver_num() { # vT1.T2.N-SHA -> "T1 T2 N" (the train and the commit count), or exit 1
+  local v=${1%%-*} a b n
+  v=${v#v}
+  case $v in '' | *[!0-9.]*) return 1 ;; esac
+  a=${v%%.*}; v=${v#*.}; b=${v%%.*}; n=${v#*.}
+  case $a$b in '' | *[!0-9]*) return 1 ;; esac
+  case $n in '' | *[!0-9]*) return 1 ;; esac
+  echo "$a $b $n"
+}
+ver_higher() { # A B: 0 when A's train and commit count are higher than B's
+  local x y
+  x=$(ver_num "$1") && y=$(ver_num "$2") || return 1
+  # shellcheck disable=SC2086  # three numbers each, split on purpose
+  set -- $x $y
+  [ "$1" -ne "$4" ] && { [ "$1" -gt "$4" ]; return; }
+  [ "$2" -ne "$5" ] && { [ "$2" -gt "$5" ]; return; }
+  [ "$3" -gt "$6" ]
+}
+history_add() { mkdir -p "$UPD"; printf '%s %s\n' "$(now_utc)" "$*" >> "$UPD/history.log"; }
+
+# A channel is a branch or tag name: letters, digits, . _ - and /, no "..", no leading - or /.
+valid_channel() {
+  local c=$1
+  [ -n "$c" ] && [ ${#c} -le 100 ] || return 1
+  case $c in -* | /* | */ | .* | *..* | *//* | *.lock | *@\{*) return 1 ;; esac
+  case $c in *[!A-Za-z0-9._/-]*) return 1 ;; esac
+  if have git; then git check-ref-format --branch "$c" >/dev/null 2>&1 || return 1; fi
+  return 0
+}
+
+# --- one update at a time ---
+LOCKED=0
+take_lock() {
+  mkdir -p "$UPD" || die 1 "cannot create $UPD"
+  if have flock; then
+    exec 9> "$UPD/lock"
+    flock -n 9 || die 3 "another update is running (lock $UPD/lock)"
+  else
+    mkdir "$UPD/lock.d" 2>/dev/null || die 3 "another update is running (lock $UPD/lock.d)"
+    LOCKED=1
+  fi
+}
+cleanup() { [ "$LOCKED" = 1 ] && rmdir "$UPD/lock.d" 2>/dev/null; return 0; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- the repository cache ---
+G_ENV() { env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GCM_INTERACTIVE=never LC_ALL=C "$@"; }
+gr() { G_ENV git -c credential.helper= -c core.askPass= -c advice.detachedHead=false -C "$UPD/repo" "$@"; }
+NET_REASON=""
+classify_git_error() { # ERRFILE: private | offline | other
+  if grep -qiE 'could not read Username|Authentication failed|terminal prompts disabled|Repository not found|returned error: 40[13]|Invalid username' "$1"; then echo private
+  elif grep -qiE 'Could not resolve|Failed to connect|timed out|Connection refused|Network is unreachable|No route to host|unable to access' "$1"; then echo offline
+  else echo other; fi
+}
+explain_net() { # REASON URL
+  case $1 in
+    private)
+      log "$2 asks for a login (a private or renamed repository, or a mistyped channel URL), so this"
+      log "tablet cannot fetch the update by itself. Push one from a computer with a checkout instead:"
+      log "  tools/push-update.sh          (finds the tablet over the USB cable or Wi-Fi)"
+      log "or copy a payload here and run: omarkable update --from FILE" ;;
+    offline) log "cannot reach $2 (no network?). Check Wi-Fi (Settings > Network) and try again." ;;
+    *) log "fetching from $2 failed" ;;
+  esac
+}
+REF_KIND="" REF_SHA=""
+remote_ref() { # CHANNEL URL: 0 found (REF_KIND, REF_SHA), 3 no such branch or tag, 4 unreachable (NET_REASON)
+  local out err rc=0
+  err=$(mktemp)
+  out=$(G_ENV git -c credential.helper= -c core.askPass= ls-remote "$2" "refs/heads/$1" "refs/tags/$1" "refs/tags/$1^{}" 2> "$err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    NET_REASON=$(classify_git_error "$err")
+    # git's own words only when they say more than the explanation that follows.
+    [ "$NET_REASON" = other ] && sed 's/^/  git: /' "$err" | tail -n 3 >&2
+    rm -f "$err"; return 4
+  fi
+  rm -f "$err"
+  REF_SHA=$(printf '%s\n' "$out" | awk -v r="refs/heads/$1" '$2 == r { print $1 }')
+  if [ -n "$REF_SHA" ]; then REF_KIND=branch; return 0; fi
+  REF_SHA=$(printf '%s\n' "$out" | awk -v r="refs/tags/$1^{}" '$2 == r { print $1 }')
+  [ -n "$REF_SHA" ] || REF_SHA=$(printf '%s\n' "$out" | awk -v r="refs/tags/$1" '$2 == r { print $1 }')
+  if [ -n "$REF_SHA" ]; then REF_KIND=tag; return 0; fi
+  return 3
+}
+SPARSE="rootfs apps branding/dist bridge/dist device full tools"
+ensure_cache() { # URL
+  if [ -d "$UPD/repo/.git" ] && gr rev-parse --git-dir >/dev/null 2>&1; then
+    gr remote set-url origin "$1" 2>/dev/null || gr remote add origin "$1"
+    return 0
+  fi
+  rm -rf "$UPD/repo"
+  mkdir -p "$UPD/repo"
+  gr init -q || return 1
+  gr remote add origin "$1" || return 1
+  # A partial clone: commits and trees of the channel's history, blobs only when checked out, and
+  # only for the folders the tablet uses (top-level files such as TRAIN come with cone mode).
+  gr config core.repositoryformatversion 1
+  gr config extensions.partialClone origin
+  gr config remote.origin.promisor true
+  gr config remote.origin.partialclonefilter blob:none
+  # shellcheck disable=SC2086
+  gr sparse-checkout set --cone $SPARSE >/dev/null 2>&1 || return 1
+}
+NEW_SHA="" NEW_VER="" FROM_DESC=""
+fetch_channel() { # CHANNEL: fetch and check out its head; sets NEW_SHA, NEW_VER. Returns like remote_ref.
+  local ch=$1 url rc=0 err refspec try
+  url=$(repo_url)
+  have git || die 1 "git is not installed in this root (pacman -S git), or push an update from a computer: tools/push-update.sh"
+  remote_ref "$ch" "$url" || return $?
+  for try in 1 2; do
+    ensure_cache "$url" || die 1 "cannot set up the repository cache in $UPD/repo"
+    if [ "$REF_KIND" = branch ]; then refspec="+refs/heads/$ch:refs/omk/channel"; else refspec="+refs/tags/$ch:refs/omk/channel"; fi
+    err=$(mktemp)
+    rc=0
+    gr fetch -q --no-tags --filter=blob:none origin "$refspec" 2> "$err" || rc=$?
+    if [ "$rc" != 0 ]; then NET_REASON=$(classify_git_error "$err"); sed 's/^/  git: /' "$err" | tail -n 3 >&2; rm -f "$err"; return 4; fi
+    rm -f "$err"
+    NEW_SHA=$(gr rev-parse --verify -q "refs/omk/channel^{commit}") || { log "the fetched channel has no commit"; return 1; }
+    # The checkout fetches the blobs of the sparse folders in one batch.
+    if gr checkout -q --detach --force "$NEW_SHA" 2>/dev/null && [ -z "$(gr status --porcelain 2>/dev/null)" ]; then
+      break
+    fi
+    # Anything unexpected in the cache: start it again from nothing (never a git clean or reset).
+    [ "$try" = 1 ] || { log "the repository cache in $UPD/repo does not check out cleanly"; return 1; }
+    log "rebuilding the repository cache"
+    rm -rf "$UPD/repo"
+  done
+  [ -f "$UPD/repo/tools/version.sh" ] || { log "channel $ch has no tools/version.sh"; return 3; }
+  NEW_VER=$(bash "$UPD/repo/tools/version.sh" --strict 2>/dev/null) || { log "channel $ch: no version (tools/version.sh)"; return 1; }
+  ver_ok "$NEW_VER" || { log "channel $ch: '$NEW_VER' is not a version"; return 1; }
+  FROM_DESC="channel $ch"
+  return 0
+}
+# The changes from the installed version to NEW_SHA, first-parent subjects (main's merges say what
+# each topic brought), into FILE.
+write_changelog() { # FILE CHANNEL
+  local f=$1 ch=$2 inst isha n
+  inst=$(installed)
+  isha=$(ver_sha "$inst")
+  {
+    if [ "$inst" != unknown ] && gr cat-file -e "$isha^{commit}" 2>/dev/null; then
+      isha=$(gr rev-parse "$isha^{commit}")
+      if [ "$isha" = "$NEW_SHA" ]; then
+        echo "No changes: the installed version is the head of $ch."
+      elif gr merge-base --is-ancestor "$isha" "$NEW_SHA"; then
+        n=$(gr rev-list --count --first-parent "$isha..$NEW_SHA")
+        echo "$n change(s) on $ch since $inst:"
+        gr log --first-parent --format='  %h %s' "$isha..$NEW_SHA" | head -n 200
+      elif gr merge-base --is-ancestor "$NEW_SHA" "$isha"; then
+        n=$(gr rev-list --count --first-parent "$NEW_SHA..$isha")
+        echo "$ch is older than the installed version: going there removes $n change(s):"
+        gr log --first-parent --format='  %h %s' "$NEW_SHA..$isha" | head -n 200
+      else
+        echo "$ch is another line of development than the installed version. Its latest changes:"
+        gr log --first-parent --format='  %h %s' -n 20 "$NEW_SHA"
+      fi
+    else
+      echo "The installed version ($inst) is not in the history of $ch. The latest changes on $ch:"
+      gr log --first-parent --format='  %h %s' -n 20 "$NEW_SHA"
+    fi
+  } > "$f.new" 2>/dev/null && chmod 0644 "$f.new" && mv -f "$f.new" "$f"
+}
+# How the fetched head (NEW_SHA, NEW_VER) stands to the installed version, into REL:
+#   same    the installed version is the head
+#   newer   the head is an update (it has every installed change and more, or the installed version
+#           is unknown, or, on another line of development, its version number is higher)
+#   ahead   the installed version has every change of the head and more (a branch built on it)
+#   aside   another line of development whose version number is not lower than the head's (a newer
+#           branch build that the channel does not have)
+# Only newer is offered as an update; a downgrade takes an explicit --channel (or --rollback).
+channel_relation() { # INSTALLED
+  local inst=$1 isha
+  REL=newer
+  [ "$NEW_VER" = "$inst" ] && { REL=same; return 0; }
+  ver_ok "$inst" || return 0
+  isha=$(ver_sha "$inst")
+  if gr cat-file -e "$isha^{commit}" 2>/dev/null; then
+    isha=$(gr rev-parse "$isha^{commit}")
+    # the same commit with another version string (a -dirty build): the clean build is offered
+    [ "$isha" = "$NEW_SHA" ] && return 0
+    gr merge-base --is-ancestor "$isha" "$NEW_SHA" 2>/dev/null && return 0
+    gr merge-base --is-ancestor "$NEW_SHA" "$isha" 2>/dev/null && { REL=ahead; return 0; }
+  fi
+  ver_higher "$NEW_VER" "$inst" || REL=aside
+  return 0
+}
+explain_not_newer() { # INSTALLED CHANNEL: why the head is not offered, and the way to it anyway
+  case $REL in
+    ahead) echo "no update: the installed $1 is newer than channel $2 ($NEW_VER); it has every change of $2 and more." ;;
+    *) echo "no update: the installed $1 is a build from another branch, not older than channel $2 ($NEW_VER)." ;;
+  esac
+  echo "To install $2's build anyway (going back): omarkable update --channel $2"
+}
+
+# --- payloads from a computer (--from) ---
+unpack_from() { # PATH DEST: a payload tarball or folder, or a checkout; leaves the source tree in DEST/src
+  local p=$1 d=$2 bad
+  rm -rf "$d"; mkdir -p "$d/src"
+  if [ -d "$p" ]; then
+    cp -R "$p/." "$d/src/" || return 1
+  elif [ -f "$p" ]; then
+    # Every member must stay inside the folder: no absolute names, no "..".
+    bad=$(tar -tzf "$p" 2>/dev/null | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print; exit }') || true
+    tar -tzf "$p" >/dev/null 2>&1 || { log "$p is not a readable .tar.gz"; return 3; }
+    [ -z "$bad" ] || { log "$p holds a member outside its folder ($bad)"; return 3; }
+    tar -xzf "$p" -C "$d/src" --no-same-owner 2>/dev/null || tar -xzf "$p" -C "$d/src" || { log "cannot unpack $p"; return 1; }
+    # A tarball with one top folder (a release download): that folder is the tree.
+    if [ "$(ls -A "$d/src" | wc -l | tr -d ' ')" = 1 ] && [ -d "$d/src/$(ls -A "$d/src")" ] && [ ! -d "$d/src/share" ] && [ ! -d "$d/src/rootfs" ]; then
+      mv "$d/src" "$d/src.1" && mv "$d/src.1/$(ls -A "$d/src.1")" "$d/src" && rm -rf "$d/src.1"
+    fi
+  else
+    log "no such file or folder: $p"; return 3
+  fi
+  return 0
+}
+check_sums() { # DIR: every file listed in SHA256SUMS matches, and every file is listed
+  local d=$1 h f want got listed
+  [ -f "$d/SHA256SUMS" ] || return 2
+  listed=$(mktemp)
+  while read -r h f; do
+    f=${f#./}
+    case $f in '' | /* | *..*) log "SHA256SUMS lists a bad path '$f'"; rm -f "$listed"; return 1 ;; esac
+    [ -f "$d/$f" ] || { log "payload: $f is missing"; rm -f "$listed"; return 1; }
+    got=$(sha256_file "$d/$f"); want=$h
+    [ "$got" = "$want" ] || { log "payload: $f does not match its checksum (damaged in transfer?)"; rm -f "$listed"; return 1; }
+    echo "$f" >> "$listed"
+  done < "$d/SHA256SUMS"
+  f=$(cd "$d" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | comm -23 - <(sort "$listed") | head -n 1)
+  rm -f "$listed"
+  [ -z "$f" ] || { log "payload: $f is not in SHA256SUMS"; return 1; }
+  return 0
+}
+FROM_CHANGELOG=""
+prepare_from() { # PATH ALLOW_DIRTY: builds $UPD/stage; sets NEW_VER, NEW_SHA, FROM_DESC, FROM_CHANGELOG
+  local p=$1 allow=$2 src v rc
+  unpack_from "$p" "$UPD/incoming.d" || return $?
+  src=$UPD/incoming.d/src
+  rm -rf "$UPD/stage"
+  if [ -f "$src/share/setup-chroot.sh" ] && [ -f "$src/device/omk-apply.sh" ]; then
+    # A payload (tools/push-update.sh): its checksums first.
+    rc=0; check_sums "$src" || rc=$?
+    if [ "$rc" = 2 ]; then
+      [ -f "$p" ] && { log "payload $p has no SHA256SUMS; refusing a tarball without checksums"; return 3; }
+      log "warning: folder $p has no SHA256SUMS; using it as it is"
+    elif [ "$rc" != 0 ]; then return 3; fi
+    v=$(head -n 1 "$src/share/VERSION" 2>/dev/null)
+    [ -z "$(kv_get "$src/update.env" VERSION)" ] || [ "$(kv_get "$src/update.env" VERSION)" = "$v" ] ||
+      { log "payload: update.env says $(kv_get "$src/update.env" VERSION), share/VERSION says $v"; return 3; }
+    [ -f "$src/changelog.txt" ] && FROM_CHANGELOG=$src/changelog.txt
+    mkdir -p "$UPD/stage"
+    (cd "$src" && cp -R share device "$UPD/stage/") || return 1
+    [ -d "$src/full" ] && cp -R "$src/full" "$UPD/stage/"
+    NEW_SHA=$(kv_get "$src/update.env" SHA)
+  elif [ -f "$src/rootfs/setup-chroot.sh" ] && [ -f "$src/device/omk-tree.sh" ]; then
+    # A checkout or a release folder: its own builder and version.
+    v=$(bash "$src/tools/version.sh" 2>/dev/null) || { log "$p has no version (no .git and no VERSION file)"; return 3; }
+    bash "$src/device/omk-tree.sh" "$src" "$UPD/stage" --full --version "$v" --stamp "update $v from $(basename "$p") $(now_utc)" >/dev/null || return 1
+    NEW_SHA=""
+  elif [ -f "$src/rootfs/setup-chroot.sh" ]; then
+    log "$p predates the tablet's updater (no device/omk-tree.sh); install it from a computer"; return 3
+  else
+    log "$p is neither an update payload (share/, device/) nor an omarkable checkout"; return 3
+  fi
+  ver_ok "$v" || { log "$p: '$v' is not a version"; return 3; }
+  case $v in *-dirty)
+    [ "$allow" = 1 ] || { log "$v was built from a tree with uncommitted changes; refusing it (--allow-dirty to apply it anyway)"; return 3; } ;;
+  esac
+  NEW_VER=$v
+  FROM_DESC="$(basename "$p")"
+  return 0
+}
+
+# --- the staged tree: checked before anything is swapped ---
+verify_stage() { # STAGE VERSION
+  local t=$1 v=$2 f first pys=""
+  [ -f "$t/share/setup-chroot.sh" ] && [ -f "$t/device/omk-apply.sh" ] || { log "staged tree lacks share/setup-chroot.sh or device/omk-apply.sh"; return 1; }
+  [ -f "$t/share/bin/omarkable-update" ] || { log "the new version has no omarkable-update: applying it would remove the updater (install it from a computer)"; return 1; }
+  [ -f "$t/share/bin/omarkable-version" ] || { log "the new version has no omarkable-version"; return 1; }
+  [ "$(head -n 1 "$t/share/VERSION" 2>/dev/null)" = "$v" ] || { log "staged share/VERSION is not $v"; return 1; }
+  for f in "$t/share/setup-chroot.sh" "$t/device/omk-apply.sh" "$t"/share/bin/* "$t"/share/libexec/* "$t"/share/shims/* \
+    "$t/full/install-full.sh" "$t"/full/lib/*; do
+    [ -f "$f" ] || continue
+    IFS= read -r first < "$f" || first=""
+    case $first in
+      '#!'*bash*) bash -n "$f" 2>/dev/null || { log "${f#"$t"/} does not parse (bash -n)"; return 1; } ;;
+      '#!'*/sh | '#!'*/sh' '* | '#!/usr/bin/env sh'*) sh -n "$f" 2>/dev/null || { log "${f#"$t"/} does not parse (sh -n)"; return 1; } ;;
+      '#!'*python*) pys="$pys $f" ;;
+    esac
+  done
+  if [ -n "$pys" ] && have python3; then
+    # shellcheck disable=SC2086
+    python3 -c 'import ast, sys
+for p in sys.argv[1:]:
+    ast.parse(open(p, "rb").read(), p)' $pys 2>/dev/null || { log "a Python helper of the new version does not parse"; return 1; }
+  fi
+  return 0
+}
+
+# --- what an apply replaces, kept so a failed apply or --rollback can put it back ---
+# snapshot_make TREE DEST: copies of the installed twins of everything TREE would replace (its share
+# entries and the ones listed in TREE/added-share, its overlay files and TREE/added-overlay, its slot
+# files), plus the lists of what does not exist yet (removed again on a restore).
+snapshot_make() {
+  local t=$1 d=$2 n f e
+  rm -rf "$d"; mkdir -p "$d/share" "$d/device" || return 1
+  : > "$d/added-share"; : > "$d/added-overlay"
+  { for e in "$t/share"/* "$t/share"/.[!.]*; do [ -e "$e" ] || [ -L "$e" ] || continue; basename "$e"; done
+    [ -f "$t/added-share" ] && cat "$t/added-share"; } | sort -u | while IFS= read -r n; do
+    case $n in '' | */* | . | ..) continue ;; esac
+    if [ -e "$S/$n" ] || [ -L "$S/$n" ]; then cp -a "$S/$n" "$d/share/$n" || exit 1; else echo "$n" >> "$d/added-share"; fi
+  done || return 1
+  # The applier that last worked restores; the first time, the new tree's own.
+  if [ -f "$UPD/omk-apply.sh" ]; then cp "$UPD/omk-apply.sh" "$d/device/omk-apply.sh"
+  elif [ -f "$TR/var/lib/omarkable/sync/device/omk-apply.sh" ]; then cp "$TR/var/lib/omarkable/sync/device/omk-apply.sh" "$d/device/omk-apply.sh"
+  else cp "$t/device/omk-apply.sh" "$d/device/omk-apply.sh"; fi || return 1
+  if is_full && { [ -d "$t/full/overlay" ] || [ -s "$t/added-overlay" ]; }; then
+    mkdir -p "$d/full/overlay" "$d/full/lib"
+    { [ -d "$t/full/overlay" ] && (cd "$t/full/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||')
+      [ -f "$t/added-overlay" ] && cat "$t/added-overlay"; } | sort -u | while IFS= read -r f; do
+      case $f in '' | /* | *..*) continue ;; esac
+      if [ -e "$TR/$f" ] || [ -L "$TR/$f" ]; then mkdir -p "$d/full/overlay/$(dirname "$f")" && cp -a "$TR/$f" "$d/full/overlay/$f" || exit 1
+      else echo "$f" >> "$d/added-overlay"; fi
+    done || return 1
+    for f in "$t"/full/lib/*; do
+      [ -f "$f" ] || continue; n=$(basename "$f")
+      [ -f "$FULLDIR/$n" ] && cp -p "$FULLDIR/$n" "$d/full/lib/$n"
+    done
+    for n in install-full.sh kernel-pin.env; do
+      [ -f "$t/full/$n" ] || continue
+      [ -f "$FULLDIR/$n" ] && cp -p "$FULLDIR/$n" "$d/full/$n"
+    done
+    rmdir "$d/full/lib" 2>/dev/null || true
+  fi
+  kv_set "$d/meta.env" "VERSION=$(installed)" "SHA=$(kv_get "$STATE" INSTALLED_SHA)" "KEPT_AT=$(now_utc)"
+}
+# After applying a snapshot: what it lists as not there before goes again.
+snapshot_prune() { # SNAPSHOT
+  local d=$1 n f
+  while IFS= read -r n; do
+    case $n in '' | */* | . | ..) continue ;; esac
+    rm -rf "${S:?}/$n"
+  done < "$d/added-share"
+  if is_full; then
+    while IFS= read -r f; do
+      case $f in '' | /* | *..*) continue ;; esac
+      rm -f "$TR/$f"
+    done < "$d/added-overlay"
+  fi
+  return 0
+}
+
+APPLY_NEED=none
+BRIDGE_PATH=usr/lib/omarkable/bin/omarkable-panel
+apply_tree() { # TREE: omk-apply, no restart (that comes after the state is recorded); sets APPLY_NEED
+  local t=$1 out rc=0
+  out=$UPD/apply.out
+  if [ -n "${OMK_UPDATE_APPLY:-}" ]; then
+    "$OMK_UPDATE_APPLY" "$t" --restart none > "$out" 2>&1 || rc=$?
+  else
+    bash "$t/device/omk-apply.sh" "$t" --restart none > "$out" 2>&1 || rc=$?
+  fi
+  grep -v '^done: ' "$out" | sed 's/^/  /'
+  cat "$out" >> "$UPD/apply.log" 2>/dev/null
+  grep '^changed: ' "$out" | sed 's/^changed: //' > "$UPD/last-changed"
+  APPLY_NEED=$(sed -n 's/^restart: //p' "$out" | tail -n 1)
+  [ "$rc" = 0 ] && [ -n "$APPLY_NEED" ] || { [ "$rc" = 0 ] && rc=1; return "$rc"; }
+  # Full mode's panel bridge, replaced, runs only once the desktop restarts. The applier says so, but a
+  # rollback to a version from before that rule runs that version's applier, which does not.
+  if is_full && grep -qxF "full/overlay/$BRIDGE_PATH" "$UPD/last-changed"; then APPLY_NEED=session; fi
+  return 0
+}
+restart_after() { # NEED TREE
+  local need=$1 t=$2
+  case $need in none | '') return 0 ;; esac
+  if [ "$need" = session ] && ! is_full; then
+    echo "The desktop must restart to finish: from a computer, omarkable stop and omarkable start; on the"
+    echo "tablet, System > Go to reMarkable, then start omarkable again."
+    return 0
+  fi
+  [ "$need" = session ] && { echo "The desktop restarts now."; sleep 2; }
+  # A session restart ends the terminal this may run in: nothing is left to do after it.
+  trap '' HUP
+  if [ -n "${OMK_UPDATE_APPLY:-}" ]; then "$OMK_UPDATE_APPLY" _restart "$need" "$UPD/last-changed" | sed 's/^/  /'
+  else bash "$t/device/omk-apply.sh" _restart "$need" "$UPD/last-changed" 2>&1 | sed 's/^/  /'; fi
+  return 0
+}
+
+pin_tag() { kv_get "$1" OMK_KERNEL_TAG; }
+kernel_state() { # prints: stock | current TAG | pending CHOICE TAG | none
+  is_full || { echo none; return 0; }
+  local k fit want pin=$FULLDIR/kernel-pin.env
+  k=$(kv_get "$FULLDIR/kernel.env" kernel)
+  case $k in omarkable | omarkable-gpu) ;; *) echo stock; return 0 ;; esac
+  fit=$(kv_get "$FULLDIR/kernel.env" fitimage_sha256)
+  if [ "$k" = omarkable-gpu ]; then want=$(kv_get "$pin" OMK_KERNEL_GPU_FITIMAGE_SHA256); else want=$(kv_get "$pin" OMK_KERNEL_FITIMAGE_SHA256); fi
+  if [ -n "$want" ] && [ "$fit" != "$want" ]; then echo "pending $k $(pin_tag "$pin")"; else echo "current $(pin_tag "$pin")"; fi
+}
+
+# The package sources: Omarchy's aarch64 pacman.conf and mirrorlist for the recorded system channel
+# (stable unless chosen), from upstream's templates (omarkable-pacman). Configuration only: packages
+# change with --system.
+pacman_sources() {
+  [ -f "$TR/etc/pacman.conf" ] || return 0
+  [ -f "$S/bin/omarkable-pacman" ] || return 0
+  local out
+  out=$(bash "$S/bin/omarkable-pacman" apply 2>&1)
+  printf '%s\n' "$out" | sed 's/^/  /'
+  case $out in *"previous files are kept"*)
+    echo "  The package sources changed: bring the packages to that channel's versions once with omarkable update --system --refresh." ;;
+  esac
+  return 0
+}
+system_channel() { local c; c=$(kv_get "$SETTINGS" OMK_SYSTEM_CHANNEL); echo "${c:-stable}"; }
+
+ask() { # QUESTION: yes only for y or yes; no terminal and no answer means no
+  local a=""
+  printf '%s [y/N] ' "$1"
+  IFS= read -r a || a=""
+  [ -t 0 ] || echo "$a"
+  case $a in y | Y | yes | Yes | YES) return 0 ;; esac
+  return 1
+}
+
+# --- verbs ---
+cmd_check() { # [--quiet] [--auto]
+  # --auto (the bar's daily check): silent. Nothing on stdout or stderr, never a notification; a failed
+  # check (offline, a private repository, no such channel) writes one history line when it starts
+  # failing that way, not one a day while it keeps failing. A newer build shows as the bar's glyph.
+  local quiet=0 auto=0 ch rc=0 inst prev res
+  while [ $# -gt 0 ]; do case $1 in --quiet) quiet=1 ;; --auto) quiet=1; auto=1 ;; *) die 2 "check: unknown option $1" ;; esac; shift; done
+  need_root check
+  take_lock
+  ch=$(channel)
+  inst=$(installed)
+  prev=$(kv_get "$STATE" LAST_CHECK_RESULT)
+  if [ "$auto" = 1 ]; then fetch_channel "$ch" 2>/dev/null || rc=$?; else fetch_channel "$ch" || rc=$?; fi
+  if [ "$rc" != 0 ]; then
+    case $rc in
+      4) res=$NET_REASON
+         [ "$quiet" = 1 ] || explain_net "$NET_REASON" "$(repo_url)" ;;
+      3) res=unknown-channel
+         [ "$auto" = 1 ] || log "no branch or tag named $ch at $(repo_url)" ;;
+      *) res=failed ;;
+    esac
+    kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=$res" "LAST_CHECK_CHANNEL=$ch"
+    [ "$auto" = 1 ] && [ "$prev" != "$res" ] && history_add "automatic check: $res (channel $ch); checks again in a day"
+    return 2
+  fi
+  write_changelog "$UPD/changelog.txt" "$ch"
+  channel_relation "$inst"
+  if [ "$REL" = same ]; then
+    kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=current" "LAST_CHECK_CHANNEL=$ch" "AVAILABLE=" "AVAILABLE_SHA="
+    [ "$quiet" = 1 ] || echo "up to date: $inst (channel $ch)"
+    return 1
+  fi
+  if [ "$REL" != newer ]; then
+    # The installed build is newer than the channel's head: never offered as an update (a downgrade).
+    kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=ahead" "LAST_CHECK_CHANNEL=$ch" "AVAILABLE=" "AVAILABLE_SHA="
+    [ "$quiet" = 1 ] || explain_not_newer "$inst" "$ch"
+    return 1
+  fi
+  kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=available" "LAST_CHECK_CHANNEL=$ch" \
+    "AVAILABLE=$NEW_VER" "AVAILABLE_SHA=$NEW_SHA"
+  [ "$quiet" = 1 ] || echo "update available: $inst -> $NEW_VER (channel $ch)"
+  return 0
+}
+
+cmd_apply() {
+  local yes=0 dry=0 reinstall=0 allow_dirty=0 from="" ch="" ch_given=0 rc=0 inst old_pin new_pin ks res
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -y | --yes) yes=1 ;;
+      --dry-run) dry=1 ;;
+      --reinstall | --force) reinstall=1 ;;
+      --allow-dirty) allow_dirty=1 ;;
+      --from) [ $# -ge 2 ] || die 2 "--from needs a file or folder"; from=$2; shift ;;
+      --channel) [ $# -ge 2 ] || die 2 "--channel needs a name"; ch=$2; ch_given=1; shift ;;
+      *) die 2 "unknown option $1 (omarkable-update --help)" ;;
+    esac
+    shift
+  done
+  need_root update
+  take_lock
+  inst=$(installed)
+  if [ -n "$from" ]; then
+    case $from in /*) ;; *) from=$(pwd)/$from ;; esac
+    prepare_from "$from" "$allow_dirty" || exit $?
+  else
+    [ -n "$ch" ] || ch=$(channel)
+    valid_channel "$ch" || die 3 "'$ch' is not a branch or tag name"
+    echo "Checking channel $ch at $(repo_url) ..."
+    fetch_channel "$ch" || rc=$?
+    case $rc in
+      0) ;;
+      3) die 3 "no branch or tag named $ch at $(repo_url)" ;;
+      4) explain_net "$NET_REASON" "$(repo_url)"; kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=$NET_REASON"; exit 4 ;;
+      *) die 1 "fetching channel $ch failed" ;;
+    esac
+    [ -f "$UPD/repo/device/omk-tree.sh" ] || die 3 "channel $ch predates the tablet's updater (no device/omk-tree.sh); install it from a computer"
+    write_changelog "$UPD/changelog.txt" "$ch"
+    FROM_CHANGELOG=$UPD/changelog.txt
+    channel_relation "$inst"
+    case $REL in same) res=current ;; newer) res=available ;; *) res=ahead ;; esac
+    kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_CHANNEL=$ch" "LAST_CHECK_RESULT=$res" \
+      "AVAILABLE=$([ "$res" = available ] && echo "$NEW_VER")" "AVAILABLE_SHA=$([ "$res" = available ] && echo "$NEW_SHA")"
+    # An older head is installed only when asked for by name (--channel) or with --reinstall.
+    if [ "$res" = ahead ] && [ "$ch_given" = 0 ] && [ "$reinstall" = 0 ]; then
+      echo "Installed: $inst"
+      echo "Channel:   $NEW_VER ($FROM_DESC)"
+      explain_not_newer "$inst" "$ch"
+      rm -rf "$UPD/incoming.d"
+      return 0
+    fi
+  fi
+  echo "Installed: $inst"
+  echo "New:       $NEW_VER ($FROM_DESC)"
+  if [ "$NEW_VER" = "$inst" ] && [ "$reinstall" = 0 ]; then
+    echo "Already up to date."
+    rm -rf "$UPD/incoming.d"
+    return 0
+  fi
+  if [ -n "$FROM_CHANGELOG" ] && [ -s "$FROM_CHANGELOG" ]; then echo; cat "$FROM_CHANGELOG"; echo; fi
+  if [ -z "$from" ]; then
+    rm -rf "$UPD/stage"
+    bash "$UPD/repo/device/omk-tree.sh" "$UPD/repo" "$UPD/stage" --full --version "$NEW_VER" \
+      --stamp "update $NEW_VER from channel $ch $(now_utc)" >/dev/null || die 1 "laying out the new tree failed"
+  fi
+  verify_stage "$UPD/stage" "$NEW_VER" || { rm -rf "$UPD/stage" "$UPD/incoming.d"; die 3 "the new version failed its checks; nothing was changed"; }
+  echo "Checked: layout, every script parses, version $NEW_VER."
+  if [ "$dry" = 1 ]; then
+    echo "Dry run: what the update would change (nothing is written):"
+    if [ -n "${OMK_UPDATE_APPLY:-}" ]; then "$OMK_UPDATE_APPLY" "$UPD/stage" --dry-run 2>&1 | sed 's/^/  /'
+    else bash "$UPD/stage/device/omk-apply.sh" "$UPD/stage" --dry-run 2>&1 | sed 's/^/  /'; fi
+    rm -rf "$UPD/stage" "$UPD/incoming.d"
+    return 0
+  fi
+  if [ "$yes" != 1 ]; then
+    ask "Update omarkable from $inst to $NEW_VER now?" || { echo "Not updated."; rm -rf "$UPD/stage" "$UPD/incoming.d"; return 0; }
+  fi
+  old_pin=$(pin_tag "$FULLDIR/kernel-pin.env")
+  snapshot_make "$UPD/stage" "$UPD/rollback.new" || die 1 "could not keep the current files (disk full?); nothing was changed"
+  echo "Kept the current files ($inst) for a rollback."
+  echo "Applying $NEW_VER ..."
+  if ! apply_tree "$UPD/stage"; then
+    log "applying $NEW_VER failed; putting $inst back"
+    if apply_tree "$UPD/rollback.new" >/dev/null 2>&1 && snapshot_prune "$UPD/rollback.new"; then
+      history_add "failed $inst -> $NEW_VER ($FROM_DESC); restored $inst"
+      rm -rf "$UPD/stage" "$UPD/rollback.new" "$UPD/incoming.d"
+      die 1 "the update failed and $inst is back (log: $UPD/apply.log)"
+    fi
+    history_add "failed $inst -> $NEW_VER ($FROM_DESC); the restore failed too"
+    die 1 "the update failed and so did putting $inst back: run omarkable update --from on a payload, or reinstall from a computer (log: $UPD/apply.log; kept files: $UPD/rollback.new)"
+  fi
+  # Applied: record it, keep the old files as the rollback, the applier as the last good one.
+  rm -rf "$UPD/rollback"
+  mv "$UPD/rollback.new" "$UPD/rollback"
+  cp "$UPD/stage/device/omk-apply.sh" "$UPD/omk-apply.sh"
+  kv_set "$STATE" "INSTALLED=$NEW_VER" "INSTALLED_SHA=${NEW_SHA:-$(ver_sha "$NEW_VER")}" "INSTALLED_FROM=$FROM_DESC" \
+    "INSTALLED_AT=$(now_utc)" "PREVIOUS=$inst" "AVAILABLE=" "AVAILABLE_SHA=" "LAST_CHECK_RESULT=current"
+  history_add "updated $inst -> $NEW_VER ($FROM_DESC) restart=$APPLY_NEED"
+  [ -n "$from" ] && case $from in "$UPD"/incoming/*) rm -rf "$from" ;; esac
+  rm -rf "$UPD/incoming.d"
+  echo "Updated to $NEW_VER. Roll back with: omarkable update --rollback"
+  pacman_sources
+  new_pin=$(pin_tag "$FULLDIR/kernel-pin.env")
+  ks=$(kernel_state)
+  case $ks in pending*)
+    echo
+    echo "This version pins a new kernel (${old_pin:-none} -> $new_pin). It is a separate step, never automatic:"
+    echo "  omarkable update --kernel     (shows the plan, asks you to type KERNEL root_b, arms one attempt)" ;;
+  esac
+  restart_after "$APPLY_NEED" "$UPD/stage"
+  echo "restart: $APPLY_NEED"
+  rm -rf "$UPD/stage"
+  return 0
+}
+
+# A rollback to a version from before the updater would take the way forward with it: the updater
+# (and the command and package-source helper it uses) stay, copied from the version just left.
+keep_updater() { # SNAPSHOT-OF-THE-VERSION-LEFT
+  local n kept=""
+  for n in omarkable-update omarkable omarkable-pacman; do
+    [ -f "$S/bin/$n" ] && continue
+    [ -f "$1/share/bin/$n" ] || continue
+    cp -p "$1/share/bin/$n" "$S/bin/$n" && ln -sfn "/usr/local/share/omarkable/bin/$n" "$TR/usr/local/bin/$n" 2>/dev/null
+    kept="$kept $n"
+  done
+  [ -z "$kept" ] || echo "The version rolled back to predates the updater; kept:$kept (omarkable update --rollback returns)."
+  return 0
+}
+
+cmd_rollback() {
+  local yes=0 inst back
+  while [ $# -gt 0 ]; do case $1 in -y | --yes) yes=1 ;; *) die 2 "rollback: unknown option $1" ;; esac; shift; done
+  need_root update --rollback
+  take_lock
+  [ -d "$UPD/rollback/share" ] || die 3 "no earlier version is kept (the first update keeps one)"
+  inst=$(installed)
+  back=$(kv_get "$UPD/rollback/meta.env" VERSION)
+  echo "Installed: $inst"
+  echo "Back to:   ${back:-unknown}"
+  if [ "$yes" != 1 ]; then ask "Roll back to ${back:-the kept version} now?" || { echo "Not changed."; return 0; }; fi
+  # The current files become the next rollback, so running it again returns.
+  snapshot_make "$UPD/rollback" "$UPD/rollback.new" || die 1 "could not keep the current files; nothing was changed"
+  if ! apply_tree "$UPD/rollback"; then
+    log "the rollback failed; putting $inst back"
+    apply_tree "$UPD/rollback.new" >/dev/null 2>&1 && snapshot_prune "$UPD/rollback.new"
+    rm -rf "$UPD/rollback.new"
+    history_add "rollback to $back failed; $inst kept"
+    die 1 "the rollback failed and $inst stays (log: $UPD/apply.log)"
+  fi
+  snapshot_prune "$UPD/rollback"
+  keep_updater "$UPD/rollback.new"
+  rm -rf "$UPD/rollback.prev"
+  mv "$UPD/rollback" "$UPD/rollback.prev" && mv "$UPD/rollback.new" "$UPD/rollback" && rm -rf "$UPD/rollback.prev"
+  kv_set "$STATE" "INSTALLED=$(installed)" "INSTALLED_SHA=$(ver_sha "$(installed)")" "INSTALLED_FROM=rollback" \
+    "INSTALLED_AT=$(now_utc)" "PREVIOUS=$inst"
+  history_add "rolled back $inst -> $(installed) restart=$APPLY_NEED"
+  echo "Now at $(installed). Run omarkable update --rollback again to return to $inst."
+  restart_after "$APPLY_NEED" "$UPD/rollback"
+  echo "restart: $APPLY_NEED"
+}
+
+# System packages are Omarchy's: `omarchy update` updates Omarchy and every system package (Arch Linux ARM
+# and Omarchy's packages from Omarchy's aarch64 mirrors) the supported way: its free-space check (omarkable's
+# shim, sized for this tablet), keyrings, pacman -Syu past its own update guard, migrations, hooks and
+# restart checks. It runs as the desktop's user (its state lives in that home, and it asks sudo itself);
+# root hands it to that user. One path for the CLI, the menu and Omarchy menu > Update > Omarchy.
+omarchy_update_as_user() { # ARGS...
+  local cmd=${OMK_UPDATE_OMARCHY_CMD:-omarchy-update} u=""
+  if [ -n "$TR" ] || [ "$(id -u)" != 0 ]; then "$cmd" "$@"; return; fi
+  u=${SUDO_USER:-}
+  if [ -z "$u" ] || [ "$u" = root ]; then u=""; id -u omk >/dev/null 2>&1 && u=omk; fi
+  [ -n "$u" ] || die 3 "omarchy update runs as the desktop's user: Omarchy menu > Update > Omarchy, or omarchy update in a terminal"
+  # OMARCHY_PATH as the session sets it: upstream's scripts stop without it (seen over ssh as root).
+  runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$u")" OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" "$cmd" "$@"
+}
+
+cmd_system() {
+  local yes=0 rc=0 refresh=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -y | --yes) yes=1 ;;
+      # After the package sources changed (a channel switch, or the first move to Omarchy's template):
+      # packages newer than the channel's must go back to its versions, which -Syu never does (seen in
+      # the simulator: Omarchy's hyprland build then wanted an older libhyprgraphics than the one installed).
+      --refresh) refresh=1 ;;
+      *) die 2 "system: unknown option $1" ;;
+    esac
+    shift
+  done
+  echo "Omarchy and the system packages update with omarchy update, Omarchy's own update (Omarchy's $(system_channel) channel: Arch Linux ARM on Omarchy's mirror, and Omarchy's packages)."
+  if [ -n "$TR" ] || [ "$(id -u)" = 0 ]; then pacman_sources; fi
+  if is_full; then echo "Full mode: pacman's downloads and the large apps stay on the reMarkable's data partition."; fi
+  if [ "$refresh" = 1 ]; then
+    echo "Moving every package to the $(system_channel) channel's versions (pacman -Syyuu)."
+    if [ -n "${OMK_UPDATE_PACMAN_CMD:-}" ]; then env OMARCHY_UPDATE_PACMAN=1 "$OMK_UPDATE_PACMAN_CMD" -Syyuu || rc=$?
+    elif [ "$(id -u)" = 0 ]; then env OMARCHY_UPDATE_PACMAN=1 pacman -Syyuu || rc=$?
+    else omarchy-update-pacman -Syyuu || rc=$?; fi
+    [ "$rc" = 0 ] || { [ -n "$TR" ] || [ "$(id -u)" = 0 ] && history_add "system packages: pacman -Syyuu exit $rc"; die 1 "pacman -Syyuu failed (exit $rc)"; }
+  fi
+  if [ "$yes" = 1 ]; then omarchy_update_as_user -y || rc=$?
+  else omarchy_update_as_user || rc=$?; fi
+  if [ -n "$TR" ] || [ "$(id -u)" = 0 ]; then history_add "system packages: omarchy update exit $rc"; fi
+  [ "$rc" = 0 ] || die 1 "omarchy update failed (exit $rc); its log is /tmp/omarchy-update.log"
+}
+
+cmd_kernel() {
+  local ks choice tag pin=$FULLDIR/kernel-pin.env art f name sha bytes url base plan pid phrase kcmd
+  need_root update --kernel
+  is_full || die 3 "light mode runs the reMarkable's own kernel; there is no kernel to update"
+  kcmd=${OMK_UPDATE_KERNEL_CMD:-/usr/bin/omarkable-kernel}
+  ks=$(kernel_state)
+  case $ks in
+    stock) echo "This slot starts reMarkable's stock kernel; nothing to update. (omarkable-kernel set omarkable switches.)"; return 0 ;;
+    current*) echo "The kernel is the pinned one (${ks#current })."; return 0 ;;
+  esac
+  set -- $ks
+  choice=$2 tag=$3
+  echo "The pinned kernel is $tag; this slot runs an earlier $choice kernel."
+  art=$KERNDIR/$tag
+  mkdir -p "$art"
+  base=${OMK_UPDATE_KERNEL_URL:-https://github.com/$(kv_get "$pin" OMK_KERNEL_REPO)/releases/download}
+  for f in FITIMAGE GPU_FITIMAGE MODULES; do
+    name=$(kv_get "$pin" "OMK_KERNEL_$f"); sha=$(kv_get "$pin" "OMK_KERNEL_${f}_SHA256"); bytes=$(kv_get "$pin" "OMK_KERNEL_${f}_BYTES")
+    [ -n "$name" ] || continue
+    case $name in */* | ..* | '') die 3 "the kernel pin names a bad file '$name'" ;; esac
+    if [ -f "$art/$name" ] && [ "$(sha256_file "$art/$name")" = "$sha" ]; then continue; fi
+    url=$base/$tag/$name
+    echo "Downloading $name ..."
+    curl -fsSL --retry 2 -o "$art/$name.part" "$url" 2>/dev/null || {
+      rm -f "$art/$name.part"
+      log "cannot download $url (no network, or GitHub asked for a login)."
+      die 4 "copy the kernel files to $art from a computer: ./install-omarchy-full.sh does it, or scp them from the release $tag"
+    }
+    [ "$(sha256_file "$art/$name.part")" = "$sha" ] && { [ -z "$bytes" ] || [ "$(wc -c < "$art/$name.part" | tr -d ' ')" = "$bytes" ]; } ||
+      { rm -f "$art/$name.part"; die 3 "$name does not match the pinned sha256; not used"; }
+    mv -f "$art/$name.part" "$art/$name"
+  done
+  echo "The kernel files match the pin. The plan:"
+  plan=$("$kcmd" set "$choice" 2>&1)
+  printf '%s\n' "$plan" | sed 's/^/  /'
+  pid=$(printf '%s\n' "$plan" | sed -n 's/^PLAN_ID=//p' | tail -n 1)
+  [ -n "$pid" ] || die 1 "the kernel choice made no plan (see above)"
+  echo
+  echo "Changing the kernel restarts the tablet with one armed attempt: a kernel that does not come up"
+  echo "falls back to the reMarkable software. Type KERNEL root_b to go ahead, anything else to stop."
+  printf 'Confirm: '
+  IFS= read -r phrase || phrase=""
+  [ "$phrase" = "KERNEL root_b" ] || { echo "Not changed."; return 0; }
+  history_add "kernel: $choice $tag (plan $pid)"
+  exec "$kcmd" set "$choice" --execute --plan-id "$pid" --confirm "KERNEL root_b"
+}
+
+json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+cmd_status() {
+  local json=0 last res avail back ks auto=off
+  [ "${1:-}" = --json ] && json=1
+  last=$(kv_get "$STATE" LAST_CHECK); res=$(kv_get "$STATE" LAST_CHECK_RESULT); avail=$(kv_get "$STATE" AVAILABLE)
+  back=$(kv_get "$UPD/rollback/meta.env" VERSION)
+  ks=$(kernel_state)
+  auto_on && auto=on
+  if [ "$json" = 1 ]; then
+    printf '{"installed":%s,"channel":%s,"mode":%s,"last_check":%s,"last_result":%s,"available":%s,"rollback":%s,"auto":%s,"kernel":%s}\n' \
+      "$(json_str "$(installed)")" "$(json_str "$(channel)")" "$(json_str "$(mode_name)")" "$(json_str "$last")" \
+      "$(json_str "$res")" "$(json_str "$avail")" "$(json_str "$back")" "$([ "$auto" = on ] && echo true || echo false)" "$(json_str "$ks")"
+    return 0
+  fi
+  echo "installed:   $(installed)"
+  echo "channel:     $(channel)"
+  echo "mode:        $(mode_name)"
+  echo "last check:  $(describe_check)"
+  echo "rollback:    ${back:-none}"
+  echo "auto check:  $auto"
+  is_full && echo "kernel:      $ks"
+  return 0
+}
+describe_check() {
+  local last res avail
+  last=$(kv_get "$STATE" LAST_CHECK); res=$(kv_get "$STATE" LAST_CHECK_RESULT); avail=$(kv_get "$STATE" AVAILABLE)
+  [ -n "$last" ] || { echo never; return 0; }
+  last="$(printf '%s' "${last%:*}" | tr T ' ') UTC"
+  case $res in
+    available) echo "$last: $avail is available" ;;
+    current) echo "$last: up to date" ;;
+    ahead) echo "$last: up to date (the installed version is newer than the channel)" ;;
+    private) echo "$last: GitHub asked for a login (push from a computer)" ;;
+    offline) echo "$last: no network" ;;
+    unknown-channel) echo "$last: the channel does not exist" ;;
+    *) echo "$last: the check failed" ;;
+  esac
+}
+
+cmd_channel() {
+  local ch=${1:-} rc=0
+  if [ -z "$ch" ]; then channel; return 0; fi
+  need_root channel "$ch"
+  valid_channel "$ch" || die 3 "'$ch' is not a branch or tag name"
+  have git || die 1 "git is not installed"
+  remote_ref "$ch" "$(repo_url)" || rc=$?
+  case $rc in
+    0) ;;
+    3) die 3 "no branch or tag named $ch at $(repo_url); the channel stays $(channel)" ;;
+    *) explain_net "$NET_REASON" "$(repo_url)"; die 4 "the channel stays $(channel)" ;;
+  esac
+  kv_set "$SETTINGS" "OMK_UPDATE_CHANNEL=$ch"
+  history_add "channel $ch ($REF_KIND)"
+  echo "Channel: $ch ($REF_KIND). Check it with: omarkable-update check"
+}
+
+cmd_auto() {
+  case ${1:-status} in
+    on) need_root auto-check on; kv_set "$SETTINGS" OMK_UPDATE_AUTO=1; echo "Automatic check: on (once a day; it only checks, never installs)" ;;
+    off) need_root auto-check off; kv_set "$SETTINGS" OMK_UPDATE_AUTO=0; echo "Automatic check: off" ;;
+    status) if auto_on; then echo on; else echo off; fi ;;
+    *) die 2 "auto-check on|off|status" ;;
+  esac
+}
+
+# The bar's notice (a command module polls this as the session user): a glyph when an update waits,
+# empty otherwise. With the automatic check on, a check more than a day old starts a new one in the
+# background (sudo -n: the one rule that lets the session user run exactly `check --quiet --auto`).
+cmd_bar() {
+  local last now mark
+  if auto_on; then
+    last=$(kv_get "$STATE" LAST_CHECK_EPOCH); now=$(date +%s)
+    mark=${XDG_RUNTIME_DIR:-/tmp}/omarkable-update-bar.started
+    if [ -z "$last" ] || [ $((now - ${last:-0})) -ge 86400 ]; then
+      if [ ! -f "$mark" ] || [ $((now - $(cat "$mark" 2>/dev/null || echo 0))) -ge 3600 ]; then
+        echo "$now" > "$mark" 2>/dev/null
+        if [ -n "$TR" ]; then ( bash "$0" check --quiet --auto >/dev/null 2>&1 & )
+        elif [ "$(id -u)" = 0 ]; then ( setsid "$SELF" check --quiet --auto >/dev/null 2>&1 < /dev/null & )
+        else ( setsid sudo -n "$SELF" check --quiet --auto >/dev/null 2>&1 < /dev/null & ); fi
+      fi
+    fi
+  fi
+  # Only a build newer than the installed one (never a downgrade: a build pushed from a computer
+  # after the check can be newer than the one the check found).
+  local avail
+  avail=$(kv_get "$STATE" AVAILABLE)
+  if [ "$(kv_get "$STATE" LAST_CHECK_RESULT)" = available ] && [ -n "$avail" ] && ver_higher "$avail" "$(installed)"; then
+    echo "$GL_UPDATE update"
+  else
+    echo ""
+  fi
+  return 0
+}
+
+# --- the touch menu ---
+as_root() { # VERB ARGS...: the updater as root (sudo asks for the PIN where one is set)
+  if [ -n "$TR" ] || [ "$(id -u)" = 0 ]; then bash "$0" "$@"
+  elif [ "$1" = check ] && sudo -n true 2>/dev/null; then sudo "$SELF" "$@"
+  elif [ "$1" = check ]; then sudo -n "$SELF" check 2>/dev/null || sudo "$SELF" "$@"
+  else sudo "$SELF" "$@"; fi
+}
+UI=${OMK_UPDATE_UI:-}
+[ -n "$UI" ] || { if have fzf; then UI=fzf; else UI=plain; fi; }
+choose() { # HEADER ITEM...: prints the chosen item (a tap selects it), nothing on cancel
+  local header=$1 i n a
+  shift
+  if [ "$UI" = fzf ]; then
+    printf '%s\n' "$@" | fzf --layout=reverse --no-info --no-sort --no-multi --cycle --color=bw \
+      --pointer='>' --prompt='  ' --header="$header" --header-first --bind 'left-click:accept' \
+      --bind 'esc:abort' 2>/dev/null
+    return 0
+  fi
+  # The menu goes to stderr: stdout carries only the choice.
+  {
+    printf '%s\n\n' "$header"
+    n=0
+    for i in "$@"; do n=$((n + 1)); printf '  %d) %s\n' "$n" "$i"; done
+    printf '\nChoose a number: '
+  } >&2
+  IFS= read -r a || return 0
+  [ -t 0 ] || echo "$a" >&2
+  n=0
+  for i in "$@"; do
+    n=$((n + 1))
+    if [ "$a" = "$n" ] || { [ -n "$a" ] && [ "${i#"$a"}" != "$i" ]; }; then printf '%s\n' "$i"; return 0; fi
+  done
+  return 0
+}
+pause() { printf '\nPress Enter to go back. '; IFS= read -r _ || true; [ -t 0 ] || echo; }
+show_text() { # FILE TITLE
+  if [ "$UI" = fzf ]; then
+    fzf --layout=reverse --no-info --no-sort --disabled --color=bw --pointer=' ' --prompt='  ' \
+      --header="$2 (Enter or a tap goes back)" --header-first --bind 'left-click:accept' < "$1" >/dev/null 2>&1
+  else
+    echo "$2"; cat "$1"; pause
+  fi
+}
+tui_header() {
+  local back avail
+  back=$(kv_get "$UPD/rollback/meta.env" VERSION)
+  avail=$(kv_get "$STATE" AVAILABLE)
+  printf 'omarkable updates\n\n'
+  printf '  Installed    %s\n' "$(installed)"
+  printf '  Channel      %s\n' "$(channel)"
+  printf '  Last check   %s\n' "$(describe_check)"
+  printf '  Rollback     %s\n' "${back:-none}"
+  printf '  Auto check   %s\n' "$(auto_on && echo on || echo off)"
+  printf '  Packages     Omarchy %s\n' "$(system_channel)"
+  case $(kernel_state) in pending*) printf '  Kernel       a newly pinned kernel waits\n' ;; esac
+  [ -z "$avail" ] || [ "$avail" = "$(installed)" ] || printf '\n  %s is ready to install.\n' "$avail"
+}
+cmd_tui() {
+  local pick avail back ch only=${1:-}
+  case $only in '' | rollback) ;; *) die 2 "tui [rollback]" ;; esac
+  if [ "${OMK_UPDATE_UI:-}" != plain ] && { ! [ -t 0 ] || ! [ -t 1 ]; }; then
+    # Opened from the menu or Settings: Omarchy's floating terminal (light theme, the Interface size's font),
+    # started in the home folder (a caller's folder the session user cannot enter stops foot).
+    cd "${HOME:-/}" 2>/dev/null || cd /
+    if have xdg-terminal-exec; then exec xdg-terminal-exec --app-id=org.omarchy.terminal --title="omarkable updates" "$0" tui ${only:+"$only"}; fi
+    exec foot -a org.omarchy.terminal -T "omarkable updates" -- "$0" tui ${only:+"$only"}
+  fi
+  if [ "$only" = rollback ]; then
+    back=$(kv_get "$UPD/rollback/meta.env" VERSION)
+    tui_header
+    if [ -n "$back" ]; then echo; as_root update --rollback; else printf '\nNothing to roll back to.\n'; fi
+    pause
+    return 0
+  fi
+  while :; do
+    [ "$UI" = fzf ] && printf '\033[H\033[2J'
+    avail=$(kv_get "$STATE" AVAILABLE); back=$(kv_get "$UPD/rollback/meta.env" VERSION)
+    set -- "Check for updates"
+    if [ -n "$avail" ] && [ "$avail" != "$(installed)" ]; then set -- "$@" "Update now to $avail" "Changelog"
+    elif [ -s "$UPD/changelog.txt" ]; then set -- "$@" "Changelog"; fi
+    set -- "$@" "Update Omarchy and system packages" "Switch channel" "System packages channel: $(system_channel)"
+    [ -n "$back" ] && set -- "$@" "Roll back to $back"
+    case $(kernel_state) in pending*) set -- "$@" "Update the kernel" ;; esac
+    if auto_on; then set -- "$@" "Automatic check: turn off"; else set -- "$@" "Automatic check: turn on"; fi
+    set -- "$@" "Close"
+    pick=$(choose "$(tui_header)" "$@")
+    case $pick in
+      "Check for updates") echo; as_root check; pause ;;
+      "Update now to "*) echo; as_root update --yes; pause ;;
+      Changelog) show_text "$UPD/changelog.txt" "Changes" ;;
+      # Omarchy's own update, as this user (it asks sudo itself): the same as Omarchy menu > Update > Omarchy.
+      "Update Omarchy and system packages") echo; bash "$0" update --system; pause ;;
+      "Switch channel")
+        printf '\nChannel (main, or a branch or tag name) [%s]: ' "$(channel)"
+        IFS= read -r ch || ch=""
+        [ -t 0 ] || echo "$ch"
+        if [ -n "$ch" ] && [ "$ch" != "$(channel)" ]; then as_root channel "$ch" && as_root check; fi
+        pause ;;
+      "System packages channel: "*)
+        t=$(choose "System packages come from Omarchy's channels: stable is its tested snapshot (the default)." \
+          "stable" "rc" "edge" "Back")
+        case $t in
+          stable | rc | edge)
+            if [ "$t" != "$(system_channel)" ]; then
+              echo; as_root system-channel "$t" && bash "$0" update --system --refresh
+            fi
+            pause ;;
+        esac ;;
+      "Roll back to "*) echo; as_root update --rollback; pause ;;
+      "Update the kernel") echo; as_root update --kernel; pause ;;
+      "Automatic check: turn off") as_root auto-check off ;;
+      "Automatic check: turn on") as_root auto-check on ;;
+      Close | '') return 0 ;;
+    esac
+  done
+}
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+verb=${1:-update}
+[ $# -gt 0 ] && shift
+case $verb in
+  update | apply | --update)
+    # omarkable update --rollback|--system|--kernel: the same verbs as flags, as `omarkable update` shows them.
+    case ${1:-} in
+      --rollback) shift; cmd_rollback "$@" ;;
+      --system) shift; cmd_system "$@" ;;
+      --kernel) shift; cmd_kernel "$@" ;;
+      --check | check) shift; cmd_check "$@" ;;
+      --status) shift; cmd_status "$@" ;;
+      --tui) shift; cmd_tui "$@" ;;
+      *) cmd_apply "$@" ;;
+    esac ;;
+  check) cmd_check "$@" ;;
+  status) cmd_status "$@" ;;
+  changelog) if [ -s "$UPD/changelog.txt" ]; then cat "$UPD/changelog.txt"; else echo "No changelog yet: omarkable-update check"; fi ;;
+  channel) cmd_channel "$@" ;;
+  rollback | --rollback) cmd_rollback "$@" ;;
+  system | --system) cmd_system "$@" ;;
+  kernel | --kernel) cmd_kernel "$@" ;;
+  auto-check) cmd_auto "$@" ;;
+  system-channel)
+    if [ -z "${1:-}" ]; then system_channel
+    else need_root system-channel; take_lock; bash "$S/bin/omarkable-pacman" channel "$1" || exit $?; history_add "system channel $1"; fi ;;
+  bar) cmd_bar ;;
+  tui | --tui) cmd_tui "$@" ;;
+  -y | --yes | --from | --channel | --dry-run | --reinstall | --allow-dirty) cmd_apply "$verb" "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,16 @@
+# omarkable (installed by setup-chroot.sh): omarchy-settings copies Omarchy's os-release over
+# /etc/os-release on every install and upgrade. omarkable runs Arch Linux ARM and Omarchy's software
+# but is neither: put omarkable's own file back (NAME=omarkable, ID=omarkable, ID_LIKE=arch, and the
+# version from /usr/local/share/omarkable/VERSION, written by omarkable-version) after each such
+# transaction. /usr/lib/os-release stays Arch Linux ARM's (package filesystem).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy-settings
+Target = filesystem
+
+[Action]
+Description = omarkable: keeping /etc/os-release omarkable's
+When = PostTransaction
+Exec = /usr/bin/sh -c "v=/usr/local/share/omarkable/bin/omarkable-version; [ -f $v ] || exit 0; sh $v --write-os-release; exit 0"

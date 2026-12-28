@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fake scp: the installer must not use scp (it streams with tar/cat over ssh). Record and fail.
+echo "scp $*" >>"$FAKE_LOG_DIR/argv.log"
+echo "scp $*" >>"$FAKE_LOG_DIR/scp.log"
+exit 97

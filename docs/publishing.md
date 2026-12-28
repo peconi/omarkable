@@ -1,0 +1,69 @@
+# Publishing a release to the public repository
+
+This page is for the maintainers. Contributors do not need it: open a pull request against `main` here, as
+CONTRIBUTING.md describes.
+
+omarkable is developed in the maintainers' own repository, and every release reaches this public repository
+as one new commit on top of its `main`. The public history therefore holds one commit per release plus the
+pull requests merged here. No commit of the development history is ever pushed. `tools/publish-public.sh`
+does the publishing; `bash tools/tests/test-publish-public.sh` tests it against a scratch repository and a
+fake public remote.
+
+## One-time setup in the development checkout
+
+```
+git remote add public https://github.com/peconi/omarkable.git
+git config publish.email <your GitHub no-reply address>
+```
+
+The `origin` remote stays the development repository. `publish.name` and `publish.email` (default: the
+checkout's `user.name` and `user.email`) are the author and committer of the published commits; the script
+refuses an address that is not a GitHub no-reply address.
+
+## Publishing a release
+
+1. Gate `main` in the development checkout: `tools/test-all.sh && echo ALL GREEN`.
+2. Dry run (the default): `tools/publish-public.sh`. It fetches the public `main` and builds one commit
+   whose only parent is that `main` and whose tree is the development `main`'s tree (plus `NBASE`, below).
+   It refuses when the public `main` shares any commit with the development history. Then it checks the
+   commit in a fresh clone that holds exactly what the public repository will hold:
+   - the maintainers' leak scanner with every pass (tree, binaries, image metadata and text, history,
+     blobs, identities, gitleaks). Give it with `--scanner PATH` or `OMK_PUBLISH_SCANNER`; without a
+     scanner nothing is published;
+   - `tools/check-no-keys.sh` and `tools/check-no-vendor-files.sh`;
+   - no file over 50 MB, the author and committer, no signature, no AI attribution in the message.
+
+   It prints the commit id and its message: `omarkable v1.0.N` and a short changelog, by default the
+   subjects of the development commits since the last publish.
+3. Write the changelog for people (a few `- ` lines), then publish:
+   `tools/publish-public.sh --changelog FILE --execute`. The push is a plain fast-forward
+   (`git push public <commit>:refs/heads/main`). When the public `main` moved in between, the push is
+   refused and a rerun builds on the new `main`.
+
+The same source, changelog and public `main` always give the same commit id, so the dry run names the
+commit that `--execute` pushes. The kernel repository is published the same way:
+`tools/publish-public.sh --repo <kernel checkout> --version v6.12.49-omkN` (it has no version script, so
+the version is given).
+
+## Version numbers (NBASE)
+
+`tools/version.sh` counts commits for N in `v1.0.N`, and the public history has far fewer commits than the
+development history. The published tree therefore carries `NBASE`, the number that makes the public N equal
+the development N of the same source (and never lower than the public `main`'s). A build from the public
+repository and a build from the development repository of the same source show the same `v1.0.N`, so a
+tablet never sees an update go backwards. The development repository itself has no `NBASE`.
+
+## Pull requests merged here
+
+A pull request merged into the public `main` has to reach the development repository before the next
+release, or that release would undo it. In the development checkout:
+
+```
+tools/publish-public.sh incoming
+```
+
+lists the public commits since the last publish, oldest last, with the command that brings each one back:
+`git cherry-pick -x <commit>` (`-m 1` for a merge commit), or as a patch:
+`git format-patch -1 --stdout <commit> | git am -3`. Apply them oldest first, gate, and publish as usual.
+The next published commit is built on top of the public `main` that holds the pull request, so its history
+and its author stay in the public repository.

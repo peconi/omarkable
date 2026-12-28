@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+"""omarkable-brand: the branding files of the style chosen in state/session.conf.
+
+  omarkable-brand style          print the style id (OMK_BRAND_STYLE, default: styles.json's default)
+  omarkable-brand styles         print every style as "id<TAB>name"
+  omarkable-brand file ROLE      print the installed path of ROLE (styles.json roles: mark_bar_2x,
+                                 wordmark_bar_2x, wallpaper, lockscreen_landscape, boot, ...) for
+                                 that style, falling back to the default style's file; exit 1 if
+                                 neither file exists. wallpaper, wallpaper_portrait (the portrait
+                                 lock screen unless the theme drew one), lockscreen_landscape and
+                                 lockscreen_portrait come from the e-ink theme when it drew them
+                                 (omarkable-theme; OMK_BRAND_PLAIN=1: the branding file itself)
+  omarkable-brand path FILE      older form: a main-style file name (mark-bar@2x.png,
+                                 wallpaper-2160x1620.png, lockscreen.png) mapped to its role
+  omarkable-brand apply [--no-bar]  set the wallpaper of the running sway and restart the bar
+                                 (after OMK_BRAND_STYLE changed); --no-bar leaves the bar alone
+
+branding/dist/styles.json is the single source: {version, default, styles: [{id, name,
+files: {role: path relative to styles.json}}]}. Install copies it with the PNGs to
+/usr/local/share/omarkable/branding/ (style2/ for the second style) inside the root.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+B = os.environ.get("OMK_BRANDING_DIR", "/usr/local/share/omarkable/branding")
+STATE_CONF = os.environ.get("OMK_STATE_CONF", "/var/lib/omarkable/state/session.conf")
+
+
+def load():
+    try:
+        with open(os.path.join(B, "styles.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        styles = {s["id"]: s for s in data.get("styles", []) if "id" in s}
+        if styles:
+            return data.get("default", "omarchy"), styles
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    # No styles.json (an older payload): main's files in B, omarchy's in B/style2.
+    names = {"mark_bar_2x": "mark-bar@2x.png", "wordmark_bar_2x": "wordmark-bar@2x.png",
+             "mark_bar": "mark-bar.png", "wordmark_bar": "wordmark-bar.png",
+             "wallpaper": "wallpaper-2160x1620.png", "lockscreen_landscape": "lockscreen-2160x1620.png",
+             "lockscreen_portrait": "lockscreen.png", "boot": "boot-2160x1620.png"}
+    return "main", {
+        "main": {"id": "main", "name": "main", "files": names},
+        "omarchy": {"id": "omarchy", "name": "omarchy",
+                    "files": {k: "style2/" + v for k, v in names.items()}},
+    }
+
+
+def chosen(default, styles):
+    v = ""
+    try:
+        with open(STATE_CONF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*OMK_BRAND_STYLE=[\"']?([a-z0-9_-]*)", line)
+                if m:
+                    v = m.group(1)
+    except OSError:
+        pass
+    if v in styles:
+        return v
+    return default if default in styles else next(iter(styles))
+
+
+# Roles the e-ink theme may draw its own copy of (omarkable-theme writes current.json with the files
+# of the current theme and color variant). The session user's file; as root (the launcher's
+# omarkable-session-conf) the session user's (OMK_USER, default omk).
+THEMED = ("wallpaper", "wallpaper_portrait", "lockscreen_landscape", "lockscreen_portrait")
+
+
+def theme_file(role):
+    if os.environ.get("OMK_BRAND_PLAIN") == "1" or role not in THEMED:
+        return None
+    homes = [os.path.expanduser("~")]
+    if os.geteuid() == 0:
+        try:
+            import pwd
+            homes.insert(0, pwd.getpwnam(os.environ.get("OMK_USER") or "omk").pw_dir)
+        except (KeyError, ImportError):
+            pass
+    for h in homes:
+        try:
+            with open(os.path.join(h, ".local/state/omarkable/theme/current.json"), encoding="utf-8") as f:
+                p = (json.load(f).get("files") or {}).get(role)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(p, str) and os.path.isfile(p):
+            return p
+    return None
+
+
+def role_path(role):
+    t = theme_file(role)
+    if t:
+        return t
+    if role == "wallpaper_portrait":
+        role = "lockscreen_portrait"
+    default, styles = load()
+    for sid in (chosen(default, styles), default):
+        rel = styles.get(sid, {}).get("files", {}).get(role)
+        if rel and ".." not in rel.split("/"):
+            p = os.path.join(B, rel)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def role_of_file(name):
+    default, styles = load()
+    for role, rel in styles.get(default, {}).get("files", {}).items():
+        if os.path.basename(rel) == name:
+            return role
+    return None
+
+
+def apply_running(bar=True):
+    """Wallpaper and bar of the running session (sway IPC from the environment)."""
+    mode = "2160x1620"
+    try:
+        out = json.loads(subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], capture_output=True,
+                                        text=True, timeout=5).stdout or "[]")
+        if out:
+            r = out[0].get("current_mode") or {}
+            if r.get("width"):
+                mode = "%dx%d" % (r["width"], r["height"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    w, h = (int(x) for x in mode.split("x"))
+    # The current e-ink theme's art follows the new style (drawn in the background, then applied).
+    try:
+        subprocess.Popen(["omarkable-theme", "refresh", "--quiet"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+    wp = role_path("wallpaper" if w > h else "wallpaper_portrait")
+    if wp:
+        subprocess.run(["swaymsg", "output * bg %s fill #ffffff" % wp], capture_output=True, timeout=5)
+    if bar:
+        subprocess.run(["omarkable-bar", "restart"], capture_output=True, timeout=10)
+
+
+def main():
+    a = sys.argv[1:] or ["style"]
+    if a[0] == "style":
+        default, styles = load()
+        print(chosen(default, styles))
+    elif a[0] == "styles":
+        _, styles = load()
+        for s in styles.values():
+            print("%s\t%s" % (s["id"], s.get("name", s["id"])))
+    elif a[0] in ("file", "path") and len(a) == 2:
+        role = a[1]
+        if a[0] == "path":
+            if "/" in role or role.startswith(".."):
+                print("omarkable-brand: plain file names only", file=sys.stderr)
+                return 2
+            role = role_of_file(role)
+            if not role:
+                return 1
+        p = role_path(role)
+        if not p:
+            return 1
+        print(p)
+    elif a[0] == "apply":
+        apply_running(bar="--no-bar" not in a[1:])
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

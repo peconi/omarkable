@@ -1,0 +1,23 @@
+#!/bin/bash
+# omarchy-bar-text-color (omarkable shim): the glyph color of a Transparent status bar, white over a
+# dark wallpaper strip and black over a light one (the owner, 2026-12-27: "you now have that rocket
+# background flying through space, which is very dark, that system menu icons should show white").
+# Linked into /usr/local/bin, which comes before /usr/bin on the shell's PATH, so upstream's bar runs
+# this one when it asks for a clear bar's text color (Bar.qml: POSITION BAR_SIZE TEXT BACKGROUND
+# --spans ..., again whenever ~/.local/state/omarchy/current changes, a theme or background switch).
+# Upstream's own script needs ImageMagick and hyprctl, neither of which the tablet has, so it always
+# answered the theme's text color. This one measures the made file that is shown, once per file
+# (`omarkable-theme bar-tone`, docs/rootfs.md "Themes"), and prints #ffffff or #000000; anything it
+# cannot tell prints TEXT, as upstream's script does. A Solid bar never asks.
+#
+# OMK_THEME_BIN (default: omarkable-theme next to this shim's folder, else on PATH) names the tool (tests).
+here=$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)
+theme=${OMK_THEME_BIN:-$here/../bin/omarkable-theme}
+[ -x "$theme" ] || theme=omarkable-theme
+text=${3:-#000000}
+t=(); command -v timeout >/dev/null 2>&1 && t=(timeout 20)
+out=$(${t[@]+"${t[@]}"} "$theme" bar-tone "$@" 2>/dev/null) || out=
+case $out in
+  \#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) printf '%s\n' "$out" ;;
+  *) printf '%s\n' "$text" ;;
+esac

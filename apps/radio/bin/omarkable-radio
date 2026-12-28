@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""omarkable-radio: Radio Atlas (apps/radio) in the omarkable session, its globe on the bar only while
+it is in use (the operator, 2026-12-27: "Radio Atlas shows as system icon even when not in use... It'd
+be nice if it showed only if/when the app is loaded/started only").
+
+  omarkable-radio open      open Radio Atlas: upstream's shell IPC summons the plugin's panel (the app
+                            grid's Radio Atlas tile, Omarchy menu > Trigger > Radio Atlas)
+  omarkable-radio watch     the session's watcher (/etc/omarkable/autostart.d/60-radio.conf): Radio
+                            Atlas is in use while its window is open (a sway window titled "Radio
+                            Atlas") or a station plays (the plugin's own status file,
+                            $XDG_RUNTIME_DIR/omarchy-radio-atlas/status.json: running, not paused, not
+                            stopped). A station paused with the window closed is not in use: the
+                            globe goes, and the tile or the menu opens the player again to resume.
+                            Each change marks it ($XDG_RUNTIME_DIR/omarkable-radio-in-use) and runs
+                            omarkable-shell-profile --bar, which puts the globe on the bar or takes it
+                            off (shell-fallbacks.json: radio-in-use); the shell's keyed bar rows add or
+                            drop that one item. Event driven (sway's window events, inotify on the
+                            status file), no polling. Full mode only, as the globe.
+  omarkable-radio in-use    print yes or no (what the watcher would mark now)
+
+The plugin's files are upstream's, unchanged: its panel stays loaded through a plugins[] record in
+shell.json, so it opens and keeps playing without the globe.
+"""
+import ctypes
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+
+PLUGIN_ID = "akshar.radio-atlas"
+TITLE = "Radio Atlas"                    # the plugin's FloatingWindow title (RadioAtlas.qml)
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+FLAG = os.path.join(RUN, "omarkable-radio-in-use")
+STATUS_DIR = os.path.join(RUN, "omarchy-radio-atlas")
+STATUS = os.path.join(STATUS_DIR, "status.json")
+MANIFEST = os.path.join(os.path.expanduser("~"), ".config", "omarchy", "plugins", PLUGIN_ID, "manifest.json")
+BOOTED = os.environ.get("OMK_RADIO_BOOTED", "/run/systemd/system")   # full mode (tests: a folder)
+SWAYMSG = os.environ.get("OMK_RADIO_SWAYMSG", "swaymsg")
+PROFILE = os.environ.get("OMK_RADIO_PROFILE", "omarkable-shell-profile")
+
+
+def log(msg):
+    sys.stderr.write("omarkable-radio: %s\n" % msg)
+    sys.stderr.flush()
+
+
+def playing(text):
+    """A station playing: the plugin's status says running, not paused and not stopped. A paused one
+    left the globe on the bar for hours (seen on the tablet, 2026-12-27), which is what the operator
+    asked to end."""
+    try:
+        st = json.loads(text or "{}")
+    except ValueError:
+        return False
+    return (isinstance(st, dict) and st.get("running") is True and st.get("stopped") is not True
+            and st.get("paused") is not True)
+
+
+def window_open(tree):
+    """Radio Atlas's window anywhere in sway's tree (tiled, floating or on the scratchpad)."""
+    stack = [tree] if isinstance(tree, dict) else []
+    while stack:
+        n = stack.pop()
+        if n.get("name") == TITLE and n.get("type") in ("con", "floating_con") and n.get("pid"):
+            return True
+        stack.extend(n.get("nodes") or [])
+        stack.extend(n.get("floating_nodes") or [])
+    return False
+
+
+def read_status():
+    try:
+        with open(STATUS) as f:
+            return f.read(65536)
+    except OSError:
+        return ""
+
+
+def sway_tree():
+    try:
+        p = subprocess.run([SWAYMSG, "-r", "-t", "get_tree"], capture_output=True, text=True, timeout=10)
+        return json.loads(p.stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def in_use(tree=None):
+    return playing(read_status()) or window_open(sway_tree() if tree is None else tree)
+
+
+def mark(on):
+    """The flag the profile reads; True when it changed."""
+    if on == os.path.exists(FLAG):
+        return False
+    if on:
+        with open(FLAG, "w"):
+            pass
+    else:
+        os.unlink(FLAG)
+    return True
+
+
+def apply():
+    try:
+        subprocess.run([PROFILE, "--quiet", "--bar"], stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("bar not updated: %s" % e)
+
+
+class Inotify:
+    """Close-write, move and create events in a folder (libc's inotify through ctypes)."""
+    IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x8, 0x80, 0x100, 0x200
+
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.watches = {}
+
+    def watch(self, path):
+        if path in self.watches.values():
+            return True
+        wd = self.libc.inotify_add_watch(self.fd, path.encode(), self.IN_CLOSE_WRITE | self.IN_MOVED_TO |
+                                         self.IN_CREATE | self.IN_DELETE)
+        if wd >= 0:
+            self.watches[wd] = path
+        return wd >= 0
+
+    def names(self):
+        out = []
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return out
+        i = 0
+        while i + 16 <= len(data):
+            wd, _mask, _cookie, ln = struct.unpack_from("iIII", data, i)
+            name = data[i + 16:i + 16 + ln].split(b"\0", 1)[0].decode(errors="replace")
+            out.append((self.watches.get(wd, ""), name))
+            i += 16 + ln
+        return out
+
+
+def watch():
+    if not os.path.isdir(BOOTED):
+        log("light mode: no globe on the bar, nothing to watch")
+        return 0
+    if not os.path.isfile(MANIFEST):
+        log("Radio Atlas is not in ~/.config/omarchy/plugins: nothing to watch")
+        return 0
+    ino = Inotify()
+    ino.watch(RUN)
+    ino.watch(STATUS_DIR)            # absent until the player first runs: RUN's create event adds it
+    sub = subprocess.Popen([SWAYMSG, "-r", "-m", "-t", "subscribe", '["window"]'], stdout=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, text=True, bufsize=1)
+    if mark(in_use()):
+        apply()
+    while True:
+        r, _w, _x = select.select([sub.stdout, ino.fd], [], [])
+        check = False
+        if ino.fd in r:
+            for folder, name in ino.names():
+                if folder == RUN and name == os.path.basename(STATUS_DIR):
+                    ino.watch(STATUS_DIR)
+                    check = True
+                elif folder == STATUS_DIR and name == os.path.basename(STATUS):
+                    check = True
+        if sub.stdout in r:
+            line = sub.stdout.readline()
+            if not line:
+                log("sway's event stream ended")
+                return 1
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                ev = {}
+            if ev.get("change") in ("new", "close", "title"):
+                check = True
+        if check and mark(in_use()):
+            log("in use" if os.path.exists(FLAG) else "not in use")
+            apply()
+
+
+def open_radio():
+    if not os.path.isfile(MANIFEST):
+        log("Radio Atlas is not installed (apps/radio)")
+        return 1
+    return subprocess.call(["omarchy-shell", "shell", "summon", PLUGIN_ID, "{}"], stdout=subprocess.DEVNULL)
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "open":
+        return open_radio()
+    if cmd == "watch":
+        return watch()
+    if cmd == "in-use":
+        print("yes" if in_use() else "no")
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

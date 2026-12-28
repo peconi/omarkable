@@ -1,0 +1,185 @@
+#!/usr/bin/bash
+# omarkable-localsend: LocalSend in the omarkable session, built on the official LocalSend CLI.
+#   omarkable-localsend start             start the receiver (a detached tmux session); safe to repeat
+#   omarkable-localsend stop              stop the receiver
+#   omarkable-localsend restart           stop, then start
+#   omarkable-localsend status            one short line for the bar ("LS", "LS? Phone 2 files", "LS +2 Phone", "LS off")
+#   omarkable-localsend open              a terminal on the receiver: Y/N/P answers a request,
+#                                         D lists devices, 1-9 sends to that device through the file picker
+#   omarkable-localsend accept | decline  answer the pending request without opening the window
+#   omarkable-localsend send [--to DEVICE] PATH...      send files or folders (no --to: pick the device)
+#   omarkable-localsend send --to DEVICE --text TEXT    send a text message
+# Received files go to ~/Downloads. A request from an unpaired sender always waits for Y (accept),
+# N (decline) or P (accept and pair: that sender's certificate is auto-accepted from then on).
+set -euo pipefail
+shopt -s extglob
+
+SOCK=omarkable-localsend          # tmux socket name (-L), separate from the user's own tmux server
+# The socket goes to the session's runtime dir (tmpfs, gone after the session), not /tmp.
+export TMUX_TMPDIR=${XDG_RUNTIME_DIR:-${TMUX_TMPDIR:-/tmp}}
+SESSION=localsend
+SEND_PORT=${OMK_LOCALSEND_SEND_PORT:-53318}  # sends run beside the receiver, which holds 53317
+BAR_SIGNAL=${OMK_LOCALSEND_BAR_SIGNAL-10}    # waybar "signal" of the custom/localsend module (empty: none)
+RUN_DIR=${OMK_LOCALSEND_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp/omarkable-localsend-$(id -u)}/omarkable-localsend}
+STATE=$RUN_DIR/state
+CFG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/localsend-cli
+SELF=$(readlink -f "$0")
+CLI=${OMK_LOCALSEND_CLI:-localsend-cli}
+TERMINAL=${OMK_LOCALSEND_TERMINAL:-foot}
+SHOW_DONE_S=600                   # how long "received" and "message" stay in the bar
+
+die() { printf 'omarkable-localsend: %s\n' "$*" >&2; exit 1; }
+t() { tmux -L "$SOCK" "$@"; }
+running() { t has-session -t "$SESSION" 2>/dev/null; }
+
+# state file: STATE<TAB>EPOCH<TAB>TEXT, written atomically, then the bar is told to re-read it.
+set_state() {
+  mkdir -p "$RUN_DIR"
+  printf '%s\t%s\t%s\n' "$1" "$(date +%s)" "${2:-}" > "$STATE.new"
+  mv -f "$STATE.new" "$STATE"
+  if [ -n "$BAR_SIGNAL" ]; then pkill -RTMIN+"$BAR_SIGNAL" -x waybar 2>/dev/null || true; fi
+}
+
+# The user's CLI config, created once and never overwritten: the name phones see and ~/Downloads.
+ensure_config() {
+  mkdir -p "$CFG_DIR" "$HOME/Downloads"
+  [ -e "$CFG_DIR/config.toml" ] && return 0
+  cat > "$CFG_DIR/config.toml" <<'EOF'
+# LocalSend CLI configuration, created by omarkable once; edit freely, it is never overwritten.
+# Command-line flags and LOCALSEND_ALIAS / LOCALSEND_PORT / LOCALSEND_DESTINATION take precedence.
+
+# Device name shown to phones and laptops.
+alias = "omarkable"
+
+# Port of the receiver (the LocalSend default; phones expect it).
+#port = 53317
+
+# Where received files are saved.
+destination = "~/Downloads"
+EOF
+}
+
+# Reads the receiver's terminal output (tmux pipe-pane) and keeps the bar state current.
+# Log lines of the CLI 1.19.x: "R <alias>" opens a request block, "  Files (N, SIZE):" and
+# "  Accept? Y/N..." follow; "R <alias>: You accepted|You declined|Received N files (...)|..."
+watch() {
+  set +e
+  local line alias="" files="" size="" a n
+  set_state ready ""
+  while IFS= read -r line || [ -n "$line" ]; do
+    # The CLI ends log lines with \r\n and redraws its progress line in place (column 0, clear
+    # line, text) without a newline, so a log line can arrive behind many progress redraws:
+    # keep only what follows the last clear or carriage return, then drop the color escapes.
+    line=${line%$'\r'}
+    line=${line//$'\e[2K'/$'\r'}
+    line=${line##*$'\r'}
+    line=${line//$'\e['*([0-9;?])[A-Za-z]/}
+    case "$line" in
+      "R "*": You accepted"|"R "*": Paired. Future requests are auto-accepted.")
+        a=${line#R }; a=${a%%: *}; set_state receiving "$a" ;;
+      "R "*": You declined"|"R "*": Aborted by sender"|"R "*": request already ended"|"R "*": Cancelled by sender"*|"R "*": cancelled ("*)
+        set_state ready "" ;;
+      "R "*": Received "*)
+        a=${line#R }; n=${a##*: Received }; a=${a%: Received *}; n=${n%% *}
+        set_state received "+$n $a" ;;
+      "R "*": Message received")
+        a=${line#R }; set_state message "${a%: Message received}" ;;
+      "R "*": Failed to receive "*)
+        a=${line#R }; set_state error "failed ${a%%: Failed*}" ;;
+      "R Server stopped"*|"R "*"Server stopped"*)
+        set_state error "receiver stopped" ;;
+      "R "*)
+        alias=${line#R }; files=""; size="" ;;
+      "  Files ("*"):")
+        files=${line#  Files (}; size=${files#*, }; size=${size%):}; files=${files%%,*} ;;
+      "  Accept? "*)
+        set_state pending "$alias $files file$([ "$files" = 1 ] || echo s) ${size}" ;;
+    esac
+  done
+}
+
+start() {
+  command -v "$CLI" >/dev/null 2>&1 || die "$CLI not installed (run apps/localsend/install.sh in the chroot)"
+  command -v tmux >/dev/null 2>&1 || die "tmux not installed"
+  if running; then return 0; fi
+  ensure_config
+  mkdir -p "$RUN_DIR"
+  # The receiver restarts after a crash; Ctrl+C at the prompt in between ends it for good.
+  t new-session -d -s "$SESSION" -x 110 -y 32 \
+    "while :; do $CLI; rc=\$?; stty sane 2>/dev/null; echo; echo \"LocalSend CLI exited (\$rc). Restarting in 5 s; Ctrl+C stops it.\"; sleep 5 || break; done"
+  t set-option -t "$SESSION" status off >/dev/null
+  t set-option -t "$SESSION" history-limit 2000 >/dev/null
+  t pipe-pane -o -t "$SESSION" "exec env OMK_LOCALSEND_RUN_DIR='$RUN_DIR' OMK_LOCALSEND_BAR_SIGNAL='$BAR_SIGNAL' '$SELF' _watch"
+  set_state ready ""
+}
+
+stop() {
+  if running; then t kill-session -t "$SESSION"; fi
+  t kill-server 2>/dev/null || true
+  set_state off ""
+}
+
+status() {
+  if ! running; then echo "LS off"; return 0; fi
+  local st=ready ts=0 text=""
+  [ -r "$STATE" ] && IFS=$'\t' read -r st ts text < "$STATE" || true
+  case "$st" in
+    pending) echo "LS? ${text:0:32}" ;;
+    receiving) echo "LS <- ${text:0:16}" ;;
+    received|message|error)
+      if [ $(( $(date +%s) - ${ts:-0} )) -lt "$SHOW_DONE_S" ]; then
+        case "$st" in received) echo "LS ${text:0:24}" ;; message) echo "LS msg ${text:0:16}" ;; error) echo "LS ${text:0:24}" ;; esac
+      else echo "LS"; fi ;;
+    *) echo "LS" ;;
+  esac
+}
+
+pending() { [ -r "$STATE" ] && [ "$(cut -f1 "$STATE")" = pending ]; }
+
+answer() { # y | n
+  running || die "the receiver is not running"
+  pending || die "no request is waiting"
+  t send-keys -t "$SESSION" "$1"
+}
+
+open_window() {
+  running || start
+  # Opening the window counts as having seen a finished transfer or a message.
+  case "$( [ -r "$STATE" ] && cut -f1 "$STATE")" in received|message|error) set_state ready "" ;; esac
+  if [ -t 0 ] && [ -t 1 ]; then exec tmux -L "$SOCK" attach -t "$SESSION"; fi
+  # One window: focus it when it is already open.
+  if [ -n "${SWAYSOCK:-}" ] && swaymsg -q '[app_id="omarkable-localsend"] focus' 2>/dev/null; then exit 0; fi
+  exec "$TERMINAL" --app-id omarkable-localsend -T LocalSend tmux -L "$SOCK" attach -t "$SESSION"
+}
+
+send() {
+  command -v "$CLI" >/dev/null 2>&1 || die "$CLI not installed"
+  [ $# -gt 0 ] || die "usage: omarkable-localsend send [--to DEVICE] PATH... | --to DEVICE --text TEXT"
+  ensure_config
+  local has_to=0 a
+  for a in "$@"; do [ "$a" = --to ] && has_to=1; done
+  if [ "$has_to" = 1 ] || { [ -t 0 ] && [ -t 1 ]; }; then
+    exec env LOCALSEND_PORT="$SEND_PORT" "$CLI" send "$@"
+  fi
+  # No terminal and no destination: pick the device in a window.
+  local q="" x
+  for x in "$@"; do q="$q $(printf '%q' "$(readlink -f "$x" 2>/dev/null || echo "$x")")"; done
+  exec "$TERMINAL" --app-id omarkable-localsend -T "LocalSend send" bash -c \
+    "LOCALSEND_PORT=$SEND_PORT $CLI send$q; echo; read -r -n 1 -p 'Press a key to close.'"
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) status ;;
+  open|pick) open_window ;;
+  accept) answer y ;;
+  decline) answer n ;;
+  send) send "$@" ;;
+  _watch) watch ;;
+  -h|--help|help) sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

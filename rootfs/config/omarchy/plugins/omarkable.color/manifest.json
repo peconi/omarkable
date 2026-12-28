@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omarkable.color",
+  "name": "Color",
+  "version": "1.0.0",
+  "author": "omarkable",
+  "description": "Where the color panel shows color, and color in apps",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Color",
+    "description": "Where the color panel shows color, and color in apps",
+    "category": "System",
+    "allowMultiple": false
+  }
+}

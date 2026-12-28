@@ -1,0 +1,11 @@
+# Tokyo Night, after Omarchy's tokyo-night theme (its colors.toml is read on the tablet).
+name = "Tokyo Night"
+folder = "tokyo-night-ink"
+upstream = "tokyo-night"
+order = 70
+accent = "accent"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true

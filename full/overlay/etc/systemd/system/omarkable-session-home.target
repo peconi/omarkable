@@ -1,0 +1,11 @@
+# omarkable full mode: the desktop runs on the opened home. Keeps the stop order now that the desktop
+# no longer starts after omarkable-storage: at shutdown omarkable-session.service stops first, then this
+# target, then omarkable-storage unmounts the home and closes the data partition. Started by the session
+# script (systemctl --no-block start) once it has the home, never at boot by itself (no [Install], nothing
+# wants it), so it cannot make the desktop's start wait for omarkable-storage again.
+# docs/full-mode.md section 4a.
+[Unit]
+Description=omarkable: the desktop runs on the opened home (stop order)
+Documentation=file:///usr/share/doc/omarkable/full-mode.md
+After=omarkable-storage.service
+Before=omarkable-session.service

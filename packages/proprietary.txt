@@ -1,0 +1,21 @@
+# Third-party software of omarkable's default set that we may not pass on (docs/images.md section 4b).
+# tools/image/build.sh leaves these out of a base image by default (--proprietary leave-out, the
+# owner's decision of 2026-12-28; --proprietary include puts them back in). The tablet
+# then installs them after the first start from their official sources with the apps' own installers,
+# exactly as the on-tablet install does (omarkable-left-out, which the computer runs after the first
+# start; offline: `sudo omarkable-left-out` later on the tablet).
+# Format: KIND NAME APP LICENSE   (# comment)
+#   KIND package: a pacman package the APP's installer adds; file: a download the APP's installer makes
+#   LICENSE: as the package's own metadata gives it (pacman -Si, [omarchy] aarch64, 2026-12-28)
+# Checked and kept in the image (free licenses in their metadata): every other [omarchy] name of
+# apps/defaults/omarchy-repo.txt (omarchy, omarchy-settings, omarchy-nvim, folio, plain, omaview,
+# cliamp, omawrite: MIT, omawrite's fonts OFL-1.1; quickshell LGPL-3.0-only; omarchy-keyring
+# GPL-3.0-or-later; openai-codex and herdr Apache-2.0; brave-bin MPL2, BSD and Chromium's BSD-style
+# license), and every Arch Linux ARM package (the sources manifest lists each one's license).
+# DOOM1.WAD is not free software either, but id Software's shareware terms let everyone pass the
+# unmodified file on, so the image carries it (the owner's decision, 2026-12-28), sha256-pinned by
+# apps/doom/install.sh with Debian's copyright file beside it.
+
+package claude-code    defaults  LicenseRef-claude-code             # Anthropic's commercial terms
+package 1password      defaults  LicenseRef-1Password-Proprietary   # the 1Password desktop app
+package 1password-cli  defaults  custom                             # op, under 1Password's own terms

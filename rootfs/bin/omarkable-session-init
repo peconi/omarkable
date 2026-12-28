@@ -1,0 +1,57 @@
+#!/usr/bin/bash
+# omarkable-session-init: runs once when the sway session starts (sway `exec`).
+# Keeps the touch app grid resident and hidden (omarkable-grid --daemon), so a tap on the bar's Apps
+# button or Super+Space shows it at once instead of starting Python and GTK for every call; it is
+# started after the shell, at lower priority, and comes back if it ever exits.
+# (The first-run wizard and the lock screen start from sway's config: omarkable-firstrun --startup.)
+# It also runs omarkable-display's daemon (refresh level, color, rotation, power profile, auto-sleep)
+# and brings it back if it exits.
+# The desktop otherwise starts empty on the wallpaper: no terminal is opened.
+STATE=${OMK_STATE_DIR:-/var/lib/omarkable/state}
+log() { printf '%s session-init: %s\n' "$(date '+%F %T')" "$*" >> "$STATE/logs/user/bar.log" 2>/dev/null || true; }
+
+(
+  n=0
+  while swaymsg -t get_version >/dev/null 2>&1; do
+    t0=$(date +%s)
+    omarkable-display daemon >> "$STATE/logs/user/display.log" 2>&1
+    rc=$?
+    swaymsg -t get_version >/dev/null 2>&1 || break
+    log "display daemon exited ($rc); restarting"
+    if [ $(( $(date +%s) - t0 )) -lt 30 ]; then n=$((n + 1)); else n=0; fi
+    if [ "$n" -ge 5 ]; then log "display daemon keeps failing; giving up"; exit 0; fi
+    sleep 2
+  done
+) &
+
+# KOReader's starter library: a book in the system's seed (/usr/local/share/omarkable/books, filled by
+# apps/pen/install.sh and carried by the base image) that is not in ~/Documents/Books and was never
+# delivered there is copied in. No network; a book the user deleted stays deleted (apps/pen/books.sh).
+BOOKS_SH=${OMK_BOOKS_SH:-/usr/local/share/omarkable/pen/books.sh}
+[ -f "$BOOKS_SH" ] && { nice -n 10 bash "$BOOKS_SH" --deliver >> "$STATE/logs/user/books.log" 2>&1 & }
+
+# The resident grid builds every tile when it starts (Python, GTK, the icons): seconds of CPU. In full
+# mode it waits until the panel shows the desktop (/run/omarkable/panel-ready, written by the session)
+# and then OMK_GRID_DELAY more seconds (8: the bar draws in that time), at most 60 s for the mark, so it
+# never takes the CPU from the bar and the panel bridge while the desktop comes up (docs/full-mode.md
+# section 4a). A tap on Apps before that opens a grid of its own, as without a resident one. Light
+# mode keeps its 3 s.
+if [ "${OMK_FULL_MODE:-}" = 1 ]; then
+  ready=${OMK_PANEL_READY:-/run/omarkable/panel-ready}
+  i=0; while [ ! -e "$ready" ] && [ "$i" -lt 120 ]; do sleep 0.5; i=$((i + 1)); done
+  sleep "${OMK_GRID_DELAY:-8}"
+else
+  sleep 3
+fi
+n=0
+while swaymsg -t get_version >/dev/null 2>&1; do
+  t0=$(date +%s)
+  nice -n 5 omarkable-grid --daemon >> "$STATE/logs/user/grid.log" 2>&1
+  rc=$?
+  swaymsg -t get_version >/dev/null 2>&1 || break
+  log "resident grid exited ($rc); restarting"
+  if [ $(( $(date +%s) - t0 )) -lt 30 ]; then n=$((n + 1)); else n=0; fi
+  if [ "$n" -ge 5 ]; then log "resident grid keeps failing; calls start a grid of their own"; exit 0; fi
+  sleep 2
+done
+exit 0

@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "default": "omarchy",
+  "boot_text_area": {
+    "x": 480,
+    "y": 1270,
+    "width": 1200,
+    "height": 80
+  },
+  "styles": [
+    {
+      "id": "main",
+      "name": "Paper Wink",
+      "files": {
+        "mark": "mark.svg",
+        "mark_accent": "mark-accent.svg",
+        "mark_bar": "mark-bar.png",
+        "mark_bar_2x": "mark-bar@2x.png",
+        "mark_bar_accent": "mark-bar-accent.png",
+        "mark_bar_accent_2x": "mark-bar-accent@2x.png",
+        "wordmark": "wordmark.svg",
+        "wordmark_accent": "wordmark-accent.svg",
+        "wordmark_bar": "wordmark-bar.png",
+        "wordmark_bar_2x": "wordmark-bar@2x.png",
+        "wordmark_bar_accent": "wordmark-bar-accent.png",
+        "wordmark_bar_accent_2x": "wordmark-bar-accent@2x.png",
+        "lockscreen_portrait": "lockscreen.png",
+        "lockscreen_portrait_svg": "lockscreen.svg",
+        "lockscreen_portrait_accent": "lockscreen-accent.png",
+        "lockscreen_portrait_accent_svg": "lockscreen-accent.svg",
+        "lockscreen_landscape": "lockscreen-2160x1620.png",
+        "lockscreen_landscape_svg": "lockscreen-2160x1620.svg",
+        "lockscreen_landscape_accent": "lockscreen-accent-2160x1620.png",
+        "lockscreen_landscape_accent_svg": "lockscreen-accent-2160x1620.svg",
+        "wallpaper": "wallpaper-2160x1620.png",
+        "wallpaper_svg": "wallpaper-2160x1620.svg",
+        "wallpaper_accent": "wallpaper-accent-2160x1620.png",
+        "wallpaper_accent_svg": "wallpaper-accent-2160x1620.svg",
+        "boot": "boot-2160x1620.png",
+        "boot_svg": "boot-2160x1620.svg"
+      }
+    },
+    {
+      "id": "omarchy",
+      "name": "Omarchy lettering",
+      "files": {
+        "mark": "style2/mark.svg",
+        "mark_accent": "style2/mark-accent.svg",
+        "mark_bar": "style2/mark-bar.png",
+        "mark_bar_2x": "style2/mark-bar@2x.png",
+        "mark_bar_accent": "style2/mark-bar-accent.png",
+        "mark_bar_accent_2x": "style2/mark-bar-accent@2x.png",
+        "wordmark": "style2/wordmark.svg",
+        "wordmark_accent": "style2/wordmark-accent.svg",
+        "wordmark_bar": "style2/wordmark-bar.png",
+        "wordmark_bar_2x": "style2/wordmark-bar@2x.png",
+        "wordmark_bar_accent": "style2/wordmark-bar-accent.png",
+        "wordmark_bar_accent_2x": "style2/wordmark-bar-accent@2x.png",
+        "lockscreen_portrait": "style2/lockscreen.png",
+        "lockscreen_portrait_svg": "style2/lockscreen.svg",
+        "lockscreen_portrait_accent": "style2/lockscreen-accent.png",
+        "lockscreen_portrait_accent_svg": "style2/lockscreen-accent.svg",
+        "lockscreen_landscape": "style2/lockscreen-2160x1620.png",
+        "lockscreen_landscape_svg": "style2/lockscreen-2160x1620.svg",
+        "lockscreen_landscape_accent": "style2/lockscreen-accent-2160x1620.png",
+        "lockscreen_landscape_accent_svg": "style2/lockscreen-accent-2160x1620.svg",
+        "wallpaper": "style2/wallpaper-2160x1620.png",
+        "wallpaper_svg": "style2/wallpaper-2160x1620.svg",
+        "wallpaper_accent": "style2/wallpaper-accent-2160x1620.png",
+        "wallpaper_accent_svg": "style2/wallpaper-accent-2160x1620.svg",
+        "boot": "style2/boot-2160x1620.png",
+        "boot_svg": "style2/boot-2160x1620.svg"
+      }
+    }
+  ]
+}

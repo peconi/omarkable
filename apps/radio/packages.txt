@@ -1,0 +1,18 @@
+# apps/radio: what Radio Atlas runs (its README's list), beyond the base session.
+# pacman names from Arch Linux ARM [core] and [extra]; installed by install.sh; one per line, '#' starts a comment.
+# New in omarkable's root (aarch64 repository databases, 2026-12-27): mpv 7.5 MiB and its libraries 6.8 MiB
+# (openal, libcdio, mujs, libsixel, uchardet), socat 0.9 MiB, bubblewrap 0.1 MiB: 15.2 MiB together.
+# ffmpeg, the rest of mpv's dependencies, came already.
+mpv              # the player; Radio Atlas drives it over its IPC socket, sound to PipeWire's default sink
+bubblewrap       # bwrap: playback in its own network namespace (a user namespace; no setuid)
+socat            # the bridge from that namespace to the plugin's checking proxy
+python           # the proxy, the MPRIS bridge, the helpers' time limits
+python-dbus      # the MPRIS bridge (media keys, Omarchy's media controls)
+python-gobject   # the MPRIS bridge's main loop
+iproute2         # ip link set lo up inside the namespace
+curl             # Radio Browser's directory and station logos
+jq               # the helpers' JSON
+coreutils
+util-linux       # setpriv
+wl-clipboard     # wl-paste for pasting into the search field
+patch            # install.sh applies omarkable's fixes in apps/radio/patches to the pinned plugin

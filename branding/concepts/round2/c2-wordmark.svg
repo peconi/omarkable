@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="500" height="100" viewBox="0 0 500 100" fill="#000000">
+  <path d="M31 31C45.91 31 58 43.09 58 58C58 72.91 45.91 85 31 85C16.09 85 4 72.91 4 58C4 43.09 16.09 31 31 31ZM31 44.5C38.46 44.5 44.5 50.54 44.5 58C44.5 65.46 38.46 71.5 31 71.5C23.54 71.5 17.5 65.46 17.5 58C17.5 50.54 23.54 44.5 31 44.5Z" fill-rule="evenodd"/>
+  <path d="M73 77L73 22L99 59L125 22L125 77" fill="none" stroke="#000000" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M163 31C177.36 31 189 43.09 189 58C189 72.91 177.36 85 163 85C148.64 85 137 72.91 137 58C137 43.09 148.64 31 163 31ZM163 44C170.18 44 176 50.27 176 58C176 65.73 170.18 72 163 72C155.82 72 150 65.73 150 58C150 50.27 155.82 44 163 44Z" fill-rule="evenodd"/>
+  <path d="M183 38.5L183 77.5" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M205.5 38.5L205.5 77.5M205.5 59C205.5 46 214.7 37.5 227.5 37.5" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M249.5 21L249.5 77.5M280.5 38L250 64M263 54L282.5 78" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M319 31C333.36 31 345 43.09 345 58C345 72.91 333.36 85 319 85C304.64 85 293 72.91 293 58C293 43.09 304.64 31 319 31ZM319 44C326.18 44 332 50.27 332 58C332 65.73 326.18 72 319 72C311.82 72 306 65.73 306 58C306 50.27 311.82 44 319 44Z" fill-rule="evenodd"/>
+  <path d="M339 38.5L339 77.5" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M381.5 31C395.86 31 407.5 43.09 407.5 58C407.5 72.91 395.86 85 381.5 85C367.14 85 355.5 72.91 355.5 58C355.5 43.09 367.14 31 381.5 31ZM381.5 44C388.68 44 394.5 50.27 394.5 58C394.5 65.73 388.68 72 381.5 72C374.32 72 368.5 65.73 368.5 58C368.5 50.27 374.32 44 381.5 44Z" fill-rule="evenodd"/>
+  <path d="M361.5 21L361.5 77.5" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M423.5 21L423.5 65C423.5 74 427 78 433.5 78" fill="none" stroke="#000000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M457.4 63C459 70.2 464.6 74 472 74C476.8 74 480 72.6 483.3 70.3C489.8 65.8 496 74.7 489.6 79.4C485.2 82.9 479.4 85 471.6 85C454.9 85 444 73.5 444 58C444 43 455.2 31 470.5 31C485.1 31 495.6 42.4 495.6 56.8Q495.6 63 489.5 63ZM457.3 53L483 53C481.7 45.9 477.2 41.7 470.5 41.7C463.8 41.7 458.9 46 457.3 53Z" fill-rule="evenodd"/>
+</svg>

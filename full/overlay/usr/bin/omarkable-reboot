@@ -1,0 +1,20 @@
+#!/bin/sh
+# omarkable-reboot: restart omarkable (the same slot starts again).
+#   omarkable-reboot          ask to type "reboot", then reboot
+#   omarkable-reboot --yes    no question (for a menu that asked already)
+# The session's power menu calls it through sudo (/etc/sudoers.d/20-omarkable-full).
+# Exit codes: 0 reboot queued, 2 usage, 3 not root, 5 cancelled.
+set -eu
+yes=0
+for a in "$@"; do
+  case $a in --yes) yes=1 ;; *) echo "usage: $0 [--yes]" >&2; exit 2 ;; esac
+done
+[ "$(id -u)" = 0 ] || { echo "refused: run as root (sudo $0)" >&2; exit 3; }
+if [ "$yes" != 1 ]; then
+  [ -t 0 ] || { echo "refused: no terminal to confirm on; a menu that asked the user passes --yes" >&2; exit 5; }
+  printf 'Type "reboot" to restart omarkable: '
+  IFS= read -r ans || ans=
+  [ "$ans" = reboot ] || { echo "cancelled"; exit 5; }
+fi
+sync
+exec systemctl reboot

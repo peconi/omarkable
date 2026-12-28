@@ -1,0 +1,17 @@
+#!/usr/bin/bash
+# omarkable-refresh: ask the panel bridge (omarkable-panel, root, outside the chroot) for a full
+# refresh or a refresh policy, through its control FIFO in the session's runtime directory
+# (docs/bridge.md). Signals do not work here: the session user cannot signal the root-owned bridge.
+#   omarkable-refresh [full|clean|cycle|auto|fast|quality]
+cmd=${1:-full}
+case "$cmd" in
+  full|clean|cycle|auto|fast|quality) ;;
+  *) echo "usage: omarkable-refresh [full|clean|cycle|auto|fast|quality]" >&2; exit 2 ;;
+esac
+ctl=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarkable-panel.ctl
+if [ ! -p "$ctl" ]; then echo "omarkable-refresh: the panel bridge is not running ($ctl)" >&2; exit 1; fi
+# A FIFO without a reader would block: write with a timeout.
+timeout 2 sh -c 'printf "%s\n" "$1" > "$2"' sh "$cmd" "$ctl" || { echo "omarkable-refresh: the bridge did not read $ctl" >&2; exit 1; }
+# Remember the chosen policy for the Settings screen (the bridge has no status query).
+case "$cmd" in auto|fast|quality) echo "$cmd" > "${ctl%/*}/omarkable-refresh.mode" 2>/dev/null || true ;; esac
+exit 0

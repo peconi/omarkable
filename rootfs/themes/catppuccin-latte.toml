@@ -1,0 +1,29 @@
+# Catppuccin Latte, after Omarchy's catppuccin-latte theme (its colors.toml is read on the tablet).
+name = "Catppuccin Latte"
+folder = "catppuccin-latte-ink"
+upstream = "catppuccin-latte"
+order = 10
+# The upstream key whose hue the color variant's accent takes (Catppuccin's mauve).
+accent = "icon_mark"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true
+# Upstream's catppuccin (Mocha) stills too, after Latte's own: ours is the only Catppuccin, and the
+# art is split between upstream's light and dark folders (Mocha's has the circle with the creature).
+omarchy_backgrounds_also = ["catppuccin"]
+# The theme starts on Mocha's circle with the creature (the owner, 2026-12-27: "on catpuccin, totoro
+# should be default when that theme is selected, not color fade"): upstream file names without
+# their extension, in the order the cycle begins.
+background_first = ["catppuccin/1-totoro"]
+# Totoro comes as upstream made him first (dark purple field, light Totoro: the default), then in his
+# light version in plain gray ("Totoro light"): the owner, 2026-12-27, "make him nice gray and not its
+# own theme color, but you can add totoro-original next to him where it's dark bg", then "make its
+# default purple one main, second would be gray version we create, former will look good once you
+# implement white system bar icons". The other Mocha stills keep the tinted light version.
+background_original = ["catppuccin/1-totoro"]
+
+[background_recipe]
+light = "auto"
+light_gray = ["catppuccin/1-totoro"]

@@ -1,0 +1,16 @@
+# Verified on the tablet 2026-12-25 (docs/full-mode.md section 11).
+[Unit]
+Description=omarkable: USB Ethernet gadget at 10.11.99.1 (the way in over USB-C)
+Requires=sys-kernel-config.mount
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=systemd-networkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omarkable/full/usb-gadget start
+ExecStop=/usr/lib/omarkable/full/usb-gadget stop
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

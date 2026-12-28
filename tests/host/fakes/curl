@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Fake curl: serves the test "Arch Linux ARM" tarball and its .md5 (and omarkable's kernel release
+# assets from $FAKE_KART), with resume (-C -), a one-time cut
+# (FAKE_CURL_CUT_FIRST=bytes), corruption (FAKE_CURL_CORRUPT=1) and an offline mode (FAKE_HOST_NET=down).
+set -u
+{
+  printf 'curl'
+  for a in "$@"; do printf ' [%s]' "$a"; done
+  printf '\n'
+} | tee -a "$FAKE_LOG_DIR/argv.log" >>"$FAKE_LOG_DIR/curl.log"
+out='' resume=no url=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    -C) [ "$2" = - ] && resume=yes; shift 2 ;;
+    --connect-timeout | --max-time | --retry | --retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+[ "${FAKE_HOST_NET:-up}" = down ] && { echo "curl: (6) Could not resolve host: os.archlinuxarm.org" >&2; exit 6; }
+src=$FAKE_UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz
+case $url in
+  https://github.com/*/releases/download/*)
+    # omarkable's kernel release assets, served from $FAKE_KART; FAKE_KERNEL_HTTP=404 plays a
+    # repository that is still private (GitHub answers 404 to an anonymous download).
+    [ "${FAKE_KERNEL_HTTP:-200}" = 200 ] || { echo "curl: (22) The requested URL returned error: $FAKE_KERNEL_HTTP" >&2; exit 22; }
+    [ -n "$out" ] || { echo "fake curl: expected -o" >&2; exit 2; }
+    cp "$FAKE_KART/${url##*/}" "$out" 2>/dev/null || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+    exit 0 ;;
+esac
+case $url in
+  *.md5)
+    sum=$(md5sum <"$src" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$sum" ] || sum=$(md5 -q <"$src")
+    printf '%s  ArchLinuxARM-aarch64-latest.tar.gz\n' "$sum"
+    ;;
+  *.tar.gz)
+    [ -n "$out" ] || { echo "fake curl: expected -o" >&2; exit 2; }
+    if [ "${FAKE_CURL_CORRUPT:-0}" = 1 ]; then
+      printf 'not the tarball\n' >"$out"
+      exit 0
+    fi
+    off=0
+    if [ "$resume" = yes ] && [ -f "$out" ]; then off=$(wc -c <"$out" | tr -d ' '); else : >"$out"; fi
+    if [ -n "${FAKE_CURL_CUT_FIRST:-}" ] && [ ! -f "$FAKE_LOG_DIR/../curl.cut.done" ]; then
+      touch "$FAKE_LOG_DIR/../curl.cut.done"
+      tail -c +"$((off + 1))" "$src" | head -c "$FAKE_CURL_CUT_FIRST" >>"$out"
+      echo "curl: (18) transfer closed with outstanding read data remaining" >&2
+      exit 18
+    fi
+    tail -c +"$((off + 1))" "$src" >>"$out"
+    ;;
+  *) echo "fake curl: unexpected URL $url" >&2; exit 22 ;;
+esac

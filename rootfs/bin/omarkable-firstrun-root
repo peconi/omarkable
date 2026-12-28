@@ -1,0 +1,546 @@
+#!/usr/bin/python3 -I
+"""omarkable-firstrun-root: the only part of the first-run wizard and lock screen that runs as root.
+
+  omarkable-firstrun-root status    print kind=pin|passphrase|none|reset, done=0|1, wait=SECONDS, failures=N
+                                    (kind=reset: root reset the PIN, the lock screen asks for a new one)
+  omarkable-firstrun-root verify    stdin: one line, the PIN or passphrase; prints result=ok|wrong|wait|none|
+                                    reset (and wait=SECONDS); exit 0 ok, 1 wrong, 3 wait, 2 nothing set,
+                                    5 reset (no PIN to check: the lock screen asks for a new one instead)
+  omarkable-firstrun-root apply     stdin: key=value lines kind, secret, mod, cmd, hand, and optionally
+                                    layout (xkb layout) and tz (time zone, Area/City), and old (the
+                                    current PIN, once the first run is done); prints result=ok.
+                                    kind=none (no secret) finishes without a PIN: the lock screen
+                                    stays off until a PIN is set (refused while a PIN exists)
+  omarkable-firstrun-root timezone  stdin: tz=Area/City; sets OMK_TIMEZONE and /etc/localtime, no PIN
+                                    needed (Settings and the Omarchy menu's Setup > Region > Timezone)
+  omarkable-firstrun-root pin       stdin: kind=pin|passphrase|none, secret, and old (the current PIN,
+                                    needed whenever one is set); changes the PIN and nothing else
+                                    (Settings > General > PIN). kind=none removes it: pin.hash goes,
+                                    and the system is as without a PIN (below). Prints result=ok, or
+                                    result=wrong|wait (and wait=SECONDS, exit 1 or 3), needold (exit
+                                    4), none (no PIN to remove, exit 2)
+  omarkable-firstrun-root reset     root only, never through the session user's sudo (`omarkable pin
+                                    reset` over SSH): pin.hash moves to pin.hash.undo (0600, one undo)
+                                    and pin.reset tells the lock screen to ask for a new PIN, which then
+                                    unlocks. Prints result=ok, pending (already reset), none (no PIN,
+                                    exit 2) or refused (exit 5)
+  omarkable-firstrun-root restore   root only: undo a reset while no new PIN is set (pin.hash.undo back
+                                    to pin.hash). Prints result=ok, none (nothing to undo, exit 2),
+                                    haspin (a new PIN was set meanwhile, exit 4) or refused (exit 5)
+
+The session user runs it through sudo (config/firstrun/sudoers); it never prints the hash. A reset is
+refused when sudo started it for another user (SUDO_UID): the session user's NOPASSWD rule for this
+helper must never clear a PIN it does not know.
+State (OMK_STATE_DIR, default /var/lib/omarkable/state, the stock side's state/ in light mode):
+  pin.hash        "pin|passphrase <sha512-crypt hash>", root, mode 0600
+  lock.failures   wrong tries and the earliest next try, root, mode 0600
+  pin.reset       root reset the PIN (`omarkable pin reset`), mode 0644: the lock screen watches for it
+  pin.hash.undo   the PIN's hash before that reset, mode 0600, gone once a new PIN is set
+  logs/pin.log    resets, undos and new PINs after a reset (time, kind, the SSH client): no secrets
+  session.conf    OMK_MOD_KEY, OMK_CMD_STYLE, OMK_HANDEDNESS (and OMK_XKB_LAYOUT, OMK_TIMEZONE when
+                  given) merged in, other lines kept
+  firstrun.done   written last, mode 0644
+With OMK_FIRSTRUN_SYSTEM=1 (default) apply also makes the PIN the session user's password, installs
+config/firstrun/sudoers as /etc/sudoers.d/20-omarkable-firstrun and points /etc/localtime at the
+chosen time zone; 0 skips all three (tests). Without a PIN (kind=none) sudo stays as it was. Removing a
+PIN (pin, kind=none) takes the PIN sudoers rule away first, so sudo is passwordless again through the
+v0 rule, and then locks the session user's password, as before the first PIN: never sudo asking for a
+password nobody knows.
+"""
+import fcntl
+import hmac
+import os
+import re
+import secrets
+import string
+import subprocess
+import sys
+import time
+
+VERSION = "1"
+STATE = os.environ.get("OMK_STATE_DIR") or "/var/lib/omarkable/state"
+SYSTEM = os.environ.get("OMK_FIRSTRUN_SYSTEM", "1") != "0"
+USER = "omk"
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUDOERS_SRC = os.path.join(HERE, "..", "config", "firstrun", "sudoers")
+SUDOERS_DST = "/etc/sudoers.d/20-omarkable-firstrun"
+HASH = os.path.join(STATE, "pin.hash")
+FAIL = os.path.join(STATE, "lock.failures")
+DONE = os.path.join(STATE, "firstrun.done")
+CONF = os.path.join(STATE, "session.conf")
+LOCK = os.path.join(STATE, ".firstrun.lock")
+RESET = os.path.join(STATE, "pin.reset")
+UNDO = os.path.join(STATE, "pin.hash.undo")
+PIN_LOG = os.path.join(STATE, "logs", "pin.log")
+KEYS = (  # (stdin key, session.conf key, allowed values)
+    ("mod", "OMK_MOD_KEY", ("meta", "alt", "capslock")),
+    ("cmd", "OMK_CMD_STYLE", ("pc", "mac")),
+    ("hand", "OMK_HANDEDNESS", ("right", "left")),
+)
+# Optional answers (stdin key, session.conf key, validator); absent keys leave session.conf alone.
+ZONEINFO = "/usr/share/zoneinfo"
+XKB_SYMBOLS = "/usr/share/X11/xkb/symbols"
+
+
+def valid_layout(v):
+    return re.fullmatch(r"[a-z]{2,8}", v) is not None and os.path.isfile(os.path.join(XKB_SYMBOLS, v))
+
+
+def valid_zone(v):
+    """A zone name that exists as a TZif file under /usr/share/zoneinfo (no '..', no absolute path)."""
+    if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}", v) or v.split("/")[0] in ("posix", "right"):
+        return False
+    path = os.path.join(ZONEINFO, v)
+    try:
+        with open(path, "rb") as f:
+            return os.path.isfile(path) and f.read(4) == b"TZif"
+    except OSError:
+        return False
+
+
+OPTIONAL = (("layout", "OMK_XKB_LAYOUT", valid_layout), ("tz", "OMK_TIMEZONE", valid_zone))
+FREE_TRIES = 4      # wrong tries before the first wait
+MAX_WAIT = 900      # seconds
+SALT_CHARS = string.ascii_letters + string.digits + "./"
+ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"}
+
+
+def die(msg, code=1):
+    print("omarkable-firstrun-root: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def write_atomic(path, data, mode, like=None):
+    """Write data to path through a temp file and rename; owner and mode of `like` if it exists."""
+    uid, gid = 0, 0
+    if like and os.path.exists(like):
+        st = os.stat(like)
+        uid, gid, mode = st.st_uid, st.st_gid, st.st_mode & 0o7777
+    tmp = os.path.join(os.path.dirname(path), ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        os.write(fd, data.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def crypt6(secret, salt):
+    """sha512-crypt ($6$) of secret with salt, by openssl; the secret goes through stdin only."""
+    p = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=secret + "\n",
+                       capture_output=True, text=True, env=ENV)
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out.startswith("$6$" + salt + "$"):
+        die("openssl passwd -6 failed: " + (p.stderr.strip().splitlines() or ["no output"])[0])
+    return out
+
+
+def read_hash():
+    """(kind, hash) or (None, None) when no PIN is set; a damaged file counts as none."""
+    try:
+        with open(HASH) as f:
+            parts = f.read().split()
+    except FileNotFoundError:
+        return None, None
+    if len(parts) != 2 or parts[0] not in ("pin", "passphrase") or not parts[1].startswith("$6$") \
+            or len(parts[1].split("$")) != 4:
+        print("omarkable-firstrun-root: %s is damaged; treated as no PIN" % HASH, file=sys.stderr)
+        return None, None
+    return parts[0], parts[1]
+
+
+def matches(secret, stored):
+    salt = stored.split("$")[2]
+    return hmac.compare_digest(crypt6(secret, salt).encode(), stored.encode())
+
+
+def failures():
+    """(wrong tries so far, seconds until the next try is allowed)."""
+    try:
+        with open(FAIL) as f:
+            n, until = f.read().split()[:2]
+        n, until = int(n), int(until)
+    except (OSError, ValueError):
+        return 0, 0
+    return n, max(0, min(MAX_WAIT, until - int(time.time())))
+
+
+def record_failure(n):
+    n += 1
+    wait = 0 if n <= FREE_TRIES else min(MAX_WAIT, 30 * 2 ** (n - FREE_TRIES - 1))
+    write_atomic(FAIL, "%d %d\n" % (n, int(time.time()) + wait), 0o600)
+    return wait
+
+
+def clear_failures():
+    try:
+        os.unlink(FAIL)
+    except FileNotFoundError:
+        pass
+
+
+def valid_secret(kind, secret):
+    if kind == "pin":
+        return re.fullmatch(r"[0-9]{6}", secret) is not None
+    if kind == "passphrase":
+        return 8 <= len(secret) <= 128 and all(c.isprintable() for c in secret)
+    return False
+
+
+def check_or_count(secret, stored):
+    """Verify against stored with the wait between wrong tries; returns (result, wait)."""
+    n, wait = failures()
+    if wait:
+        return "wait", wait
+    if matches(secret, stored):
+        clear_failures()
+        return "ok", 0
+    return "wrong", record_failure(n)
+
+
+def conf_lock():
+    """The lock every writer of session.conf takes (omarkable-settings-root too), so two writers
+    never each write the file back from their own copy."""
+    f = open(os.path.join(STATE, ".session.conf.lock"), "a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def merge_conf(values):
+    """Set the given keys in session.conf, keeping every other line as it was."""
+    with conf_lock():
+        merge_conf_locked(values)
+
+
+def merge_conf_locked(values):
+    try:
+        with open(CONF) as f:
+            lines = f.read().splitlines(True)
+    except FileNotFoundError:
+        lines = []
+    out, seen = [], set()
+    pat = re.compile(r"\s*(%s)=" % "|".join(sorted(values)))
+    for ln in lines:
+        m = pat.match(ln)
+        if not m:
+            out.append(ln)
+            continue
+        k = m.group(1)
+        if k not in seen:
+            out.append("%s=%s\n" % (k, values[k]))
+            seen.add(k)
+    order = [k for _, k, _ in KEYS + OPTIONAL if k in values]
+    missing = [k for k in order if k not in seen]
+    if missing:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append("# First-run wizard answers (omarkable-firstrun --reconfigure changes them)\n")
+        out += ["%s=%s\n" % (k, values[k]) for k in missing]
+    write_atomic(CONF, "".join(out), 0o644, like=CONF)
+
+
+def system_apply(stored):
+    """The PIN becomes the session user's password; then sudo asks for it (sudoers rule)."""
+    p = subprocess.run(["chpasswd", "-e"], input="%s:%s\n" % (USER, stored), capture_output=True,
+                       text=True, env=ENV)
+    if p.returncode != 0:
+        print("omarkable-firstrun-root: chpasswd failed, sudo stays as it was: " + p.stderr.strip(),
+              file=sys.stderr)
+        return
+    try:
+        with open(SUDOERS_SRC) as f:
+            rules = f.read()
+    except OSError as e:
+        print("omarkable-firstrun-root: no sudoers template (%s), sudo stays as it was" % e, file=sys.stderr)
+        return
+    tmp = os.path.join(os.path.dirname(SUDOERS_DST), ".20-omarkable-firstrun.tmp")  # a dot: sudo skips it
+    with open(tmp, "w") as f:
+        f.write(rules)
+    os.chmod(tmp, 0o440)
+    p = subprocess.run(["visudo", "-cqf", tmp], capture_output=True, text=True, env=ENV)
+    if p.returncode != 0:
+        os.unlink(tmp)
+        print("omarkable-firstrun-root: visudo rejected the rules, sudo stays as it was", file=sys.stderr)
+        return
+    os.rename(tmp, SUDOERS_DST)
+
+
+def system_remove():
+    """Back to the state without a PIN: the PIN sudoers rule off (the v0 rule 10-omarkable makes sudo
+    passwordless again), then the session user's password locked. In this order a failure halfway
+    leaves sudo passwordless, never asking for a password nobody knows. False when the rule could not
+    be removed (then nothing changed)."""
+    try:
+        os.unlink(SUDOERS_DST)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print("omarkable-firstrun-root: could not remove %s: %s" % (SUDOERS_DST, e), file=sys.stderr)
+        return False
+    p = subprocess.run(["chpasswd", "-e"], input="%s:!\n" % USER, capture_output=True, text=True, env=ENV)
+    if p.returncode != 0:
+        print("omarkable-firstrun-root: chpasswd failed, the password stays (sudo needs none now): " +
+              p.stderr.strip(), file=sys.stderr)
+    return True
+
+
+def set_localtime(zone):
+    """/etc/localtime -> ../usr/share/zoneinfo/ZONE (the link setup-chroot.sh and the full-mode
+    installer make), replaced atomically."""
+    target = "../usr/share/zoneinfo/" + zone
+    try:
+        if os.readlink("/etc/localtime") == target:
+            return
+    except OSError:
+        pass
+    tmp = "/etc/.localtime.omk.%d" % os.getpid()
+    try:
+        os.symlink(target, tmp)
+        os.rename(tmp, "/etc/localtime")
+    except OSError as e:
+        print("omarkable-firstrun-root: could not set /etc/localtime: %s" % e, file=sys.stderr)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_kv():
+    data = {}
+    for ln in sys.stdin.read().split("\n"):
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            data[k.strip()] = v
+    return data
+
+
+def reset_pending():
+    """Root reset the PIN and no new one is set yet: the lock screen asks for a new PIN."""
+    return os.path.exists(RESET) and read_hash()[1] is None
+
+
+def log_pin(msg):
+    """One line in logs/pin.log: what happened and who asked (root over SSH: the client's address).
+    Never a PIN, a passphrase or a hash."""
+    client = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+    who = "root" if os.geteuid() == 0 else "uid %d" % os.geteuid()
+    if client:
+        who += " over SSH from %s" % client[0]
+    try:
+        os.makedirs(os.path.dirname(PIN_LOG), exist_ok=True)
+        with open(PIN_LOG, "a") as f:
+            f.write("%s %s (%s)\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), msg, who))
+    except OSError as e:
+        print("omarkable-firstrun-root: could not log to %s: %s" % (PIN_LOG, e), file=sys.stderr)
+
+
+def reset_done(kind):
+    """A new PIN is set: the reset is over and the old hash is not kept."""
+    if not os.path.exists(RESET) and not os.path.exists(UNDO):
+        return
+    for f in (RESET, UNDO):
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+    log_pin("new %s set after a reset" % kind)
+
+
+def by_session_user():
+    """True when sudo started this for another user: the session user's NOPASSWD rule."""
+    return os.environ.get("SUDO_UID", "0") not in ("", "0")
+
+
+def cmd_status():
+    kind, _ = read_hash()
+    if kind is None and os.path.exists(RESET):
+        kind = "reset"
+    n, wait = failures()
+    print("kind=%s\ndone=%d\nwait=%d\nfailures=%d" % (kind or "none", os.path.exists(DONE), wait, n))
+
+
+def cmd_verify():
+    secret = sys.stdin.readline().rstrip("\n")
+    kind, stored = read_hash()
+    if not stored and os.path.exists(RESET):
+        print("result=reset")  # never "none": that would unlock a screen whose PIN root just reset
+        sys.exit(5)
+    if not stored:
+        print("result=none")
+        sys.exit(2)
+    if not valid_secret(kind, secret):
+        secret = secret[:128]
+    result, wait = check_or_count(secret, stored)
+    print("result=%s\nwait=%d" % (result, wait))
+    sys.exit({"ok": 0, "wrong": 1, "wait": 3}[result])
+
+
+def cmd_apply():
+    data = read_kv()
+    kind, secret = data.get("kind", ""), data.get("secret", "")
+    if kind != "none" and not valid_secret(kind, secret):
+        die("kind must be pin (6 digits), passphrase (8 to 128 printable characters) or none", 2)
+    values = {}
+    for key, conf_key, allowed in KEYS:
+        v = data.get(key, "")
+        if v not in allowed:
+            die("%s must be one of %s" % (key, "|".join(allowed)), 2)
+        values[conf_key] = v
+    for key, conf_key, ok in OPTIONAL:
+        if key in data:
+            if not ok(data[key]):
+                die("%s: %r is not available on this system" % (key, data[key]), 2)
+            values[conf_key] = data[key]
+    _, stored = read_hash()
+    if stored and kind == "none":
+        # Removing a PIN would leave sudo asking for a password nobody knows.
+        print("result=haspin")
+        die("a PIN is set; it can be changed, not removed", 4)
+    if stored and os.path.exists(DONE):
+        if "old" not in data:
+            print("result=needold")
+            die("a PIN is set: the current one is needed (old=)", 4)
+        result, wait = check_or_count(data["old"], stored)
+        if result != "ok":
+            print("result=%s\nwait=%d" % (result, wait))
+            sys.exit(1 if result == "wrong" else 3)
+    new = None
+    if kind != "none":
+        salt = "".join(secrets.choice(SALT_CHARS) for _ in range(16))
+        new = crypt6(secret, salt)
+        write_atomic(HASH, "%s %s\n" % (kind, new), 0o600)
+        reset_done(kind)
+    clear_failures()
+    merge_conf(values)
+    if SYSTEM:
+        if new:
+            system_apply(new)
+        if "OMK_TIMEZONE" in values:
+            set_localtime(values["OMK_TIMEZONE"])
+    write_atomic(DONE, "omarkable-firstrun %s %s%s\n" % (VERSION, time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                                          " nopin" if new is None else ""), 0o644)
+    print("result=ok")
+
+
+def cmd_timezone():
+    tz = read_kv().get("tz", "")
+    if not valid_zone(tz):
+        die("tz: %r is not a time zone on this system" % tz, 2)
+    merge_conf({"OMK_TIMEZONE": tz})
+    if SYSTEM:
+        set_localtime(tz)
+    print("result=ok")
+
+
+def cmd_pin():
+    """Set, change or remove the PIN alone (Settings > General > PIN); the answers stay as they are."""
+    data = read_kv()
+    kind, secret = data.get("kind", ""), data.get("secret", "")
+    if kind != "none" and not valid_secret(kind, secret):
+        die("kind must be pin (6 digits), passphrase (8 to 128 printable characters) or none", 2)
+    _, stored = read_hash()
+    if stored:
+        if "old" not in data:
+            print("result=needold")
+            die("a PIN is set: the current one is needed (old=)", 4)
+        result, wait = check_or_count(data["old"], stored)
+        if result != "ok":
+            print("result=%s\nwait=%d" % (result, wait))
+            sys.exit(1 if result == "wrong" else 3)
+    elif kind == "none":
+        print("result=none")
+        die("no PIN is set", 2)
+    if kind == "none":
+        if SYSTEM and not system_remove():
+            print("result=failed")
+            die("the PIN stays: its sudoers rule could not be removed")
+        try:
+            os.unlink(HASH)
+        except FileNotFoundError:
+            pass
+        clear_failures()
+    else:
+        salt = "".join(secrets.choice(SALT_CHARS) for _ in range(16))
+        new = crypt6(secret, salt)
+        write_atomic(HASH, "%s %s\n" % (kind, new), 0o600)
+        clear_failures()
+        reset_done(kind)
+        if SYSTEM:
+            system_apply(new)
+    print("result=ok")
+
+
+def cmd_reset():
+    """root only (`omarkable pin reset`): the PIN goes, the lock screen asks for a new one. The old
+    hash stays in pin.hash.undo for one undo; the session user's password (sudo) stays the old PIN
+    until the new one is set, so nobody gains anything in between."""
+    if by_session_user():
+        print("result=refused")
+        die("a PIN reset is for root over SSH, not through the session user's sudo", 5)
+    kind, stored = read_hash()
+    if not stored:
+        if os.path.exists(RESET):
+            print("result=pending")  # asked again: the lock screen already asks for a new PIN
+            return
+        print("result=none")
+        die("no PIN is set; there is nothing to reset", 2)
+    with open(HASH) as f:
+        write_atomic(UNDO, f.read(), 0o600)
+    write_atomic(RESET, "reset %s %s\n" % (kind, time.strftime("%Y-%m-%dT%H:%M:%S%z")), 0o644)
+    os.unlink(HASH)
+    clear_failures()
+    log_pin("%s reset; the lock screen asks for a new one" % kind)
+    print("result=ok\nkind=%s" % kind)
+
+
+def cmd_restore():
+    """root only (`omarkable pin restore`): undo a reset as long as no new PIN was set."""
+    if by_session_user():
+        print("result=refused")
+        die("undoing a PIN reset is for root over SSH, not through the session user's sudo", 5)
+    _, stored = read_hash()
+    if stored:
+        print("result=haspin")
+        die("a PIN is set (a new one after the reset); the old one is not brought back", 4)
+    try:
+        with open(UNDO) as f:
+            old = f.read()
+    except FileNotFoundError:
+        print("result=none")
+        die("nothing to undo: no PIN reset is pending", 2)
+    write_atomic(HASH, old, 0o600)
+    kind, back = read_hash()
+    if not back:
+        os.unlink(HASH)
+        print("result=failed")
+        die("%s is damaged; the reset stays" % UNDO)
+    for f in (RESET, UNDO):
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+    clear_failures()
+    log_pin("reset undone; the previous %s is back" % kind)
+    print("result=ok\nkind=%s" % kind)
+
+
+def main():
+    cmds = {"status": cmd_status, "verify": cmd_verify, "apply": cmd_apply, "timezone": cmd_timezone,
+            "pin": cmd_pin, "reset": cmd_reset, "restore": cmd_restore}
+    if len(sys.argv) != 2 or sys.argv[1] not in cmds:
+        die("usage: omarkable-firstrun-root status|verify|apply|timezone|pin|reset|restore", 2)
+    if os.geteuid() != 0:
+        die("must run as root (the session user runs it through sudo)", 2)
+    if not os.path.isdir(STATE):
+        die("no state directory %s" % STATE, 2)
+    os.umask(0o077)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        cmds[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()

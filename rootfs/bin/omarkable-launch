@@ -1,0 +1,17 @@
+#!/usr/bin/bash
+# omarkable-launch tmux|herdr|editor|files|browser: Omarchy's app bindings with TUI fallbacks.
+first() { for c in "$@"; do command -v "${c%% *}" >/dev/null 2>&1 && { echo "$c"; return 0; }; done; return 1; }
+missing() { exec foot --app-id omarkable-float -e bash -c "echo \"$1\"; echo; read -r -n 1 -p 'Press a key to close.'"; }
+case "${1:-}" in
+  tmux) if command -v tmux >/dev/null; then exec foot -e tmux new-session -A -s main; else exec foot; fi ;;
+  # Herdr: upstream's Super+Ctrl+Return (omarchy-launch-terminal-herdr, same app id); optional here (21 MiB).
+  herdr) command -v herdr >/dev/null 2>&1 && exec foot --app-id org.omarchy.herdr -e herdr
+         missing "Herdr is optional on omarkable: install it with sudo pacman -S herdr (21 MiB)." ;;
+  editor) e=$(first "${EDITOR:-nvim}" nvim vim nano) && exec foot -e $e || missing "No editor installed." ;;
+  # Files: Omarchy's own file manager (Folio, omarchy-launch-files) when installed, else a TUI.
+  files) command -v folio >/dev/null 2>&1 && exec folio
+         f=$(first yazi lf nnn ranger) && exec foot -e $f || missing "No file manager installed (try: sudo pacman -S folio)." ;;
+  browser) b=$(first "${BROWSER:-}" brave chromium) && exec $b
+           t=$(first w3m lynx) && exec foot -e $t https://duckduckgo.com/lite || missing "No browser installed (try: sudo pacman -S w3m)." ;;
+  *) echo "usage: omarkable-launch tmux|editor|files|browser" >&2; exit 2 ;;
+esac

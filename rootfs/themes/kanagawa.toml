@@ -1,0 +1,12 @@
+# Kanagawa, after Omarchy's kanagawa theme (its colors.toml is read on the tablet).
+name = "Kanagawa"
+folder = "kanagawa-ink"
+upstream = "kanagawa"
+order = 20
+# Upstream's accent is its foreground; the color variant takes the wave blue instead.
+accent = "blue"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true

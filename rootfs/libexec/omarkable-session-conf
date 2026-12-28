@@ -1,0 +1,64 @@
+#!/usr/bin/bash
+# omarkable-session-conf [--headless]: print the per-session sway settings (output size and scale,
+# wallpaper, touch and pen mapping, keyboard mapping) from /var/lib/omarkable/state/session.conf.
+# Runs inside the root: the light-mode launcher writes its output to /etc/omarkable/session.conf
+# before sway starts; the booted-mode session does the same. --headless leaves out the input
+# devices (the off-screen test). Settings and defaults: docs/rootfs.md "Session settings".
+set -u
+S=/usr/local/share/omarkable
+STATE_CONF=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+
+OMK_OUTPUT_MODE=2160x1620
+OMK_SCALE=1.75
+OMK_ROTATE=90
+OMK_TOUCH_MATRIX=""
+OMK_PEN_MATRIX=""
+OMK_WALLPAPER=""
+# The file is root's (written by the installer and the wizard); read only the keys used here.
+if [ -r "$STATE_CONF" ]; then
+  while IFS='=' read -r k v; do
+    v=${v%%#*}; v=${v%"${v##*[![:space:]]}"}; v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}
+    case "$k" in
+      OMK_OUTPUT_MODE|OMK_SCALE|OMK_ROTATE|OMK_TOUCH_MATRIX|OMK_PEN_MATRIX|OMK_WALLPAPER)
+        printf -v "$k" '%s' "$(printf '%s' "$v" | tr -cd 'A-Za-z0-9_./ -')" ;;
+    esac
+  done < <(grep -E '^[[:space:]]*OMK_[A-Z_]+=' "$STATE_CONF" | sed 's/^[[:space:]]*//')
+fi
+
+# The digitizers report in the panel's portrait orientation; --rotate N turns the output N degrees
+# clockwise onto the panel.
+case "$OMK_ROTATE" in
+  0) derived="1 0 0 0 1 0" ;;
+  90) derived="0 1 0 -1 0 1" ;;
+  180) derived="-1 0 1 0 -1 1" ;;
+  270) derived="0 -1 1 1 0 0" ;;
+  *) echo "omarkable-session-conf: OMK_ROTATE must be 0, 90, 180 or 270" >&2; exit 1 ;;
+esac
+tm=${OMK_TOUCH_MATRIX:-$derived}
+pm=${OMK_PEN_MATRIX:-$tm}
+
+echo "# Written before each session from state/session.conf; edit that file instead."
+echo "output HEADLESS-1 mode $OMK_OUTPUT_MODE scale $OMK_SCALE"
+# Wallpaper: the branding style's files from styles.json (OMK_BRAND_STYLE, omarkable-brand): the
+# 2160x1620 `wallpaper` role on a landscape output, the portrait lock screen on a portrait one.
+w=${OMK_OUTPUT_MODE%x*}; h=${OMK_OUTPUT_MODE#*x}
+if [ -n "$OMK_WALLPAPER" ]; then
+  [ "$OMK_WALLPAPER" = none ] || [ ! -f "$OMK_WALLPAPER" ] || echo "output * bg $OMK_WALLPAPER fill #ffffff"
+elif [ "$w" -gt "$h" ] 2>/dev/null && wp=$(/usr/local/bin/omarkable-brand file wallpaper 2>/dev/null); then
+  echo "output * bg $wp fill #ffffff"
+elif wp=$(/usr/local/bin/omarkable-brand file wallpaper_portrait 2>/dev/null); then
+  echo "output * bg $wp center #ffffff"
+fi
+if [ "${1:-}" != --headless ]; then
+  echo "input type:touch {"
+  echo "    map_to_output HEADLESS-1"
+  echo "    calibration_matrix $tm"
+  echo "}"
+  echo "input type:tablet_tool {"
+  echo "    map_to_output HEADLESS-1"
+  echo "    calibration_matrix $pm"
+  echo "}"
+fi
+if [ -x /usr/local/bin/omarkable-keyboard ]; then
+  OMK_STATE_CONF=$STATE_CONF /usr/local/bin/omarkable-keyboard sway-config
+fi

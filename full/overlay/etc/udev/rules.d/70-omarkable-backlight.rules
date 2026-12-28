@@ -1,0 +1,3 @@
+# omarkable full mode: the session user (group frontlight, gid 500 as on the stock OS, where xochitl's
+# group may write it) sets the front light and the Type Folio's key light from Settings and the keys.
+SUBSYSTEM=="backlight", KERNEL=="rm_frontlight|rm_keyboard_backlight", ACTION=="add|change", RUN+="/usr/bin/chgrp frontlight /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"

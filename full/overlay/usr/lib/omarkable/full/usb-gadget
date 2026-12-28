@@ -1,0 +1,77 @@
+#!/bin/sh
+# usb-gadget: the USB Ethernet gadget the stock OS offers, rebuilt for full mode.
+#
+# Verified on the tablet 2026-12-25 (docs/full-mode.md section 11).
+#
+# Same identity as the stock gadget (configfs g_ether, RNDIS as usb0 for Windows and CDC ECM
+# as usb1 for macOS and Linux, MAC addresses derived from a hash of the SoC serial number),
+# so the computer sees the same network interface in both systems.
+set -eu
+g=/sys/kernel/config/usb_gadget/omarkable
+
+stop() {
+  [ -d "$g" ] || return 0
+  echo "" > "$g/UDC" 2>/dev/null || true
+  rm -f "$g/configs/c.1/rndis.usb0" "$g/configs/c.2/ecm.usb1"
+  rmdir "$g/configs/c.1/strings/0x409" "$g/configs/c.2/strings/0x409" "$g/configs/c.1" "$g/configs/c.2" 2>/dev/null || true
+  rmdir "$g/functions/rndis.usb0" "$g/functions/ecm.usb1" "$g/strings/0x409" "$g" 2>/dev/null || true
+}
+
+start() {
+  modprobe libcomposite 2>/dev/null || true
+  [ -d "$g" ] && stop
+  mkdir -p "$g"
+  echo 0x04b3 > "$g/idVendor"
+  echo 0x4010 > "$g/idProduct"
+  mkdir -p "$g/strings/0x409"
+  echo 0 > "$g/strings/0x409/serialnumber"
+  echo "omarkable" > "$g/strings/0x409/manufacturer"
+  echo "Paper Pro" > "$g/strings/0x409/product"
+  for c in 1 2; do
+    mkdir -p "$g/configs/c.$c/strings/0x409"
+    echo 500 > "$g/configs/c.$c/MaxPower"
+  done
+  echo RNDIS > "$g/configs/c.1/strings/0x409/configuration"
+  echo ECM > "$g/configs/c.2/strings/0x409/configuration"
+  mkdir -p "$g/functions/rndis.usb0" "$g/functions/ecm.usb1"
+  h=$(sha256sum /sys/devices/soc0/serial_number | cut -c3-12)
+  m=$(echo "$h" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5/')
+  echo "6A:$m" > "$g/functions/rndis.usb0/host_addr"
+  echo "8A:$m" > "$g/functions/rndis.usb0/dev_addr"
+  echo "7A:$m" > "$g/functions/ecm.usb1/host_addr"
+  echo "9A:$m" > "$g/functions/ecm.usb1/dev_addr"
+  ln -s "$g/functions/rndis.usb0" "$g/configs/c.1/"
+  ln -s "$g/functions/ecm.usb1" "$g/configs/c.2/"
+  # The USB controller driver (ci_hdrc_imx) is a module that udev loads during coldplug; the
+  # stock script waits for it without a limit. Wait up to 30 s for a UDC, prefer the one whose
+  # device-tree node has a port (the USB-C connector), as stock does, and fail loudly otherwise
+  # (the boot is then not acknowledged and the bootloader falls back).
+  modprobe ci_hdrc_imx 2>/dev/null || true
+  udc=
+  n=0
+  while [ "$n" -lt 60 ] && [ -z "$udc" ]; do
+    for d in /sys/class/udc/ci_hdrc.*; do
+      [ -e "$d" ] || continue
+      u=${d##*/}
+      if [ -e "/sys/bus/platform/devices/$u/of_node/port" ]; then udc=$u; break; fi
+    done
+    [ -n "$udc" ] || sleep 0.5
+    n=$((n + 1))
+  done
+  if [ -z "$udc" ]; then
+    for d in /sys/class/udc/*; do [ -e "$d" ] && { udc=${d##*/}; break; }; done
+  fi
+  [ -n "$udc" ] || { echo "usb-gadget: no USB device controller appeared within 30 s" >&2; exit 1; }
+  echo "$udc" > "$g/UDC"
+  # Let the USB-C controller renegotiate charging now that the gadget is up (as stock does).
+  for q in /sys/bus/i2c/drivers/fusb303b/*-0021/queue_charging_negotiation; do
+    [ -e "$q" ] && echo 1 > "$q"
+  done
+  return 0
+}
+
+case ${1:-} in
+  start) start ;;
+  stop) stop ;;
+  *) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac

@@ -1,0 +1,224 @@
+#!/bin/sh
+# omarkable-stock-launcher: go from the reMarkable software to omarkable full mode with the Type
+# Folio alone, no computer.
+#
+# Runs ON THE TABLET, on the stock reMarkable OS, as root, under the unit
+# omarkable-stock-launcher.service that `install-full.sh launcher install` puts in place.
+# It reads the Type Folio's key events without grabbing the keyboard (the reMarkable software
+# still gets every key) and waits for the omarkable chord:
+#
+#   hold Ctrl + Alt + the reMarkable key together, let go, and hold them together again within
+#   5 seconds.
+#
+# Then it runs what a computer would run: `install-full.sh switch` as a dry run, and the plan it
+# printed with that plan's id and the confirmation phrase the installer asks for. The switch arms
+# one attempt (the omarkable slot's error counter at 2, swu_applied=1, the 90 s watchdog), so an
+# omarkable start that fails returns to the reMarkable software by itself.
+#
+# Feedback, since the reMarkable software owns the screen: the front light dims once when the
+# first chord is seen (armed), twice when the switch starts, four times when the installer
+# refused (the reason: journalctl -u omarkable-stock-launcher).
+#
+# Usage: omarkable-stock-launcher run      watch the keyboard (what the unit runs)
+#        omarkable-stock-launcher status   read-only: what it would use right now
+# Docs: docs/stock-launcher.md. POSIX sh with BusyBox tools (dd, hexdump).
+#
+# Test hook: OMK_LAUNCHER_SYSROOT prefixes every /sys, /proc, /dev and /etc path, and with it
+# OMK_LAUNCHER_DEVICE (a file of input events, read once) and OMK_LAUNCHER_INSTALLER may point
+# elsewhere. Never set them on a device.
+
+set -u
+
+OMK_HOME=${OMK_HOME:-/home/root/omarkable}
+case $OMK_HOME in /*/omarkable) ;; *) echo "refusing OMK_HOME=$OMK_HOME" >&2; exit 2 ;; esac
+case $OMK_HOME in *..* | *//*) echo "refusing OMK_HOME=$OMK_HOME" >&2; exit 2 ;; esac
+
+S=${OMK_LAUNCHER_SYSROOT:-}
+if [ -n "$S" ]; then
+  [ "$(cd "$S" 2>/dev/null && pwd -P)" != / ] && [ -f "$S/fake-launcher-tree" ] \
+    || { echo "refused: OMK_LAUNCHER_SYSROOT must point at a fake tree" >&2; exit 2; }
+  INSTALLER=${OMK_LAUNCHER_INSTALLER:-$OMK_HOME/payload/full/install-full.sh}
+  DEVICE=${OMK_LAUNCHER_DEVICE:-}
+else
+  INSTALLER=$OMK_HOME/payload/full/install-full.sh
+  DEVICE=
+fi
+LAUNCHER_ENV=$OMK_HOME/full/launcher/launcher.env
+KEYBOARD_NAME=rM_Keyboard
+BACKLIGHT=$S/sys/class/backlight/rm_frontlight
+WINDOW_CS=500            # the second chord must come within 5 s of the first
+MIN_UPTIME=125           # install-full.sh switch wants 2 minutes of stock uptime (rm-sanity at 60 s)
+WAKE_LOCK_NAME=omarkable-launcher
+
+log() { printf 'omarkable-stock-launcher: %s\n' "$*"; }
+
+# ---------------------------------------------------------------- environment
+on_stock() { grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null; }
+
+find_keyboard() {   # prints /dev/input/eventN of the Type Folio, or fails
+  if [ -n "$DEVICE" ]; then echo "$DEVICE"; return 0; fi
+  for n in "$S"/sys/class/input/event*/device/name; do
+    [ -r "$n" ] || continue
+    [ "$(cat "$n" 2>/dev/null)" = "$KEYBOARD_NAME" ] || continue
+    e=${n%/device/name}; e=${e##*/}
+    [ -c "$S/dev/input/$e" ] && { echo "$S/dev/input/$e"; return 0; }
+  done
+  return 1
+}
+
+uptime_s() { read -r _u _rest < "$S/proc/uptime" 2>/dev/null || { echo 0; return; }; echo "${_u%%.*}"; }
+
+auto_update_opt() {   # the decision recorded by `launcher install`, passed on to switch
+  _au=$(sed -n 's/^auto_update=//p' "$LAUNCHER_ENV" 2>/dev/null | sed -n '1p')
+  case $_au in off | keep) echo "--auto-update $_au" ;; *) echo "" ;; esac
+}
+
+# ---------------------------------------------------------------- feedback
+nap() { sleep 0.3 2>/dev/null || sleep 1; }
+blink() {   # count: dim (or light up) the front light COUNT times, then put the level back
+  log "front light: $1 blink(s)"
+  [ -w "$BACKLIGHT/brightness" ] || return 0
+  _cur=$(cat "$BACKLIGHT/brightness" 2>/dev/null) || return 0
+  _max=$(cat "$BACKLIGHT/max_brightness" 2>/dev/null) || _max=2047
+  case $_cur$_max in *[!0-9]*) return 0 ;; esac
+  if [ "$_cur" -gt $((_max / 4)) ]; then _alt=$((_cur / 8)); else _alt=$((_max / 2)); fi
+  _i=0
+  while [ "$_i" -lt "$1" ]; do
+    echo "$_alt" > "$BACKLIGHT/brightness" 2>/dev/null; nap
+    echo "$_cur" > "$BACKLIGHT/brightness" 2>/dev/null; nap
+    _i=$((_i + 1))
+  done
+  echo "$_cur" > "$BACKLIGHT/brightness" 2>/dev/null || true
+}
+
+# A kernel wake lock with a timeout (nanoseconds): the reMarkable software suspends an idle tablet,
+# and an active wakeup source makes a suspend attempt fail, so the switch is not frozen halfway.
+hold_awake() { echo "$WAKE_LOCK_NAME $(($1 * 1000000000))" > "$S/sys/power/wake_lock" 2>/dev/null || true; }
+let_sleep() { echo "$WAKE_LOCK_NAME" > "$S/sys/power/wake_unlock" 2>/dev/null || true; }
+
+# ---------------------------------------------------------------- the switch
+do_switch() {
+  log "omarkable chord confirmed: switching to omarkable full mode"
+  hold_awake 300
+  blink 2
+  up=$(uptime_s)
+  if [ "$up" -lt "$MIN_UPTIME" ] 2>/dev/null; then
+    log "the reMarkable software started $up s ago; waiting $((MIN_UPTIME - up)) s for its start checks"
+    sleep $((MIN_UPTIME - up))
+  fi
+  au=$(auto_update_opt)
+  [ -f "$INSTALLER" ] || { log "refused: $INSTALLER is missing (install omarkable full mode again)"; blink 4; let_sleep; return 1; }
+  # shellcheck disable=SC2086  # $au is empty or two words
+  plan=$(sh "$INSTALLER" switch $au 2>&1 3<&-); rc=$?
+  printf '%s\n' "$plan" | sed 's/^/plan: /'
+  id=$(printf '%s\n' "$plan" | sed -n 's/^PLAN_ID=\([0-9a-f]\{16\}\)$/\1/p' | sed -n '1p')
+  phrase=$(printf '%s\n' "$plan" | sed -n 's/.*--confirm "\(BOOT root_[ab]\)".*/\1/p' | sed -n '1p')
+  if [ "$rc" != 0 ] || [ -z "$id" ] || [ -z "$phrase" ]; then
+    log "refused: install-full.sh switch did not offer a plan (exit $rc); nothing was changed"
+    blink 4; let_sleep; return 1
+  fi
+  log "performing plan $id ($phrase)"
+  # Streamed line by line into the journal (the reboot may end this process before the installer's
+  # output could be printed in one piece), the installer's exit status as the last line.
+  last=$S/run/omarkable-stock-launcher.last
+  # shellcheck disable=SC2086
+  { sh "$INSTALLER" switch $au --execute --plan-id "$id" --confirm "$phrase" 2>&1 3<&-; echo "exit=$?"; } \
+    | while IFS= read -r l; do log "switch: $l" >&2; printf '%s\n' "$l"; done > "$last"
+  if grep -qx 'exit=0' "$last" && grep -qx 'OMK_FULL_REBOOT_QUEUED' "$last"; then
+    log "the tablet restarts into omarkable now; if that start fails, the reMarkable software comes back"
+    return 0
+  fi
+  log "refused: the switch did not complete; the installer rolled the boot selection back"
+  blink 4; let_sleep; return 1
+}
+
+# ---------------------------------------------------------------- the chord
+# One input_event on aarch64 is 24 bytes: tv_sec (8), tv_usec (8), type (2), code (2), value (4),
+# little-endian; hexdump prints it as 48 hex digits. The keys of the chord, as code digits:
+#   1d00 KEY_LEFTCTRL (29)   6100 KEY_RIGHTCTRL (97)
+#   3800 KEY_LEFTALT (56)    6400 KEY_RIGHTALT (100)
+#   7e00 KEY_RIGHTMETA (126), the reMarkable key on the Type Folio; 7d00 KEY_LEFTMETA (125)
+le4() {   # 8 hex digits, little-endian -> decimal in $_le
+  _h=$1; _b1=${_h%??????}; _r=${_h#??}; _b2=${_r%????}; _r=${_r#??}; _b3=${_r%??}; _b4=${_r#??}
+  _le=$((0x$_b4$_b3$_b2$_b1))
+}
+ctrl=0; alt=0; meta=0; chord=0; armed=; switching=0
+handle_event() {   # 48 hex digits
+  _t=${1#????????????????????????????????}            # type, code, value: 16 digits
+  case $_t in 0100????0[0-2]000000) ;; *) return 0 ;; esac   # EV_KEY with value 0, 1 or 2 only
+  _code=${_t#????}; _code=${_code%????????}
+  _val=${_t#????????}; _val=${_val%??????}
+  [ "$_val" = 00 ] && _d=0 || _d=1
+  case $_code in
+    1d00 | 6100) ctrl=$_d ;;
+    3800 | 6400) alt=$_d ;;
+    7e00 | 7d00) meta=$_d ;;
+    *) return 0 ;;
+  esac
+  if [ "$ctrl$alt$meta" = 111 ]; then
+    [ "$chord" = 1 ] && return 0
+    chord=1
+    le4 "${1%????????????????????????????????????????}"; _sec=$_le
+    _us=${1#????????????????}; le4 "${_us%????????????????????????}"; _now=$((_sec * 100 + _le / 10000))
+    if [ "$switching" = 1 ]; then return 0; fi
+    if [ -n "$armed" ] && [ $((_now - armed)) -ge 0 ] && [ $((_now - armed)) -le "$WINDOW_CS" ]; then
+      armed=; switching=1
+      do_switch || switching=0
+    else
+      armed=$_now
+      log "omarkable chord seen: hold it once more within 5 s to switch to omarkable"
+      blink 1
+    fi
+  else
+    chord=0
+  fi
+  return 0
+}
+
+watch_device() {   # device: read events until the device goes away (or, in a test, the file ends)
+  exec 3< "$1" || return 1
+  log "watching $1 for Ctrl + Alt + the reMarkable key, twice within 5 s"
+  while :; do
+    chunk=$(dd bs=480 count=1 <&3 2>/dev/null | hexdump -v -e '24/1 "%02x" "\n"')
+    [ -n "$chunk" ] || break
+    for ev in $chunk; do
+      [ ${#ev} = 48 ] && handle_event "$ev"
+    done
+  done
+  exec 3<&-
+  return 0
+}
+
+run() {
+  on_stock || { log "not the reMarkable software (this runs on the stock OS only); exiting"; exit 0; }
+  missing=0
+  while :; do
+    if kbd=$(find_keyboard); then
+      missing=0
+      ctrl=0; alt=0; meta=0; chord=0; armed=
+      watch_device "$kbd"
+      [ -n "$DEVICE" ] && return 0   # test: one pass over the file
+      log "the Type Folio went away; waiting for it"
+    else
+      [ "$missing" = 0 ] && log "no Type Folio attached; waiting for it"
+      missing=1
+      [ -n "$S" ] && return 0
+    fi
+    sleep 5
+  done
+}
+
+status() {
+  on_stock && echo "side=stock" || echo "side=not the reMarkable software (the launcher does nothing here)"
+  if kbd=$(find_keyboard); then echo "keyboard=$kbd ($KEYBOARD_NAME)"; else echo "keyboard=none (attach the Type Folio)"; fi
+  echo "installer=$INSTALLER$( [ -f "$INSTALLER" ] || echo ' (missing)')"
+  echo "auto_update_option=$(auto_update_opt)"
+  echo "uptime_s=$(uptime_s)"
+  echo "chord=Ctrl + Alt + reMarkable key, twice within 5 s"
+}
+
+case ${1:-} in
+  run) run ;;
+  status) status ;;
+  *) echo "usage: $0 run|status" >&2; exit 2 ;;
+esac

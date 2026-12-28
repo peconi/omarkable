@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=System menu
+Comment=Refresh, keyboard, screenshot, exit to reMarkable
+Exec=omarkable-menu-system
+Icon=preferences-system
+Terminal=false
+Categories=System;

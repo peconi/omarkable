@@ -1,0 +1,30 @@
+#!/usr/bin/bash
+# omarkable shim for hyprctl, first on the session's PATH (/usr/local/bin). Under Hyprland
+# (HYPRLAND_INSTANCE_SIGNATURE set) or outside sway it runs the real /usr/bin/hyprctl unchanged.
+#
+# On sway, Omarchy Shell (shell/Commons/Style.qml) reads three Hyprland options with
+#   hyprctl -j --batch "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled"
+# and keeps its animations, corner radius and panel gaps at desktop defaults when that fails. This
+# shim answers those three queries with the tablet profile (no rounding, small gaps, animations off:
+# every animation frame is another e-ink refresh) and fails every other call the way hyprctl fails
+# without a running Hyprland, so the shell's other Hyprland paths stay off.
+if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || [ -z "${SWAYSOCK:-}" ]; then
+  exec /usr/bin/hyprctl "$@"
+fi
+args=" $* "
+case "$args" in
+  *getoption*) ;;
+  *) echo "HYPRLAND_INSTANCE_SIGNATURE not set! (is hyprland running?)" >&2; exit 1 ;;
+esac
+first=1
+for opt in $(printf '%s\n' "$*" | grep -o 'getoption [a-z_:.]*' | awk '{ print $2 }'); do
+  [ "$first" = 1 ] || printf '\n\n'
+  first=0
+  case "$opt" in
+    decoration:rounding) printf '{"option": "decoration:rounding", "int": 0, "set": true}' ;;
+    general:gaps_out) printf '{"option": "general:gaps_out", "css": "8 8 8 8", "set": true}' ;;
+    animations:enabled) printf '{"option": "animations:enabled", "int": 0, "bool": false, "set": true}' ;;
+    *) printf '{"option": "%s", "set": false}' "$opt" ;;
+  esac
+done
+printf '\n'

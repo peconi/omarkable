@@ -1,0 +1,113 @@
+#!/usr/bin/bash
+# omarkable-pen: start the pen and reading apps the way they work best on the Paper Pro.
+# Installed by apps/pen/install.sh as /usr/local/bin/omarkable-pen, with /usr/local/bin/koreader and
+# /usr/local/bin/xournalpp pointing here, so every way of starting them (launcher, file manager,
+# terminal) gets the same environment and per-user defaults.
+# SPDX-License-Identifier: MIT
+#
+#   omarkable-pen koreader [FILE]    KOReader: EPUB, PDF, CBZ, DjVu reader with highlights and notes
+#   omarkable-pen notes [FILE]       Xournal++: handwritten notes and PDF annotation
+#   omarkable-pen handedness         prints right or left (state/session.conf OMK_HANDEDNESS)
+#
+# Per-user defaults are copied from /usr/local/share/omarkable/pen on first start only; after that
+# the apps own their settings (KOReader's catalog list and download folder are merged in once,
+# never replaced: config/koreader/omarkable-defaults.lua). The one exception is handedness: when OMK_HANDEDNESS changes (the
+# first-run wizard), the Xournal++ toolbar side, sidebar side and scrollbar side follow it once.
+set -euo pipefail
+
+SHARE=/usr/local/share/omarkable/pen
+KO_DIR=${OMK_KOREADER_DIR:-/usr/local/lib/omarkable/koreader/current}
+STATE_CONF=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}
+
+handedness() {
+  local h=${OMK_HANDEDNESS:-}
+  if [ -z "$h" ] && [ -r "$STATE_CONF" ]; then
+    h=$(sed -n 's/^[[:space:]]*OMK_HANDEDNESS=["'\'']\{0,1\}\([A-Za-z]*\).*/\1/p' "$STATE_CONF" | tail -n 1)
+  fi
+  case $h in left|Left|LEFT|l|L) echo left ;; *) echo right ;; esac
+}
+
+# Sets <property name="$2" value="..."/> in the Xournal++ settings file $1 (one property per line,
+# the way Xournal++ writes it); appends the property when it is missing.
+xpp_set() {
+  local f=$1 k=$2 v=$3
+  if grep -q "<property name=\"$k\" " "$f"; then
+    sed -i "s#<property name=\"$k\" value=\"[^\"]*\"/>#<property name=\"$k\" value=\"$v\"/>#" "$f"
+  else
+    sed -i "s#^</settings>#  <property name=\"$k\" value=\"$v\"/>\n</settings>#" "$f"
+  fi
+}
+
+seed_xournalpp() {
+  local d=$CFG/xournalpp h mark=$CFG/omarkable/pen-handedness
+  mkdir -p "$d" "$CFG/omarkable" "$HOME/Documents/Notes"
+  [ -e "$d/settings.xml" ] || sed "s#@HOME@#$HOME#g" "$SHARE/xournalpp/settings.xml" > "$d/settings.xml"
+  [ -e "$d/toolbar.ini" ] || cp "$SHARE/xournalpp/toolbar.ini" "$d/toolbar.ini"
+  h=$(handedness)
+  if [ "$(cat "$mark" 2>/dev/null || true)" != "$h" ]; then
+    if [ "$h" = left ]; then
+      xpp_set "$d/settings.xml" selectedToolbar "omarkable left hand"
+      xpp_set "$d/settings.xml" sidebarOnRight true
+      xpp_set "$d/settings.xml" scrollbarOnLeft true
+    else
+      xpp_set "$d/settings.xml" selectedToolbar "omarkable right hand"
+      xpp_set "$d/settings.xml" sidebarOnRight false
+      xpp_set "$d/settings.xml" scrollbarOnLeft false
+    fi
+    echo "$h" > "$mark"
+  fi
+}
+
+seed_koreader() {
+  local d=$CFG/koreader
+  mkdir -p "$d" "$HOME/Documents/Books"
+  [ -e "$d/settings.reader.lua" ] || sed "s#@HOME@#$HOME#g" "$SHARE/koreader/settings.reader.lua" > "$d/settings.reader.lua"
+  # Standard Ebooks in the OPDS catalog list and catalog downloads into ~/Documents/Books, merged
+  # into the user's own settings (never replacing them; omarkable-defaults.lua), with KOReader's own
+  # luajit, and never while a KOReader runs (it rewrites its settings on exit).
+  if [ -x "$KO_DIR/lib/koreader/luajit" ] && [ -f "$SHARE/koreader/omarkable-defaults.lua" ] &&
+     ! pgrep -u "$(id -u)" -f 'luajit reader.lua' >/dev/null 2>&1; then
+    mkdir -p "$d/settings" "$CFG/omarkable"
+    "$KO_DIR/lib/koreader/luajit" "$SHARE/koreader/omarkable-defaults.lua" "$d" "$HOME" "$CFG/omarkable/koreader-defaults" || true
+  fi
+  # The user patch that lets the catalog download from Standard Ebooks (omarkable's file, kept current).
+  local p=patches/2-omarkable-standardebooks.lua
+  if [ -f "$SHARE/koreader/$p" ] && { [ ! -f "$d/$p" ] || [ "$(sha256sum < "$SHARE/koreader/$p")" != "$(sha256sum < "$d/$p")" ]; }; then
+    mkdir -p "$d/patches" && cp "$SHARE/koreader/$p" "$d/$p"
+  fi
+  return 0
+}
+
+case ${0##*/} in   # started through the /usr/local/bin/koreader or /usr/local/bin/xournalpp link
+  koreader) set -- koreader "$@" ;;
+  xournalpp) set -- notes "$@" ;;
+esac
+
+case "${1:-}" in
+  koreader)
+    shift
+    [ -x "$KO_DIR/bin/koreader" ] || { echo "omarkable-pen: KOReader is not installed (apps/pen/install.sh)" >&2; exit 1; }
+    seed_koreader
+    # SDL3 (bundled with KOReader) on Wayland; the software renderer: without it SDL picks
+    # Mesa's llvmpipe, which costs about 110 MB more and burns CPU on the A53 cores. KOReader
+    # draws at the output's physical resolution (2160x1620), so DPI 229 is the panel's real one.
+    export SDL_VIDEODRIVER=wayland SDL_RENDER_DRIVER=software SDL_APP_ID=rocks.koreader.KOReader
+    # One pen tap turned two pages: SDL3 sends every pen contact as pen events and, by default
+    # (SDL_HINT_PEN_TOUCH_EVENTS), once more as a synthetic touch, and KOReader's SDL3 input
+    # (koreader-base ffi/SDL3.lua) handles its own pen events and every finger event, so both
+    # reached its gesture detector. The pen events carry pressure and the eraser; the copy goes.
+    export SDL_PEN_TOUCH_EVENTS=0
+    exec "$KO_DIR/bin/koreader" "$@"
+    ;;
+  notes|xournalpp)
+    shift
+    seed_xournalpp
+    # bwrap cannot create its sandbox inside the chroot (pivot_root fails); glycin then loads
+    # images without it. NO_AT_BRIDGE: no accessibility bus in the session.
+    export GLYCIN_DISABLE_SANDBOX=1 GDK_BACKEND=wayland NO_AT_BRIDGE=1
+    exec /usr/bin/xournalpp "$@"
+    ;;
+  handedness) handedness ;;
+  *) sed -n '7,10p' "$0"; exit 2 ;;
+esac

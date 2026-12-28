@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Signal
+Comment=Signal messages in the terminal (gurk), linked to Signal on your phone
+Exec=omarkable-signal
+TryExec=gurk
+Icon=internet-chat
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=signal;gurk;messages;chat;messenger;
+StartupWMClass=org.omarkable.signal
+X-omarkable-app=signal

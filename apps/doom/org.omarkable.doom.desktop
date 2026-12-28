@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DOOM
+Comment=The original shareware episode, Knee-Deep in the Dead, in Chocolate Doom
+Exec=omarkable-doom
+TryExec=chocolate-doom
+Icon=doom
+Terminal=false
+Categories=Game;ActionGame;
+Keywords=doom;game;shooter;chocolate-doom;fps;
+StartupWMClass=org.omarkable.doom
+X-omarkable-app=doom

@@ -1,0 +1,13 @@
+# Run by omarkable-rmsync.timer: one quiet, read-only sync of the reMarkable library (it only
+# downloads). Prints nothing; the log is ~/.local/state/omarkable/rmsync/background.log and a
+# notification shows only when it fails.
+[Unit]
+Description=Quiet sync of the reMarkable library (omarkable-rmsync background --daily)
+ConditionPathExists=%h/.config/omarkable/rmsync/rmapi.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarkable-rmsync background --daily
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=2h

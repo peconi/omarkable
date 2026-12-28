@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=KOReader
+GenericName=Book and PDF reader
+Comment=Read EPUB, PDF, CBZ and DjVu with highlights, notes and dictionary lookup
+Keywords=ebook;epub;pdf;reader;book;comic;cbz;djvu;highlight;
+Exec=koreader %f
+Icon=rocks.koreader.KOReader
+Terminal=false
+StartupWMClass=rocks.koreader.KOReader
+Categories=Office;Viewer;
+MimeType=application/epub+zip;application/pdf;application/x-cbz;application/vnd.comicbook+zip;application/x-mobipocket-ebook;application/x-fb2;application/fb2;image/vnd.djvu;image/x-djvu;application/oxps;text/plain;

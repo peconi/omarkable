@@ -1,0 +1,42 @@
+# omarkable full mode: the desktop on the e-ink panel (seatd, sway, panel bridge).
+# Start order (docs/full-mode.md section 4a): this service starts beside omarkable-storage, not after
+# it. The script does what needs no home (checks, seatd, warming the page cache) while the home opens,
+# then waits for omarkable-storage itself before the first step that reads /home/omk, and starts
+# omarkable-session-home.target, which keeps the stop order (the desktop stops before the home is
+# unmounted). omarkable-session-ready.service (wanted below) is done once the panel shows the desktop;
+# omarkable-boot-ok is ordered after it.
+[Unit]
+Description=omarkable desktop on the e-ink panel
+Documentation=file:///usr/share/doc/omarkable/full-mode.md
+After=systemd-udev-trigger.service systemd-user-sessions.service
+# The session user's runtime dir is logind's (a tmpfs that user-runtime-dir@1000 mounts), so the desktop's
+# sockets are in it before anyone logs in as omk; with the user lingering (the script sets it), no SSH
+# login, runuser or su mounts a new one over them and no logout removes them (docs/full-mode.md 4b).
+After=user-runtime-dir@1000.service
+# The home on the reMarkable's data partition (docs/storage.md); its failure never stops the desktop.
+Wants=omarkable-storage.service omarkable-session-ready.service
+Wants=user-runtime-dir@1000.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# A ready mark left by a run that was killed (no teardown) never counts for this one.
+ExecStartPre=-/usr/bin/rm -f /run/omarkable/panel-ready
+ExecStart=/usr/lib/omarkable/full/session
+# The panel bridge's wake lock after any stop, also one where the script itself was killed (no teardown):
+# a lock left by a dead bridge keeps the tablet from ever sleeping.
+ExecStopPost=-/usr/bin/sh -c 'echo omarkable-panel > /sys/power/wake_unlock 2>/dev/null || true'
+# The desktop's logind session (sway and its apps live in its scope, not in this unit's cgroup), also
+# after a stop where the script was killed and ran no teardown.
+ExecStopPost=-/usr/lib/omarkable/full/session --end-desktop-sessions
+Restart=on-failure
+RestartSec=5
+# A stop is a clean end: the script's TERM trap runs the teardown and exits 143, which without this
+# left the unit failed after every `systemctl stop` or session restart. A crash still restarts.
+SuccessExitStatus=143
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

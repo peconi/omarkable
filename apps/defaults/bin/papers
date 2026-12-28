@@ -1,0 +1,5 @@
+#!/usr/bin/bash
+# omarkable: Papers (Omarchy's document viewer, GTK 4) on the CPU renderer; there is no GPU in light mode
+# and none by default in full mode.
+export GSK_RENDERER=${GSK_RENDERER:-cairo}
+exec /usr/bin/papers "$@"

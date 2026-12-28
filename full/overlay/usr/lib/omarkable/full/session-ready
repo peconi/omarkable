@@ -1,0 +1,19 @@
+#!/bin/sh
+# session-ready: omarkable-session-ready.service, the start's "desktop on the panel" point.
+#
+# Returns once the session script has written /run/omarkable/panel-ready (the panel bridge has visibly
+# driven the panel), so units ordered after this one (omarkable-boot-ok) start only then. Gives up 310 s
+# after the kernel started, the same limit omarkable-boot-ok keeps: boot-ok then checks once more and
+# leaves the start unacknowledged (the deadline timer reboots, U-Boot falls back to the stock OS).
+# docs/full-mode.md section 4a.
+set -u
+within=310
+up() { cut -d. -f1 /proc/uptime; }
+while [ ! -e /run/omarkable/panel-ready ]; do
+  if [ "$(up)" -ge "$within" ]; then
+    echo "session-ready: the panel was not ready within $within s of the start" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+echo "session-ready: the desktop is on the panel at $(cut -d' ' -f1 /proc/uptime) s"

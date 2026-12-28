@@ -1,0 +1,13 @@
+# Rose Pine Dawn, after Omarchy's rose-pine theme (the Dawn palette; its colors.toml is read on the
+# tablet).
+name = "Rose Pine Dawn"
+folder = "rose-pine-dawn-ink"
+upstream = "rose-pine"
+order = 50
+# Rose Pine's "love" rose.
+accent = "red"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true

@@ -1,0 +1,4 @@
+#!/bin/sh
+s=$(cat "$FAKE_DEVCFG/ssid" 2>/dev/null)
+[ -n "$s" ] && printf 'Connected to 00:11:22:33:44:55 (on wlan0)\n\tSSID: %s\n\tfreq: 5180.0\n' "$s"
+exit 0

@@ -1,0 +1,111 @@
+#!/bin/sh
+# omarkable-reboot-to-remarkable: restart the tablet into the reMarkable software (the stock OS).
+# Also installed as omarkable-return-to-remarkable.
+#
+#   omarkable-reboot-to-remarkable            explain, ask to type "reMarkable", switch, reboot
+#   omarkable-reboot-to-remarkable --yes      no question (for a menu that asked already)
+#   omarkable-reboot-to-remarkable --warning  print what the user should know, change nothing
+#   --no-reboot                               only change the boot selection
+#
+# Runs as root (the session's power menu calls it through sudo, see
+# /etc/sudoers.d/20-omarkable-full). omarkable stays installed on its own slot; from the
+# reMarkable side, the full installer's `switch` command brings it back.
+# Exit codes: 0 switched (and reboot queued), 2 usage, 3 refused by a check, 5 cancelled.
+set -eu
+yes=0; reboot=1; warn_only=0
+for a in "$@"; do
+  case $a in
+    --yes) yes=1 ;;
+    --no-reboot) reboot=0 ;;
+    --warning) warn_only=1 ;;
+    *) echo "usage: $0 [--yes] [--no-reboot] [--warning]" >&2; exit 2 ;;
+  esac
+done
+
+# The reMarkable's automatic-update setting, read from its home on the data partition, which
+# omarkable-storage mounts at /run/omarkable/data (docs/storage.md): false, true, absent (the
+# factory default, on) or unknown (the data partition is not mounted).
+XOCHITL_CONF=${OMK_STOCK_XOCHITL_CONF:-/run/omarkable/data/root/.config/remarkable/xochitl.conf}
+stock_auto_update() {
+  [ -r "$XOCHITL_CONF" ] || { echo unknown; return 0; }
+  v=$(sed -n 's/^AutoUpdate=//p' "$XOCHITL_CONF" | tail -n 1)
+  case $v in false | true) echo "$v" ;; '') echo absent ;; *) echo unknown ;; esac
+}
+warning() {   # what the user must know before the reMarkable software runs again
+  au=$(stock_auto_update)
+  if [ "$au" = false ]; then
+    cat <<EOT
+The reMarkable's automatic updates are off (AutoUpdate=false), so its updater leaves omarkable's
+slot alone. Switch them back on only when you leave omarkable for good (install-full.sh auto-update on).
+EOT
+    return 0
+  fi
+  case $au in
+    true) state="are on (AutoUpdate=true)" ;;
+    absent) state="are on (the factory default: AutoUpdate is not set)" ;;
+    *) state="could not be read here (the reMarkable's data partition is not mounted)" ;;
+  esac
+  cat <<EOT
+The reMarkable's automatic updates $state.
+The reMarkable software installs every new release into its spare slot, which is omarkable's: with
+automatic updates on, the next update erases omarkable's system (the installed apps and settings).
+omarkable's home on the reMarkable's data partition and your reMarkable notebooks are not affected.
+  - To keep omarkable: switch automatic updates off in the reMarkable's settings, or over SSH
+    on the reMarkable side:
+      sh /home/root/omarkable/payload/full/install-full.sh auto-update off --execute
+    (the full-mode installer offers this when it installs omarkable).
+  - Leaving omarkable for good: switch them back on the same way (auto-update on).
+  - If an update has replaced omarkable: install it again from the reMarkable side
+    (install-full.sh prepare, install, switch; docs/full-mode.md, "Reinstalling").
+EOT
+}
+if [ "$warn_only" = 1 ]; then warning; exit 0; fi
+[ "$(id -u)" = 0 ] || { echo "refused: run as root (sudo $0)" >&2; exit 3; }
+. /usr/lib/omarkable/full/omk-slot.sh
+
+run=$(omk_root_part)
+stock=$(omk_other_slot "$run")
+pin=/usr/lib/omarkable/full/stock-pin.env
+[ "$(sed -n 's/^omarkable_slot=//p' "$pin")" = "$run" ] || { echo "refused: this is not the slot omarkable was installed on" >&2; exit 3; }
+[ "$(sed -n 's/^stock_slot=//p' "$pin")" = "$stock" ] || { echo "refused: $pin does not name root_$stock as the stock slot" >&2; exit 3; }
+sdev=/dev/mmcblk0p$(omk_slot_partno "$stock")
+if omk_block_busy "${sdev#/dev/}"; then echo "refused: $sdev is in use" >&2; exit 3; fi
+
+# Look at the stock slot read-only (ro,noload never replays its journal).
+m=/run/omarkable/stock-check
+mkdir -p "$m"
+mount -t ext4 -o ro,noload "$sdev" "$m" || { echo "refused: cannot mount $sdev read-only" >&2; exit 3; }
+ok=1
+[ -s "$m/boot/fitImage" ] || ok=0
+grep -q '^NAME="Codex Linux"' "$m/etc/os-release" 2>/dev/null || ok=0
+ver=$(sed -n 's/^IMG_VERSION=//p' "$m/etc/os-release" 2>/dev/null | tr -d '"')
+umount "$m"
+[ "$ok" = 1 ] || { echo "refused: root_$stock does not look like the stock reMarkable OS" >&2; exit 3; }
+
+echo "Next start: reMarkable $ver on root_$stock. omarkable stays on root_$run."
+echo
+warning
+echo
+# A stock update already staged would be applied at the next stock reboot, into omarkable's slot.
+if [ "$(omk_lp_get swu_status)" != 0 ]; then
+  echo "refused: a stock OS update is staged (swu_status=$(omk_lp_get swu_status)); starting stock now would install it over omarkable" >&2
+  exit 3
+fi
+if [ "$yes" != 1 ]; then
+  [ -t 0 ] || { echo "refused: no terminal to confirm on; a menu that asked the user passes --yes" >&2; exit 5; }
+  printf 'Type "reMarkable" to continue: '
+  IFS= read -r ans || ans=
+  [ "$ans" = reMarkable ] || { echo "cancelled"; exit 5; }
+fi
+
+# shellcheck disable=SC2034  # read by omk-slot.sh
+OMK_EXECUTE=1
+[ "$(omk_lp_get "root${stock}_errcnt")" = 0 ] || omk_lp_set "root${stock}_errcnt" 0
+[ "$(omk_lp_get boot_flow)" = regular ] || omk_lp_set boot_flow regular
+# Select first, clear the flag second: interrupted in between, the next start is stock with
+# swu_applied=1, which the stock rm-sanity.sh clears after 60 s (its normal state after an
+# update); the other order could leave omarkable selected without the flag.
+omk_select_slot "$stock"
+omk_lp_set swu_applied 0
+sync
+if [ "$reboot" = 1 ]; then systemctl reboot; else echo "selection changed; reboot to start reMarkable"; fi

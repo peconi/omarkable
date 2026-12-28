@@ -1,0 +1,15 @@
+# omarkable (installed by setup-chroot.sh): after omarchy-themes-backgrounds is installed or upgraded,
+# convert its new and changed stills for the panel ahead of time (`omarkable-theme backgrounds
+# prebuild`, on idle CPU only, as the session user, detached so pacman never waits for it), so a theme
+# switch only points swaybg at a ready file (docs/rootfs.md "Backgrounds"). Without a running session
+# it does nothing; the next session start kicks the same prebuild.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy-themes-backgrounds
+
+[Action]
+Description = omarkable: converting Omarchy's backgrounds for the panel (in the background)
+When = PostTransaction
+Exec = /usr/bin/sh -c "[ -x /usr/local/bin/omarkable-theme ] || exit 0; /usr/local/bin/omarkable-theme backgrounds kick >/dev/null 2>&1; exit 0"

@@ -1,0 +1,25 @@
+{
+  "//": "omarkable: the bar's upstream panels and the services each needs (omarkable-shell-profile). Where a service is missing (light mode, which runs no system services of its own, or a full-mode root without it), the entry with that id in shell.json is replaced by its fallback, or left out when it has none. A fallback may name a service and a fallback of its own: Wi-Fi is upstream's panel with NetworkManager (OMK_BARPANELS_NM=1), omarkable's iwd panel without it (full mode's default), the status item in light mode. A fallback's \"also\" list adds entries right after it: without upstream's battery panel (light mode) the pen gets its own item again, which full mode shows inside that panel (bar/TouchBar.qml). Services: upower (UPower, the battery), networkmanager (NetworkManager, Wi-Fi), iwd (iwd alone, Wi-Fi), bluez (BlueZ, Bluetooth), pipewire (PipeWire with its Bluetooth plugin: sound through Bluetooth headphones, the only output the tablet has), radio (PipeWire as for pipewire and Radio Atlas in ~/.config/omarchy/plugins: apps/radio's globe radio, a third-party Omarchy Shell plugin), radio-in-use (radio, and Radio Atlas's window open or a station playing, not paused: omarkable-radio watch). A \"record\" names the service the entry's plugins[] record needs: Radio Atlas's panel stays loaded with radio, and its globe sits in the tray drawer (shell.json's tray section: the owner, 2026-12-27, always reachable there, the bar's room for the important icons); radio-in-use is still detected, no entry needs it now.",
+  "omarchy.power": {
+    "needs": "upower",
+    "fallback": { "id": "omarkable-battery", "type": "command", "fontSize": 20, "exec": "omarkable-status battery", "interval": 120, "tooltip": "Battery", "onClick": "omarkable-grid power",
+      "also": [{ "id": "omarkable.pen", "fontSize": 20, "interval": 300 }] }
+  },
+  "omarchy.network": {
+    "needs": "networkmanager",
+    "fallback": {
+      "id": "omarkable.wifi", "interval": 60, "needs": "iwd",
+      "fallback": { "id": "omarkable-wifi", "type": "command", "exec": "omarkable-status wifi", "interval": 60, "tooltip": "Wi-Fi", "onClick": "omarkable-grid wifi" }
+    }
+  },
+  "omarchy.bluetooth": {
+    "needs": "bluez"
+  },
+  "omarchy.audio": {
+    "needs": "pipewire"
+  },
+  "akshar.radio-atlas": {
+    "needs": "radio",
+    "record": "radio"
+  }
+}

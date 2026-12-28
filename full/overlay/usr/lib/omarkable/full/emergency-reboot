@@ -1,0 +1,20 @@
+#!/bin/sh
+# emergency-reboot: replaces the emergency and rescue shells in full mode.
+#
+# The root account has no password, so the stock Arch emergency shell would wait at a prompt
+# forever, and the hardware watchdog does not fire while systemd still runs: a start that drops
+# into emergency mode would hang and never count as failed. Like the stock OS (its
+# rm-emergency.sh reboots), full mode reboots instead: the bootloader counts the failed start,
+# and after the allowed attempts it starts the stock reMarkable OS.
+# Create /run/omarkable/hold-emergency (over SSH, if it came up) to stay for debugging.
+echo "<2>omarkable: emergency or rescue mode reached; rebooting in 15 s so the bootloader can fall back" > /dev/kmsg 2>/dev/null
+sleep 15
+if [ -e /run/omarkable/hold-emergency ]; then
+  echo "<2>omarkable: /run/omarkable/hold-emergency exists; not rebooting" > /dev/kmsg 2>/dev/null
+  exec sleep infinity
+fi
+systemctl --no-block reboot 2>/dev/null
+sleep 30
+# systemd did not reboot within 30 s: force it (sync first; the root is the only disk mounted).
+sync
+exec reboot -f

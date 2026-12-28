@@ -1,0 +1,108 @@
+#!/usr/bin/bash
+# omarkable shim for btop, first on the session's PATH (/usr/local/bin): btop that fits a tiled window.
+#
+# btop needs 80 x 24 cells for its default boxes (cpu, mem, net, proc) and below that shows only its
+# "Terminal size too small" screen, whose labels are btop's fixed bright white (\e[1;97m): on the
+# tablet's white page a window at half width (69 columns at Medium) or a third (45) showed an almost
+# empty pane with two numbers. This shim starts the real btop with the largest set of boxes that fits
+# the window, and starts it again with the fitting set when the window changes between those sizes
+# (a window tiled beside it, or closed):
+#   the user's own shown_boxes      when it fits: the real btop with the user's own btop.conf
+#   cpu proc                        60 x 24 (half width)
+#   proc                            44 x 16 (a third)
+#   none fits                       the user's own boxes (btop's screen; its keys 1 to 4 toggle boxes)
+# A smaller set runs from a copy of the user's btop.conf in $XDG_RUNTIME_DIR with only shown_boxes
+# changed (XDG_CONFIG_HOME pointed there, its themes linked to the user's, so the theme stays), so
+# the user's own file and what btop saves into it stay as they are. The minimum sizes are btop's own
+# (Term::get_min_size and the boxes' min_width/min_height in btop 1.4).
+#
+# With any argument, or outside a terminal, it runs the real btop unchanged.
+# Tests: OMK_BTOP_REAL (the real btop), OMK_BTOP_SIZE_FILE (a file with "ROWS COLS", read instead of
+# the terminal, also after SIGWINCH).
+set -u
+real=${OMK_BTOP_REAL:-/usr/bin/btop}
+size_file=${OMK_BTOP_SIZE_FILE:-}
+if [ $# -gt 0 ] || { [ -z "$size_file" ] && ! { [ -t 0 ] && [ -t 1 ]; }; }; then
+  exec "$real" "$@"
+fi
+
+cfg_home=${XDG_CONFIG_HOME:-$HOME/.config}
+user_conf=$cfg_home/btop/btop.conf
+
+user_boxes() {
+  local b=""
+  [ -f "$user_conf" ] && b=$(sed -n 's/^[[:space:]]*shown_boxes[[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$user_conf" | tail -n 1)
+  echo "${b:-cpu mem net proc}"
+}
+
+min_size() {  # BOXES: "COLS ROWS", as btop's Term::get_min_size
+  local b=" $1 " w=0 h=0
+  case $b in *" mem "*|*" net "*) w=36 ;; esac
+  case $b in *" proc "*) w=$((w + 44)) ;; esac
+  case $b in *" cpu "*) [ $w -lt 60 ] && w=60; h=8 ;; esac
+  case $b in
+    *" proc "*) h=$((h + 16)) ;;
+    *) case $b in *" mem "*) h=$((h + 10)) ;; esac
+       case $b in *" net "*) h=$((h + 6)) ;; esac ;;
+  esac
+  echo "$w $h"
+}
+
+window_size() {  # "ROWS COLS"
+  if [ -n "$size_file" ]; then cat "$size_file" 2>/dev/null; else stty size </dev/tty 2>/dev/null; fi
+}
+
+pick() {  # the boxes for the current window
+  local own rows cols b w h
+  own=$(user_boxes)
+  read -r rows cols <<<"$(window_size)"
+  case "${rows:-x}${cols:-x}" in *[!0-9]*) echo "$own"; return ;; esac
+  for b in "$own" "cpu proc" "proc"; do
+    read -r w h <<<"$(min_size "$b")"
+    if [ "$cols" -ge "$w" ] && [ "$rows" -ge "$h" ]; then echo "$b"; return; fi
+  done
+  echo "$own"
+}
+
+work=""
+cleanup() { [ -n "$work" ] && rm -rf "$work"; }
+trap cleanup EXIT
+child=""
+resized=0
+trap 'resized=1' WINCH
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 143' TERM HUP
+# The terminal for btop: an explicit redirection keeps it for the background btop (bash gives a
+# background job /dev/null otherwise). Never </dev/tty: btop reads its stdin's name, and one that
+# starts with /dev/tty makes it take the Linux console's 16-color mode and TTY theme (bright white
+# box titles, invisible on the white page).
+exec 3<&0
+
+while :; do
+  boxes=$(pick)
+  if [ "$boxes" = "$(user_boxes)" ]; then
+    "$real" <&3 &
+  else
+    if [ -z "$work" ]; then
+      work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/omarkable-btop.XXXXXX") || exec "$real"
+      mkdir -p "$work/btop"
+      [ -d "$cfg_home/btop/themes" ] && ln -sfn "$cfg_home/btop/themes" "$work/btop/themes"
+    fi
+    { grep -v '^[[:space:]]*shown_boxes[[:space:]]*=' "$user_conf" 2>/dev/null; echo "shown_boxes = \"$boxes\""; } > "$work/btop/btop.conf"
+    XDG_CONFIG_HOME=$work "$real" <&3 &
+  fi
+  child=$!
+  while :; do
+    resized=0
+    wait "$child"; rc=$?
+    if [ "$resized" = 1 ] && kill -0 "$child" 2>/dev/null; then
+      [ "$(pick)" = "$boxes" ] && continue
+      kill -TERM "$child" 2>/dev/null
+      # Another SIGWINCH can end this wait early too: keep waiting until the old btop is gone, so
+      # two never draw at once.
+      while kill -0 "$child" 2>/dev/null; do wait "$child" 2>/dev/null; done
+      break
+    fi
+    # btop ended by itself (q, or a crash): end with its status.
+    exit "$rc"
+  done
+done

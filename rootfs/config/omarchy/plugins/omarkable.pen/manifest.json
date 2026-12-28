@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "omarkable.pen",
+  "name": "Pen",
+  "version": "1.0.0",
+  "author": "omarkable",
+  "description": "The Marker's battery and whether it charges in its holder",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Pen",
+    "description": "The Marker's battery and whether it charges in its holder",
+    "category": "System",
+    "allowMultiple": false
+  }
+}

@@ -1,0 +1,37 @@
+# omarkable full mode: the large apps, kept on the reMarkable's data partition instead of the 4 GiB
+# system slot (docs/storage.md section 11). The slot holds a lean base (the session, the shell, the
+# panel bridge, the core tools); these live in omarkable/full-apps/ on the data partition, at the
+# same path below it, and appear in their normal places through bind mounts that
+# omarkable-storage.service sets up at every start, after the home.
+#   PATH  PACKAGE  [file]
+# PATH is a directory the package owns entirely, or (with "file") one large file. PACKAGE is "-"
+# for an app installed outside pacman. Only /usr/include, or one or two levels below /opt,
+# /usr/lib, /usr/share or /usr/local/lib/omarkable.
+# The image builder (install-full.sh prepare) moves these out of the image, `install-full.sh
+# storage` puts them on the data partition, and `omarkable-storage apps` moves the ones an older
+# slot still holds. The pacman hooks in /etc/pacman.d/hooks (00- and zz-omarkable-data-apps.hook)
+# name the same paths; full/tests/test-storage.sh checks they match.
+# Why: light mode's default app set is about 1.5 GB larger than the slot's room (Brave 400 MiB,
+# Codex 490 MiB, Claude Code 334 MiB, the compiler 188 MiB, the C headers 187 MiB, measured or
+# from the aarch64 repository on 2026-12-25; the 1Password app 614 MiB, 2026-12-26; cliamp's binary
+# 36 MiB and Node.js's 72 MiB, which cliamp's yt-dlp needs, 2026-12-27), and the data
+# partition has 34 GB free. Every app of 20 MiB or more that has its own directory or one binary is here.
+/opt/brave-bin                       brave-bin
+/opt/1Password                       1password
+/usr/lib/openai-codex                openai-codex
+/usr/lib/claude-code                 claude-code
+/usr/lib/gcc                         gcc
+/usr/include                         -
+/usr/local/lib/omarkable/koreader    -
+/usr/local/lib/omarkable/gurk        -
+/usr/local/lib/omarkable/rmsync      -
+/usr/share/xournalpp                 xournalpp
+/usr/bin/gh                          github-cli     file
+/usr/bin/op                          1password-cli  file
+/usr/bin/gdb                         gdb            file
+/usr/bin/tailscaled                  tailscale      file
+/usr/bin/tailscale                   tailscale      file
+/usr/bin/lazygit                     lazygit        file
+/usr/bin/yazi                        yazi           file
+/usr/bin/node                        nodejs         file
+/usr/bin/cliamp                      cliamp         file

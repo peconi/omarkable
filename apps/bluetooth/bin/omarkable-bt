@@ -1,0 +1,746 @@
+#!/usr/bin/python3
+"""omarkable-bt: Bluetooth keyboards, mice and other devices for omarkable.
+
+Usage (add --json to any command for machine output; the Settings page uses it):
+  omarkable-bt status            hardware, power, paired and connected devices
+  omarkable-bt on | off          bring Bluetooth up (and keep it on for later sessions) or down
+  omarkable-bt scan [SECONDS]    discover nearby devices (default 10 s); --all adds unnamed ones
+  omarkable-bt list              paired devices
+  omarkable-bt pair ADDR         pair, trust and connect; shows the passkey or PIN to type on a
+                                 keyboard (put the device in pairing mode first)
+  omarkable-bt connect ADDR | disconnect ADDR | forget ADDR
+  omarkable-bt bar [--follow]    status for the bar: waybar JSON (text, tooltip, class, alt);
+                                 --text for one plain line; --follow prints a line on each change
+  omarkable-bt autostart         (session) bring Bluetooth up when it was left on
+
+Light mode: talks to the stock OS's bluetoothd (BlueZ) over the system bus that omk-chroot binds
+into the root; the host bus refuses the session user's uid, so every command but `bar` re-runs itself
+as root through sudo (rule /etc/sudoers.d/40-omarkable-bluetooth). Hardware up/down is done by the
+stock-side helper omarkable-bt-hw (/home/root/omarkable/bt, reached through /proc/1/root).
+Full mode (a booted root with its own BlueZ): the radio comes up at boot (omarkable-bluetooth-hw.service
+loads the stock driver, bluetooth.service is upstream's), and on/off is the rfkill soft block through
+upstream's omarchy-bluetooth-power, the same switch the bar's Bluetooth panel moves; systemd-rfkill keeps
+it across restarts.
+Paired HID devices reach sway through uhid: bluetoothd creates the input nodes, udev announces them and
+libinput adds them live.
+Exit codes: 0 ok, 1 failed, 2 usage, 3 Bluetooth is off.
+"""
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+
+SELF = "/usr/local/bin/omarkable-bt"
+SYS = os.environ.get("OMK_BT_SYSFS", "/sys")  # tests point this at a fake tree
+STATE_DIR = os.environ.get("OMK_STATE_DIR", "/var/lib/omarkable/state")
+STATE = os.path.join(STATE_DIR, "bluetooth.conf")
+# Full mode: while this file holds a time in the future, omarkable-bt-pairwindow keeps the adapter
+# pairable (pair opens it for its own pairing); only root writes its folder.
+PAIR_MARKER = os.environ.get("OMK_BT_PAIR_MARKER", "/run/omarkable/bt-pairable-until")
+PAIR_SECONDS = 200   # pair's longest run: 30 s search, 95 s pairing, 30 s connect, 10 s for input
+STOCK_HELPER = "/home/root/omarkable/bt/omarkable-bt-hw"          # seen from the stock side
+LOCAL_HELPER = "/usr/local/lib/omarkable/bluetooth/omarkable-bt-hw"  # booted (full) mode
+BLUEZ = "org.bluez"
+AGENT_PATH = "/org/omarkable/bt/agent"
+SESSION_UNIT = "omarkable-session.service"
+POWER = "omarchy-bluetooth-power"   # upstream's on/off (rfkill soft block), full mode
+ADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+JSON = False
+
+
+def out(obj, text=None):
+    """One result: JSON object/list with --json, else the text (or a readable dump)."""
+    if JSON:
+        print(json.dumps(obj, sort_keys=True), flush=True)
+    elif text is not None:
+        if text:
+            print(text, flush=True)
+    else:
+        print(obj, flush=True)
+
+
+def event(name, **kw):
+    """A progress line (pair): JSON lines with --json, else readable text."""
+    kw["event"] = name
+    if JSON:
+        print(json.dumps(kw, sort_keys=True), flush=True)
+    elif name in ("passkey", "pin"):
+        print("Type %s on the keyboard, then press Enter" % kw[name], flush=True)
+    elif name == "confirm":
+        print("Passkey %s (accepted)" % kw["passkey"], flush=True)
+    else:
+        print("%s: %s" % (name, " ".join("%s=%s" % (k, v) for k, v in sorted(kw.items()) if k != "event")), flush=True)
+
+
+def die(msg, code=1):
+    if JSON:
+        print(json.dumps({"error": msg}), flush=True)
+    print("omarkable-bt: " + msg, file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- sysfs (no root, no D-Bus)
+
+def hci_present():
+    return os.path.exists(SYS + "/class/bluetooth/hci0")
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def bits(mask):
+    """A sysfs capability bitmap (hex words, most significant first) as one integer."""
+    word = 64 if sys.maxsize > 2 ** 32 else 32
+    try:
+        return int("".join(w.rjust(word // 4, "0") for w in mask.split()) or "0", 16)
+    except ValueError:
+        return 0
+
+
+def bt_input_devices():
+    """Input devices created for Bluetooth HID (bus 0005), grouped per remote device (uniq)."""
+    groups = {}
+    base = SYS + "/class/input"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    for n in names:
+        if not n.startswith("input"):
+            continue
+        d = os.path.join(base, n)
+        if read(os.path.join(d, "id/bustype")) != "0005":
+            continue
+        uniq = read(os.path.join(d, "uniq")).upper()
+        name = read(os.path.join(d, "name"))
+        rel = bits(read(os.path.join(d, "capabilities/rel"), "0"))
+        key = bits(read(os.path.join(d, "capabilities/key"), "0"))
+        # REL_X (0) and REL_Y (1): a pointer; KEY_A (30) and KEY_Z (44): a keyboard.
+        kind = "pointer" if rel & 3 == 3 else ("keyboard" if (key >> 30) & 1 and (key >> 44) & 1 else "other")
+        g = groups.setdefault(uniq or name, {"address": uniq, "names": set(), "kinds": set()})
+        g["names"].add(name)
+        g["kinds"].add(kind)
+    res = []
+    for g in groups.values():
+        name = sorted(g["names"], key=len)[0] if g["names"] else ""
+        kinds = sorted(k for k in g["kinds"] if k != "other") or ["other"]
+        res.append({"address": g["address"], "name": name, "kinds": kinds})
+    return sorted(res, key=lambda x: x["name"])
+
+
+def bar_state():
+    if not hci_present() or rfkill_soft():
+        return {"text": "", "tooltip": "Bluetooth off", "class": "off", "alt": "off"}
+    devs = bt_input_devices()
+    if devs:
+        names = [d["name"] for d in devs]
+        text = names[0] if len(names) == 1 else "%d devices" % len(names)
+        return {"text": text, "tooltip": "Bluetooth: " + ", ".join(names), "class": "connected", "alt": "connected"}
+    return {"text": "", "tooltip": "Bluetooth on, nothing connected", "class": "on", "alt": "on"}
+
+
+def cmd_bar(args):
+    plain = "--text" in args
+
+    def show(st):
+        if plain:
+            print({"off": "BT off", "on": "BT on"}.get(st["class"], "BT " + st["text"]), flush=True)
+        else:
+            print(json.dumps(st, sort_keys=True), flush=True)
+
+    if "--follow" not in args:
+        show(bar_state())
+        return
+    last = None
+    while True:
+        st = bar_state()
+        if st != last:
+            show(st)
+            last = st
+        time.sleep(3)
+
+
+# ---------------------------------------------------------------- root, state and the helper
+
+def become_root(argv):
+    if os.geteuid() == 0:
+        return
+    exe = SELF if os.path.realpath(sys.argv[0]) == os.path.realpath(SELF) else os.path.realpath(sys.argv[0])
+    try:
+        os.execvp("sudo", ["sudo", "-n", exe] + argv)
+    except OSError as e:
+        die("cannot run sudo: %s" % e)
+
+
+def in_chroot():
+    try:
+        a, b = os.stat("/"), os.stat("/proc/1/root")
+        return (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino)
+    except OSError:
+        return False
+
+
+def helper(*args, check=True):
+    if in_chroot():
+        cmd = ["chroot", "/proc/1/root", STOCK_HELPER] + list(args)
+    else:
+        cmd = [LOCAL_HELPER] + list(args)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if check and r.returncode != 0:
+        die("helper %s failed: %s" % (args[0], (r.stderr or r.stdout).strip()[-400:]))
+    return r
+
+
+def state_enabled():
+    for line in read(STATE).splitlines():
+        if line.strip() == "OMK_BT_ENABLED=1":
+            return True
+    return False
+
+
+def set_state(enabled):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".omk-new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# omarkable-bt: Bluetooth comes up with the session when 1\nOMK_BT_ENABLED=%d\n" % (1 if enabled else 0))
+    os.replace(tmp, STATE)
+
+
+def booted():
+    """A booted root (full mode) with its own BlueZ, as opposed to light mode's chroot on the
+    reMarkable OS: systemd is PID 1 of this root and bluetoothd's unit is installed here."""
+    return (not in_chroot() and os.path.isdir("/run/systemd/system")
+            and os.path.exists("/usr/lib/systemd/system/bluetooth.service"))
+
+
+def rfkill_soft():
+    """The soft-block state of the Bluetooth radios (True = blocked), None while none is registered."""
+    base = SYS + "/class/rfkill"
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    soft = [read(os.path.join(base, n, "soft")) == "1" for n in names
+            if read(os.path.join(base, n, "type")) == "bluetooth"]
+    return None if not soft else all(soft)
+
+
+def enabled():
+    """Bluetooth is switched on: full mode, the radio registered and not soft-blocked (the state
+    upstream's switch keeps); light mode, the session's own record (omarkable-bt on)."""
+    if booted():
+        return rfkill_soft() is False
+    return state_enabled()
+
+
+def run_power(arg):
+    """Upstream's on/off (omarchy-bluetooth-power): the rfkill soft block, then bluetoothd's AutoEnable."""
+    try:
+        return subprocess.run([POWER, arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              timeout=20).returncode
+    except (OSError, subprocess.SubprocessError):
+        cmd = ["rfkill", "unblock" if arg == "on" else "block", "bluetooth"]
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def session_active():
+    if in_chroot():
+        cmd = ["chroot", "/proc/1/root", "systemctl", "is-active", "-q", SESSION_UNIT]
+    else:
+        cmd = ["systemctl", "is-active", "-q", SESSION_UNIT]
+    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+# ---------------------------------------------------------------- D-Bus (BlueZ)
+
+class Bluez:
+    def __init__(self):
+        from gi.repository import Gio, GLib  # noqa: E402 (only root commands need it)
+        self.Gio, self.GLib = Gio, GLib
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error as e:
+            raise BluezError("no system bus: %s" % e.message)
+        # org.bluez is D-Bus activatable: never poke it unless bluetoothd already runs.
+        owner = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                   "NameHasOwner", GLib.Variant("(s)", (BLUEZ,)), None,
+                                   Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        if not owner:
+            raise BluezDown("bluetoothd is not running (omarkable-bt on)")
+
+    def call(self, path, iface, method, args=None, timeout=25000):
+        try:
+            v = self.bus.call_sync(BLUEZ, path, iface, method, args, None, self.Gio.DBusCallFlags.NONE, timeout, None)
+            return v.unpack() if v is not None else None
+        except self.GLib.Error as e:
+            raise BluezError(e.message)
+
+    def objects(self):
+        return self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+
+    def adapter(self):
+        objs = self.objects()
+        paths = sorted(p for p, i in objs.items() if "org.bluez.Adapter1" in i)
+        if not paths:
+            raise BluezDown("no Bluetooth adapter")
+        p = "/org/bluez/hci0" if "/org/bluez/hci0" in paths else paths[0]
+        return p, objs[p]["org.bluez.Adapter1"]
+
+    def set_prop(self, path, iface, name, value):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set",
+                  self.GLib.Variant("(ssv)", (iface, name, value)))
+
+    def devices(self):
+        res = []
+        for p, ifs in self.objects().items():
+            d = ifs.get("org.bluez.Device1")
+            if d is None:
+                continue
+            res.append(device_info(p, d, ifs.get("org.bluez.Battery1")))
+        return res
+
+    def device_path(self, addr):
+        for p, ifs in self.objects().items():
+            d = ifs.get("org.bluez.Device1")
+            if d and d.get("Address", "").upper() == addr.upper():
+                return p
+        return None
+
+    def loop_for(self, seconds, until=None):
+        """Run the main loop for up to SECONDS, or until until() is true (checked every 0.2 s)."""
+        loop = self.GLib.MainLoop()
+        end = time.monotonic() + seconds
+
+        def tick():
+            if (until and until()) or time.monotonic() >= end:
+                loop.quit()
+                return False
+            return True
+        self.GLib.timeout_add(200, tick)
+        loop.run()
+
+
+class BluezError(Exception):
+    pass
+
+
+class BluezDown(BluezError):
+    pass
+
+
+def kind_of(d):
+    """keyboard, mouse, gamepad, audio, phone, computer or other, from the icon BlueZ derived,
+    the LE appearance or the classic Class of Device (major 5 = peripheral, minor bits 7-6)."""
+    icon = d.get("Icon", "")
+    app = d.get("Appearance", 0)
+    cls = d.get("Class", 0)
+    major, periph = (cls >> 8) & 0x1F, (cls >> 6) & 0x3
+    if icon == "input-keyboard" or app == 0x3C1 or (major == 5 and periph in (1, 3)):
+        return "keyboard"
+    if icon in ("input-mouse", "input-tablet") or app in (0x3C2, 0x3C5) or (major == 5 and periph == 2):
+        return "mouse"
+    if icon == "input-gaming" or app in (0x3C3, 0x3C4):
+        return "gamepad"
+    if icon.startswith("audio") or major == 4:
+        return "audio"
+    if icon == "phone" or major == 2:
+        return "phone"
+    if icon == "computer" or major == 1:
+        return "computer"
+    return "other"
+
+
+def device_info(path, d, battery=None):
+    info = {
+        "address": d.get("Address", ""),
+        "name": d.get("Name", ""),        # Alias falls back to the address; leave unnamed ones empty
+        "kind": kind_of(d),
+        "paired": bool(d.get("Paired") or d.get("Bonded")),
+        "trusted": bool(d.get("Trusted")),
+        "connected": bool(d.get("Connected")),
+        "rssi": d.get("RSSI"),
+        "path": path,
+    }
+    if battery and "Percentage" in battery:
+        info["battery"] = battery["Percentage"]
+    return info
+
+
+def need_addr(args):
+    if not args or not ADDR_RE.match(args[0]):
+        die("give a device address like 12:34:56:78:9A:BC (see omarkable-bt scan)", 2)
+    return args[0].upper()
+
+
+def ensure_up(bz=None):
+    if not hci_present() or (booted() and rfkill_soft()):
+        die("Bluetooth is off (omarkable-bt on)", 3)
+    bz = bz or Bluez()
+    path, props = bz.adapter()
+    if not props.get("Powered"):
+        bz.set_prop(path, "org.bluez.Adapter1", "Powered", bz.GLib.Variant("b", True))
+    return bz, path
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(_args):
+    st = {"enabled": enabled(), "hardware": "up" if hci_present() else "down",
+          "powered": False, "discovering": False, "connected": [], "paired": 0, "input": bt_input_devices()}
+    if hci_present():
+        try:
+            bz = Bluez()
+            _, props = bz.adapter()
+            st["powered"] = bool(props.get("Powered"))
+            st["discovering"] = bool(props.get("Discovering"))
+            devs = bz.devices()
+            st["paired"] = sum(1 for d in devs if d["paired"])
+            st["connected"] = [strip(d) for d in devs if d["connected"]]
+        except BluezError as e:
+            st["error"] = str(e)
+    text = "Bluetooth %s%s" % ("on" if st["powered"] else ("off" if st["hardware"] == "down" else "up, not powered"),
+                               "" if st["enabled"] else " (not kept on)")
+    lines = [text, "paired devices: %d" % st["paired"]]
+    lines += ["connected: %s (%s)" % (d["name"] or d["address"], d["kind"]) for d in st["connected"]]
+    out(st, "\n".join(lines))
+
+
+def strip(d):
+    return {k: v for k, v in d.items() if k != "path" and v is not None}
+
+
+def cmd_on(_args):
+    if booted():
+        if not hci_present():
+            die("no Bluetooth controller (is omarkable-bluetooth-hw.service running?)")
+        if run_power("on") != 0:
+            die("Bluetooth did not come on (%s on)" % POWER)
+    else:
+        set_state(True)
+        helper("up", "--session") if session_active() else helper("up")
+    ensure_up()
+    out({"ok": True, "powered": True}, "Bluetooth on")
+
+
+def cmd_off(_args):
+    if booted():
+        if run_power("off") != 0:
+            die("Bluetooth did not go off (%s off)" % POWER)
+    else:
+        set_state(False)
+        if hci_present():
+            helper("down")
+    out({"ok": True, "powered": False}, "Bluetooth off")
+
+
+def cmd_autostart(_args):
+    # Full mode: the system brings the radio up at boot and systemd-rfkill restores the user's on/off.
+    if booted() or not state_enabled():
+        return
+    helper("up", "--session") if session_active() else helper("up")
+
+
+def cmd_scan(args):
+    secs = 10
+    nums = [a for a in args if a.isdigit()]
+    if nums:
+        secs = max(3, min(60, int(nums[0])))
+    bz, path = ensure_up()
+    G = bz.GLib
+    try:
+        bz.call(path, "org.bluez.Adapter1", "SetDiscoveryFilter",
+                G.Variant("(a{sv})", ({"Transport": G.Variant("s", "auto"), "DuplicateData": G.Variant("b", False)},)))
+    except BluezError:
+        pass
+    started = time.monotonic()
+    try:
+        bz.call(path, "org.bluez.Adapter1", "StartDiscovery")
+    except BluezError as e:
+        if "InProgress" not in str(e):
+            die("scan failed: %s" % e)
+    bz.loop_for(secs)
+    devs = bz.devices()  # before StopDiscovery: BlueZ drops RSSI when discovery ends
+    try:
+        bz.call(path, "org.bluez.Adapter1", "StopDiscovery")
+    except BluezError:
+        pass
+    # Seen in this scan: RSSI is set while discovery saw the device; paired ones are always listed.
+    seen = [d for d in devs if d["rssi"] is not None or d["paired"]]
+    if "--all" not in args:
+        seen = [d for d in seen if d["name"] or d["paired"]]
+    order = {"keyboard": 0, "mouse": 1, "gamepad": 2, "audio": 3}
+    seen.sort(key=lambda d: (order.get(d["kind"], 9), -(d["rssi"] or -999), d["name"]))
+    res = [strip(d) for d in seen]
+    lines = ["%-17s %4s %-8s %s%s" % (d["address"], d.get("rssi", ""), d["kind"], d["name"] or "(unnamed)",
+                                      " [paired]" if d["paired"] else "") for d in res]
+    out({"seconds": round(time.monotonic() - started, 1), "devices": res}, "\n".join(lines) or "nothing found")
+
+
+def cmd_list(_args):
+    bz, _ = ensure_up()
+    res = [strip(d) for d in bz.devices() if d["paired"]]
+    res.sort(key=lambda d: d["name"])
+    lines = ["%-17s %-8s %s%s%s" % (d["address"], d["kind"], d["name"] or "(unnamed)",
+                                    " [connected]" if d["connected"] else "",
+                                    " battery %d%%" % d["battery"] if "battery" in d else "") for d in res]
+    out(res, "\n".join(lines) or "no paired devices")
+
+
+def cmd_simple(method, args):
+    addr = need_addr(args)
+    bz, path = ensure_up()
+    dpath = bz.device_path(addr)
+    if not dpath:
+        die("unknown device %s (scan first, or pair it)" % addr)
+    try:
+        if method == "forget":
+            bz.call(path, "org.bluez.Adapter1", "RemoveDevice", bz.GLib.Variant("(o)", (dpath,)))
+        elif method == "connect":
+            bz.call(dpath, "org.bluez.Device1", "Connect", timeout=30000)
+        else:
+            bz.call(dpath, "org.bluez.Device1", "Disconnect")
+    except BluezError as e:
+        if not (method == "connect" and "AlreadyConnected" in str(e)):
+            die("%s failed: %s" % (method, e))
+    if method == "connect":
+        devs = wait_input(addr, 8)
+        out({"ok": True, "address": addr, "input": devs},
+            "connected %s%s" % (addr, "; input: " + ", ".join(d["name"] for d in devs) if devs else ""))
+    else:
+        out({"ok": True, "address": addr}, "%s %s" % ({"forget": "forgot", "disconnect": "disconnected"}[method], addr))
+
+
+def wait_input(addr, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        devs = [d for d in bt_input_devices() if d["address"] == addr.upper()]
+        if devs or time.monotonic() >= end:
+            return devs
+        time.sleep(0.3)
+
+
+AGENT_XML = """<node><interface name="org.bluez.Agent1">
+<method name="Release"/>
+<method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+<method name="DisplayPinCode"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+<method name="DisplayPasskey"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="q" direction="in"/></method>
+<method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+<method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+<method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="Cancel"/>
+</interface></node>"""
+
+
+class Agent:
+    """KeyboardDisplay agent for one pairing: shows the passkey or PIN a keyboard must type, accepts
+    the device being paired (target) and trusted paired devices, rejects everything else."""
+
+    def __init__(self, bz, target_path=None):
+        self.bz, self.target = bz, target_path
+        G, Gio = bz.GLib, bz.Gio
+        node = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+        self.reg = bz.bus.register_object(AGENT_PATH, node.interfaces[0], self.on_call, None, None)
+        bz.call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent",
+                G.Variant("(os)", (AGENT_PATH, "KeyboardDisplay")))
+        try:
+            bz.call("/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", G.Variant("(o)", (AGENT_PATH,)))
+        except BluezError:
+            pass
+
+    def close(self):
+        try:
+            self.bz.call("/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent",
+                         self.bz.GLib.Variant("(o)", (AGENT_PATH,)))
+        except BluezError:
+            pass
+        self.bz.bus.unregister_object(self.reg)
+
+    def allowed(self, dev):
+        if self.target and dev == self.target:
+            return True
+        try:
+            props = self.bz.call(dev, "org.freedesktop.DBus.Properties", "GetAll",
+                                 self.bz.GLib.Variant("(s)", ("org.bluez.Device1",)))[0]
+            return bool(props.get("Trusted") and (props.get("Paired") or props.get("Bonded")))
+        except BluezError:
+            return False
+
+    def addr(self, dev):
+        m = re.search(r"dev_([0-9A-F_]{17})$", dev)
+        return m.group(1).replace("_", ":") if m else dev
+
+    def on_call(self, _conn, _sender, _path, _iface, method, params, inv):
+        G = self.bz.GLib
+        a = params.unpack() if params is not None else ()
+        reject = lambda: inv.return_dbus_error("org.bluez.Error.Rejected", "rejected by omarkable-bt")  # noqa: E731
+        if method in ("Release", "Cancel"):
+            if method == "Cancel":
+                event("cancelled")
+            inv.return_value(None)
+        elif method == "RequestPinCode":
+            if not self.allowed(a[0]):
+                return reject()
+            pin = "%06d" % random.SystemRandom().randrange(0, 1000000)
+            event("pin", address=self.addr(a[0]), pin=pin)
+            inv.return_value(G.Variant("(s)", (pin,)))
+        elif method == "DisplayPinCode":
+            event("pin", address=self.addr(a[0]), pin=a[1])
+            inv.return_value(None)
+        elif method == "RequestPasskey":
+            if not self.allowed(a[0]):
+                return reject()
+            pk = random.SystemRandom().randrange(0, 1000000)
+            event("passkey", address=self.addr(a[0]), passkey="%06d" % pk, entered=0)
+            inv.return_value(G.Variant("(u)", (pk,)))
+        elif method == "DisplayPasskey":
+            event("passkey", address=self.addr(a[0]), passkey="%06d" % a[1], entered=a[2])
+            inv.return_value(None)
+        elif method == "RequestConfirmation":
+            # Numeric comparison: the user asked to pair exactly this device, so accept and show it.
+            if not self.allowed(a[0]):
+                return reject()
+            event("confirm", address=self.addr(a[0]), passkey="%06d" % a[1])
+            inv.return_value(None)
+        elif method in ("RequestAuthorization", "AuthorizeService"):
+            if self.allowed(a[0]):
+                inv.return_value(None)
+            else:
+                reject()
+        else:
+            inv.return_dbus_error("org.bluez.Error.Rejected", "unknown method")
+
+
+def open_pair_window(seconds=PAIR_SECONDS):
+    """Tell omarkable-bt-pairwindow (full mode) that a pairing the user started runs until now + seconds."""
+    try:
+        os.makedirs(os.path.dirname(PAIR_MARKER), exist_ok=True)
+        tmp = PAIR_MARKER + ".%d" % os.getpid()
+        with open(tmp, "w") as f:
+            f.write("%d\n" % (time.time() + seconds))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, PAIR_MARKER)
+    except OSError:
+        pass
+
+
+def close_pair_window():
+    try:
+        os.unlink(PAIR_MARKER)
+    except OSError:
+        pass
+
+
+def cmd_pair(args):
+    addr = need_addr(args)
+    bz, apath = ensure_up()
+    G = bz.GLib
+    was_pairable = bool(bz.adapter()[1].get("Pairable"))
+    if booted():
+        open_pair_window()
+    bz.set_prop(apath, "org.bluez.Adapter1", "Pairable", G.Variant("b", True))
+    try:
+        pair_device(bz, apath, addr)
+    finally:
+        if not was_pairable:
+            try:
+                bz.set_prop(apath, "org.bluez.Adapter1", "Pairable", G.Variant("b", False))
+            except BluezError:
+                pass
+        if booted():
+            close_pair_window()
+
+
+def pair_device(bz, apath, addr):
+    G = bz.GLib
+    dpath = bz.device_path(addr)
+    if not dpath:
+        event("searching", address=addr)
+        try:
+            bz.call(apath, "org.bluez.Adapter1", "StartDiscovery")
+        except BluezError:
+            pass
+        bz.loop_for(30, until=lambda: bz.device_path(addr) is not None)
+        dpath = bz.device_path(addr)
+        try:
+            bz.call(apath, "org.bluez.Adapter1", "StopDiscovery")
+        except BluezError:
+            pass
+        if not dpath:
+            die("%s not found: is it in pairing mode and near the tablet?" % addr)
+    agent = Agent(bz, dpath)
+    try:
+        props = bz.call(dpath, "org.freedesktop.DBus.Properties", "GetAll", G.Variant("(s)", ("org.bluez.Device1",)))[0]
+        name = props.get("Name", "")
+        if not (props.get("Paired") or props.get("Bonded")):
+            event("pairing", address=addr, name=name)
+            result = {}
+
+            def done(conn, res, _data):
+                try:
+                    conn.call_finish(res)
+                    result["ok"] = True
+                except G.Error as e:
+                    result["err"] = e.message
+            bz.bus.call(BLUEZ, dpath, "org.bluez.Device1", "Pair", None, None, bz.Gio.DBusCallFlags.NONE,
+                        90000, None, done, None)
+            bz.loop_for(95, until=lambda: result)
+            if not result.get("ok"):
+                die("pairing failed: %s" % result.get("err", "timed out"))
+        event("paired", address=addr, name=name)
+        bz.set_prop(dpath, "org.bluez.Device1", "Trusted", G.Variant("b", True))
+        try:
+            bz.call(dpath, "org.bluez.Device1", "Connect", timeout=30000)
+        except BluezError as e:
+            if "AlreadyConnected" not in str(e) and "InProgress" not in str(e):
+                die("paired, but connecting failed: %s (wake the device, then: omarkable-bt connect %s)" % (e, addr))
+        devs = wait_input(addr, 10)
+        event("connected", address=addr, name=name, input=devs)
+    finally:
+        agent.close()
+
+
+COMMANDS = {
+    "status": cmd_status, "on": cmd_on, "off": cmd_off, "scan": cmd_scan, "list": cmd_list,
+    "pair": cmd_pair, "autostart": cmd_autostart,
+    "connect": lambda a: cmd_simple("connect", a), "disconnect": lambda a: cmd_simple("disconnect", a),
+    "forget": lambda a: cmd_simple("forget", a),
+}
+
+
+def main(argv):
+    global JSON
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    JSON = "--json" in argv
+    args = [a for a in argv if a != "--json"]
+    cmd, rest = args[0], args[1:]
+    if cmd == "bar":
+        cmd_bar(rest)
+        return 0
+    if cmd not in COMMANDS:
+        die("unknown command %s (omarkable-bt --help)" % cmd, 2)
+    become_root(argv)
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        COMMANDS[cmd](rest)
+    except BluezDown as e:
+        die(str(e), 3)
+    except BluezError as e:
+        die(str(e))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

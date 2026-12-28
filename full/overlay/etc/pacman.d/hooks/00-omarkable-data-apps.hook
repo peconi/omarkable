@@ -1,0 +1,36 @@
+# omarkable full mode: before pacman changes one of the apps kept on the reMarkable's data
+# partition (the targets are full/lib/data-apps.txt's paths, a directory with "/*"; full/tests/
+# test-storage.sh checks they match): a directory must be bound from the data partition, or pacman
+# would write it into the 4 GiB system slot, and a bound file is unbound so that pacman can
+# replace it (zz-omarkable-data-apps.hook moves it back afterwards). docs/storage.md section 11.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = opt/brave-bin/*
+Target = opt/1Password/*
+Target = usr/lib/openai-codex/*
+Target = usr/lib/claude-code/*
+Target = usr/lib/gcc/*
+Target = usr/include/*
+Target = usr/local/lib/omarkable/koreader/*
+Target = usr/local/lib/omarkable/gurk/*
+Target = usr/local/lib/omarkable/rmsync/*
+Target = usr/share/xournalpp/*
+Target = usr/bin/gh
+Target = usr/bin/op
+Target = usr/bin/gdb
+Target = usr/bin/tailscaled
+Target = usr/bin/tailscale
+Target = usr/bin/lazygit
+Target = usr/bin/yazi
+Target = usr/bin/node
+Target = usr/bin/cliamp
+
+[Action]
+Description = Checking the apps on the reMarkable's data partition...
+When = PreTransaction
+Exec = /usr/bin/omarkable-storage apps-guard
+NeedsTargets
+AbortOnFail

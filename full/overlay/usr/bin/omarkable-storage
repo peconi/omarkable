@@ -1,0 +1,779 @@
+#!/usr/bin/bash
+# omarkable-storage: where full mode keeps the session user's home (docs/storage.md).
+#
+# The 4 GiB slot holds the system; the home of the session user (omk), with the reMarkable sync's
+# token and mirror, the browser's profile and every cache, lives on the reMarkable's own 48 GB data
+# partition (the stock /home, encrypted with a key only this tablet's CAAM unseals). Full mode opens
+# it the way the reMarkable software does at every start: the stock tee-supplicant and homekey,
+# run from the reMarkable slot mounted read-only, load the stock key, and dm-crypt maps the
+# partition with it (never `keystore init` or `homecryptor`, which can provision keys or encrypt).
+# Only omarkable/ on that partition is written: full-home/omk is bound to /home/omk,
+# full-cache/pacman to /var/cache/pacman/pkg, and full-apps/<dir> to each app directory in
+# data-apps.txt (Codex and 1Password, too large for the slot).
+#
+#   omarkable-storage status [--json]   where the home lives, free space, what is left in the slot
+#   omarkable-storage setup             move /home/omk to the data partition (plan; then
+#                                       --execute --plan-id ID --confirm "HOME root_b")
+#   omarkable-storage free-old          remove the old copy of /home/omk and the package cache
+#                                       from the slot, after checking the copy and the reMarkable
+#                                       sync (plan; then --execute --plan-id ID --confirm "FREE root_b")
+#   omarkable-storage apps              move the app directories of data-apps.txt that are still in
+#                                       the slot to the data partition (plan; then --execute
+#                                       --plan-id ID --confirm "APPS root_b")
+#   omarkable-storage retry             forget an earlier failed unlock and try again
+#   omarkable-storage bar               one short warning for the bar (empty when all is well)
+#   omarkable-storage boot | shutdown   omarkable-storage.service (at start and at shutdown)
+#   omarkable-storage ensure-home       the session's last check before it starts the desktop
+#   omarkable-storage apps-guard        pacman hook before a transaction: refuse to write an app
+#                                       directory of data-apps.txt while it is not bound; unbind a
+#                                       bound file the transaction replaces
+#   omarkable-storage apps-post         pacman hook after it: move a file entry pacman wrote into
+#                                       the slot to the data partition, bind it
+#
+# The start never hangs and never stops the desktop: every step has a time limit, and when the
+# data partition cannot be used the session gets a small temporary home (tmpfs) and the bar says
+# so. A failed unlock is not retried at the next start (each failed key login counts against the
+# reMarkable's key store) until `omarkable-storage retry`.
+# Exit codes: 0 done (or plan printed, or nothing to do), 2 usage, 3 refused by a check, 4 plan id
+# mismatch, 5 confirmation missing or wrong, 6 a step or the check after it failed.
+set -u
+# --help first: it needs no data partition or library (tools/render-commands.py runs it on a computer).
+case ${1:-} in -h | --help) sed -n '2,/^set -u/p' "$0" | sed -e '/^set -u/d' -e 's/^# \{0,1\}//'; exit 0 ;; esac
+R=${OMK_STORAGE_ROOT:-}   # empty on a tablet; a fake tree in tests (full/tests/test-storage.sh)
+if [ -n "$R" ] && [ ! -f "$R/fake-tablet" ]; then echo "refused: OMK_STORAGE_ROOT must point at a fake tree" >&2; exit 2; fi
+LIB=${OMK_STORAGE_LIB:-/usr/lib/omarkable/full/omk-storage.sh}
+# shellcheck source=full/lib/omk-storage.sh
+. "$LIB" || { echo "omarkable-storage: missing $LIB" >&2; exit 2; }
+
+U=$OMK_STORAGE_USER
+RUN=$R/run/omarkable
+STATE_FILE=$RUN/storage.state
+DATA_MNT=$RUN/data            # the data partition (the reMarkable's /home)
+SLOT_VIEW=$RUN/storage-slot   # / bound here without submounts: the slot's own /home/omk
+STOCK_MNT=$RUN/storage-stock  # the reMarkable slot, read-only, while it unlocks the partition
+VAR=$R/var/lib/omarkable/storage
+FAILED=$VAR/unlock-failed
+SKEL=$VAR/skel                # small config files for a temporary home
+LOGDIR=$R/var/log/omarkable
+LOG=$LOGDIR/storage.log
+MAPPER_NAME=omarkable-rmhome
+MAPPER=$R/dev/mapper/$MAPPER_NAME
+HOME_DIR=$R/home/$U
+PACMAN_DIR=$R/var/cache/pacman/pkg
+APPS_LIST=$R/usr/lib/omarkable/full/data-apps.txt   # app directories kept on the data partition
+UNLOCK_TIMEOUT=${OMK_STORAGE_UNLOCK_TIMEOUT:-60}
+TEMP_HOME_SIZE=256m
+PHRASE_SETUP="HOME root_b"; PHRASE_FREE="FREE root_b"; PHRASE_APPS="APPS root_b"
+
+mkdir -p "$LOGDIR" "$RUN" 2>/dev/null
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null; }
+say() { printf '%s\n' "$*"; log "$*"; }
+uid_of() { if [ -n "$R" ] && [ -n "${OMK_STORAGE_TEST_UID:-}" ]; then echo "$OMK_STORAGE_TEST_UID"; else id -u "$U" 2>/dev/null || echo 1000; fi; }
+gid_of() { if [ -n "$R" ] && [ -n "${OMK_STORAGE_TEST_GID:-}" ]; then echo "$OMK_STORAGE_TEST_GID"; else id -g "$U" 2>/dev/null || echo 1000; fi; }
+is_mnt() { mountpoint -q "$1" 2>/dev/null; }
+env_value() { omk_storage_env_value "$R/"; }
+slot_free_kb() { df -Pk "$R/" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
+mb() { echo $(( ${1:-0} / 1024 )); }
+
+# The partition of the reMarkable software: the root slot this system did not start from.
+stock_dev() {
+  case $(grep -o 'root=[^ ]*' "$R/proc/cmdline" 2>/dev/null) in
+    root=/dev/mmcblk0p3) echo /dev/mmcblk0p2 ;;
+    root=/dev/mmcblk0p2) echo /dev/mmcblk0p3 ;;
+    *) return 1 ;;
+  esac
+}
+# The data partition, by its GPT name: mmcblk0p5 is "home" on the Paper Pro.
+data_dev_ok() { grep -q '^PARTNAME=home$' "$R/sys/class/block/mmcblk0p5/uevent" 2>/dev/null; }
+
+write_state() {   # state reason
+  {
+    echo "OMK_STORAGE_STATE=$1"
+    echo "OMK_STORAGE_REASON=\"$2\""
+    echo "OMK_STORAGE_SINCE=$(date '+%F %T')"
+  } > "$STATE_FILE.new" && mv -f "$STATE_FILE.new" "$STATE_FILE"
+  log "state: $1${2:+ ($2)}"
+}
+state_get() { sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tr -d '"' | sed -n '1p'; }
+
+# ------------------------------------------------------------------ unlocking the data partition
+# Inside a private mount namespace (unshare -m): every mount below vanishes with it.
+# The supplicant's pid is global: the EXIT trap runs after unlock_ns has returned.
+UNLOCK_SUPP=
+cleanup_ns() {
+  local m=$STOCK_MNT x
+  if [ -n "${UNLOCK_SUPP:-}" ]; then kill "$UNLOCK_SUPP" 2>/dev/null; sleep 1; kill -9 "$UNLOCK_SUPP" 2>/dev/null; fi
+  sync
+  for x in "$m/data" "$m/tmp" "$m/run" "$m/dev" "$m/sys" "$m/proc" "$m"; do is_mnt "$x" && { umount "$x" || log "unlock: could not unmount $x"; }; done
+  return 0
+}
+unlock_ns() {   # stock_dev
+  local m=$STOCK_MNT
+  trap 'cleanup_ns; exit 1' TERM INT HUP
+  trap cleanup_ns EXIT
+  mkdir -p "$m"
+  mount -t ext4 -o ro,noload "$1" "$m" || { log "unlock: cannot mount the reMarkable slot $1 read-only"; return 1; }
+  [ -x "$m/usr/sbin/homekey" ] && [ -x "$m/usr/sbin/tee-supplicant" ] || { log "unlock: the reMarkable slot has no homekey or tee-supplicant"; return 1; }
+  mount -t proc proc "$m/proc" && mount -t sysfs sys "$m/sys" && mount -t devtmpfs dev "$m/dev" \
+    && mount -t tmpfs -o mode=0755,size=8m run "$m/run" && mount -t tmpfs -o mode=1777,size=8m tmp "$m/tmp" \
+    || { log "unlock: cannot prepare the reMarkable root"; return 1; }
+  # p1 exactly as the reMarkable mounts it (its fstab): OP-TEE's key store lives in /data/tee.
+  mount -t ext4 -o rw,sync,data=journal,journal_checksum /dev/mmcblk0p1 "$m/data" || { log "unlock: cannot mount /data (mmcblk0p1)"; return 1; }
+  chroot "$m" /usr/sbin/tee-supplicant >> "$LOG" 2>&1 &
+  UNLOCK_SUPP=$!
+  sleep 2
+  kill -0 "$UNLOCK_SUPP" 2>/dev/null || { log "unlock: tee-supplicant did not stay up"; UNLOCK_SUPP=; return 1; }
+  local size; size=$(cat "$R/sys/class/block/mmcblk0p5/size")
+  # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
+  timeout -k 5 40 keyctl session omk-storage bash -c '
+    m=$1; name=$2; size=$3
+    timeout -k 2 25 chroot "$m" /usr/sbin/homekey load </dev/null || { echo "unlock: homekey load failed"; exit 3; }
+    dmsetup create "$name" --table "0 $size crypt capi:xts(aes)-plain64 :32:trusted:homekey 0 /dev/mmcblk0p5 0 0"; rc=$?
+    timeout -k 2 10 chroot "$m" /usr/sbin/homekey unload </dev/null || true
+    exit $rc' _ "$m" "$MAPPER_NAME" "$size" >> "$LOG" 2>&1
+}
+
+# Kill anything still running from the reMarkable root of an unlock (a stuck supplicant would keep
+# /data mounted in its namespace).
+reap_unlock() {
+  local p
+  for p in /proc/[0-9]*; do
+    [ "$(readlink "$p/root" 2>/dev/null)" = "$STOCK_MNT" ] && kill -9 "${p#/proc/}" 2>/dev/null
+  done
+  return 0
+}
+
+# Map the partition (once per start), check it is the reMarkable's home, mount it at DATA_MNT
+# (rw, nosuid, nodev, noatime: the reMarkable software checks it with fsck and mounts it again at its
+# next start). Sets $reason on failure.
+open_data() {
+  reason=
+  if ! is_mnt "$DATA_MNT"; then
+    if [ ! -e "$MAPPER" ]; then
+      [ -e "$FAILED" ] && { reason="an earlier unlock failed ($(sed -n '1p' "$FAILED")); not retried: omarkable-storage retry"; return 1; }
+      data_dev_ok || { reason="mmcblk0p5 is not the reMarkable's data partition (GPT name home)"; return 1; }
+      [ -z "$(blkid -p -o value -s TYPE /dev/mmcblk0p5 2>/dev/null)" ] || { reason="mmcblk0p5 is not encrypted the way the reMarkable encrypts it; not touched"; return 1; }
+      local sdev; sdev=$(stock_dev) || { reason="the reMarkable slot is unknown (root= on the kernel command line)"; return 1; }
+      if grep -q ' 179:1 ' "$R/proc/self/mountinfo" 2>/dev/null; then reason="/data (mmcblk0p1) is already mounted"; return 1; fi
+      log "unlock: reMarkable slot $sdev"
+      timeout -k 5 "$UNLOCK_TIMEOUT" unshare -m --propagation private "$0" _unlock-ns "$sdev" >> "$LOG" 2>&1
+      reap_unlock
+      if [ ! -e "$MAPPER" ]; then
+        mkdir -p "$VAR" && date '+%F %T unlock failed' > "$FAILED"
+        reason="the reMarkable's key did not unlock the data partition (see $LOG); not retried at the next start: omarkable-storage retry"
+        return 1
+      fi
+    fi
+    if [ "$(blkid -o value -s TYPE "$MAPPER" 2>/dev/null)" != ext4 ] || [ "$(blkid -o value -s LABEL "$MAPPER" 2>/dev/null)" != home ]; then
+      dmsetup remove "$MAPPER_NAME" 2>/dev/null; mkdir -p "$VAR" && date '+%F %T wrong filesystem' > "$FAILED"
+      reason="the unlocked partition is not the reMarkable's home filesystem; closed again"; return 1
+    fi
+    if dumpe2fs -h "$MAPPER" 2>/dev/null | grep -q '^Filesystem state:.*error'; then
+      dmsetup remove "$MAPPER_NAME" 2>/dev/null
+      reason="the reMarkable's data partition has errors recorded; start the reMarkable software once (it checks it), then come back"; return 1
+    fi
+    mkdir -p "$DATA_MNT"
+    local opts=rw,nosuid,nodev,noatime
+    mount -t ext4 -o "$opts" "$MAPPER" "$DATA_MNT" || { dmsetup remove "$MAPPER_NAME" 2>/dev/null; reason="could not mount the data partition"; return 1; }
+    log "data partition mounted at $DATA_MNT ($opts)"
+  fi
+  return 0
+}
+
+close_data() {
+  is_mnt "$DATA_MNT" && { umount "$DATA_MNT" || { log "data: $DATA_MNT busy"; return 1; }; }
+  [ -e "$MAPPER" ] && { dmsetup remove "$MAPPER_NAME" || { log "data: could not close $MAPPER_NAME"; return 1; }; }
+  return 0
+}
+
+bind_home() {
+  local h p; h=$(omk_data_home "$DATA_MNT"); p=$(omk_data_pacman "$DATA_MNT")
+  mkdir -p "$HOME_DIR"
+  if ! is_mnt "$HOME_DIR"; then mount --bind "$h" "$HOME_DIR" && mount -o remount,bind,nosuid,nodev "$HOME_DIR" || return 1; fi
+  if [ -d "$p" ] && ! is_mnt "$PACMAN_DIR"; then mkdir -p "$PACMAN_DIR" && mount --bind "$p" "$PACMAN_DIR" || return 1; fi
+  return 0
+}
+
+# ------------------------------------------------------------------ apps on the data partition (data-apps.txt)
+# The large apps (Brave, 1Password, Codex, Claude Code, the compiler, KOReader, ...) live in
+# omarkable/full-apps/ on the data partition, each at its own path below it, and are bound over the
+# same path in the slot after the home (docs/storage.md section 11). An entry is a directory, or
+# one large file (KIND file). One state per entry:
+#   bound      bound from the data partition (the slot keeps an empty mount point)
+#   bound-old  bound, and the slot still holds an old copy under the bind (an interrupted move)
+#   slot       its files are in the slot (installed before the move, or by pacman while the data
+#              partition was closed): `omarkable-storage apps` moves them; boot leaves them alone
+#   absent     nothing in the slot and not bound: boot binds the copy on the data partition, or
+#              for a directory an empty one there, so that pacman installs the app there
+# A failure leaves that app unavailable (the bar says so) and the start goes on.
+apps_entries() { omk_data_apps_list "$APPS_LIST"; }
+apps_base() { omk_data_apps_dir "$DATA_MNT"; }
+has_files() {   # path kind: the slot's own copy holds something
+  if [ "$2" = file ]; then [ -f "$1" ] && [ -s "$1" ]; else [ -n "$(ls -A "$1" 2>/dev/null)" ]; fi
+}
+# bound like the slot's own files (suid allowed: Brave's sandbox helper), never device files
+bind_app() {   # path kind
+  local src; src=$(apps_base)$1
+  if [ "$2" = file ]; then [ -f "$R$1" ] || return 1; else mkdir -p "$R$1" || return 1; fi
+  mount --bind "$src" "$R$1" && mount -o remount,bind,suid,nodev "$R$1"
+}
+app_state() {   # path kind
+  if is_mnt "$R$1"; then
+    local sv; sv=$(slot_view) && has_files "$sv$1" "$2" && { echo bound-old; return 0; }
+    echo bound
+  elif has_files "$R$1" "$2"; then echo slot
+  else echo absent; fi
+}
+# The copy on the data partition can be bound now: for a directory always (an empty one is made),
+# for a file when it exists there and the slot has its empty mount point.
+app_bindable() {   # path kind
+  local src; src=$(apps_base)$1
+  if [ "$2" = file ]; then [ -s "$src" ] && [ -f "$R$1" ] && [ ! -s "$R$1" ]
+  else [ -d "$src" ] || { mkdir -p "$src" && chmod 0755 "$src"; }; fi
+}
+bind_apps() {
+  local path pkg kind
+  while read -r path pkg kind; do
+    is_mnt "$R$path" && continue
+    if has_files "$R$path" "$kind"; then log "apps: $path ($pkg) is still in the slot (omarkable-storage apps moves it)"; continue; fi
+    app_bindable "$path" "$kind" || continue
+    if bind_app "$path" "$kind"; then log "apps: $path ($pkg) bound from the data partition"; else log "apps: could not bind $path ($pkg)"; fi
+  done < <(apps_entries)
+  return 0
+}
+# Unbind in reverse order; 1 when one is busy (systemd's final unmount takes it).
+unbind_apps() {
+  local path pkg kind busy=0
+  while read -r path pkg kind; do
+    is_mnt "$R$path" || continue
+    umount "$R$path" || { busy=1; log "shutdown: $R$path busy; systemd's final unmount takes it"; }
+  done < <(apps_entries | sed -n '1!G;h;$p')
+  return "$busy"
+}
+pkg_installed() { [ "$1" = - ] || ls -d "$R/var/lib/pacman/local/$1"-[0-9]* > /dev/null 2>&1; }
+# Installed apps (by pacman) that cannot run now: neither bound nor in the slot.
+apps_missing() {
+  local path pkg kind
+  while read -r path pkg kind; do
+    [ "$pkg" = - ] && continue
+    pkg_installed "$pkg" || continue
+    is_mnt "$R$path" && continue
+    has_files "$R$path" "$kind" && continue
+    return 0
+  done < <(apps_entries)
+  return 1
+}
+app_place() {   # path kind
+  case $(app_state "$1" "$2") in
+    bound) echo "data partition" ;;
+    bound-old) echo "data partition (an old copy is left in the slot: omarkable-storage apps)" ;;
+    slot) echo "slot (omarkable-storage apps moves it to the data partition)" ;;
+    *) echo "absent (not installed, or the data partition is not open)" ;;
+  esac
+}
+
+# The pacman hooks (00-omarkable-data-apps.hook before, zz-omarkable-data-apps.hook after a
+# transaction that touches an app of data-apps.txt):
+# apps-guard (before, NeedsTargets): refuses when a directory the transaction writes is neither
+# bound nor in the slot while the home is on the data partition: its files belong on the data
+# partition, which is not open, and pacman would put them into the 4 GiB slot instead (with its
+# database then not matching the copy on the data partition). A directory still in the slot is
+# updated in place, as before. A bound file the transaction replaces or removes is unbound first
+# (lazily: a running program keeps its file), since a mount point cannot be replaced.
+do_apps_guard() {
+  local targets=() t path pkg kind bad='' files=''
+  if [ ! -t 0 ]; then while IFS= read -r t; do targets+=("/${t#/}"); done; fi
+  touched() {   # path kind
+    [ "${#targets[@]}" -gt 0 ] || return 0
+    local x; for x in "${targets[@]}"; do
+      if [ "$2" = file ]; then [ "$x" = "$1" ] && return 0; else case $x in "$1"/*) return 0 ;; esac; fi
+    done; return 1
+  }
+  while read -r path pkg kind; do
+    touched "$path" "$kind" || continue
+    if [ "$kind" = file ]; then is_mnt "$R$path" && files="$files $path"; continue; fi
+    [ "$(env_value)" = data ] || continue
+    is_mnt "$R$path" && continue
+    has_files "$R$path" dir && continue
+    bad="$bad $path"
+  done < <(apps_entries)
+  if [ -n "$bad" ]; then
+    echo "omarkable-storage: refused:$bad live on the reMarkable's data partition, which is not bound now (omarkable-storage status); pacman would write them into the 4 GiB system slot. Start full mode with the data partition open, then run pacman again." >&2
+    return 1
+  fi
+  for path in $files; do umount -l "$R$path" && log "apps: $path unbound for pacman"; done
+  return 0
+}
+# apps-post (after): a file entry pacman wrote into the slot moves to the data partition (copied,
+# compared, the slot's copy replaced by the empty mount point, bound); one pacman removed is
+# removed from the data partition too; one left untouched is bound again.
+do_apps_post() {
+  [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$DATA_MNT" || return 0
+  local path pkg kind src mode
+  while read -r path pkg kind; do
+    [ "$kind" = file ] || continue
+    is_mnt "$R$path" && continue
+    src=$(apps_base)$path
+    if [ ! -e "$R$path" ]; then
+      [ -e "$src" ] && rm -f "$src" && log "apps: $path ($pkg) removed by pacman; its copy on the data partition is removed too"
+    elif has_files "$R$path" file; then
+      move_file_app "$path" && log "apps: $path ($pkg) moved to the data partition after pacman"
+    elif app_bindable "$path" file; then
+      bind_app "$path" file && log "apps: $path ($pkg) bound again"
+    fi
+  done < <(apps_entries)
+  return 0
+}
+# One large file from the slot to the data partition: copy, compare, then replace the slot's copy
+# by an empty file of the same mode (a rename: a running program keeps the old one) and bind.
+move_file_app() {   # path
+  local src mode; src=$(apps_base)$1; mode=$(stat -c %a "$R$1") || return 1
+  omk_app_copy "$R$1" "$src" || return 1
+  app_same "$R$1" "$src" || { rm -f "$src"; return 1; }
+  : > "$R$1.omk-empty" && chmod "$mode" "$R$1.omk-empty" && mv -f "$R$1.omk-empty" "$R$1" || return 1
+  bind_app "$1" file
+}
+app_same() {   # a b: the same files (count, bytes, sum)
+  [ "$(omk_tally "$1")" = "$(omk_tally "$2")" ] && [ "$(omk_app_sum "$1")" = "$(omk_app_sum "$2")" ]
+}
+
+# A small temporary home in RAM: the session starts, nothing is written to the slot, and the files
+# say why. The real home is untouched wherever it is.
+temp_home() {   # reason
+  is_mnt "$HOME_DIR" && return 0
+  local uid gid; uid=$(uid_of); gid=$(gid_of)
+  mkdir -p "$HOME_DIR"
+  mount -t tmpfs -o "size=$TEMP_HOME_SIZE,mode=0700,uid=$uid,gid=$gid,nosuid,nodev" omarkable-temp-home "$HOME_DIR" || return 1
+  [ -d "$R/etc/skel" ] && cp -a "$R/etc/skel/." "$HOME_DIR/" 2>/dev/null
+  [ -d "$SKEL" ] && cp -a "$SKEL/." "$HOME_DIR/" 2>/dev/null
+  printf 'This is a temporary home: it lives in memory and is gone at the next start.\nYour files are not lost: %s\nDetails: omarkable-storage status, %s\n' "$1" "${LOG#"$R"}" > "$HOME_DIR/STORAGE-NOT-MOUNTED.txt"
+  chown -R "$uid:$gid" "$HOME_DIR" 2>/dev/null
+  return 0
+}
+
+do_boot() {
+  local want; want=$(env_value)
+  if [ "$want" != data ]; then write_state slot "the home is in the slot (storage.env: slot)"; return 0; fi
+  if ! open_data; then
+    temp_home "$reason" || log "boot: could not mount a temporary home"
+    write_state fallback "$reason"; return 0
+  fi
+  case $(omk_data_top_state "$DATA_MNT"):$(omk_data_home_state "$DATA_MNT") in
+    ours:populated) ;;
+    *)
+      local why="no verified home in omarkable/full-home/omk on the data partition (omarkable-storage setup)"
+      close_data || true
+      temp_home "$why" || log "boot: could not mount a temporary home"
+      write_state fallback "$why"; return 0 ;;
+  esac
+  if [ "$(stat -c %u "$(omk_data_home "$DATA_MNT")")" != "$(uid_of)" ]; then
+    temp_home "omarkable/full-home/omk is not owned by $U" || true
+    write_state fallback "omarkable/full-home/omk is not owned by $U"; return 0
+  fi
+  if bind_home; then
+    bind_apps
+    write_state data "the home is on the data partition"
+  else
+    temp_home "binding the home failed" || true
+    write_state fallback "binding the home failed"
+  fi
+  return 0
+}
+
+do_shutdown() {
+  local m busy=0
+  unbind_apps || busy=1
+  for m in "$PACMAN_DIR" "$HOME_DIR"; do
+    is_mnt "$m" || continue
+    umount "$m" || { busy=1; log "shutdown: $m busy; systemd's final unmount takes it"; }
+  done
+  [ "$busy" = 0 ] && close_data
+  rm -f "$STATE_FILE"
+  return 0
+}
+
+# The session's last check: a home must be mounted when the data partition is wanted.
+do_ensure_home() {
+  [ "$(env_value)" = data ] || return 0
+  is_mnt "$HOME_DIR" && return 0
+  temp_home "omarkable-storage did not finish at start" && write_state fallback "omarkable-storage did not finish at start"
+  return 0
+}
+
+# ------------------------------------------------------------------ status and the bar
+G_WARN=$(printf '\363\260\200\246')   # U+F0026 nf-md-alert
+do_bar() {
+  local st free; st=$(state_get OMK_STORAGE_STATE); free=$(slot_free_kb)
+  # short: the bar's right group must not run into the clock in the middle
+  if [ "$st" = fallback ]; then if [ -n "$(apps_entries)" ]; then echo "$G_WARN temp home, no apps"; else echo "$G_WARN temp home"; fi
+  elif [ "$(env_value)" = data ] && apps_missing; then echo "$G_WARN no apps"
+  elif [ -n "$free" ] && [ "$free" -lt "$OMK_STORAGE_LOW_KB" ]; then echo "$G_WARN $(mb "$free") MB"
+  else echo ""; fi
+}
+
+old_copy_tally() {   # the slot's own /home/omk, under the data bind when there is one
+  local base; base=$(slot_view) || { echo "files=? bytes=?"; return; }
+  omk_tally "$base/home/$U"
+}
+# The slot's own root, without submounts: the real /home/omk of the slot is visible here even while
+# the data partition is bound over it.
+slot_view() {
+  if ! is_mnt "$HOME_DIR" && ! is_mnt "$PACMAN_DIR"; then echo "${R:-/}"; return 0; fi
+  if ! is_mnt "$SLOT_VIEW"; then mkdir -p "$SLOT_VIEW" && mount --bind "${R:-/}" "$SLOT_VIEW" && mount --make-private "$SLOT_VIEW" || return 1; fi
+  echo "$SLOT_VIEW"
+}
+unview() { is_mnt "$SLOT_VIEW" && umount "$SLOT_VIEW"; return 0; }
+
+do_status() {
+  local json=${1:-} st reason free dfree=
+  st=$(state_get OMK_STORAGE_STATE); reason=$(state_get OMK_STORAGE_REASON); free=$(slot_free_kb)
+  is_mnt "$DATA_MNT" && dfree=$(df -Pk "$DATA_MNT" | awk 'NR == 2 { print $4 }')
+  local old; old=$(old_copy_tally); unview
+  if [ "$json" = --json ]; then
+    printf '{"state":"%s","storage_env":"%s","slot_free_kb":%s,"data_free_kb":%s,"low":%s,"old_copy":"%s","reason":"%s"}\n' \
+      "${st:-unknown}" "$(env_value)" "${free:-0}" "${dfree:-null}" "$( [ -n "$free" ] && [ "$free" -lt "$OMK_STORAGE_LOW_KB" ] && echo true || echo false)" "$old" "$reason"
+    return 0
+  fi
+  echo "state=${st:-unknown}${reason:+ ($reason)}"
+  echo "storage_env=$(env_value)"
+  case $st in
+    data) echo "home: /home/$U is omarkable/full-home/$U on the reMarkable's data partition (/home/omarkable/full-home/$U on the reMarkable side)" ;;
+    fallback) echo "home: a temporary home in memory (gone at the next start)" ;;
+    *) echo "home: /home/$U in the system slot" ;;
+  esac
+  echo "slot_free_mb=$(mb "$free")"
+  [ -n "$dfree" ] && echo "data_free_mb=$(mb "$dfree")"
+  echo "slot_home_copy: $old"
+  local path pkg kind
+  while read -r path pkg kind; do echo "app: $path ($pkg): $(app_place "$path" "$kind")"; done < <(apps_entries)
+  unview
+  [ -e "$FAILED" ] && echo "unlock_failed: $(cat "$FAILED") (omarkable-storage retry)"
+  return 0
+}
+
+# ------------------------------------------------------------------ plans (setup, free-old)
+blockers=
+block() { echo "BLOCKED: $*"; blockers="$blockers$*;"; }
+would() { echo "would: $*"; }
+
+omk_procs() { pgrep -u "$(uid_of)" 2>/dev/null | tr '\n' ' '; }
+
+inventory_setup() {
+  echo "side=full"
+  echo "user=$U uid=$(uid_of) gid=$(gid_of)"
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || block "run as root (sudo omarkable-storage setup)"
+  echo "storage_env=$(env_value)"
+  echo "state=$(state_get OMK_STORAGE_STATE)"
+  data_dev_ok || block "mmcblk0p5 is not the reMarkable's data partition"
+  # Opening the data partition is what every start with storage on does (and the plan needs to
+  # look inside); it writes nothing there but the filesystem's own mount record.
+  if ! is_mnt "$DATA_MNT"; then open_data || block "data partition: $reason"; fi
+  is_mnt "$DATA_MNT" || return 0
+  top=$(omk_data_top_state "$DATA_MNT"); hs=$(omk_data_home_state "$DATA_MNT")
+  echo "data_dir=$top home_on_data=$hs"
+  [ "$top" = foreign ] && block "omarkable/ on the data partition is not omarkable's (no $OMK_DATA_MARK); nothing is written there"
+  [ "$hs" = foreign ] && block "omarkable/full-home/$U on the data partition is not a plain directory"
+  local sv; sv=$(slot_view) || { block "cannot look at the slot's own /home/$U"; return 0; }
+  slot_home=$sv/home/$U; slot_pacman=$sv/var/cache/pacman/pkg
+  echo "slot_home: $(omk_tally "$slot_home")"
+  echo "slot_pacman_cache: $(omk_tally "$slot_pacman")"
+  echo "data_free_mb=$(mb "$(df -Pk "$DATA_MNT" | awk 'NR == 2 { print $4 }')")"
+  if [ "$hs" = empty ] || [ "$hs" = absent ] || [ "$hs" = incomplete ]; then
+    local need; need=$(du -sxk "$slot_home" "$slot_pacman" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    [ "$(df -Pk "$DATA_MNT" | awk 'NR == 2 { print $4 }')" -gt $((need + 1048576)) ] || block "not enough free space on the data partition (needs the home plus 1 GiB)"
+  fi
+  return 0
+}
+
+setup_steps() {
+  local h p; h=$(omk_data_home "$DATA_MNT"); p=$(omk_data_pacman "$DATA_MNT")
+  if [ "$(env_value)" = data ] && [ "$hs" = populated ] && is_mnt "$HOME_DIR" && [ "$(state_get OMK_STORAGE_STATE)" = data ]; then
+    echo "NOTHING_TO_DO: /home/$U already lives on the data partition"; return 0
+  fi
+  if [ "$OMK_EXECUTE" != 1 ]; then
+    would "create omarkable/ (marker $OMK_DATA_MARK), full-home/$U (0700 $U) and full-cache/pacman on the reMarkable's data partition; nothing else there is written"
+    case $hs in
+      populated) echo "keep: omarkable/full-home/$U already holds a home ($(omk_tally "$h")); the slot's copy is not copied over it" ;;
+      *) would "stop the desktop (omarkable-session), copy the slot's /home/$U and /var/cache/pacman/pkg there (rsync -aHAX --numeric-ids), verify owners, modes, sizes, times, file count, bytes and the sha256 of the token and state files, keep small config files for a temporary home in ${SKEL#"$R"}" ;;
+    esac
+    would "write /etc/omarkable/storage.env: OMK_STORAGE=data (every start binds the data partition's home from now on)"
+    would "bind omarkable/full-home/$U to /home/$U and full-cache/pacman to /var/cache/pacman/pkg, start the desktop"
+    echo "keep: the old copy stays in the slot until omarkable-storage free-old"
+    return 0
+  fi
+  local stopped=0 vrc
+  # Nothing of the session user may run while the home moves under it.
+  if ! is_mnt "$HOME_DIR"; then
+    if systemctl is-active --quiet omarkable-session 2>/dev/null; then systemctl stop omarkable-session || return 1; stopped=1; fi
+    sleep 1
+    local left; left=$(omk_procs)
+    if [ -n "$left" ]; then
+      say "refused: processes of $U are still running (pids $left); end them (log out, close terminals), then run setup again"
+      [ "$stopped" = 1 ] && systemctl start omarkable-session
+      return 3
+    fi
+  fi
+  omk_data_make_dirs "$DATA_MNT" "$(uid_of)" "$(gid_of)" || return 1
+  if [ "$hs" != populated ]; then
+    : > "$(omk_data_top "$DATA_MNT")/full-home/$OMK_DATA_INCOMPLETE" || return 1
+    say "copy: the slot's /home/$U -> omarkable/full-home/$U on the data partition"
+    omk_storage_copy "$slot_home" "$h" || { say "copy failed; the old home stays in use"; return 1; }
+    omk_storage_copy "$slot_pacman" "$p" || { say "copy of the package cache failed; the old home stays in use"; return 1; }
+    omk_storage_verify "$slot_home" "$h" > "$RUN/storage-verify.txt" 2>&1; vrc=$?
+    cat "$RUN/storage-verify.txt"; cat "$RUN/storage-verify.txt" >> "$LOG" 2>/dev/null
+    [ "$vrc" = 0 ] || { say "the copy does not match; the old home stays in use"; return 1; }
+    save_skel "$h"
+    mkdir -p "$VAR"
+    { echo "migrated=$(date '+%F %T')"; echo "home_tally=\"$(omk_tally "$h")\""; omk_secret_sums "$h" | sed 's/^/sum=/'; } > "$VAR/migrated.env"
+    rm -f "$(omk_data_top "$DATA_MNT")/full-home/$OMK_DATA_INCOMPLETE"
+    sync
+  fi
+  omk_storage_env_write "$R" data || return 1
+  rm -f "$FAILED"
+  unview
+  bind_home || return 1
+  write_state data "the home is on the data partition"
+  # read back
+  [ "$(env_value)" = data ] && is_mnt "$HOME_DIR" || { say "check failed: storage.env or the bind"; return 1; }
+  if [ -f "$HOME_DIR/$OMK_RMSYNC_TOKEN_REL" ]; then
+    say "reMarkable sync token in the new home: mode $(stat -c '%a' "$HOME_DIR/$OMK_RMSYNC_TOKEN_REL"), owner $(stat -c '%U' "$HOME_DIR/$OMK_RMSYNC_TOKEN_REL" 2>/dev/null || stat -c '%u' "$HOME_DIR/$OMK_RMSYNC_TOKEN_REL")"
+  fi
+  [ "$stopped" = 1 ] && systemctl start omarkable-session
+  say "done: /home/$U is on the data partition; the old copy stays in the slot until: omarkable-storage free-old"
+  return 0
+}
+
+# Small, non-secret config files for a temporary home (sway and terminal includes, the theme).
+save_skel() {   # home
+  rm -rf "$SKEL" && mkdir -p "$SKEL" || return 0
+  local f
+  for f in .config/sway .config/foot .config/gtk-3.0 .config/mimeapps.list .local/state/omarkable/theme .bashrc .bash_profile .bash_logout; do
+    [ -e "$1/$f" ] && { mkdir -p "$SKEL/$(dirname "$f")"; cp -a "$1/$f" "$SKEL/$f"; }
+  done
+  return 0
+}
+
+rmsync_as_user() {   # args...
+  if [ -n "$R" ]; then omarkable-rmsync "$@"; return; fi
+  setpriv --reuid="$U" --regid="$U" --init-groups -- env -i HOME="/home/$U" USER="$U" LANG=C.UTF-8 \
+    PATH=/usr/local/bin:/usr/bin omarkable-rmsync "$@"
+}
+
+inventory_free() {
+  echo "side=full"
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || block "run as root (sudo omarkable-storage free-old)"
+  echo "state=$(state_get OMK_STORAGE_STATE) storage_env=$(env_value)"
+  [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$HOME_DIR" && is_mnt "$DATA_MNT" || { block "/home/$U is not on the data partition (omarkable-storage setup first)"; return 0; }
+  [ -f "$VAR/migrated.env" ] || block "no record of a verified copy ($VAR/migrated.env)"
+  local sv; sv=$(slot_view) || { block "cannot look at the slot's own /home/$U"; return 0; }
+  old_home=$sv/home/$U; old_pacman=$sv/var/cache/pacman/pkg
+  # The old copy must be the slot's own directory, never the data partition behind the bind.
+  local dslot dold ddata
+  dslot=$(stat -c %d "$sv/"); dold=$(stat -c %d "$old_home"); ddata=$(stat -c %d "$DATA_MNT/")
+  [ "$dold" = "$dslot" ] && [ "$dold" != "$ddata" ] || block "the old copy is not on the slot's filesystem (device $dold, slot $dslot, data $ddata); nothing is removed"
+  is_mnt "$old_home" && block "$old_home is a mount point; nothing is removed"
+  echo "old_copy: $(omk_tally "$old_home")"
+  echo "old_pacman_cache: $(omk_tally "$old_pacman")"
+  echo "slot_free_mb=$(mb "$(slot_free_kb)")"
+  # The pairing must have survived: the same device token in the new home as in the old copy (the
+  # user token beside it is renewed by every rmapi run, so the file as a whole changes with use).
+  local newtok; newtok=$(omk_data_home "$DATA_MNT")/$OMK_RMSYNC_TOKEN_REL
+  [ -f "$newtok" ] && has_token=1 || has_token=0
+  if [ -f "$old_home/$OMK_RMSYNC_TOKEN_REL" ] && [ "$(omk_device_token_sum "$old_home/$OMK_RMSYNC_TOKEN_REL")" != "$(omk_device_token_sum "$newtok")" ]; then
+    block "the reMarkable sync's device token in the new home is not the one in the old copy; nothing is removed"
+  fi
+  echo "rmsync_token_in_new_home=$has_token"
+  return 0
+}
+
+free_steps() {
+  if [ "$(omk_tally "$old_home")" = "files=0 bytes=0" ] && [ "$(omk_tally "$old_pacman")" = "files=0 bytes=0" ]; then
+    echo "NOTHING_TO_DO: the slot holds no old copy"; return 0
+  fi
+  if [ "$OMK_EXECUTE" != 1 ]; then
+    [ "$has_token" = 1 ] && echo "will check: omarkable-rmsync status says paired, and sync --dry-run finds nothing new to download (needs Wi-Fi)"
+    would "remove everything inside the slot's own /home/$U and /var/cache/pacman/pkg (the directories stay as mount points); the data partition is not touched"
+    return 0
+  fi
+  if [ "$has_token" = 1 ]; then
+    local out
+    out=$(rmsync_as_user status 2>&1); printf '%s\n' "$out" | sed 's/^/rmsync status: /' | grep -v -i token
+    printf '%s\n' "$out" | grep -q '^paired: *yes' || { say "refused: omarkable-rmsync status does not say paired; the old copy stays"; return 3; }
+    out=$(rmsync_as_user sync --dry-run 2>&1); printf '%s\n' "$out" | grep -E '^cloud:' | sed 's/^/rmsync dry run: /'
+    printf '%s\n' "$out" | grep -qE '^cloud: .*new 0, changed 0' || { say "refused: omarkable-rmsync sync --dry-run did not report nothing new (new 0, changed 0); the old copy stays"; return 3; }
+  fi
+  local before; before=$(slot_free_kb)
+  find "$old_home" -xdev -mindepth 1 -delete || return 1
+  find "$old_pacman" -xdev -mindepth 1 -delete || return 1
+  sync
+  unview
+  say "freed: slot free space $(mb "$before") MB before, $(mb "$(slot_free_kb)") MB after"
+  return 0
+}
+
+# ------------------------------------------------------------------ apps: move the apps
+# Moves each app of data-apps.txt that is still in the slot to the data partition: copy, verify
+# (file count, bytes, and every entry's type, mode, owner, size and time, or a file's content),
+# bind it over its place, then remove the slot's copy (a directory through a bind of / without
+# submounts, never the data partition behind the bind; a file by renaming an empty one over it).
+# The desktop keeps running: a running app keeps the files it opened.
+inventory_apps() {
+  echo "side=full"
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || block "run as root (sudo omarkable-storage apps)"
+  echo "state=$(state_get OMK_STORAGE_STATE) storage_env=$(env_value)"
+  [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$DATA_MNT" && is_mnt "$HOME_DIR" \
+    || { block "the home is not on the data partition (omarkable-storage setup first, or omarkable-storage retry)"; return 0; }
+  [ -e "$R/var/lib/pacman/db.lck" ] && block "pacman is running (/var/lib/pacman/db.lck); wait for it to finish"
+  [ -n "$(apps_entries)" ] || { block "no apps listed in ${APPS_LIST#"$R"}"; return 0; }
+  local path pkg kind st need=0
+  apps_move=; apps_old=; apps_bind=
+  while read -r path pkg kind; do
+    st=$(app_state "$path" "$kind")
+    case $st in
+      slot) apps_move="$apps_move $path:$kind"; echo "app $path ($pkg): slot, $(omk_tally "$R$path")"
+        need=$((need + $(du -sxk "$R$path" 2>/dev/null | cut -f1))) ;;
+      bound-old) apps_old="$apps_old $path:$kind"; echo "app $path ($pkg): data partition, an old copy left in the slot" ;;
+      absent)
+        if [ "$kind" = file ] && ! app_bindable "$path" file; then echo "app $path ($pkg): not installed"
+        else apps_bind="$apps_bind $path:$kind"; echo "app $path ($pkg): not bound, nothing in the slot"; fi ;;
+      *) echo "app $path ($pkg): data partition" ;;
+    esac
+  done < <(apps_entries)
+  echo "slot_free_mb=$(mb "$(slot_free_kb)")"
+  if [ "$need" -gt 0 ] && [ "$(df -Pk "$DATA_MNT" | awk 'NR == 2 { print $4 }')" -le $((need + 1048576)) ]; then
+    block "not enough free space on the data partition (needs the apps plus 1 GiB)"
+  fi
+  return 0
+}
+free_app_copy() {   # dir: the slot's own files under the bind, never the data partition's
+  local sv p; sv=$(slot_view) || return 1; p=$sv$1
+  [ -d "$p" ] || return 0
+  [ "$(stat -c %d "$p")" = "$(stat -c %d "$sv/")" ] && [ "$(stat -c %d "$p")" != "$(stat -c %d "$DATA_MNT/")" ] \
+    || { say "refused: ${p#"$R"} is not on the slot's filesystem; nothing removed"; return 3; }
+  is_mnt "$p" && { say "refused: ${p#"$R"} is a mount point; nothing removed"; return 3; }
+  find "$p" -xdev -mindepth 1 -delete
+}
+apps_steps() {
+  if [ -z "$apps_move$apps_old$apps_bind" ]; then echo "NOTHING_TO_DO: every app in data-apps.txt is on the data partition"; return 0; fi
+  local e d k
+  if [ "$OMK_EXECUTE" != 1 ]; then
+    for e in $apps_move; do would "copy ${e%:*} to omarkable/full-apps${e%:*} on the data partition, verify file count, bytes and sum, bind it over ${e%:*}, remove the slot's copy"; done
+    for e in $apps_old; do would "remove the old copy of ${e%:*} left in the slot under its bind"; done
+    for e in $apps_bind; do would "bind omarkable/full-apps${e%:*} over ${e%:*} (an empty directory when the app is not installed: pacman installs it there)"; done
+    return 0
+  fi
+  local before base rc; before=$(slot_free_kb); base=$(apps_base)
+  for e in $apps_move; do
+    d=${e%:*}; k=${e##*:}
+    say "apps: copy $d -> omarkable/full-apps$d"
+    if [ "$k" = file ]; then
+      move_file_app "$d" || { say "the move of $d failed; it stays in the slot"; return 1; }
+      say "apps: $d is on the data partition; the slot keeps an empty mount point"; continue
+    fi
+    mkdir -p "$base$d" && chmod 0755 "$base$d" || return 1
+    omk_storage_copy "$R$d" "$base$d" || { say "the copy of $d failed; it stays in the slot"; return 1; }
+    app_same "$R$d" "$base$d" || { say "the copy of $d does not match the slot's; it stays in the slot"; return 1; }
+    bind_app "$d" dir || { say "could not bind $d; it stays in the slot"; return 1; }
+    apps_old="$apps_old $e"
+  done
+  for e in $apps_old; do
+    d=${e%:*}; k=${e##*:}
+    if [ "$k" = file ]; then
+      local sv; sv=$(slot_view) && : > "$sv$d" || return 1
+    else
+      free_app_copy "$d"; rc=$?; [ "$rc" = 0 ] || return "$rc"
+    fi
+    say "apps: $d is on the data partition; the slot's copy is removed"
+  done
+  for e in $apps_bind; do
+    d=${e%:*}; k=${e##*:}
+    app_bindable "$d" "$k" && bind_app "$d" "$k" || { say "could not bind $d"; return 1; }
+    say "apps: $d bound from the data partition"
+  done
+  sync; unview
+  say "apps: slot free space $(mb "$before") MB before, $(mb "$(slot_free_kb)") MB after"
+  return 0
+}
+
+# ------------------------------------------------------------------ driver
+OMK_EXECUTE=0; plan_id_given=; confirm_given=; cmd=${1:-}
+[ $# -gt 0 ] && shift
+json=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --execute) OMK_EXECUTE=1 ;;
+    --plan-id) plan_id_given=${2:-}; shift ;;
+    --confirm) confirm_given=${2:-}; shift ;;
+    --json) json=--json ;;
+    *) if [ "$cmd" = _unlock-ns ]; then break; fi; echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case $cmd in
+  boot) do_boot; exit 0 ;;
+  shutdown) do_shutdown; exit 0 ;;
+  ensure-home) do_ensure_home; exit 0 ;;
+  bar) do_bar; exit 0 ;;
+  apps-guard) do_apps_guard; exit $? ;;
+  apps-post) do_apps_post; exit 0 ;;
+  status) do_status "$json"; exit 0 ;;
+  _unlock-ns) unlock_ns "$1"; exit $? ;;
+  retry)
+    rm -f "$FAILED"
+    if [ "$(env_value)" = data ] && [ "$(state_get OMK_STORAGE_STATE)" != data ]; then
+      is_mnt "$HOME_DIR" && [ "$(state_get OMK_STORAGE_STATE)" = fallback ] && { echo "the desktop runs on a temporary home: restart it after this (systemctl restart omarkable-session)"; umount "$HOME_DIR" 2>/dev/null; }
+      do_boot; do_status
+    fi
+    exit 0 ;;
+  setup | free-old | apps) ;;
+  -h | --help | '') sed -n '2,/^set -u/p' "$0" | sed -e '/^set -u/d' -e 's/^# \{0,1\}//'; [ -n "$cmd" ]; exit $? ;;
+  *) echo "unknown command: $cmd" >&2; exit 2 ;;
+esac
+
+plan() {
+  case $cmd in
+    setup) inventory_setup; [ -z "$blockers" ] && setup_steps ;;
+    apps) inventory_apps; [ -z "$blockers" ] && apps_steps ;;
+    *) inventory_free; [ -z "$blockers" ] && free_steps ;;
+  esac
+}
+exec_mode=$OMK_EXECUTE; OMK_EXECUTE=0
+plan_text=$(plan)
+echo "=== omarkable-storage $cmd (dry run: nothing below has been written)"
+printf '%s\n' "$plan_text"
+unview
+case $plan_text in
+  *BLOCKED:*) echo "REFUSED: fix every BLOCKED line above first."; exit 3 ;;
+  *NOTHING_TO_DO:*) exit 0 ;;
+esac
+# the plan id covers the inventory, not the free space that changes by the minute
+plan_id=$(printf '%s\n' "$plan_text" | grep -v -E '^(data_free_mb=|slot_free_mb=|slot_home: |slot_pacman_cache: )' | sha256sum | cut -c1-16)
+echo "PLAN_ID=$plan_id"
+phrase=$PHRASE_SETUP; [ "$cmd" = free-old ] && phrase=$PHRASE_FREE; [ "$cmd" = apps ] && phrase=$PHRASE_APPS
+if [ "$exec_mode" != 1 ]; then
+  echo "To perform exactly this plan: omarkable-storage $cmd --execute --plan-id $plan_id --confirm \"$phrase\""
+  exit 0
+fi
+[ "$plan_id_given" = "$plan_id" ] || { echo "refused: plan id '$plan_id_given' does not match the current plan $plan_id; review the new plan" >&2; exit 4; }
+if [ -z "$confirm_given" ] && [ -t 0 ]; then printf 'Type "%s" to continue: ' "$phrase"; IFS= read -r confirm_given || confirm_given=; fi
+[ "$confirm_given" = "$phrase" ] || { echo "refused: confirmation must be exactly \"$phrase\"" >&2; exit 5; }
+LOCK=$RUN/storage.lock
+if ! (set -C; : > "$LOCK") 2>/dev/null; then echo "refused: another omarkable-storage run holds $LOCK" >&2; exit 3; fi
+trap 'unview; rm -f "$LOCK"' EXIT
+OMK_EXECUTE=1; blockers=
+log "$cmd: executing plan $plan_id"
+if [ "$cmd" = setup ]; then
+  inventory_setup > /dev/null
+  [ -z "$blockers" ] || { echo "REFUSED: the state changed: $blockers" >&2; exit 3; }
+  setup_steps; rc=$?
+elif [ "$cmd" = apps ]; then
+  inventory_apps > /dev/null
+  [ -z "$blockers" ] || { echo "REFUSED: the state changed: $blockers" >&2; exit 3; }
+  apps_steps; rc=$?
+else
+  inventory_free > /dev/null
+  [ -z "$blockers" ] || { echo "REFUSED: the state changed: $blockers" >&2; exit 3; }
+  free_steps; rc=$?
+fi
+case $rc in 0) exit 0 ;; 3) exit 3 ;; *) echo "$cmd failed (see $LOG)" >&2; exit 6 ;; esac

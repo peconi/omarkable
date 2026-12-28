@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake BusyBox df for the tablet: free space from the test's device config.
+printf 'Filesystem           1024-blocks    Used Available Capacity Mounted on\n'
+printf '/dev/mapper/home-encrypted-disk 48568796 16088 %s 1%% /home\n' "$(cat "$FAKE_DEVCFG/avail_kb")"

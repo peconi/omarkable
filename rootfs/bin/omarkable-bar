@@ -1,0 +1,173 @@
+#!/usr/bin/bash
+# omarkable top bar and desktop shell. OMK_SHELL in state/session.conf picks it:
+#   omarchy (default)  upstream's Omarchy Shell (Quickshell, Qt Quick's software renderer): bar, Omarchy
+#                      menu, notifications, with omarkable's tablet profile (omarkable-shell-profile)
+#   waybar             the fallback: waybar with the user's config if present, else omarkable's, with
+#                      the branding images (mark and wordmark, @2x files on the scale-2 output)
+# omarchy falls back to waybar by itself when Omarchy Shell is not installed.
+#
+#   omarkable-bar               run the bar once (foreground)
+#   omarkable-bar --supervise   keep it running: restart it whenever it exits (sway autostart)
+#   omarkable-bar restart       restart the bar (the supervisor starts a fresh one)
+#   omarkable-bar toggle        hide or show the bar (Super+Shift+Space)
+#   omarkable-bar menu [ROUTE]  open the Omarchy menu at ROUTE (root, system, ...); with waybar:
+#                               Settings, or the fuzzel system menu for ROUTE system
+#   omarkable-bar kind          print the shell in use: omarchy or waybar
+#
+# Why a supervisor instead of sway's `bar { swaybar_command }`: Omarchy starts its bar from its
+# autostart too, and a bar that dies (crash, config error, lost output) comes back by itself.
+# Log: /var/lib/omarkable/state/logs/user/bar.log (state/logs/user/bar.log on the stock side);
+# Omarchy Shell's own output: state/logs/user/omarchy-shell.log.
+case ${1:-} in -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+S=/usr/local/share/omarkable
+STATE=/var/lib/omarkable/state
+RUN=${XDG_RUNTIME_DIR:-/tmp}
+
+# One locale for the whole bar: waybar's clock disables itself on an invalid locale name
+# ("locale::facet::_S_create_c_locale name not valid"), e.g. LC_CTYPE=UTF-8 leaked in from an
+# ssh client. Use the session's LANG if glibc knows it, else en_US.UTF-8, else C.UTF-8.
+norm() { printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/utf-8/utf8/'; }
+fix_locale() {
+  local avail want ok=""
+  avail=$(locale -a 2>/dev/null | tr 'A-Z' 'a-z')
+  for want in "${LANG:-}" en_US.UTF-8 C.UTF-8; do
+    [ -n "$want" ] || continue
+    if printf '%s\n' "$avail" | grep -qx "$(norm "$want")"; then ok=$want; break; fi
+  done
+  unset LC_ALL LANGUAGE LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES \
+    LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION
+  export LANG=${ok:-C.UTF-8}
+}
+
+run_waybar() { # run waybar with the right config; extra args are passed on
+  local cfg css run
+  cfg=$HOME/.config/waybar/config.jsonc; [ -f "$cfg" ] || cfg=$S/config/waybar/config.jsonc
+  css=$HOME/.config/waybar/style.css; [ -f "$css" ] || css=$S/config/waybar/style.css
+  # Branding images for the chosen style (OMK_BRAND_STYLE; roles from styles.json via omarkable-brand).
+  local mark word
+  mark=$(omarkable-brand file mark_bar_2x 2>/dev/null)
+  word=$(omarkable-brand file wordmark_bar_2x 2>/dev/null)
+  if [ "$cfg" = "$S/config/waybar/config.jsonc" ] && [ -n "$mark" ] && [ -n "$word" ]; then
+    run=$RUN/omarkable-waybar.jsonc
+    sed -e 's|"modules-left": \["custom/mark"|"modules-left": ["image#mark"|' \
+        -e 's|"modules-center": \["custom/wordmark"\]|"modules-center": ["image#wordmark"]|' \
+        -e "s|$S/branding/mark-bar@2x.png|$mark|" -e "s|$S/branding/wordmark-bar@2x.png|$word|" "$cfg" > "$run.new" &&
+      mv -f "$run.new" "$run" && cfg=$run
+  fi
+  waybar -c "$cfg" -s "$css" "$@"
+}
+
+# The shell to run: OMK_SHELL from the environment or state/session.conf (root's file, read only).
+shell_kind() {
+  local want=${OMK_SHELL:-}
+  if [ -z "$want" ]; then
+    want=$(sed -n 's/^[[:space:]]*OMK_SHELL=["'"'"']\{0,1\}\([a-z]*\).*/\1/p' "$STATE/session.conf" 2>/dev/null | tail -n 1)
+  fi
+  case "$want" in waybar) ;; *) want=omarchy ;; esac
+  if [ "$want" = omarchy ] && { ! command -v quickshell >/dev/null 2>&1 || [ ! -f "${OMARCHY_PATH:-/usr/share/omarchy}/shell/shell.qml" ]; }; then
+    want=waybar
+  fi
+  echo "$want"
+}
+
+# Omarchy Shell the way upstream's omarchy-launch-shell starts it (same environment: jemalloc limits,
+# no file watcher, no reload popup, no crash dialog), minus its Hyprland-only parts (startup cover,
+# hyprctl liveness check): this supervisor restarts it instead. Qt Quick draws on the CPU (no GPU in
+# light mode), with Omamobile's frame-callback timeout (Qt Wayland's 100 ms default wakes the renderer).
+run_omarchy() {
+  omarkable-shell-profile --quiet >> "$(logdir)/bar.log" 2>&1 || log "tablet profile not applied"
+  export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
+  export QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_WAYLAND_FRAME_CALLBACK_TIMEOUT=5000
+  unset QSG_RHI_BACKEND
+  MALLOC_CONF="${MALLOC_CONF:-narenas:2,tcache_max:4096,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never}" \
+    QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
+    quickshell -n -p "$OMARCHY_PATH/shell" "$@" >> "$(logdir)/omarchy-shell.log" 2>&1
+}
+
+run_bar() { if [ "$(shell_kind)" = omarchy ]; then run_omarchy "$@"; else run_waybar "$@"; fi; }
+
+logdir() { local d=$STATE/logs/user; { [ -d "$d" ] && [ -w "$d" ]; } || d=$RUN; echo "$d"; }
+
+log() { # state/logs/user/ is the session user's log directory (made by the launcher)
+  local d=$STATE/logs/user
+  { [ -d "$d" ] && [ -w "$d" ]; } || d=$RUN
+  printf '%s [%s %s] %s\n' "$(date '+%F %T')" "$$" "$RUN" "$*" >> "$d/bar.log" 2>/dev/null || true
+}
+
+# The headless output exists before sway runs its autostart, but wait for it anyway (a bar
+# started without an output draws nothing until the next output event).
+wait_output() {
+  local _
+  for _ in $(seq 1 40); do
+    swaymsg -t get_outputs -r 2>/dev/null | grep -q '"active": true' && return 0
+    sleep 0.25
+  done
+  log "no active output after 10 s; starting waybar anyway"
+}
+
+# The session's environment for the systemd user manager and D-Bus activation, as upstream's autostart
+# does first (dbus-update-activation-environment --systemd --all), and before the shell starts: without
+# it the user manager knew no WAYLAND_DISPLAY or SWAYSOCK, and whatever it starts (upstream's
+# omarchy-launch-browser's Brave for a link, portals, the keyring's prompts) found no desktop. sway's
+# children have both; systemctl --user import-environment is the fallback without
+# dbus-update-activation-environment. Light mode has no user manager: both fail quietly.
+import_env() {
+  if command -v dbus-update-activation-environment >/dev/null 2>&1 &&
+     timeout 10 dbus-update-activation-environment --systemd --all >/dev/null 2>&1; then
+    log "session environment handed to the user manager (WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset} SWAYSOCK=${SWAYSOCK:+set})"
+    return 0
+  fi
+  if timeout 10 systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+       ${DISPLAY:+DISPLAY} >/dev/null 2>&1; then
+    log "session environment imported into the user manager (systemctl --user import-environment)"
+  else
+    log "no user manager to hand the session environment to"
+  fi
+  return 0
+}
+
+supervise() {
+  exec 9> "$RUN/omarkable-bar.lock"
+  if ! flock -n 9; then log "another supervisor runs; exiting"; exit 0; fi
+  import_env 9>&-
+  wait_output
+  local n=0 t0 t1 rc pid kind
+  while :; do
+    t0=$(date +%s)
+    kind=$(shell_kind)
+    log "starting $kind (LANG=$LANG WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})"
+    run_bar 9>&- &
+    pid=$!
+    echo "$pid" > "$RUN/omarkable-bar.waybar.pid"
+    rc=0; wait "$pid" || rc=$?
+    t1=$(date +%s)
+    log "$kind exited with status $rc after $((t1 - t0)) s"
+    swaymsg -t get_version >/dev/null 2>&1 || { log "sway is gone; supervisor exits"; exit 0; }
+    if [ $((t1 - t0)) -lt 30 ]; then n=$((n + 1)); else n=0; fi
+    if [ "$n" -ge 5 ]; then log "waybar keeps failing; next try in 30 s"; sleep 30; n=0; else sleep 1; fi
+  done
+}
+
+fix_locale
+case "${1:-}" in
+  --supervise) supervise ;;
+  restart)
+    p=$(cat "$RUN/omarkable-bar.waybar.pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      # run_omarchy is a shell function around quickshell: end the quickshell child as well.
+      pkill -TERM -P "$p" -x quickshell 2>/dev/null
+      kill "$p" 2>/dev/null && exit 0
+    fi
+    setsid -f "$0" --supervise >/dev/null 2>&1 < /dev/null
+    ;;
+  toggle)
+    if [ "$(shell_kind)" = omarchy ]; then exec omarchy-toggle-bar; fi
+    exec pkill -USR1 -x waybar ;;
+  menu)
+    route=${2:-root}
+    if [ "$(shell_kind)" = omarchy ]; then exec omarchy-menu toggle "$route"; fi
+    if [ "$route" = system ]; then exec omarkable-menu-system; fi
+    exec omarkable-grid settings ;;
+  kind) shell_kind ;;
+  *) run_bar "$@" ;;
+esac

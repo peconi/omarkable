@@ -1,0 +1,4 @@
+# Installed by apps/usbmode/install.sh as /etc/sudoers.d/50-omarkable-usbmode (mode 0440).
+# Switching the USB gadget and mounting the drive image need root, so Settings > USB runs
+# omarkable-usbmode through sudo. It accepts only its fixed commands and sizes.
+omk ALL=(root) NOPASSWD: /usr/local/bin/omarkable-usbmode

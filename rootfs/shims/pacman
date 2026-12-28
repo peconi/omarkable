@@ -1,0 +1,29 @@
+#!/bin/bash
+# pacman (omarkable shim): pacman itself, unchanged, for every call but one question. Linked into
+# /usr/local/bin, which comes before /usr/bin on PATH (sudo's secure_path too), so it runs in place of
+# /usr/bin/pacman and hands everything on to it.
+#
+# The one question: at the end of `omarchy update`, upstream's omarchy-update-restart decides whether
+# "the kernel was updated" by asking `pacman -Qo -- <modules dir>/$(uname -r)/modules.builtin`; on Arch
+# every kernel package owns that file, so no owner means the running kernel's package was replaced.
+# omarkable's kernel (our fitImage, docs/full-mode.md section 14) and reMarkable's stock kernel are not
+# pacman packages, so the answer is always "no owner" and every update asked for a reboot. pacman can
+# never replace such a kernel, so for exactly that file of exactly the running kernel, when it exists
+# and pacman itself names no owner, this answers that it belongs to the running kernel outside pacman
+# (exit 0). Upstream's script runs as it ships: it is called by its full path ($OMARCHY_PATH/bin), so
+# no shim can stand in for it, but it finds pacman on PATH. Its other checks still ask when they
+# should: a reboot-required state (Omarchy's migrations, and omarkable's post-update hook
+# omarkable-reboot for systemd, glibc, sway and firmware changes; docs/update.md section 6).
+#
+# OMK_REAL_PACMAN (default /usr/bin/pacman) names the real one (tests).
+real=${OMK_REAL_PACMAN:-/usr/bin/pacman}
+if [[ ${1:-} == -Qo && ( $# == 2 || ( $# == 3 && $2 == -- ) ) ]]; then
+  f=${!#}
+  rel=$(uname -r 2>/dev/null)
+  if [[ -n $rel && $f == "${OMARCHY_KERNEL_MODULES_PATH:-/usr/lib/modules}/$rel/modules.builtin" && -f $f ]] &&
+     ! "$real" -Qo -- "$f" >/dev/null 2>&1; then
+    echo "$f belongs to the running kernel $rel, installed outside pacman (omarkable's or reMarkable's kernel; pacman never replaces it)"
+    exit 0
+  fi
+fi
+exec "$real" "$@"

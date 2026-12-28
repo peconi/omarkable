@@ -1,0 +1,4 @@
+#!/usr/bin/bash
+# omarkable: Brave on Wayland without a GPU, with fewer renderer processes for 2 GB of RAM.
+exec /usr/bin/brave --ozone-platform=wayland --disable-gpu --renderer-process-limit=2 \
+  --disable-smooth-scrolling --wm-window-animations-disabled "$@"

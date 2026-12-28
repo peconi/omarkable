@@ -1,0 +1,27 @@
+# omarkable tablet profile: machine-level Omarchy Shell tokens (~/.config/omarchy/shell.toml), which
+# win over the theme's shell.toml and survive theme switches. Managed by omarkable-shell-profile: it
+# replaces this file on updates until you edit it, then leaves your copy alone.
+#
+# Type for a 229 ppi e-ink panel (at Interface size Large, output scale 2, one logical pixel is
+# 0.22 mm, 2 panel pixels). base-size is Settings > Display & power > Menu text: small 11, medium 13
+# (this file as shipped), large 16 (omarkable-shell-profile writes the line). The Omarchy menu's row
+# labels are 4/3 of it, so medium gives them a cap height of 2.8 mm and rows of 12 mm; the menus,
+# panels and notifications grow and shrink with it. Upstream's own default is 12; omarkable shipped
+# 24 until the menus read as too big (5.2 mm capitals, 23 mm rows, four rows on the screen).
+[font]
+base-size = 13
+
+# The bar does not follow base-size (scale-with-font off), so Menu text never changes it: its tokens
+# are upstream's defaults doubled, the bar omarkable had at base-size 24. 44 logical px (88 panel px,
+# 9.8 mm) fits the 5.3 mm glyphs and a 9 mm touch target without wasting the page (upstream's 26 gave
+# 11.6 mm). The clock is icon-font; the status items with a number (front light, battery, pen,
+# LocalSend) set their own size in shell.json (20 px, cap height 3.2 mm). Interface size scales all
+# of it with the output.
+[bar]
+scale-with-font = false
+size-horizontal = 44
+icon-slot = 54
+icon-canvas = 32
+icon-font = 26
+icon-size = 24
+status-slot = 42

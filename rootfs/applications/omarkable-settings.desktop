@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=Style, keyboard, hand, front light, Wi-Fi, screen refresh, power
+Exec=omarkable-grid settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;System;

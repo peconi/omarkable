@@ -1,0 +1,20 @@
+#!/usr/bin/bash
+# omarkable-osk: the on-screen keyboard (wvkbd) for touch typing, started hidden; toggle it from the
+# bar or with Super+Ctrl+K.
+#
+#   omarkable-osk [toggle]   show it, or hide it when it is shown (starts it first when needed)
+#   omarkable-osk show|hide  show or hide it
+#   omarkable-osk start      start it hidden
+case ${1:-} in -h | --help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+kb=wvkbd-mobintl
+command -v "$kb" >/dev/null 2>&1 || exit 0
+case "${1:-toggle}" in
+  start)
+    pgrep -x "$kb" >/dev/null && exit 0
+    exec "$kb" --hidden -L 420 -H 560 --fn "DejaVu Sans 22" \
+      --bg ffffff --fg ffffff --fg-sp eeeeee --press 000000 --press-sp 000000 \
+      --text 000000 --text-sp 000000 >/dev/null 2>&1 ;;
+  show) pkill -USR2 -x "$kb" ;;
+  hide) pkill -USR1 -x "$kb" ;;
+  toggle) pgrep -x "$kb" >/dev/null || { setsid -f "$0" start; sleep 1; }; pkill -RTMIN -x "$kb" ;;
+esac

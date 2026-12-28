@@ -1,0 +1,29 @@
+#!/usr/bin/bash
+# omarkable-iwd-netconfig: who gives wlan0 its address, iwd or NetworkManager. Run by iwd.service
+# before every start (the drop-in apps/barpanels/config/iwd-omarkable.conf), as root, full mode.
+#
+# Full mode's Wi-Fi is iwd. With NetworkManager enabled (apps/barpanels: upstream Omarchy's Wi-Fi
+# panel reads NetworkManager), NetworkManager drives iwd as its Wi-Fi backend and does the address
+# and DNS itself, which needs iwd's own network configuration off (EnableNetworkConfiguration=false
+# in /etc/iwd/main.conf); without NetworkManager iwd must do it (true), or Wi-Fi connects without an
+# address. Deciding at each start keeps both right whatever installed or removed NetworkManager, and
+# whatever wrote main.conf last (the full-mode installer's overlay ships it with true).
+#   OMK_IWD_CONF   the file (default /etc/iwd/main.conf; tests)
+set -u
+conf=${OMK_IWD_CONF:-/etc/iwd/main.conf}
+key=EnableNetworkConfiguration
+want=true
+systemctl is-enabled --quiet NetworkManager.service 2>/dev/null && want=false
+[ -f "$conf" ] || printf '[General]\n' > "$conf" || exit 0
+if grep -q "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*${want}[[:space:]]*\$" "$conf"; then
+  exit 0
+elif grep -q "^[[:space:]]*${key}[[:space:]]*=" "$conf"; then
+  prog='$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print k "=" w; next } { print }'
+elif grep -q '^\[General\][[:space:]]*$' "$conf"; then
+  prog='{ print } /^\[General\][[:space:]]*$/ && !done { print k "=" w; done = 1 }'
+else
+  prog='{ print } END { print ""; print "[General]"; print k "=" w }'
+fi
+awk -v k="$key" -v w="$want" "$prog" "$conf" > "$conf.omk-new" && mv -f "$conf.omk-new" "$conf" &&
+  echo "omarkable-iwd-netconfig: $key=$want"
+exit 0

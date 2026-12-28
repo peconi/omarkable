@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# test-devstate.sh: tools/dev/devstate.sh (the developer's saved tablet state: Bluetooth pairings,
+# Wi-Fi networks, the reMarkable cloud pairing, files, settings) against a fake full-mode tablet, a
+# folder on this computer reached through tests/host/fakes/devstate-tablet/ssh. Checks: save into a private
+# store (0700 folders, 0600 files, never inside a git repository), --only, --name, --from-root, list
+# with names only, restore's dry run first (and nothing without --yes or a typed y), the default parts
+# (bluetooth, wifi, rmsync), files and settings only with --only, bluetoothd stopped and started around
+# the pairings, the adapter check and --force-adapter, settings only through the product's commands in
+# the session, a light-mode or missing tablet refused, and no link key, passphrase or token in any output.
+# Runs under every bash it finds (macOS's 3.2 and a newer one). Exit 0 when every case passed.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+REPO=$(cd "$HERE/../.." && pwd -P)
+TOOL=$REPO/tools/dev/devstate.sh
+W=$(mktemp -d "${TMPDIR:-/tmp}/omk-devstate-test.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+PASS=0 FAIL=0
+ok() { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL [%s] %s\n' "$CASE" "$*"; }
+has() { if grep -qF -- "$2" "$1" 2>/dev/null; then ok; else bad "$1 lacks: $2"; fi; }
+lacks() { if grep -qF -- "$2" "$1" 2>/dev/null; then bad "$1 has: $2"; else ok; fi; }
+is() { if [ "$2" = "$3" ]; then ok; else bad "$1: got '$2', want '$3'"; fi; }
+mode_of() { ls -ld "$1" 2>/dev/null | cut -c1-10; }
+
+# The fake tablet's secrets are built at run time, so no secret-looking literal sits in this file.
+LK=$(seq 10 25 | tr -d '\n')
+PP=pw$(seq 3 9 | tr -d '\n')
+TK=tok$(seq 100 115 | tr -d '\n')
+# addresses built at run time too (no MAC address literal for the leak scan to read as a real one)
+mac() { printf '%s:%s:%s:%s:%s:%s' "$1" "$1" "$1" "$1" "$1" "$2"; }
+A1=$(mac AA 01) A2=$(mac AA 02) D1=$(mac 1C 66)
+
+# A fake full-mode tablet: ROOT ADAPTER
+mk_tablet() {
+  local r=$1 a=$2
+  rm -rf "$r"; mkdir -p "$r/usr/lib/omarkable/full" "$r/usr/local/share/omarkable" "$r/var/lib/bluetooth/$a" \
+    "$r/var/lib/iwd" "$r/var/lib/omarkable/state" "$r/home/omk/.config/omarkable" "$r/home/omk/Documents" \
+    "$r/home/omk/Drive" "$r/home/omk/.local/state/omarkable/theme" "$r/run/user/1000"
+  printf '#!/bin/sh\n' >"$r/usr/lib/omarkable/full/boot-ok"; chmod 755 "$r/usr/lib/omarkable/full/boot-ok"
+  : >"$r/usr/local/share/omarkable/setup-chroot.sh"
+  printf '[General]\nAlias=omarkable\n' >"$r/var/lib/bluetooth/$a/settings"
+  printf '[General]\nName=omarkable\n' >"$r/var/lib/omarkable/state/session.conf"
+  : >"$r/run/user/1000/sway-ipc.1000.42.sock"
+}
+# The owner's state on it
+fill_tablet() {
+  local r=$1 a=$2
+  mkdir -p "$r/var/lib/bluetooth/$a/$D1" "$r/var/lib/bluetooth/$a/cache" "$r/home/omk/.config/omarkable/rmsync" \
+    "$r/home/omk/.config/koreader/cache" "$r/home/omk/Documents/book.sdr"
+  printf '[General]\nName=Test Mouse\n\n[LinkKey]\nKey=%s\n' "$LK" >"$r/var/lib/bluetooth/$a/$D1/info"
+  printf '[General]\nName=Test Mouse\n' >"$r/var/lib/bluetooth/$a/cache/$D1"
+  printf '[Security]\nPassphrase=%s\n' "$PP" >"$r/var/lib/iwd/Test Net.psk"
+  printf '[Settings]\nAutoConnect=true\n' >"$r/var/lib/iwd/=74657374.open"
+  printf 'devicetoken: %s\n' "$TK" >"$r/home/omk/.config/omarkable/rmsync/rmapi.conf"
+  printf 'Test Author\n' >"$r/home/omk/.config/omarkable/rmsync/author"
+  printf 'a book\n' >"$r/home/omk/Documents/book.epub"
+  printf 'page 12\n' >"$r/home/omk/Documents/book.sdr/metadata.epub.lua"
+  printf 'on the drive\n' >"$r/home/omk/Drive/notes.txt"
+  printf 'return {}\n' >"$r/home/omk/.config/koreader/settings.reader.lua"
+  # macOS: a file with an extended attribute, which bsdtar would otherwise store (AppleDouble, xattr headers)
+  if command -v xattr >/dev/null 2>&1; then xattr -w com.example.devstate-test 1 "$r/home/omk/.config/omarkable/rmsync/author" 2>/dev/null || :; fi
+  printf 'cache\n' >"$r/home/omk/.config/koreader/cache/big.bin"
+  cat >"$r/var/lib/omarkable/state/session.conf" <<'EOC'
+#OMK_SCALE=1.75
+OMK_CMD_STYLE=mac
+OMK_MOD_KEY=meta
+OMK_SCALE=1.75
+OMK_REFRESH_LEVEL=calm
+OMK_COLOR_BAR=off
+OMK_COLOR_WALLPAPER=on
+OMK_COLOR_APPS=auto
+OMK_BAR_BACKGROUND=solid
+OMK_POWER_PROFILE=balanced
+EOC
+  printf '{\n "background": "1-paper-wink",\n "id": "omarkable",\n "variant": "color"\n}\n' >"$r/home/omk/.local/state/omarkable/theme/current.json"
+  printf '{ "omarkable": "1-paper-wink" }\n' >"$r/home/omk/.local/state/omarkable/theme/backgrounds.json"
+}
+
+BIN=$W/bin TBIN=$W/tbin
+mkdir -p "$BIN" "$TBIN"
+ln -sf "$HERE/fakes/devstate-tablet/ssh" "$BIN/ssh"
+for t in systemctl chown bluetoothctl setpriv omarkable-rmsync omarkable-theme omarkable-display; do
+  ln -sf "$HERE/fakes/devstate-tablet/tablet-cmd" "$TBIN/$t"
+done
+
+# every bash here with its own major version: macOS's 3.2 and a newer one where installed
+BASHES="" SEEN=""
+for b in /bin/bash "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash /usr/bin/bash; do
+  [ -x "$b" ] || continue
+  v=$("$b" -c 'echo ${BASH_VERSINFO[0]}')
+  case " $SEEN " in *" $v "*) continue ;; esac
+  SEEN="$SEEN $v" BASHES="$BASHES $b"
+done
+
+for B in $BASHES; do
+  V=$($B -c 'echo ${BASH_VERSINFO[0]}')
+  S=$W/store-$V TAB=$W/tablet-$V LOG=$W/log-$V OUT=$W/out-$V
+  # D ARGS...: the tool with the fakes, the store at $S, home in the work folder
+  D() { env PATH="$BIN:$PATH" HOME="$W/home" OMK_DEVSTATE_DIR="$S" FAKE_LOG="$LOG" FAKE_TABLET_ROOT="$TAB" \
+    FAKE_TABLET_BIN="$TBIN" FAKE_TOKEN="$TK" $B "$TOOL" "$@"; }
+  secrets_absent() { local f; for f in "$@"; do lacks "$f" "$LK"; lacks "$f" "$PP"; lacks "$f" "$TK"; done; }
+
+  CASE="bash $V: usage"
+  D bogus >"$OUT" 2>&1; is "$CASE: exit" "$?" 2
+  D save --only bluetooth,nope >"$OUT" 2>&1; is "$CASE: unknown part" "$?" 2
+  has "$OUT" "unknown part"
+
+  CASE="bash $V: save"
+  mk_tablet "$TAB" "$A1"; fill_tablet "$TAB" "$A1"; : >"$LOG"
+  D save --host fake-full --name first >"$OUT" 2>&1; rc=$?
+  is "$CASE: exit" "$rc" 0
+  SET=$S/first
+  is "$CASE: store 0700" "$(mode_of "$S")" drwx------
+  is "$CASE: set 0700" "$(mode_of "$SET")" drwx------
+  for p in bluetooth wifi rmsync files; do is "$CASE: $p.tgz 0600" "$(mode_of "$SET/$p.tgz")" -rw-------; done
+  # a clean gzip stream (no tar block padding after it), so GNU tar and gzip on a tablet read it without a warning
+  for p in bluetooth wifi rmsync files; do gzip -t "$SET/$p.tgz" >/dev/null 2>&1; is "$CASE: $p.tgz is a clean gzip stream" "$?" 0; done
+  # no macOS metadata in a set: GNU tar on the tablet would warn about xattr headers and unpack ._ files
+  for p in bluetooth wifi rmsync files; do
+    is "$CASE: $p.tgz holds no macOS metadata" "$(gzip -dc "$SET/$p.tgz" | LC_ALL=C grep -a -c -e 'LIBARCHIVE.xattr' -e '/\._')" 0
+  done
+  [ ! -e "$SET/settings.tgz" ] && ok || bad "settings saved without --only"
+  is "$CASE: manifest 0600" "$(mode_of "$SET/manifest")" -rw-------
+  has "$SET/manifest" "parts bluetooth wifi rmsync files"
+  has "$SET/manifest" "host fake-full"
+  is "$CASE: the manifest's first line marks a set" "$(head -n 1 "$SET/manifest")" omarkable-devstate-set
+  has "$SET/index" "bluetooth device $A1 $D1 Test Mouse"
+  has "$SET/index" "wifi network Test Net.psk"
+  has "$SET/index" "files Documents 2"
+  tar -tzf "$SET/files.tgz" >"$W/files.list"
+  lacks "$W/files.list" "koreader/cache"
+  has "$W/files.list" "home/omk/.config/koreader/settings.reader.lua"
+  tar -tzf "$SET/rmsync.tgz" >"$W/rmsync.list"
+  has "$W/rmsync.list" "home/omk/.config/omarkable/rmsync/rmapi.conf"
+  has "$OUT" "saved: $SET"
+  secrets_absent "$OUT" "$SET/manifest" "$SET/index"
+  D save --host fake-full --name first >"$OUT" 2>&1; is "$CASE: an existing set is never overwritten" "$?" 1
+
+  CASE="bash $V: save --only settings,wifi, a timestamped name"
+  D save --host fake-full --only settings,wifi >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  SET2=$(sed -n 's/^devstate: saved: //p' "$OUT")
+  case ${SET2##*/} in 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]) ok ;; *) bad "timestamp name: ${SET2##*/}" ;; esac
+  [ -f "$SET2/settings.tgz" ] && [ -f "$SET2/wifi.tgz" ] && [ ! -e "$SET2/bluetooth.tgz" ] && ok || bad "--only saved the wrong parts"
+  has "$SET2/index" "settings theme omarkable color 1-paper-wink"
+
+  CASE="bash $V: list"
+  D list >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$OUT" "first"
+  has "$OUT" "Test Mouse"
+  has "$OUT" "Test Net"
+  has "$OUT" "rmsync: paired"
+  secrets_absent "$OUT"
+
+  CASE="bash $V: restore dry run"
+  mk_tablet "$TAB" "$A1"; : >"$LOG"
+  (cd "$TAB" && find . | LC_ALL=C sort) >"$W/before"
+  D restore first --host fake-full --dry-run >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$OUT" "bluetooth: add Test Mouse"
+  has "$OUT" "wifi: add Test Net.psk"
+  has "$OUT" "rmsync: add the saved pairing"
+  lacks "$OUT" "files:"
+  has "$OUT" "dry run: nothing written"
+  (cd "$TAB" && find . | LC_ALL=C sort) >"$W/after"
+  cmp -s "$W/before" "$W/after" && ok || bad "the dry run changed the tablet"
+  lacks "$LOG" "systemctl"
+  secrets_absent "$OUT"
+
+  CASE="bash $V: restore without an answer"
+  : >"$LOG"
+  D restore first --host fake-full </dev/null >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$OUT" "nothing restored"
+  [ ! -e "$TAB/var/lib/bluetooth/$A1/$D1" ] && ok || bad "restored without --yes"
+
+  CASE="bash $V: restore --yes, default parts"
+  : >"$LOG"
+  D restore --host fake-full --yes first >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$TAB/var/lib/bluetooth/$A1/$D1/info" "$LK"
+  is "$CASE: info 0600" "$(mode_of "$TAB/var/lib/bluetooth/$A1/$D1/info")" -rw-------
+  is "$CASE: device dir 0700" "$(mode_of "$TAB/var/lib/bluetooth/$A1/$D1")" drwx------
+  is "$CASE: bluetoothd stopped, then started" "$(grep '^systemctl' "$LOG" | tr '\n' '|')" "systemctl stop bluetooth|systemctl start bluetooth|"
+  has "$LOG" "chown -R root:root"
+  has "$OUT" "1 paired device(s) known"
+  has "$TAB/var/lib/iwd/Test Net.psk" "$PP"
+  is "$CASE: psk 0600" "$(mode_of "$TAB/var/lib/iwd/Test Net.psk")" -rw-------
+  has "$TAB/home/omk/.config/omarkable/rmsync/rmapi.conf" "$TK"
+  has "$LOG" "chown -R omk:omk"
+  has "$LOG" "omarkable-rmsync status"
+  has "$OUT" "paired: yes"
+  has "$OUT" "[redacted]"
+  [ ! -e "$TAB/home/omk/Documents/book.epub" ] && ok || bad "files restored without --only"
+  lacks "$LOG" "omarkable-display"
+  secrets_absent "$OUT"
+  D restore --host fake-full --yes first >"$OUT" 2>&1; is "$CASE: a second run: exit" "$?" 0
+  has "$OUT" "wifi: Test Net.psk already there"
+
+  CASE="bash $V: restore --only files,settings"
+  : >"$LOG"
+  printf 'y\n' | D restore first --host fake-full --only files,settings >"$OUT" 2>&1; is "$CASE: settings not in the set: exit" "$?" 0
+  has "$OUT" "settings: not in this set"
+  has "$TAB/home/omk/Documents/book.epub" "a book"
+  has "$TAB/home/omk/Documents/book.sdr/metadata.epub.lua" "page 12"
+  has "$TAB/home/omk/Drive/notes.txt" "on the drive"
+  [ ! -e "$TAB/home/omk/.config/koreader/cache" ] && ok || bad "KOReader's cache came back"
+  has "$LOG" "chown -R omk:omk $TAB/home/omk/Documents"
+  : >"$LOG"
+  D restore "${SET2##*/}" --host fake-full --only settings --yes >"$OUT" 2>&1; is "$CASE: settings: exit" "$?" 0
+  has "$LOG" "omarkable-theme set omarkable --variant color"
+  has "$LOG" "omarkable-theme background set 1-paper-wink"
+  has "$LOG" "omarkable-display level calm"
+  has "$LOG" "omarkable-display color wallpaper on"
+  has "$LOG" "omarkable-display size medium"
+  has "$LOG" "session SWAYSOCK=/run/user/1000/sway-ipc.1000.42.sock"
+  has "$OUT" "OMK_CMD_STYLE is mac in the set"
+  lacks "$TAB/var/lib/omarkable/state/session.conf" "OMK_CMD_STYLE"
+  has "$TAB/home/omk/.local/state/omarkable/theme/backgrounds.json" "1-paper-wink"
+  rm -f "$TAB/run/user/1000/sway-ipc.1000.42.sock"; : >"$LOG"
+  D restore "${SET2##*/}" --host fake-full --only settings --yes >"$OUT" 2>&1; is "$CASE: settings without a session: exit" "$?" 1
+  has "$OUT" "no running session"
+  lacks "$LOG" "omarkable-display"
+
+  CASE="bash $V: another adapter"
+  mk_tablet "$TAB" "$A2"; : >"$LOG"
+  D restore first --host fake-full --yes >"$OUT" 2>&1; is "$CASE: refused: exit" "$?" 4
+  has "$OUT" "pairings are per adapter"
+  [ ! -e "$TAB/var/lib/bluetooth/$A1" ] && [ ! -e "$TAB/var/lib/iwd/Test Net.psk" ] && ok || bad "wrote before the adapter refusal"
+  lacks "$LOG" "systemctl"
+  D restore first --host fake-full --yes --force-adapter --only bluetooth >"$OUT" 2>&1; is "$CASE: --force-adapter: exit" "$?" 0
+  has "$TAB/var/lib/bluetooth/$A2/$D1/info" "Test Mouse"
+  [ ! -e "$TAB/var/lib/bluetooth/$A1" ] && ok || bad "--force-adapter wrote under the saved adapter"
+  rm -rf "$TAB/var/lib/bluetooth/$A2"
+  D restore first --host fake-full --yes --force-adapter --only bluetooth >"$OUT" 2>&1; is "$CASE: no adapter on the tablet: exit" "$?" 4
+  has "$OUT" "no Bluetooth adapter"
+
+  CASE="bash $V: refusals"
+  mk_tablet "$TAB" "$A1"; rm -rf "$TAB/usr/lib/omarkable/full"; mkdir -p "$TAB/home/root/omarkable/bin"
+  printf '#!/bin/sh\n' >"$TAB/home/root/omarkable/bin/omk-chroot"; chmod 755 "$TAB/home/root/omarkable/bin/omk-chroot"
+  D restore first --host fake-full --yes >"$OUT" 2>&1; is "$CASE: light mode: exit" "$?" 3
+  has "$OUT" "full mode only"
+  D save --host fake-full --name light >"$OUT" 2>&1; is "$CASE: light mode save: exit" "$?" 3
+  [ ! -e "$S/light" ] && ok || bad "a refused save left a set"
+  D save --host nohost --name nohost >"$OUT" 2>&1; is "$CASE: no tablet: exit" "$?" 3
+  D restore missing-set --host fake-full --dry-run >"$OUT" 2>&1; is "$CASE: unknown set: exit" "$?" 1
+  mkdir -p "$W/repo" && git -C "$W/repo" init -q
+  env PATH="$BIN:$PATH" HOME="$W/home" OMK_DEVSTATE_DIR="$W/repo/devstate" FAKE_LOG="$LOG" FAKE_TABLET_ROOT="$TAB" \
+    FAKE_TABLET_BIN="$TBIN" $B "$TOOL" save --host fake-full >"$OUT" 2>&1; is "$CASE: a store in a git repository: exit" "$?" 2
+  has "$OUT" "inside a git repository"
+  [ ! -e "$W/repo/devstate" ] && ok || bad "made a store inside a git repository"
+
+  CASE="bash $V: save --from-root"
+  mk_tablet "$W/root-$V" "$A1"; fill_tablet "$W/root-$V" "$A1"; : >"$LOG"
+  D save --from-root "$W/root-$V" --name fromroot --only bluetooth,files,settings >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  lacks "$LOG" "ssh"
+  has "$S/fromroot/manifest" "host from-root"
+  has "$S/fromroot/index" "bluetooth device $A1 $D1 Test Mouse"
+  secrets_absent "$OUT"
+done
+
+printf 'test-devstate: %s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" = 0 ]

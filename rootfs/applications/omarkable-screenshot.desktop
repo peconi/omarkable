@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+Comment=Save the screen to ~/Pictures
+Exec=omarkable-screenshot
+Icon=applets-screenshooter
+Terminal=false
+Categories=System;

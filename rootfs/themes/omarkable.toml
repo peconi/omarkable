@@ -1,0 +1,59 @@
+# omarkable's own e-ink theme and the default: black on white; in color mode the brand green
+# (docs/branding.md) marks the shown workspace, the menu row and the lock screen.
+name = "omarkable"
+folder = "omarkable"
+order = 0
+# A hex accent is used exactly as written in the color variant.
+accent = "#678549"
+# The background it starts on: the branding style's own wallpaper (the mark over the style's
+# lettering). A top-level key: below [base] it would belong to that table and be ignored.
+default_background = "paper-wink"
+
+# Hues for the terminal colors (our own); the generator sets their lightness for each variant.
+[base]
+red = "#b3412f"
+orange = "#b0602a"
+yellow = "#9a7a1a"
+green = "#5f7f3f"
+cyan = "#2e7d7a"
+blue = "#35679a"
+magenta = "#8a4c8c"
+
+# Backgrounds, in cycling order (omarkable-theme background next): first the branding style's own
+# wallpaper (the default), then omarkable's brand wallpapers, drawn by branding/tools/wallpapers.py
+# (branding/dist/bg-<design>-<paper|color>[-portrait].png).
+[[background]]
+name = "paper-wink"
+title = "The branding style's wallpaper"
+license = "MIT (omarkable)"
+brandart = true
+
+[[background]]
+name = "mark"
+title = "The mark"
+license = "MIT (omarkable)"
+brand = "bg-mark"
+
+[[background]]
+name = "wordmark"
+title = "The wordmark with its pen stroke"
+license = "MIT (omarkable)"
+brand = "bg-wordmark"
+
+[[background]]
+name = "dotgrid"
+title = "Dot-grid page"
+license = "MIT (omarkable)"
+brand = "bg-dotgrid"
+
+[[background]]
+name = "tiles"
+title = "Tiled marks"
+license = "MIT (omarkable)"
+brand = "bg-tiles"
+
+[[background]]
+name = "field"
+title = "Brand green field"
+license = "MIT (omarkable)"
+brand = "bg-field"

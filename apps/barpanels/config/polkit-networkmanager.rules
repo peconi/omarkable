@@ -1,0 +1,9 @@
+// omarkable (apps/barpanels): the session user changes Wi-Fi from the bar's Wi-Fi panel (upstream's
+// omarchy-network-wifi runs nmcli) and from Settings without a password prompt. The session runs on
+// the tablet's own seat without a logind session, so polkit's "active local session" rule never
+// applies to it. Only NetworkManager's own actions; install.sh writes the session user's name.
+polkit.addRule(function(action, subject) {
+  if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 && subject.user === "omk") {
+    return polkit.Result.YES;
+  }
+});

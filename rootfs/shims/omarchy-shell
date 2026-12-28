@@ -1,0 +1,38 @@
+#!/bin/bash
+# omarchy-shell (omarkable shim): upstream's omarchy-shell, unchanged, except while omarkable's lock screen
+# is up. Linked into /usr/local/bin, which comes before /usr/bin on PATH, so upstream's own scripts
+# (omarchy-menu, the bar's helpers, the toggles) reach the shell through it.
+#
+# Why: omarkable's lock screen (omarkable-lock) is a fullscreen foot window, and sway draws layer-shell
+# surfaces of the overlay layer above any fullscreen window. Omarchy Shell's menus, the bar's panels,
+# the apps grid and its notifications are such surfaces, so a menu opened by a command while the
+# session was locked showed on top of the PIN screen. Under Hyprland upstream's own lock is a Wayland
+# session lock, which the compositor keeps above everything; omarkable's is not, so this shim does what
+# the session lock would: while the lock is up (XDG_RUNTIME_DIR/omarkable-locked names a live lock
+# process), a call that would open something (shell summon, toggle or togglePanelAt; shell call ID with
+# such a method; any target's open, show, summon, launch, toggle or togglePanel methods) is refused:
+# nothing runs, exit 1 with one line on stderr (exit 0 and silent with -q, as upstream's -q does when
+# the shell is not there). Every other call (hide, hideAll, refresh, the notification settings, pings)
+# goes to upstream's omarchy-shell. omarkable-lock also closes what is open when it locks and keeps
+# closing anything that takes the keyboard while it is up (docs/firstrun.md, "Lock behavior").
+#
+# OMK_REAL_OMARCHY_SHELL (default /usr/bin/omarchy-shell) names upstream's (tests).
+real=${OMK_REAL_OMARCHY_SHELL:-/usr/bin/omarchy-shell}
+marker=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarkable-locked
+if [[ -f $marker ]]; then
+  pid=""
+  read -r pid < "$marker" 2>/dev/null
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    quiet=0
+    args=("$@")
+    if [[ ${args[0]:-} == -q ]]; then quiet=1; args=("${args[@]:1}"); fi
+    target=${args[0]:-} method=${args[1]:-}
+    [[ $target == shell && $method == call ]] && method=${args[3]:-}
+    case $method in
+      summon* | open* | show* | launch* | toggle | togglePanel*)
+        (( quiet )) || echo "omarchy-shell: the screen is locked; not opening ${args[*]:0:2}" >&2
+        exit $(( quiet ? 0 : 1 )) ;;
+    esac
+  fi
+fi
+exec "$real" "$@"

@@ -1,0 +1,87 @@
+#!/usr/bin/bash
+# upower, as upstream Omarchy's battery panel reads it on the reMarkable Paper Pro (apps/barpanels):
+# the real upower's output, with the energy figures of a fuel gauge that counts charge
+# "1S-equivalent" made to add up. Installed as /usr/local/lib/omarkable/barpanels/battery/upower and
+# put first on PATH only for upstream's omarchy-battery-status (its omarkable wrapper), so the
+# panel's "Battery size" and time left are right while `upower` everywhere else stays UPower's own.
+#
+# Why: the Paper Pro's max1726x driver reports charge_full and charge_now doubled, as the charge one
+# cell of the 2-cell pack would hold (1S-equivalent, docs/hardware.md 8.1), and no energy_* files.
+# UPower 1.91 then multiplies that charge by a design voltage it takes from sysfs
+# (voltage_max_design, else voltage_min_design, else voltage_now; src/linux/up-device-supply-battery.c),
+# here voltage_min_design: the pack's empty voltage, 6 V. So energy-full read 5.685 Ah x 6 V =
+# 34.1 Wh for a pack of about 21.6 Wh, the battery panel said "Battery size 34Wh", and its time left
+# (energy over the pack power from power_now) came out 1.6 times too long. Neither UPower.conf nor a
+# udev or hwdb property changes that voltage, and the driver's attribute is read-only (only the
+# capacity alert limits are writable, max1726x_prop_writeable), so the numbers are corrected here.
+#
+# The correction, for each device whose native-path is listed in OMK_UPOWER_1S (NAME=VOLTS, the
+# nominal voltage of one cell; default max1726x_battery=3.8, which gives the gauge's learned
+# 5.685 Ah x 3.8 V = 21.6 Wh):
+#   energy, energy-empty, energy-full, energy-full-design   x cell / design voltage
+#   energy-rate (UPower: pack current x design voltage)     x voltage / design voltage
+#   time to empty, time to full                             x cell / voltage
+# where "design voltage" is the one UPower used (its voltage-max-design, voltage-min-design or
+# voltage line, in that order) and "voltage" the pack's present voltage. Other devices, and every
+# other line, pass through unchanged; so does upower's exit status.
+#   OMK_UPOWER_REAL   the real upower (default /usr/bin/upower; tests)
+set -u
+real=${OMK_UPOWER_REAL:-/usr/bin/upower}
+out=$("$real" "$@")
+rc=$?
+[ -n "$out" ] || exit "$rc"
+printf '%s\n' "$out" | awk -v table="${OMK_UPOWER_1S:-max1726x_battery=3.8}" '
+function num(line,   v) { v = line; sub(/^[^:]*:[ \t]*/, "", v); return v + 0 }
+function setnum(line, value,   pre, rest) {
+  pre = line; sub(/:.*/, ":", pre)
+  rest = substr(line, length(pre) + 1)
+  match(rest, /^[ \t]*/); pre = pre substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+  sub(/^[0-9.eE+-]+/, sprintf("%g", value), rest)
+  return pre rest
+}
+function settime(line, f,   pre, rest, v, unit, s) {
+  pre = line; sub(/:.*/, ":", pre)
+  rest = substr(line, length(pre) + 1)
+  match(rest, /^[ \t]*/); pre = pre substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+  split(rest, a, /[ \t]+/); v = a[1] + 0; unit = a[2]
+  s = unit ~ /^second/ ? v : unit ~ /^minute/ ? v * 60 : unit ~ /^hour/ ? v * 3600 : unit ~ /^day/ ? v * 86400 : -1
+  if (s < 0) return line
+  s = s * f
+  if (s < 60) return pre sprintf("%.0f seconds", s)
+  if (s < 3600) return pre sprintf("%.1f minutes", s / 60)
+  if (s < 86400) return pre sprintf("%.1f hours", s / 3600)
+  return pre sprintf("%.1f days", s / 86400)
+}
+function flush(   i, k, vd, v, e, r, t, key) {
+  if (!n) return
+  cell = 0; vmax = 0; vmin = 0; v = 0
+  for (i = 1; i <= n; i++) {
+    key = buf[i]; sub(/^[ \t]*/, "", key); sub(/:.*/, "", key)
+    if (key == "native-path") { k = buf[i]; sub(/^[^:]*:[ \t]*/, "", k); if (k in cells) cell = cells[k] }
+    else if (key == "voltage-max-design") vmax = num(buf[i])
+    else if (key == "voltage-min-design") vmin = num(buf[i])
+    else if (key == "voltage") v = num(buf[i])
+  }
+  vd = vmax > 1 ? vmax : vmin > 1 ? vmin : v > 1 ? v : 10
+  if (cell > 0) {
+    e = cell / vd; r = v > 1 ? v / vd : 1; t = v > 1 ? cell / v : 1
+    for (i = 1; i <= n; i++) {
+      key = buf[i]; sub(/^[ \t]*/, "", key); sub(/:.*/, "", key)
+      if (key == "energy" || key == "energy-empty" || key == "energy-full" || key == "energy-full-design")
+        buf[i] = setnum(buf[i], num(buf[i]) * e)
+      else if (key == "energy-rate") buf[i] = setnum(buf[i], num(buf[i]) * r)
+      else if (key == "time to empty" || key == "time to full") buf[i] = settime(buf[i], t)
+    }
+  }
+  for (i = 1; i <= n; i++) print buf[i]
+  n = 0
+}
+BEGIN {
+  m = split(table, pairs, /[ ,]+/)
+  for (i = 1; i <= m; i++) if (split(pairs[i], kv, "=") == 2 && kv[2] + 0 > 0) cells[kv[1]] = kv[2] + 0
+}
+/^(Device|Daemon):/ || /^[ \t]*$/ { flush(); print; next }
+{ buf[++n] = $0 }
+END { flush() }
+'
+exit "$rc"

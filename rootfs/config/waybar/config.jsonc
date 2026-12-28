@@ -1,0 +1,95 @@
+// omarkable top bar (waybar): a tablet status bar like reMarkable's, items floating on white.
+// No underline, no module boxes, no animations; slow intervals (60 s and more) except the clock and
+// workspaces. Layout from docs/SPEC.md "Top bar (waybar) and branding".
+// Taps: the mark and the wordmark open the app grid (omarkable-grid), the status items on the right
+// open Settings (omarkable-grid settings); the top-left and top-right corners are those targets.
+// omarkable-bar swaps custom/mark and custom/wordmark for the image modules below once the branding
+// is installed (files from styles.json, omarkable-brand). Images: the output runs at scale 2, so the
+// @2x files (64 px tall) are shown at their pixel size: waybar's image module fits the file into a
+// size x size box (logical px) and loads it at size x scale (size 32: the 64 x 64 mark; size 161:
+// the 322 x 64 wordmark). The bar is 32 px (64 panel pixels, 7 mm at 229 ppi).
+{
+  "layer": "top",
+  "position": "top",
+  "height": 32,
+  "spacing": 0,
+  "modules-left": ["custom/mark", "sway/workspaces", "sway/mode"],
+  "modules-center": ["custom/wordmark"],
+  "modules-right": ["custom/weather", "custom/localsend", "network", "custom/light", "battery", "custom/pen", "clock"],
+
+  "custom/mark": { "format": "[omarkable]", "tooltip": false, "on-click": "omarkable-grid apps", "on-click-right": "omarkable-grid settings" },
+  "custom/wordmark": { "format": "[omarkable]", "tooltip": false, "on-click": "omarkable-grid apps" },
+  "image#mark": { "path": "/usr/local/share/omarkable/branding/mark-bar@2x.png", "size": 32, "on-click": "omarkable-grid apps", "on-click-right": "omarkable-grid settings", "tooltip": false },
+  "image#wordmark": { "path": "/usr/local/share/omarkable/branding/wordmark-bar@2x.png", "size": 161, "on-click": "omarkable-grid apps", "tooltip": false },
+
+  // Active workspace: bold with a small dot under it (style.css), never a filled block.
+  "sway/workspaces": {
+    "disable-scroll": true,
+    "all-outputs": true,
+    "format": "{name}",
+    "persistent-workspaces": { "1": [], "2": [], "3": [], "4": [], "5": [] }
+  },
+  "sway/mode": { "format": "{}" },
+
+  "custom/weather": {
+    "exec": "omarkable-weather",
+    "interval": 1800,
+    "format": "{}",
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  },
+  // LocalSend receiver (apps/localsend): status, tap to open its window.
+  "custom/localsend": {
+    "exec": "omarkable-localsend status",
+    "interval": 60,
+    "signal": 10,
+    "format": "{}",
+    "tooltip": false,
+    "on-click": "omarkable-localsend open"
+  },
+  "network": {
+    "interface": "wlan0",
+    "interval": 60,
+    "format-wifi": "{icon}",
+    "format-icons": ["󰤟", "󰤢", "󰤥", "󰤨"],
+    "format-ethernet": "󰌘",
+    "format-linked": "󰤭",
+    "format-disconnected": "󰤭",
+    "format-disabled": "󰤭",
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  },
+  // waybar's backlight module needs logind on the system bus (absent in the chroot): read sysfs.
+  "custom/light": {
+    "exec": "omarkable-status light",
+    "interval": 60,
+    "signal": 9,
+    "format": "{}",
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  },
+  "battery": {
+    "bat": "max1726x_battery",
+    "interval": 120,
+    "format": "{icon} {capacity}%",
+    "format-charging": "󰂄 {capacity}%",
+    "format-full": "{icon} {capacity}%",
+    "format-icons": ["󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"],
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  },
+  // The pen's battery is not a full power-supply class device for waybar's battery module.
+  "custom/pen": {
+    "exec": "omarkable-status pen",
+    "interval": 300,
+    "format": "{}",
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  },
+  "clock": {
+    "interval": 60,
+    "format": "{:%H:%M}",
+    "tooltip": false,
+    "on-click": "omarkable-grid settings"
+  }
+}

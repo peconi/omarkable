@@ -1,0 +1,52 @@
+#!/usr/bin/bash
+# omarkable-left-out: install what a base image left out (docs/images.md section 4b). A base image built
+# with --proprietary leave-out (tools/image/build.sh, the default) carries no third-party software we may
+# not pass on (packages/proprietary.txt: 1Password, Claude Code) and lists it in
+# /var/lib/omarkable/image-left-out.txt. This runs the apps' own installers again, as root, without
+# that list, so they fetch those from their official sources exactly as the on-tablet install does
+# ([omarchy] for the packages). In full mode the large apps land on the
+# data partition by omarkable-storage's pacman hooks. The computer's installer runs it after the first
+# start when the tablet is online; offline, run it later on the tablet.
+#
+#   omarkable-left-out           show what is left out, then ask before installing
+#   omarkable-left-out --yes     install without asking
+#   omarkable-left-out --check   only show it (exit 0 when nothing is pending, 1 when something is)
+# Environment: OMK_ROOT (a scratch root for the tests; empty on a tablet), OMK_USER (default omk).
+# When every installer succeeds the list becomes image-left-out.done.
+set -euo pipefail
+R=${OMK_ROOT:-}
+LIST=$R/var/lib/omarkable/image-left-out.txt
+APPS=$R/usr/local/share/omarkable/apps
+log() { printf 'omarkable-left-out: %s\n' "$*" >&2; }
+
+mode=ask
+case ${1:-} in
+  --yes | -y) mode=yes ;;
+  --check) mode=check ;;
+  '') ;;
+  -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+  *) log "unknown option $1 (--yes, --check)"; exit 2 ;;
+esac
+if [ ! -f "$LIST" ]; then echo "nothing left out: this system has everything of the default set"; exit 0; fi
+rows=$(sed 's/#.*//' "$LIST" | awk 'NF >= 3 { print $1, $2, $3, $4 }')
+[ -n "$rows" ] || { echo "nothing left out"; exit 0; }
+echo "left out of the base image (not under a free license), installed from their official sources:"
+printf '%s\n' "$rows" | awk '{ printf "  %-8s %-16s app %-10s license %s\n", $1, $2, $3, $4 }'
+[ "$mode" = check ] && exit 1
+if [ -z "$R" ] && [ "$(id -u)" != 0 ]; then log "run as root: sudo omarkable-left-out"; exit 1; fi
+if [ "$mode" = ask ]; then
+  printf 'Install them now? [y/N] '
+  IFS= read -r ans || ans=
+  case $ans in y | Y | yes) ;; *) echo "nothing installed"; exit 0 ;; esac
+fi
+failed=''
+for app in $(printf '%s\n' "$rows" | awk '{ print $3 }' | awk '!seen[$0]++'); do
+  case $app in *[!a-z0-9-]* | '') log "skipping a malformed app name"; continue ;; esac
+  inst=$APPS/$app/install.sh
+  [ -f "$inst" ] || { log "no installer for $app ($inst)"; failed="$failed $app"; continue; }
+  log "running the $app installer"
+  if ! env -u OMK_LEAVE_OUT OMK_USER="${OMK_USER:-omk}" bash "$inst"; then failed="$failed $app"; fi
+done
+if [ -n "$failed" ]; then log "not finished:$failed (run omarkable-left-out again when online)"; exit 1; fi
+mv -f "$LIST" "${LIST%.txt}.done"
+echo "installed everything the base image left out"

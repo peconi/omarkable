@@ -1,0 +1,55 @@
+#!/usr/bin/bash
+# powerprofilesctl for omarkable: power-profiles-daemon's command line, answered from omarkable's own
+# power profiles, so upstream Omarchy's battery panel (omarchy.power: omarchy-powerprofiles-list and
+# omarchy-powerprofiles-set call powerprofilesctl) shows and switches them. omarkable has no
+# power-profiles-daemon: its profiles are omarkable-display's (CPU limits, Wi-Fi power save, Bluetooth,
+# refresh level and bar timers; docs/rootfs.md "Display and power settings").
+#   powerprofilesctl [get]        the active profile
+#   powerprofilesctl list         the three profiles in power-profiles-daemon's format, * = active
+#   powerprofilesctl set NAME     power-saver | balanced | performance -> omarkable-display profile
+#                                 saver | balanced | performance
+#   powerprofilesctl version
+# The state is OMK_POWER_PROFILE in state/session.conf (OMK_STATE_CONF overrides the path: tests).
+# The D-Bus side (org.freedesktop.UPower.PowerProfiles, which Quickshell's PowerProfiles reads) is
+# apps/barpanels' omarkable-powerprofiles in full mode.
+set -u
+conf=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+
+ours() {   # power-profiles-daemon's name -> omarkable's
+  case $1 in
+    power-saver) echo saver ;;
+    balanced) echo balanced ;;
+    performance) echo performance ;;
+    *) return 1 ;;
+  esac
+}
+active() {   # omarkable's saved profile as power-profiles-daemon names it (balanced when unset)
+  local p
+  p=$(sed -n 's/^[[:space:]]*OMK_POWER_PROFILE=["'\'']\{0,1\}\([a-z]*\).*/\1/p' "$conf" 2>/dev/null | tail -n 1)
+  case $p in
+    saver) echo power-saver ;;
+    performance) echo performance ;;
+    *) echo balanced ;;
+  esac
+}
+
+case "${1:-get}" in
+  get) active ;;
+  list)
+    a=$(active)
+    first=1
+    for p in performance balanced power-saver; do
+      [ "$first" = 1 ] || echo
+      first=0
+      if [ "$p" = "$a" ]; then printf '* %s:\n' "$p"; else printf '  %s:\n' "$p"; fi
+      printf '    CpuDriver:\tomarkable\n    PlatformDriver:\tomarkable\n'
+      [ "$p" = performance ] && printf '    Degraded:   no\n'
+    done ;;
+  set)
+    o=$(ours "${2:-}") || { echo "powerprofilesctl: unknown profile: ${2:-} (power-saver, balanced, performance)" >&2; exit 1; }
+    exec omarkable-display profile "$o" ;;
+  version) echo "omarkable" ;;
+  -h|--help|help)
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "powerprofilesctl: $1 is not supported here (get, list, set, version)" >&2; exit 1 ;;
+esac

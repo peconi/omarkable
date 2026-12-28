@@ -1,0 +1,92 @@
+#!/bin/sh
+# omarkable-version: the omarkable version this system runs. The one source is the VERSION file
+# beside the root's omarkable files (/usr/local/share/omarkable/VERSION, one line vTRAIN.N-SHA7, for
+# example v1.0.612-3eae645), which the host installer and the dev loop write from tools/version.sh;
+# the tablet has no .git. POSIX sh: it also runs from the stock side (BusyBox) with --root.
+#
+#   omarkable-version                      v1.0.612-3eae645
+#   omarkable-version --pretty             omarkable v1.0.612-3eae645
+#   omarkable-version --train | --n | --sha | --id      1.0 | 612 | 3eae645 | 1.0.612
+#   omarkable-version --json               {"version":"v1.0.612-3eae645","train":"1.0","n":612,...}
+#   omarkable-version --os-release         /etc/os-release as it should read: rootfs/os-release with
+#                                          PRETTY_NAME="omarkable v1.0.612-3eae645",
+#                                          VERSION="1.0.612 (3eae645)", VERSION_ID=1.0.612, BUILD_ID=3eae645
+#   omarkable-version --write-os-release   write that to /etc/os-release when it differs (setup, the
+#                                          pacman hook, install-light.sh); refuses the stock OS's file
+#   --root DIR                             the root at DIR (light mode from the stock side)
+# Exit: 0; 1 no VERSION file or not a version (the os-release forms then keep rootfs/os-release's
+# lines and exit 0); 2 usage; 3 refused (the target is the reMarkable OS's own os-release).
+ROOT=
+WHAT=version
+while [ $# -gt 0 ]; do
+  case $1 in
+    --pretty | --train | --n | --sha | --id | --json | --os-release | --write-os-release) WHAT=${1#--} ;;
+    --root) [ $# -ge 2 ] || { echo "omarkable-version: --root needs a directory" >&2; exit 2; }; ROOT=${2%/}; shift ;;
+    -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "omarkable-version: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+SHARE=$ROOT/usr/local/share/omarkable
+
+# Parse VERSION into V (whole line), TRAIN, N, SHA (with -dirty when the tree had changes).
+V='' TRAIN='' N='' SHA=''
+parse() {
+  [ -r "$SHARE/VERSION" ] || return 1
+  IFS= read -r V < "$SHARE/VERSION" || [ -n "$V" ] || return 1
+  case $V in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f]*) ;; *) return 1 ;; esac
+  _core=${V%%-*}; _core=${_core#v}
+  SHA=${V#*-}
+  N=${_core##*.}
+  TRAIN=${_core%.*}
+  case $N in '' | *[!0-9]*) return 1 ;; esac
+  case $TRAIN in '' | .* | *. | *..* | *[!0-9.]*) return 1 ;; esac
+  case ${SHA%-dirty} in ??????? | ????????*) ;; *) return 1 ;; esac
+  case ${SHA%-dirty} in *[!0-9a-f]*) return 1 ;; esac
+  return 0
+}
+
+os_release() {
+  _t=$SHARE/os-release
+  [ -r "$_t" ] || { echo "omarkable-version: no $_t" >&2; return 1; }
+  if ! parse; then cat "$_t"; return 0; fi
+  awk -v pretty="omarkable $V" -v ver="$TRAIN.$N ($SHA)" -v id="$TRAIN.$N" -v build="$SHA" '
+    function add() { print "VERSION=\"" ver "\""; print "VERSION_ID=" id; print "BUILD_ID=" build; done = 1 }
+    /^(VERSION|VERSION_ID|BUILD_ID)=/ { next }
+    /^PRETTY_NAME=/ { print "PRETTY_NAME=\"" pretty "\""; next }
+    { print }
+    /^ID_LIKE=/ && !done { add() }
+    END { if (!done) add() }' "$_t"
+}
+
+case $WHAT in
+  os-release) os_release; exit $? ;;
+  write-os-release)
+    f=$ROOT/etc/os-release
+    # Never the reMarkable OS's own file (a wrong --root on the stock side).
+    if grep -q '^NAME="Codex Linux"' "$f" 2>/dev/null; then
+      echo "omarkable-version: refusing to write $f: it is the reMarkable OS's" >&2; exit 3
+    fi
+    new=$(os_release) || exit 1
+    [ "$new" = "$(cat "$f" 2>/dev/null)" ] && exit 0
+    # A new file renamed over the old one: /etc/os-release may be a link into /usr/lib, never written through.
+    printf '%s\n' "$new" > "$f.omk" && chmod 0644 "$f.omk" && mv -f "$f.omk" "$f" || { rm -f "$f.omk"; exit 1; }
+    exit 0 ;;
+esac
+if ! parse; then
+  echo "omarkable-version: no version in $SHARE/VERSION" >&2
+  [ "$WHAT" = pretty ] && echo "omarkable (version unknown)"
+  [ "$WHAT" = version ] && echo unknown
+  exit 1
+fi
+case $WHAT in
+  version) echo "$V" ;;
+  pretty) echo "omarkable $V" ;;
+  train) echo "$TRAIN" ;;
+  n) echo "$N" ;;
+  sha) echo "${SHA%-dirty}" ;;
+  id) echo "$TRAIN.$N" ;;
+  json)
+    d=false; case $SHA in *-dirty) d=true ;; esac
+    printf '{"version":"%s","train":"%s","n":%s,"sha":"%s","id":"%s","dirty":%s}\n' "$V" "$TRAIN" "$N" "${SHA%-dirty}" "$TRAIN.$N" "$d" ;;
+esac

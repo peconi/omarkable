@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Comment=Discord in the terminal (discordo, a third-party client: see the notice at the first start)
+Exec=omarkable-discord
+TryExec=discordo
+Icon=discord
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=discord;discordo;chat;messages;servers;
+StartupWMClass=org.omarkable.discord
+X-omarkable-app=discord

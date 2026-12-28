@@ -1,0 +1,1809 @@
+#!/usr/bin/python3 -I
+"""omarkable-firstrun-ui: the first-run wizard and the lock screen, drawn in a foot window.
+
+  omarkable-firstrun-ui wizard        first start: logo, PIN (or passphrase, or none for now), shortcut
+                                      style, desktop key, keyboard layout, writing hand, time zone;
+                                      saves through omarkable-firstrun-root, then offers the tour
+  omarkable-firstrun-ui reconfigure   the same, after the current PIN (when one is set)
+  omarkable-firstrun-ui pin           only the PIN: set one, or change it after the current one
+                                      (Settings > General > PIN)
+  omarkable-firstrun-ui pin-remove    remove the PIN after the current one (Settings > General > PIN)
+  omarkable-firstrun-ui tour          the short shortcut tour on its own (Settings, the help screen)
+  omarkable-firstrun-ui timezone      only the time zone screens (Settings, the Omarchy menu)
+  omarkable-firstrun-ui lock          asks the PIN until it matches
+  omarkable-firstrun-ui status        prints pin, passphrase or none (is a PIN set?)
+
+Exit status: 0 saved / unlocked / nothing to lock, 1 error. Start it through omarkable-firstrun or
+omarkable-lock, which open foot with config/firstrun/foot.ini.
+
+E-ink rules: no animation, black on white, and only the cells that change are written again (a
+whole-screen redraw happens only when the layout changes). Touch and the pen arrive as mouse clicks
+(SGR mouse reporting), so every key on screen is a large box. The logo is the branding style's
+landscape lock screen (styles.json role lockscreen_landscape) as a sixel image, decoded with the system
+libpng and cached per size.
+
+Preselected answers: what session.conf already says, else the reMarkable's own keyboard settings
+(state/remarkable.env: RM_INPUT_FLAVOR=Apple means Mac style, RM_INPUT_LOCALE picks the layout; the
+light-mode launcher reads xochitl.conf, the full-mode installer copies the values), else defaults.
+The time zone starts at the system's (/etc/localtime, OMK_TIMEZONE), America/New_York without one.
+"""
+import ctypes
+import fcntl
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+import tty
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SHARE = os.environ.get("OMK_SHARE") or os.path.normpath(os.path.join(HERE, ".."))
+STATE = os.environ.get("OMK_STATE_DIR") or "/var/lib/omarkable/state"
+ROOT_HELPER = os.path.join(HERE, "omarkable-firstrun-root")
+BRANDING = os.path.join(SHARE, "branding")  # branding/dist/ as installed, with styles.json
+# A forgotten PIN: root resets it over SSH (`omarkable pin reset`) with the key the installer made on
+# the computer it ran on, and the lock screen then asks for a new PIN. The lock screen's Forgot PIN?
+# button shows how, in two lines that take the button's place until a tap or a key hides them: the
+# addresses the tablet has now (the cable's 10.11.99.1 only while it is up, Wi-Fi, the mDNS name), then
+# the command; the key's name comes from the install record the installer writes (state/install.env,
+# OMK_SSH_KEY_HINT, never a full path). Light mode also says that a restart brings back the reMarkable
+# software when there is room.
+FULL_MODE = os.path.exists("/usr/lib/omarkable/full/boot-ok")
+USB_ADDR = "10.11.99.1"
+DEFAULT_KEY_HINT = "~/.ssh/omarkable_ed25519"
+RESET_MARK = os.path.join(STATE, "pin.reset")  # written by omarkable-firstrun-root reset (mode 0644)
+
+
+def key_hint():
+    """The installer's key as the owner knows it (~/.ssh/NAME), from state/install.env."""
+    try:
+        with open(os.path.join(STATE, "install.env")) as f:
+            for ln in f:
+                m = re.match(r"\s*OMK_SSH_KEY_HINT=[\"']?([A-Za-z0-9._~/@+-]{1,80})[\"']?\s*$", ln)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return DEFAULT_KEY_HINT
+
+
+def wifi_addresses():
+    """The addresses an SSH client on the network can use: the mDNS name while avahi-daemon runs,
+    then every global IPv4 address that is not the USB cable's."""
+    out = []
+    try:
+        if subprocess.run(["pidof", "avahi-daemon"], capture_output=True, timeout=2).returncode == 0:
+            with open("/proc/sys/kernel/hostname") as f:
+                name = f.read().strip()
+            if re.fullmatch(r"[A-Za-z0-9-]{1,40}", name):
+                out.append(name + ".local")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ips = []
+    try:
+        p = subprocess.run(["ip", "-o", "-4", "addr", "show", "scope", "global"], capture_output=True,
+                           text=True, timeout=2)
+        for ln in p.stdout.splitlines():
+            f = ln.split()
+            if len(f) >= 4 and f[2] == "inet" and not f[1].startswith(("usb", "lo", "docker", "veth", "tailscale")):
+                ip = f[3].split("/")[0]
+                if ip != USB_ADDR and ip not in ips:
+                    ips.append(ip)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (ips + out) if ips else []  # the mDNS name only helps on a network
+
+
+def usb_up():
+    """Whether the USB cable's address (10.11.99.1) is up now."""
+    try:
+        p = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(len(f) >= 4 and f[2] == "inet" and f[3].split("/")[0] == USB_ADDR
+               for f in (ln.split() for ln in p.stdout.splitlines()))
+
+
+def hint_lines(width, addrs=None, key=None, full=None, usb=None):
+    """The two lines behind Forgot PIN?, each within width: the addresses root's SSH answers on now
+    (usb: the cable's address is up; addrs: wifi_addresses()), then the command for one of them."""
+    full = FULL_MODE if full is None else full
+    key = key or key_hint()
+    usb = usb_up() if usb is None else usb
+    cmd = "omarkable pin reset" if full else "omarkable/bin/omarkable pin reset"
+    head = "SSH as root to this tablet. Known addresses: "
+    shown = []
+    for a in ([USB_ADDR] if usb else []) + list(addrs or ()):  # as many as fit
+        if len(head + ", ".join(shown + [a])) > width:
+            break
+        shown.append(a)
+    line1 = head + ", ".join(shown) if shown else \
+        "SSH as root to this tablet: no address yet (plug in the USB cable or join Wi-Fi)"
+    if not full and len(line1 + ". A restart brings back the reMarkable software.") <= width:
+        line1 += ". A restart brings back the reMarkable software."
+    for ph in ("<one of known IPs>", "<IP>"):
+        line2 = "ssh -i %s root@%s %s" % (key, ph, cmd)
+        if len(line2) <= width:
+            break
+    return line1[:width], line2[:width]
+
+# Omarchy's model: every desktop shortcut is Super (omarkable-keyboard). Mac style makes the Cmd key
+# Super; PC style keeps Ctrl for copy and paste and asks which key is Super (the "mod" step).
+STYLE_OPTS = (
+    ("pc", "PC style", "Ctrl+C/Ctrl+V as usual, Super is the reMarkable key (or a key you pick next)."),
+    ("mac", "Mac style", "Left Alt = Cmd key: Cmd+W, Cmd+C, Cmd+V, Cmd+Space."),
+)
+MOD_OPTS = (
+    ("meta", "reMarkable key", "The reMarkable key is Super, as on Omarchy. Recommended."),
+    ("alt", "Left Alt", "Left Alt becomes Super; Right Alt stays Alt."),
+    ("capslock", "Caps Lock", "Caps Lock becomes Super."),
+)
+HAND_OPTS = (
+    ("right", "Right-handed", "Number pads sit on the right."),
+    ("left", "Left-handed", "Number pads sit on the left."),
+)
+NAMES = {"pc": "PC style (Ctrl)", "mac": "Mac style (Cmd)", "meta": "reMarkable key", "alt": "Left Alt",
+         "capslock": "Caps Lock", "right": "right", "left": "left"}
+# Keyboard layouts offered (xkb layout, name). A layout from session.conf or the reMarkable's settings
+# that is not in this list is shown first.
+# Finnish comes before Danish: in the bottom right corner of the grid, where people look for the way on,
+# "Finnish" read as "Finish" (the operator, 2026-12-26).
+LAYOUT_OPTS = (("us", "English (US)"), ("gb", "English (UK)"), ("de", "German"), ("fr", "French"),
+               ("es", "Spanish"), ("it", "Italian"), ("se", "Swedish"), ("no", "Norwegian"),
+               ("fi", "Finnish"), ("dk", "Danish"))
+LAYOUT_NAMES = dict(LAYOUT_OPTS, ch="Swiss", ca="Canadian French", be="Belgian", pt="Portuguese",
+                    br="Portuguese (Brazil)", pl="Polish", nl="Dutch")
+# reMarkable InputLocale -> xkb layout: language_COUNTRY first, then the language alone.
+LOCALE_LAYOUT = {"en_US": "us", "en_GB": "gb", "en_IE": "gb", "de_CH": "ch", "fr_CH": "ch", "fr_CA": "ca",
+                 "fr_BE": "be", "nl_BE": "be", "pt_BR": "br", "en": "us", "de": "de", "fr": "fr", "es": "es",
+                 "it": "it", "sv": "se", "nb": "no", "nn": "no", "no": "no", "da": "dk", "fi": "fi", "pt": "pt",
+                 "pl": "pl", "nl": "us"}
+# A few common time zones; the system's comes first, Search lists every zone.
+ZONE_OPTS = ("America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Europe/London",
+             "Europe/Paris", "Europe/Berlin", "Europe/Oslo", "Asia/Tokyo", "Australia/Sydney", "UTC")
+DEFAULT_ZONE = "America/New_York"
+ZONEINFO = "/usr/share/zoneinfo"
+ZONE_AREAS = ("Africa/", "America/", "Antarctica/", "Arctic/", "Asia/", "Atlantic/", "Australia/", "Europe/",
+              "Indian/", "Pacific/")
+TOUR_PAGES = 5
+
+NORMAL, BOLD, INV, UNDER = 0, 1, 2, 4
+# Every step ends in the same row of real buttons (Canvas.nav): Back on the left, Next on the right
+# (Done on the last screen). They used to be a small "< Back" text link and no Next at all, so people
+# hunted for the way on (the operator, 2026-12-26).
+BACK, NEXT, DONE = "\u2039 Back", "Next \u203a", "Done"
+NAV_W = 16
+SGR = {0: "\x1b[0m", 1: "\x1b[0;1m", 2: "\x1b[0;7m", 3: "\x1b[0;1;7m", 4: "\x1b[0;4m", 5: "\x1b[0;1;4m"}
+
+# 3x5 digits, drawn with half blocks: 3 columns by 3 rows of cells, crisp on e-ink.
+FONT = {
+    "0": ("111", "101", "101", "101", "111"), "1": ("010", "110", "010", "010", "111"),
+    "2": ("111", "001", "111", "100", "111"), "3": ("111", "001", "111", "001", "111"),
+    "4": ("101", "101", "111", "001", "001"), "5": ("111", "100", "111", "001", "111"),
+    "6": ("111", "100", "111", "101", "111"), "7": ("111", "001", "001", "001", "001"),
+    "8": ("111", "101", "111", "101", "111"), "9": ("111", "101", "111", "001", "111"),
+}
+HALF = {("1", "1"): "\u2588", ("1", "0"): "\u2580", ("0", "1"): "\u2584", ("0", "0"): " "}
+
+
+# ---------------------------------------------------------------------------------------- helpers
+
+def root_helper(cmd, data=""):
+    """Run omarkable-firstrun-root (through sudo unless already root): (exit, {key: value}, stderr)."""
+    argv = [ROOT_HELPER, cmd]
+    if os.geteuid() != 0:
+        env = ["%s=%s" % (k, os.environ[k]) for k in ("OMK_STATE_DIR", "OMK_FIRSTRUN_SYSTEM")
+               if os.environ.get(k)]
+        argv = ["sudo", "-n"] + env + argv
+    try:
+        p = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, {}, str(e)
+    kv = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
+    return p.returncode, kv, p.stderr.strip()
+
+
+def read_conf():
+    """The wizard's keys and the branding style from state/session.conf, parsed (never sourced)."""
+    vals = {}
+    try:
+        with open(os.path.join(STATE, "session.conf")) as f:
+            text = f.read()
+    except OSError:
+        return vals
+    for ln in text.splitlines():
+        m = re.match(r"\s*(OMK_MOD_KEY|OMK_CMD_STYLE|OMK_HANDEDNESS|OMK_BRAND_STYLE|OMK_XKB_LAYOUT|OMK_TIMEZONE)="
+                     r"[\"']?([A-Za-z0-9_+/-]+)[\"']?\s*(#.*)?$", ln)
+        if m:
+            vals[m.group(1)] = m.group(2)
+    return vals
+
+
+def read_remarkable():
+    """The reMarkable's own keyboard settings recorded in state/remarkable.env: {flavor, locale}."""
+    out = {}
+    try:
+        with open(os.path.join(STATE, "remarkable.env")) as f:
+            for ln in f:
+                m = re.match(r"\s*RM_INPUT_(FLAVOR|LOCALE)=[\"']?([A-Za-z_]{1,16})[\"']?\s*$", ln)
+                if m:
+                    out[m.group(1).lower()] = m.group(2)
+    except OSError:
+        pass
+    return out
+
+
+def locale_layout(loc):
+    if not loc:
+        return None
+    return LOCALE_LAYOUT.get(loc) or LOCALE_LAYOUT.get(loc.split("_")[0])
+
+
+def zone_ok(z):
+    return bool(z) and ".." not in z and not z.startswith("/") and os.path.isfile(os.path.join(ZONEINFO, z))
+
+
+def system_zone():
+    try:
+        z = os.readlink("/etc/localtime")
+    except OSError:
+        return None
+    return z.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in z else None
+
+
+def zone_label(z):
+    """(city, "UTC-5") for a zone name, the offset as of now."""
+    city = z.rsplit("/", 1)[-1].replace("_", " ")
+    try:
+        import datetime
+        import zoneinfo
+        mins = int(datetime.datetime.now(zoneinfo.ZoneInfo(z)).utcoffset().total_seconds() // 60)
+    except Exception:  # noqa: BLE001 (no tzdata: the city alone)
+        return city, ""
+    if mins == 0:
+        return city, "UTC"
+    h, m = divmod(abs(mins), 60)
+    return city, "UTC%s%d%s" % ("+" if mins > 0 else "-", h, ":%02d" % m if m else "")
+
+
+def zone_text(z):
+    city, off = zone_label(z)
+    return city if off in ("", city) else "%s  %s" % (city, off)
+
+
+_ALL_ZONES = []
+
+
+def all_zones():
+    if not _ALL_ZONES:
+        try:
+            import zoneinfo
+            zs = zoneinfo.available_timezones()
+        except Exception:  # noqa: BLE001
+            zs = set(ZONE_OPTS)
+        _ALL_ZONES.extend(sorted(z for z in zs if z.startswith(ZONE_AREAS)) + ["UTC"])
+    return _ALL_ZONES
+
+
+def search_zones(query):
+    words = query.lower().replace("_", " ").split()
+    if not words:
+        return []
+    hits = [z for z in all_zones() if all(w in z.lower().replace("_", " ") for w in words)]
+    # Cities that start with the query first, the common zones first among them ("par" -> Paris
+    # before Paramaribo).
+    first = words[0]
+    hits.sort(key=lambda z: (not z.rsplit("/", 1)[-1].lower().startswith(first), z not in ZONE_OPTS, z))
+    return hits
+
+
+def theme_accent():
+    """The e-ink theme's accent while its color variant is on (omarkable-theme's current.json), or
+    None: the lock screen then draws the branding's accent parts (dog-ear, prompt eye, pen stroke) in it."""
+    try:
+        import json
+        with open(os.path.join(os.path.expanduser("~"), ".local/state/omarkable/theme/current.json")) as f:
+            t = json.load(f)
+        a = t.get("accent") or ""
+        if t.get("variant") == "color" and re.fullmatch(r"#[0-9a-fA-F]{6}", a):
+            return a.lower()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def logo_path(accent=False):
+    """The landscape lock screen of the branding style (styles.json role lockscreen_landscape, or
+    lockscreen_landscape_accent for the color variant; OMK_BRAND_STYLE omarchy|main from the
+    environment or session.conf, else the file's default, omarchy since Omarchy's own lettering
+    became the default)."""
+    if os.environ.get("OMK_LOGO") and os.path.isfile(os.environ["OMK_LOGO"]):
+        return os.environ["OMK_LOGO"]
+    want = os.environ.get("OMK_BRAND_STYLE") or read_conf().get("OMK_BRAND_STYLE")
+    try:
+        import json
+        with open(os.path.join(BRANDING, "styles.json")) as f:
+            spec = json.load(f)
+        styles = {s.get("id"): s.get("files", {}) for s in spec.get("styles", [])}
+        for sid in (want, spec.get("default"), "omarchy", "main"):
+            rel = styles.get(sid, {}).get("lockscreen_landscape_accent" if accent else "lockscreen_landscape")
+            if rel and not os.path.isabs(rel) and ".." not in rel.split("/"):
+                p = os.path.join(BRANDING, rel)
+                if os.path.isfile(p):
+                    return p
+    except (OSError, ValueError, AttributeError) as e:
+        print("omarkable-firstrun-ui: styles.json: %s" % e, file=sys.stderr)
+    for name in ("lockscreen-2160x1620.png", "lockscreen.png"):
+        if os.path.isfile(os.path.join(BRANDING, name)):
+            return os.path.join(BRANDING, name)
+    return None
+
+
+def last_line(text, default):
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else default
+
+
+# ------------------------------------------------------------------------------------------- logo
+
+class PngImage(ctypes.Structure):  # libpng 1.6 simplified API
+    _fields_ = [("opaque", ctypes.c_void_p), ("version", ctypes.c_uint32), ("width", ctypes.c_uint32),
+                ("height", ctypes.c_uint32), ("format", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("colormap_entries", ctypes.c_uint32), ("warning_or_error", ctypes.c_uint32),
+                ("message", ctypes.c_char * 64)]
+
+
+def load_gray(path):
+    lib = ctypes.CDLL("libpng16.so.16")
+    img = PngImage()
+    img.version = 1
+    if not lib.png_image_begin_read_from_file(ctypes.byref(img), path.encode()):
+        raise OSError(img.message.decode(errors="replace"))
+    img.format = 0  # PNG_FORMAT_GRAY
+    w, h = img.width, img.height
+    buf = ctypes.create_string_buffer(w * h)
+    if not lib.png_image_finish_read(ctypes.byref(img), None, buf, ctypes.c_int(0), None):
+        lib.png_image_free(ctypes.byref(img))
+        raise OSError(img.message.decode(errors="replace"))
+    return w, h, buf.raw
+
+
+INK = bytes(1 if v < 128 else 0 for v in range(256))
+# In the branding's accent artwork (black, white and the brand green, which decodes to gray 125):
+# black ink below 80, the green between 80 and 180.
+INK_DARK = bytes(1 if v < 80 else 0 for v in range(256))
+ACCENT_MID = bytes(1 if 80 <= v < 180 else 0 for v in range(256))
+MAJORITY = bytes(1 if v >= 2 else 0 for v in range(256))
+SIX = bytes(v + 63 if v < 64 else 63 for v in range(256))
+
+
+def ink_rows(path, accent=False):
+    """Rows of 0/1 bytes (1 = ink), cropped to the ink's bounding box; with accent, a pair (ink rows,
+    accent rows) cropped to the box of both."""
+    w, h, gray = load_gray(path)
+    rows = [gray[y * w:(y + 1) * w].translate(INK_DARK if accent else INK) for y in range(h)]
+    acc = [gray[y * w:(y + 1) * w].translate(ACCENT_MID) for y in range(h)] if accent else None
+    both = [(int.from_bytes(r, "big") | int.from_bytes(q, "big")).to_bytes(w, "big") if 1 in q else r
+            for r, q in zip(rows, acc)] if accent else rows
+    ys = [y for y, r in enumerate(both) if 1 in r]
+    if not ys:
+        return None
+    y0, y1 = ys[0], ys[-1] + 1
+    x0 = min(r.find(b"\x01") for r in both[y0:y1] if 1 in r)
+    x1 = max(r.rfind(b"\x01") for r in both[y0:y1] if 1 in r) + 1
+    crop = [r[x0:x1] for r in rows[y0:y1]]
+    return (crop, [r[x0:x1] for r in acc[y0:y1]]) if accent else crop
+
+
+def scale_rows(rows, out_w, out_h):
+    """Resample 0/1 rows to out_w x out_h: 2x2 samples per pixel, ink when at least two hit ink."""
+    bw, bh = len(rows[0]), len(rows)
+    sx, sy = bw / out_w, bh / out_h
+    ia = [min(bw - 1, int((x + 0.25) * sx)) for x in range(out_w)]
+    ib = [min(bw - 1, int((x + 0.75) * sx)) for x in range(out_w)]
+    out = []
+    for y in range(out_h):
+        total = 0
+        for r in (rows[min(bh - 1, int((y + 0.25) * sy))], rows[min(bh - 1, int((y + 0.75) * sy))]):
+            total += int.from_bytes(bytes(map(r.__getitem__, ia)), "big")
+            total += int.from_bytes(bytes(map(r.__getitem__, ib)), "big")
+        out.append(total.to_bytes(out_w, "big").translate(MAJORITY))
+    return out
+
+
+def sixel(rows, accent_rows=None, accent=None):
+    """Sixel image: ink black, everything else transparent (the terminal's white); with accent_rows,
+    those pixels in the accent color (a second color register)."""
+    w, h = len(rows[0]), len(rows)
+    head = b'\x1bP0;1;0q"1;1;%d;%d#1;2;0;0;0' % (w, h)
+    if accent_rows is not None:
+        r, g, b = (round(int(accent[i:i + 2], 16) * 100 / 255) for i in (1, 3, 5))
+        head += b"#2;2;%d;%d;%d" % (r, g, b)
+    out = [head]
+
+    def band(src, y):
+        acc = 0
+        for k in range(6):
+            if y + k < h:
+                acc |= int.from_bytes(src[y + k], "big") << k
+        b_ = acc.to_bytes(w, "big").translate(SIX).rstrip(b"?")
+        return re.sub(rb"(.)\1{3,}", lambda m: b"!%d%s" % (len(m.group(0)), m.group(1)), b_)
+    for y in range(0, h, 6):
+        line = b"#1" + band(rows, y)
+        if accent_rows is not None:
+            a = band(accent_rows, y)
+            if a:
+                line += b"$#2" + a
+        out.append(line + (b"-" if y + 6 < h else b""))
+    out.append(b"\x1b\\")
+    return b"".join(out)
+
+
+class Logo:
+    def __init__(self):
+        self.accent = theme_accent()
+        self.path = logo_path(accent=bool(self.accent))
+        if self.accent and self.path and "accent" not in os.path.basename(self.path):
+            self.accent = None  # no accent artwork in this branding: the plain logo
+        self.rows = None
+        self.acc_rows = None
+        self.failed = self.path is None
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        self.cache = os.path.join(cache, "omarkable", "firstrun")
+
+    def fit(self, max_w, max_h):
+        """(sixel bytes, width px, height px) for the largest copy that fits, or None."""
+        if self.failed or max_w < 16 or max_h < 16:
+            return None
+        st = os.stat(self.path)
+        tag = re.sub(r"[^A-Za-z0-9]+", "_", os.path.relpath(self.path, "/"))[-48:]
+        key = "logo-%s-%d-%d-%dx%d%s.six" % (tag, int(st.st_mtime), st.st_size, max_w, max_h,
+                                             "-" + self.accent[1:] if self.accent else "")
+        cached = os.path.join(self.cache, key)
+        try:
+            with open(cached, "rb") as f:
+                data = f.read()
+            w, h = (int(v) for v in re.match(rb'\x1bP0;1;0q"1;1;(\d+);(\d+)', data).groups())
+            return data, w, h
+        except (OSError, AttributeError):
+            pass
+        try:
+            if self.rows is None:
+                got = ink_rows(self.path, accent=bool(self.accent))
+                self.rows, self.acc_rows = got if (self.accent and got) else (got, None)
+            if not self.rows:
+                raise OSError("no ink in " + self.path)
+        except OSError as e:
+            print("omarkable-firstrun-ui: logo: %s" % e, file=sys.stderr)
+            self.failed = True
+            return None
+        bw, bh = len(self.rows[0]), len(self.rows)
+        s = min(max_w / bw, max_h / bh, 1.0)
+        w, h = max(1, int(bw * s)), max(1, int(bh * s))
+        data = sixel(scale_rows(self.rows, w, h),
+                     scale_rows(self.acc_rows, w, h) if self.acc_rows else None, self.accent)
+        try:
+            os.makedirs(self.cache, exist_ok=True)
+            tmp = cached + ".%d" % os.getpid()
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.rename(tmp, cached)
+        except OSError:
+            pass
+        return data, w, h
+
+
+# ----------------------------------------------------------------------------------------- canvas
+
+class Canvas:
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.cells = [[(" ", NORMAL)] * cols for _ in range(rows)]
+        self.hits = []  # (r0, c0, r1, c1, action), later entries win
+
+    def put(self, r, c, text, attr=NORMAL):
+        if 0 <= r < self.rows:
+            row = self.cells[r]
+            for i, ch in enumerate(text):
+                if 0 <= c + i < self.cols:
+                    row[c + i] = (ch, attr)
+
+    def center(self, r, c, w, text, attr=NORMAL):
+        text = text[:max(0, w)]
+        self.put(r, c + (w - len(text)) // 2, text, attr)
+
+    def wrap(self, r, c, w, text, attr=NORMAL, center=True, max_lines=9):
+        lines = textwrap.wrap(text, max(10, w))[:max_lines]
+        for i, ln in enumerate(lines):
+            if center:
+                self.center(r + i, c, w, ln, attr)
+            else:
+                self.put(r + i, c, ln, attr)
+        return len(lines)
+
+    def box(self, r, c, h, w, style="round"):
+        tl, tr, bl, br, hz, vt = {"round": "╭╮╰╯─│", "heavy": "┏┓┗┛━┃", "light": "┌┐└┘─│"}[style]
+        self.put(r, c, tl + hz * (w - 2) + tr)
+        for i in range(1, h - 1):
+            self.put(r + i, c, vt)
+            self.put(r + i, c + w - 1, vt)
+        self.put(r + h - 1, c, bl + hz * (w - 2) + br)
+
+    def hit(self, r, c, h, w, action):
+        self.hits.append((r, c, r + h, c + w, action))
+
+    def primary(self, r, c, w, label, action):
+        """The one main action of a screen: a solid black block with white bold text."""
+        for i in range(3):
+            self.put(r + i, c, " " * w, INV)
+        self.center(r + 1, c, w, label, BOLD | INV)
+        self.hit(r, c, 3, w, action)
+        return 3
+
+    def button(self, r, c, w, label, action):
+        """A secondary action as a real button: a rounded outline 3 rows tall, the label bold."""
+        self.box(r, c, 3, w, "round")
+        self.center(r + 1, c + 1, w - 2, label, BOLD)
+        self.hit(r, c, 3, w, action)
+        return 3
+
+    def nav(self, r, c, w, back=("back",), fwd=("fwd",), fwd_label=NEXT):
+        """The bottom row of a step: Back (outlined) on the left, Next or Done (solid) on the right,
+        NAV_W columns wide, each a touch area of 3 rows (about 16 mm on the panel), drawn about 11 mm
+        tall. None leaves one out."""
+        bw = min(NAV_W, max(8, (w - 2) // 2))
+        if back:
+            self.button(r, c, bw, BACK, back)
+        if fwd:
+            # Solid from the middle of the first row to the middle of the last, the same height on the
+            # panel as Back's outline (box lines sit in the middle of their cells); the touch area
+            # stays all 3 rows. A full 3-row block made Back look a size smaller beside it.
+            self.put(r, c + w - bw, "\u2584" * bw)
+            self.put(r + 1, c + w - bw, " " * bw, INV)
+            self.center(r + 1, c + w - bw, bw, fwd_label, BOLD | INV)
+            self.put(r + 2, c + w - bw, "\u2580" * bw)
+            self.hit(r, c + w - bw, 3, bw, fwd)
+        return 3
+
+    def link(self, r, c, label, action):
+        """A secondary action: underlined text with a generous touch area around it."""
+        self.put(r, c, label, UNDER)
+        self.hit(r - 1, c - 3, 3, len(label) + 6, action)
+
+    def card(self, r, c, w, title, detail, action, focused=False):
+        """A tappable choice: rounded outline (heavy when it has the keyboard focus)."""
+        lines = textwrap.wrap(detail, max(10, w - 8)) if detail else []
+        h = 4 + len(lines)
+        self.box(r, c, h, w, "heavy" if focused else "round")
+        self.put(r + 1, c + 3, title, BOLD)
+        self.put(r + 1, c + w - 4, "\u203a", BOLD)
+        for i, ln in enumerate(lines):
+            self.put(r + 2 + i, c + 3, ln)
+        self.hit(r, c, h, w, action)
+        return h
+
+
+def keycap_width(keys):
+    return sum(len(k) + 4 for k in keys) + 3 * (len(keys) - 1)
+
+
+def keycaps(cv, r, c, keys):
+    """A chord as rounded key caps joined by +, 3 rows tall: easy to read on e-ink."""
+    x = c
+    for i, k in enumerate(keys):
+        if i:
+            cv.put(r + 1, x + 1, "+", BOLD)
+            x += 3
+        w = len(k) + 4
+        cv.box(r, x, 3, w, "round")
+        cv.put(r + 1, x + 2, k, BOLD)
+        x += w
+    return x - c
+
+
+def card_height(w, detail):
+    return 4 + (len(textwrap.wrap(detail, max(10, w - 8))) if detail else 0)
+
+
+# ------------------------------------------------------------------------------------------ input
+
+MOUSE_RE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+CSI_RE = re.compile(rb"\x1b\[([0-9;?<>]*)([@-~])")
+CSI_KEYS = {"A": "up", "B": "down", "C": "right", "D": "left", "Z": "backtab"}
+
+
+def parse(buf, final):
+    """Bytes from the terminal -> events; returns (events, unparsed rest)."""
+    ev, i, n = [], 0, len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1b:
+            if i + 1 >= n:
+                if not final:
+                    break
+                ev.append(("esc",))
+                i += 1
+                continue
+            if buf[i + 1] == 0x5b:  # CSI
+                m = MOUSE_RE.match(buf, i)
+                if m:
+                    btn, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    if m.group(4) == b"M" and btn & 3 == 0 and not btn & (32 | 64):
+                        ev.append(("click", y - 1, x - 1))
+                    i = m.end()
+                    continue
+                m = CSI_RE.match(buf, i)
+                if m:
+                    params, fin = m.group(1), chr(m.group(2)[0])
+                    if fin in CSI_KEYS:
+                        ev.append((CSI_KEYS[fin],))
+                    elif fin == "~" and params == b"3":
+                        ev.append(("backspace",))
+                    elif fin == "t" and params.startswith(b"6;"):
+                        p = params.split(b";")
+                        if len(p) == 3:
+                            ev.append(("cellsize", int(p[1]), int(p[2])))
+                    i = m.end()
+                    continue
+                if not final:
+                    break
+                i += 2
+                continue
+            if buf[i + 1] == 0x4f:  # SS3: keypad in application mode
+                if i + 2 >= n:
+                    if not final:
+                        break
+                    i += 2
+                    continue
+                c = chr(buf[i + 2])
+                if c in CSI_KEYS:
+                    ev.append((CSI_KEYS[c],))
+                elif c == "M":
+                    ev.append(("enter",))
+                elif "p" <= c <= "y":
+                    ev.append(("char", str(ord(c) - ord("p"))))
+                i += 3
+                continue
+            ev.append(("esc",))
+            i += 1
+            continue
+        if b in (10, 13):
+            ev.append(("enter",))
+        elif b in (8, 127):
+            ev.append(("backspace",))
+        elif b == 9:
+            ev.append(("tab",))
+        elif b == 21:
+            ev.append(("clear",))  # Ctrl+U
+        elif 32 <= b < 127:
+            ev.append(("char", chr(b)))
+        elif b >= 0xc0:
+            ln = 4 if b >= 0xf0 else 3 if b >= 0xe0 else 2
+            if i + ln > n:
+                if not final:
+                    break
+                i = n
+                continue
+            try:
+                ev.append(("char", buf[i:i + ln].decode()))
+            except UnicodeDecodeError:
+                pass
+            i += ln
+            continue
+        i += 1
+    return ev, buf[i:]
+
+
+# -------------------------------------------------------------------------------------- terminal
+
+class Term:
+    ENTER = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[0m\x1b[2J"
+    LEAVE = "\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l"
+
+    def __init__(self):
+        self.saved = termios.tcgetattr(0)
+        tty.setraw(0)
+        self.write(self.ENTER)
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        while data:
+            try:
+                n = os.write(1, data)
+            except InterruptedError:
+                continue
+            data = data[n:]
+
+    def size(self):
+        rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        return rows, cols, xp, yp
+
+    def close(self):
+        try:
+            self.write(self.LEAVE)
+        finally:
+            termios.tcsetattr(0, termios.TCSAFLUSH, self.saved)
+
+
+# -------------------------------------------------------------------------------------------- app
+
+class App:
+    def __init__(self, mode):
+        self.mode = mode
+        conf = read_conf()
+        self.rm = read_remarkable()
+        rm_cmd = "mac" if self.rm.get("flavor", "").lower() == "apple" else None
+        rm_layout = locale_layout(self.rm.get("locale"))
+        self.ans = {"cmd": conf.get("OMK_CMD_STYLE") or rm_cmd or "pc", "mod": conf.get("OMK_MOD_KEY", "meta"),
+                    "hand": conf.get("OMK_HANDEDNESS", "right"),
+                    "layout": conf.get("OMK_XKB_LAYOUT") or rm_layout or "us",
+                    "tz": conf.get("OMK_TIMEZONE") or system_zone() or DEFAULT_ZONE}
+        if not zone_ok(self.ans["tz"]):
+            self.ans["tz"] = DEFAULT_ZONE if zone_ok(DEFAULT_ZONE) else "UTC"
+        # answers that came from the reMarkable's own settings (the screens say so)
+        self.from_rm = {"cmd": bool(rm_cmd) and "OMK_CMD_STYLE" not in conf and self.ans["cmd"] == rm_cmd,
+                        "layout": bool(rm_layout) and "OMK_XKB_LAYOUT" not in conf}
+        self.zone_before = system_zone()
+        self.has_pin = False
+        self.query = ""
+        self.tour = 0
+        self.hand = self.ans["hand"]
+        self.kind = "pin"          # what the pad screens ask for right now
+        self.secret_kind = "pin"
+        self.entry = ""
+        self.first = ""
+        self.secret = ""
+        self.old = None
+        self.note = ("", "")     # the pin modes' last screen: title, text
+        self.msg = ""
+        self.sel = 0
+        self.wait_until = 0.0
+        self.rc = 1
+        self.finished = False
+        self.logo = Logo()
+        self.cell = None           # (width, height) in pixels
+        self.prev = None
+        self.layout = None
+        self.step = "welcome"
+        self.result_rows = 6
+        self.logo_cols = (0, 0)
+        self.hint = False          # the lock screen's Forgot PIN? lines are showing
+        self.addrs = []            # the Wi-Fi addresses those lines name
+        self.usb = False           # and whether the cable's address is up
+        self.reset = False         # root reset the PIN: the lock screen asks for a new one
+        self.poll_at = 0.0
+        self.mark = None
+
+    # ------------------------------------------------------------------ flow
+    def go(self, step):
+        self.step, self.entry, self.msg = step, "", ""
+        opts = self.options()
+        cur = {"style": self.ans["cmd"], "mod": self.ans["mod"], "hand": self.ans["hand"],
+               "layout": self.ans["layout"], "tz": self.ans["tz"]}.get(step)
+        self.sel = next((i for i, o in enumerate(opts) if o[0] == cur), 0)
+
+    def options(self):
+        if self.step == "style":
+            return STYLE_OPTS
+        if self.step == "mod":
+            return MOD_OPTS
+        if self.step == "hand":
+            return HAND_OPTS
+        if self.step == "layout":
+            cur = self.ans["layout"]
+            opts = [(v, n, "") for v, n in LAYOUT_OPTS]
+            if cur not in dict(LAYOUT_OPTS):
+                opts.insert(0, (cur, LAYOUT_NAMES.get(cur, cur), ""))
+            return tuple(opts)
+        if self.step == "tz":
+            cur = self.ans["tz"]
+            zones = [cur] + [z for z in ZONE_OPTS if z != cur and zone_ok(z)]
+            return tuple((z, zone_text(z), "") for z in zones) + (("@search", "Search\u2026", ""),)
+        if self.step == "tzsearch":
+            return tuple((z, zone_text(z), z) for z in search_zones(self.query))
+        return ()
+
+    def start(self):
+        if self.mode == "lock":
+            rc, kv, err = root_helper("status")
+            kind = kv.get("kind")
+            if kind == "none":
+                self.rc, self.finished = 0, True
+                return
+            self.mark = self.mark_state()
+            if kind == "reset":
+                self.begin_reset()
+                return
+            self.kind = kind if kind in ("pin", "passphrase") else "pin"
+            self.go("lock")
+            if kind is None:
+                self.msg = "Cannot check the PIN: " + last_line(err, "no answer from the helper")
+            self.set_wait(int(kv.get("wait", "0") or 0))
+        elif self.mode == "reconfigure":
+            rc, kv, err = root_helper("status")
+            kind = kv.get("kind")
+            if kind in ("pin", "passphrase"):
+                self.kind, self.has_pin = kind, True
+                self.go("current")
+                self.set_wait(int(kv.get("wait", "0") or 0))
+            else:  # no PIN yet (skipped at the first run): straight to choosing one
+                self.go("pin")
+        elif self.mode in ("pin", "pin-remove"):
+            # The PIN alone, from Settings: the current one first whenever one is set.
+            rc, kv, err = root_helper("status")
+            kind = kv.get("kind")
+            if kind in ("pin", "passphrase"):
+                self.kind, self.has_pin = kind, True
+                self.go("current")
+                self.set_wait(int(kv.get("wait", "0") or 0))
+            elif kind is None:
+                self.finish_note("Cannot check the PIN", last_line(err, "no answer from the helper"))
+            elif self.mode == "pin-remove":
+                self.finish_note("No PIN is set", "There is nothing to remove.")
+            else:
+                self.go("pin")
+        elif self.mode == "tour":
+            self.go("tour")
+        elif self.mode == "timezone":
+            self.go("tz")
+        else:
+            self.go("welcome")
+
+    def begin_reset(self):
+        """Root reset the PIN (`omarkable pin reset`): the lock screen asks for a new PIN here, and
+        saving it is what unlocks; there is no way past it without one."""
+        self.reset, self.has_pin, self.old = True, False, None
+        self.kind = self.secret_kind = "pin"
+        self.first = self.secret = ""
+        self.set_wait(0)
+        self.go("pin")
+
+    def mark_state(self):
+        try:
+            st = os.stat(RESET_MARK)
+            return (st.st_ino, st.st_mtime)
+        except OSError:
+            return None
+
+    def poll(self):
+        """The lock screen, every few seconds: a reset (or its undo) by root takes effect at once,
+        without a session restart; the Forgot PIN? lines follow the Wi-Fi addresses."""
+        now = time.monotonic()
+        if self.mode != "lock" or now < self.poll_at:
+            return
+        self.poll_at = now + 2.0
+        mark = self.mark_state()
+        if mark != self.mark:
+            self.mark = mark
+            rc, kv, err = root_helper("status")
+            kind = kv.get("kind")
+            if kind == "reset" and not self.reset and self.step in ("lock",):
+                self.begin_reset()
+            elif kind in ("pin", "passphrase") and self.reset and self.step in ("pin", "pin2", "error"):
+                self.reset, self.has_pin = False, True
+                self.kind = kind
+                self.go("lock")
+        if self.hint and self.step == "lock" and now >= getattr(self, "addrs_at", 0.0):
+            self.addrs_at = now + 10.0
+            self.addrs, self.usb = wifi_addresses(), usb_up()
+
+    def set_wait(self, secs):
+        if secs > 0:
+            self.wait_until = time.monotonic() + secs
+            self.msg = "Too many wrong tries. Wait %d seconds." % secs
+        else:
+            self.wait_until = 0.0
+
+    def back(self):
+        prev = {"pin": "welcome" if self.mode == "wizard" else None, "pin2": "pin", "style": "pin",
+                "mod": "style", "layout": "style" if self.ans["cmd"] == "mac" else "mod",
+                "hand": "layout", "tz": "hand", "tzsearch": "tz",
+                "error": "pin" if self.mode in ("pin", "lock") else "tz"}.get(self.step)
+        if self.mode == "lock" and self.step in ("pin", "lock"):
+            self.entry, self.msg = "", ""  # nowhere to go back to: the new PIN is the only way on
+        elif (self.step == "tz" and self.mode == "timezone") or self.step == "current" or \
+                (self.step == "pin" and self.mode != "wizard"):
+            self.rc, self.finished = 0, True  # the first screen of a change: close, nothing changed
+        elif self.step == "tour":
+            if self.tour > 0:
+                self.tour -= 1
+        elif self.step == "lock":
+            self.entry, self.msg = "", ""
+        elif prev:
+            if prev == "pin":
+                self.kind = self.secret_kind
+            self.go(prev)
+
+    def submit(self):
+        e = self.entry
+        if self.kind == "pin" and len(e) != 6:
+            self.msg = "Enter all 6 digits."
+            return
+        if self.kind == "passphrase" and len(e) < 8:
+            self.msg = "Use at least 8 characters."
+            return
+        if self.step == "pin":
+            self.first = e
+            self.go("pin2")
+        elif self.step == "pin2":
+            if e == self.first:
+                self.secret, self.secret_kind = e, self.kind
+                if self.mode in ("pin", "lock"):
+                    self.save_pin()
+                else:
+                    self.go("style")
+            else:
+                self.first = ""
+                self.go("pin")
+                self.msg = "The two entries did not match. Choose again."
+        elif self.step == "current" and self.mode == "pin-remove":
+            self.remove_pin(e)
+        elif self.step in ("lock", "current"):
+            self.verify(e)
+
+    def finish_note(self, title, text):
+        """The pin modes' last screen: what happened, and Done."""
+        self.go("pindone")
+        self.note = (title, text)
+
+    def save_pin(self):
+        """Settings > PIN: the new PIN (or passphrase) and nothing else, through the root helper's
+        pin command; the secrets go on its stdin only."""
+        self.go("saving")
+        self.render()
+        data = "kind=%s\nsecret=%s\n" % (self.secret_kind, self.secret)
+        if self.old is not None:
+            data += "old=%s\n" % self.old
+        rc, kv, err = root_helper("pin", data)
+        if kv.get("result") == "ok" and self.mode == "lock":
+            self.secret = self.first = ""
+            self.reset = False
+            self.rc, self.finished = 0, True  # the new PIN after a reset is the unlock
+        elif kv.get("result") == "ok":
+            noun = "PIN" if self.secret_kind == "pin" else "passphrase"
+            self.secret = self.first = ""
+            self.finish_note("%s %s" % (noun[0].upper() + noun[1:], "changed" if self.has_pin else "set"),
+                             "Use your %s%s to unlock the screen." % ("new " if self.has_pin else "", noun))
+        else:
+            self.go("error")
+            self.msg = "Could not save: " + last_line(err, kv.get("result", "no answer from the helper"))
+
+    def remove_pin(self, secret):
+        """Settings > PIN > Remove PIN: the current PIN goes to the root helper, which checks it (with
+        the wait between wrong tries) and removes it in one step."""
+        what = "PIN" if self.kind == "pin" else "passphrase"
+        self.msg = "Checking..."
+        self.render()
+        rc, kv, err = root_helper("pin", "kind=none\nold=%s\n" % secret)
+        res = kv.get("result")
+        self.entry = ""
+        if res == "ok":
+            self.finish_note("%s removed" % ("PIN" if self.kind == "pin" else "Passphrase"),
+                             "The lock screen is off. Set a PIN in Settings to turn it back on.")
+        elif res == "wrong":
+            wait = int(kv.get("wait", "0") or 0)
+            self.set_wait(wait)
+            self.msg = "Wrong %s. " % what + ("Wait %d seconds." % wait if wait else "Try again.")
+        elif res == "wait":
+            self.set_wait(int(kv.get("wait", "0") or 0))
+        elif res == "none":
+            self.finish_note("No PIN is set", "There is nothing to remove.")
+        else:
+            self.msg = "Not removed: " + last_line(err, "no answer from the helper")
+
+    def verify(self, secret):
+        self.msg = "Checking..."
+        self.render()
+        rc, kv, err = root_helper("verify", secret + "\n")
+        res = kv.get("result")
+        what = "PIN" if self.kind == "pin" else "passphrase"
+        self.entry = ""
+        if res == "reset":
+            self.begin_reset()
+        elif res in ("ok", "none"):
+            if self.step == "lock":
+                self.rc, self.finished = 0, True
+                return
+            self.old = secret if res == "ok" else None
+            self.kind = self.secret_kind = "pin"
+            self.go("pin")
+        elif res == "wrong":
+            wait = int(kv.get("wait", "0") or 0)
+            self.set_wait(wait)
+            self.msg = "Wrong %s. " % what + ("Wait %d seconds." % wait if wait else "Try again.")
+        elif res == "wait":
+            self.set_wait(int(kv.get("wait", "0") or 0))
+        else:
+            self.msg = "Cannot check the %s: %s" % (what, last_line(err, "no answer from the helper"))
+
+    def forward(self, waiting=False):
+        """Next: the entry as typed (pin, pin2, current), the focused choice, or the highlighted
+        search result; the same as Return."""
+        if self.step in ("pin", "pin2", "current"):
+            if not waiting:
+                self.submit()
+        elif self.step in ("style", "mod", "hand", "layout", "tz"):
+            self.choose(self.sel)
+        elif self.step == "tzsearch":
+            res = self.options()
+            if res:
+                self.choose(min(self.sel, len(res) - 1, self.result_rows - 1))
+            else:
+                self.msg = "Type a city or region first."
+
+    def choose(self, i):
+        opts = self.options()
+        if not 0 <= i < len(opts):
+            return
+        val = opts[i][0]
+        if self.step == "style":
+            self.ans["cmd"] = val
+            # Mac style: the Cmd key is Super, nothing to ask (OMK_MOD_KEY is kept for PC style).
+            self.go("layout" if val == "mac" else "mod")
+        elif self.step == "mod":
+            self.ans["mod"] = val
+            self.go("layout")
+        elif self.step == "layout":
+            self.ans["layout"] = val
+            self.go("hand")
+        elif self.step == "hand":
+            self.ans["hand"] = self.hand = val
+            self.go("tz")
+        elif self.step == "tz" and val == "@search":
+            self.query = ""
+            self.go("tzsearch")
+        elif self.step in ("tz", "tzsearch"):
+            self.ans["tz"] = val
+            if self.mode == "timezone":
+                self.save_zone()
+            else:
+                self.save()
+
+    def save_zone(self):
+        rc, kv, err = root_helper("timezone", "tz=%s\n" % self.ans["tz"])
+        if kv.get("result") != "ok":
+            self.go("tz")
+            self.msg = "Not saved: " + last_line(err, "no answer from the helper")
+            return
+        if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("OMK_STATE_DIR") and shutil.which("omarkable-bar"):
+            try:  # the bar's clock reads the zone when it starts
+                subprocess.run(["omarkable-bar", "restart"], capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        self.rc, self.finished = 0, True
+
+    def save(self):
+        self.go("saving")
+        self.render()
+        data = "kind=%s\nsecret=%s\nmod=%s\ncmd=%s\nhand=%s\nlayout=%s\ntz=%s\n" % (
+            self.secret_kind, self.secret, self.ans["mod"], self.ans["cmd"], self.ans["hand"],
+            self.ans["layout"], self.ans["tz"])
+        if self.old is not None:
+            data += "old=%s\n" % self.old
+        rc, kv, err = root_helper("apply", data)
+        if kv.get("result") == "ok":
+            # The running session takes the new keyboard at once and the bar's clock the new zone.
+            # Not with a test state directory: that session is someone's real desktop.
+            live = os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("OMK_STATE_DIR")
+            todo = [["omarkable-keyboard", "apply"]]
+            if self.ans["tz"] != self.zone_before:
+                todo.append(["omarkable-bar", "restart"])
+            for argv in todo if live else []:
+                if shutil.which(argv[0]):
+                    try:
+                        subprocess.run(argv, capture_output=True, timeout=15)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            self.go("done")
+        else:
+            self.go("error")
+            self.msg = "Could not save: " + last_line(err, kv.get("result", "no answer from the helper"))
+
+    # ------------------------------------------------------------------ events
+    def action(self, act):
+        name = act[0]
+        waiting = self.wait_until > time.monotonic()
+        if name == "digit":
+            if not waiting and self.kind == "pin" and len(self.entry) < 6:
+                self.entry += act[1]
+                self.msg = ""
+                if len(self.entry) == 6:
+                    self.render()
+                    self.submit()
+        elif name == "del":
+            self.entry = self.entry[:-1]
+        elif name == "ok":
+            if not waiting:
+                self.submit()
+        elif name == "toggle":
+            self.kind = "passphrase" if self.kind == "pin" else "pin"
+            self.entry, self.msg = "", ""
+        elif name == "nopin":  # no PIN for now: no lock screen until one is set in Settings
+            self.secret, self.secret_kind, self.first = "", "none", ""
+            self.go("style")
+        elif name == "letter":
+            if len(self.query) < 40:
+                self.query += act[1]
+                self.sel, self.msg = 0, ""
+        elif name == "qdel":
+            self.query = self.query[:-1]
+            self.sel = 0
+        elif name == "tour":
+            self.tour = 0
+            self.go("tour")
+        elif name == "next":
+            if self.tour + 1 < TOUR_PAGES:
+                self.tour += 1
+            else:
+                self.rc, self.finished = 0, True
+        elif name == "choose":
+            self.choose(act[1])
+        elif name == "fwd":  # Next: on with what the screen shows (the focused or preselected choice)
+            self.forward(waiting)
+        elif name == "back":
+            self.back()
+        elif name == "start":
+            self.go("pin")
+        elif name == "retry":
+            self.save_pin() if self.mode in ("pin", "lock") else self.save()
+        elif name == "hint":  # the lock screen's Forgot PIN?: show the two lines, or hide them again
+            self.hint = not self.hint
+            if self.hint:
+                self.addrs, self.usb, self.addrs_at = wifi_addresses(), usb_up(), time.monotonic() + 10.0
+        elif name == "finish":
+            self.rc, self.finished = 0, True
+
+    def key(self, ev):
+        k = ev[0]
+        ch = ev[1] if k == "char" else ""
+        step = self.step
+        if step == "welcome":
+            if k in ("enter", "char"):
+                self.action(("start",))
+        elif step in ("pin", "pin2", "lock", "current"):
+            if step == "lock" and self.hint and not (k == "tab" or (ch == "?" and self.kind == "pin")):
+                self.hint = False  # any key hides the Forgot PIN? lines (and still does its job)
+            if self.kind == "pin":
+                if ch and ch in "0123456789":
+                    self.action(("digit", ch))
+                elif k == "backspace":
+                    self.action(("del",))
+                elif k == "enter":
+                    self.action(("ok",))
+            else:
+                if k == "char" and ch.isprintable() and len(self.entry) < 128:
+                    self.entry += ch
+                    self.msg = ""
+                elif k == "backspace":
+                    self.entry = self.entry[:-1]
+                elif k == "clear":
+                    self.entry = ""
+                elif k == "enter":
+                    self.action(("ok",))
+            if k == "tab" and step == "pin":
+                self.action(("toggle",))
+            elif step == "lock" and (k == "tab" or (ch == "?" and self.kind == "pin")):
+                self.action(("hint",))
+            elif k == "esc":
+                self.back()
+        elif step == "tzsearch":
+            res = self.options()
+            if k == "char" and ch.isprintable() and ch not in "\t":
+                self.action(("letter", ch.lower()))
+            elif k == "backspace":
+                self.action(("qdel",))
+            elif k == "clear":
+                self.query, self.sel = "", 0
+            elif k in ("up", "backtab") and res:
+                self.sel = (self.sel - 1) % min(len(res), self.result_rows)
+            elif k in ("down", "tab") and res:
+                self.sel = (self.sel + 1) % min(len(res), self.result_rows)
+            elif k == "enter" and res:
+                self.choose(min(self.sel, len(res) - 1))
+            elif k == "esc":
+                self.back()
+        elif step == "tour":
+            if k in ("enter", "right", "tab") or ch == " ":
+                self.action(("next",))
+            elif k in ("left", "backtab", "backspace"):
+                self.back()
+            elif k == "esc" or ch == "q":
+                self.action(("finish",))
+        elif step in ("style", "mod", "hand", "layout", "tz"):
+            n = len(self.options())
+            if k in ("up", "backtab", "left"):
+                self.sel = (self.sel - 1) % n
+            elif k in ("down", "tab", "right"):
+                self.sel = (self.sel + 1) % n
+            elif k == "enter" or ch == " ":
+                self.choose(self.sel)
+            elif ch.isdigit() and 1 <= int(ch) <= n:
+                self.choose(int(ch) - 1)
+            elif k == "esc":
+                self.back()
+        elif step == "error":
+            if k == "enter":
+                self.action(("retry",))
+            elif k == "esc":
+                self.back()
+        elif step == "pindone":
+            if k in ("enter", "esc") or ch == " ":
+                self.action(("finish",))
+        elif step == "done":
+            if k == "enter" or ch == " ":
+                self.action(("tour",))
+            elif k == "esc" or ch == "s":
+                self.action(("finish",))
+
+    def click(self, r, c):
+        for r0, c0, r1, c1, act in reversed(self.hits):
+            if r0 <= r < r1 and c0 <= c < c1:
+                self.action(act)
+                return
+
+    # ------------------------------------------------------------------ drawing
+    def side(self, cols):
+        """(logo c0, logo w, panel c0, panel w): the pad sits on the writing hand's side."""
+        half = cols // 2
+        if self.hand == "left":
+            return cols - half, half, 0, cols - half
+        return 0, half, half, cols - half
+
+    def draw(self, cv):
+        rows, cols = cv.rows, cv.cols
+        if self.step == "welcome":
+            return self.draw_welcome(cv)
+        if self.step == "tour":
+            return self.draw_tour(cv)
+        if self.step == "tzsearch":
+            return self.draw_tzsearch(cv)
+        lc, lw, pc, pw = self.side(cols)
+        self.logo_cols = (lc, lw)
+        if self.hand == "left":  # keep the pad off the screen edge
+            pc, pw = pc + 3, pw - 3
+        else:
+            pw -= 3
+        lock = self.step == "lock"
+        # The lock screen: Forgot PIN? at the bottom under the logo; a tap puts its two lines in its
+        # place, the whole width, and a tap on them (or any key) brings the button back.
+        low = 3 if lock else 0
+        logo_box = (2, lc + 5, rows - 6 - low, lw - 10)
+        avail = rows - (low if lock else 1)
+        if self.step in ("pin", "pin2", "lock", "current"):
+            self.draw_entry(cv, pc, pw, avail)
+        elif self.step in ("style", "mod", "hand"):
+            self.draw_choice(cv, pc, pw, avail)
+        elif self.step in ("layout", "tz"):
+            self.draw_grid(cv, pc, pw, avail)
+        else:
+            self.draw_message(cv, pc, pw, avail)
+        if lock:
+            if self.hint:
+                for i, ln in enumerate(hint_lines(cols - 4, self.addrs, usb=self.usb)):
+                    cv.center(rows - 3 + i, 0, cols, ln, BOLD if i else NORMAL)
+                cv.hit(rows - 3, 0, 3, cols, ("hint",))
+            else:
+                bw = 26
+                cv.button(rows - 3, lc + max(1, (lw - bw) // 2), bw,
+                          "Forgot %s?" % ("PIN" if self.kind == "pin" else "passphrase"), ("hint",))
+        # the lock screen and its Set a new PIN steps are whole redraws apart (the logo box moves)
+        return ("side", self.hand, rows, cols, lock, lock and self.hint), logo_box
+
+    def draw_welcome(self, cv):
+        """Like a tablet's first start: the lock screen artwork, one line, one button."""
+        rows, cols = cv.rows, cv.cols
+        text_h = 7
+        logo_box = (1, 4, rows - text_h - 1, cols - 8)
+        r = rows - text_h
+        cv.center(r, 0, cols, "Welcome to omarkable", BOLD)
+        cv.center(r + 1, 0, cols, "A few taps set up your PIN, your keyboard, your writing hand and the time zone.")
+        w = 30
+        cv.hit(0, 0, rows, cols, ("start",))  # anywhere on the screen starts too
+        cv.primary(r + 3, (cols - w) // 2, w, "Get started", ("start",))
+        return ("welcome", rows, cols), logo_box
+
+    def head(self, cv, r, pc, pw, title, sub, max_sub=3):
+        cv.center(r, pc, pw, title, BOLD)
+        n = cv.wrap(r + 1, pc + 2, pw - 4, sub, max_lines=max_sub) if sub else 0
+        return 1 + n
+
+    def entry_texts(self):
+        pin = self.kind == "pin"
+        what = "PIN" if pin else "passphrase"
+        t = {
+            "pin": (("Set a new PIN" if pin else "Set a new passphrase") if self.mode == "lock" else
+                    ("Choose a new PIN" if pin else "Choose a new passphrase") if self.old is not None else
+                    "Choose a PIN" if pin else "Choose a passphrase",
+                    # after a reset by root (lock mode): why, and that the new one is the unlock
+                    ("Your PIN was reset; the new one unlocks the tablet. " if self.mode == "lock" else "") +
+                    ("Six digits: tap them with a finger or the pen, or type them." if pin else
+                     "At least 8 characters on the keyboard, then Return.")),
+            "pin2": ("Enter the PIN again" if pin else "Type the passphrase again", ""),
+            "current": ("Enter your current %s" % what,
+                        "This will remove your %s." % what if self.mode == "pin-remove" else
+                        "Then choose a new one." if self.mode == "pin" else ""),
+            "lock": ("Enter your %s" % what, ""),
+        }
+        return t[self.step]
+
+    def draw_entry(self, cv, pc, pw, avail):
+        pin = self.kind == "pin"
+        title, sub = self.entry_texts()
+        toggle = self.step == "pin"
+        nav = self.step != "lock"  # Back and Next; the lock screen has nowhere to go back to
+        # No PIN for now: offered at the first run and while none is set (never to remove one).
+        skip = self.step == "pin" and not self.has_pin and self.old is None and self.mode in ("wizard", "reconfigure")
+        sub_lines = len(textwrap.wrap(sub, max(10, pw - 4))[:3]) if sub else 0
+        key_w = max(7, min(14, (pw - 6) // 3))
+        for key_h, gap in ((5, 1), (5, 0), (3, 0)):
+            pad_h = (4 * key_h + 3 * gap) if pin else 0
+            need = 1 + sub_lines + 1 + 2 + 1 + 1 + pad_h + (4 if nav else 0)
+            if need + 1 <= avail:  # and a row above the title
+                break
+        r = max(1 if need < avail else 0, (avail - need) // 2)
+        r += self.head(cv, r, pc, pw, title, sub) + 1
+        if pin:  # six slots: outlined while empty, solid once entered
+            sw, sg = 4, 2
+            x = pc + (pw - (6 * sw + 5 * sg)) // 2
+            for i in range(6):
+                sx = x + i * (sw + sg)
+                if i < len(self.entry):
+                    cv.put(r, sx, "\u2588" * sw)
+                    cv.put(r + 1, sx, "\u2588" * sw)
+                else:
+                    cv.put(r, sx, "╭" + "─" * (sw - 2) + "╮")
+                    cv.put(r + 1, sx, "╰" + "─" * (sw - 2) + "╯")
+            r += 2
+        else:
+            bw = min(pw - 4, 56)
+            x = pc + (pw - bw) // 2
+            cv.put(r, x, "\u2022" * min(len(self.entry), bw), BOLD)
+            cv.put(r + 1, x, "─" * bw)
+            r += 2
+        cv.center(r, pc, pw, self.msg, BOLD)
+        r += 2
+        if pin:
+            padw = 3 * key_w + 4
+            x0 = pc + (pw - padw) // 2
+            labels = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del")
+            for i, lab in enumerate(labels):
+                if not lab:
+                    continue
+                kr, kc = r + (i // 3) * (key_h + gap), x0 + (i % 3) * (key_w + 2)
+                mid = kr + key_h // 2
+                if lab == "del":  # no outline: an action, not a digit
+                    cv.center(mid, kc, key_w, "Delete", BOLD)
+                    cv.hit(kr, kc, key_h, key_w, ("del",))
+                    continue
+                cv.box(kr, kc, key_h, key_w, "round")
+                if key_h >= 5:
+                    g = FONT[lab] + ("000",)
+                    gc = kc + (key_w - 3) // 2
+                    for j in range(3):
+                        cv.put(kr + 1 + j, gc, "".join(HALF[(g[2 * j][q], g[2 * j + 1][q])] for q in range(3)))
+                else:
+                    cv.center(mid, kc + 1, key_w - 2, lab, BOLD)
+                cv.hit(kr, kc, key_h, key_w, ("digit", lab))
+            r += pad_h + 1
+        # bottom row: Back and Next as buttons under the pad; the passphrase switch and No PIN for now
+        # as links under the logo, level with them
+        bar = max(r, avail - 3)
+        if nav:
+            cv.nav(bar, pc + 1, pw - 2, back=None if (self.mode == "lock" and self.step == "pin") else ("back",))
+        links = []
+        if toggle:
+            links.append(("Use a passphrase" if pin else "Use a 6-digit PIN", ("toggle",)))
+        if skip:
+            links.append(("No PIN for now \u203a", ("nopin",)))
+        if links:
+            lc, lw = self.logo_cols
+            gap = 8
+            width = sum(len(lab) for lab, _ in links) + gap * (len(links) - 1)
+            x = lc + max(3, (lw - width) // 2)
+            for lab, act in links:
+                cv.link(bar + 1, x, lab, act)
+                x += len(lab) + gap
+
+    def draw_choice(self, cv, pc, pw, avail):
+        title, sub = {
+            "style": ("Keyboard shortcuts", "Which key do you use to copy and paste?" +
+                      (" Preselected from your reMarkable's keyboard settings." if self.from_rm["cmd"] else "")),
+            "mod": ("Super key", "The key you hold for desktop shortcuts, as on Omarchy: Super+Return "
+                                 "opens a terminal, Super+W closes, Super+C/Super+V copy and paste "
+                                 "everywhere."),
+            "hand": ("Writing hand", "Which hand holds the pen?"),
+        }[self.step]
+        opts = self.options()
+        bw = min(pw - 4, 56)
+        heights = [card_height(bw, o[2]) for o in opts]
+        sub_lines = len(textwrap.wrap(sub, max(10, pw - 4))[:3])
+        need = 1 + sub_lines + 1 + sum(heights) + len(opts) - 1
+        r = max(0, (avail - 4 - need) // 2)
+        r += self.head(cv, r, pc, pw, title, sub) + 1
+        x = pc + (pw - bw) // 2
+        for i, (val, label, detail) in enumerate(opts):
+            r += cv.card(r, x, bw, label, detail, ("choose", i), focused=(i == self.sel)) + 1
+        cv.nav(avail - 3, pc + 1, pw - 2)
+
+    def draw_message(self, cv, pc, pw, avail):
+        r = max(0, avail // 2 - 6)
+        if self.step == "saving":
+            cv.center(r, pc, pw, "Saving...", BOLD)
+            return
+        if self.step == "pindone":
+            r += self.head(cv, r, pc, pw, self.note[0], self.note[1], max_sub=4)
+            cv.nav(avail - 3, pc + 1, pw - 2, back=None, fwd=("finish",), fwd_label=DONE)
+            return
+        w = min(pw - 8, 30)
+        if self.step == "error":
+            r += self.head(cv, r, pc, pw, "Not saved", self.msg, max_sub=4) + 1
+            cv.primary(r, pc + (pw - w) // 2, w, "Try again", ("retry",))
+            cv.nav(avail - 3, pc + 1, pw - 2, fwd=None)
+            return
+        # done
+        what = "PIN" if self.secret_kind != "passphrase" else "Passphrase"
+        cv.center(r, pc, pw, "All set", BOLD)
+        r += 2
+        sup = "Left Alt = Cmd key" if self.ans["cmd"] == "mac" else NAMES[self.ans["mod"]]
+        items = ((what, "not set (Settings, PIN)" if self.secret_kind == "none" else "set"),
+                 ("Shortcuts", NAMES[self.ans["cmd"]]), ("Super key", sup),
+                 ("Layout", LAYOUT_NAMES.get(self.ans["layout"], self.ans["layout"])),
+                 ("Writing hand", NAMES[self.ans["hand"]]), ("Time zone", zone_text(self.ans["tz"])))
+        lines = ["%-13s %s" % (label, val) for label, val in items]
+        x = pc + max(0, (pw - max(len(ln) for ln in lines)) // 2)
+        for ln in lines:
+            cv.put(r, x, ln[:pw])
+            r += 1
+        r += 1
+        cv.center(r, pc, pw, "You can change these later in Settings.")
+        r += 2
+        cv.button(r, pc + (pw - w) // 2, w, "Show me around \u203a", ("tour",))
+        # the answers are saved: nothing to go back to, Done ends the first run (without the tour)
+        cv.nav(max(r + 4, avail - 3), pc + 1, pw - 2, back=None, fwd=("finish",), fwd_label=DONE)
+
+    def draw_grid(self, cv, pc, pw, avail):
+        """Many short choices (layout, time zone): two columns of outlined buttons, 3 rows each."""
+        cur = self.ans["layout"] if self.step == "layout" else self.ans["tz"]
+        if self.step == "layout":
+            title = "Keyboard layout"
+            sub = "The letters printed on your keyboard."
+            if self.from_rm["layout"]:
+                sub += " Preselected from your reMarkable (%s)." % self.rm.get("locale", "")
+        else:
+            title = "Time zone"
+            sub = "Now: %s (%s). Tap your zone, or Search for any city." % zone_label(cur)
+            if self.msg:
+                sub += " " + self.msg
+        opts = self.options()
+        cw = max(14, min(26, (pw - 2) // 2))
+        n_rows = (len(opts) + 1) // 2
+        sub_lines = len(textwrap.wrap(sub, max(10, pw - 4))[:3])
+        gap = 1 if 1 + sub_lines + 1 + n_rows * 4 + 4 <= avail else 0
+        need = 1 + sub_lines + 1 + n_rows * (3 + gap)
+        r = max(0, (avail - 4 - need) // 2)
+        r += self.head(cv, r, pc, pw, title, sub) + 1
+        x0 = pc + (pw - (2 * cw + 2)) // 2
+        for i, (val, label, _d) in enumerate(opts):
+            rr, cc = r + (i // 2) * (3 + gap), x0 + (i % 2) * (cw + 2)
+            on = i == self.sel
+            cv.box(rr, cc, 3, cw, "heavy" if on else "round")
+            text = label + ("  \u2713" if val == cur else "")
+            cv.center(rr + 1, cc + 1, cw - 2, text[:cw - 2], BOLD if on or val == cur else NORMAL)
+            cv.hit(rr, cc, 3, cw, ("choose", i))
+        cv.nav(avail - 3, pc + 1, pw - 2)
+
+    def draw_tzsearch(self, cv):
+        """Search every time zone: typed on the keyboard or tapped on the letter keys."""
+        rows, cols = cv.rows, cv.cols
+        res = self.options()
+        keys_h = 3 * 3 + 2
+        self.result_rows = max(2, min(6, (rows - 8 - keys_h - 3 - 4) // 2))
+        r = 1
+        cv.center(r, 0, cols, "Find your time zone", BOLD)
+        cv.center(r + 1, 0, cols, "Type a city or region, then tap it.")
+        bw = min(cols - 8, 60)
+        x = (cols - bw) // 2
+        r += 3
+        cv.put(r, x, (self.query + "\u2588")[:bw], BOLD)
+        cv.put(r + 1, x, "\u2500" * bw)
+        r += 3
+        if self.query and not res:
+            cv.center(r, 0, cols, "No time zone matches \u201c%s\u201d." % self.query)
+        elif self.msg:
+            cv.center(r, 0, cols, self.msg)
+        for i, (val, label, zone) in enumerate(res[:self.result_rows]):
+            on = i == self.sel
+            line = ("\u203a " if on else "  ") + label
+            cv.put(r + 2 * i, x, line[:bw], BOLD if on else NORMAL)
+            cv.put(r + 2 * i, x + bw - len(zone), zone if len(line) + len(zone) + 2 <= bw else "")
+            cv.hit(r + 2 * i, x - 2, 2, bw + 4, ("choose", i))
+        if len(res) > self.result_rows:
+            cv.center(r + 2 * self.result_rows, 0, cols, "%d more: type more letters" % (len(res) - self.result_rows))
+        # letter keys, QWERTY, 3 rows tall each, above Back and Next
+        kr = rows - keys_h - 4
+        kw = 6
+        for j, letters in enumerate(("qwertyuiop", "asdfghjkl", "zxcvbnm")):
+            extra = [("Delete", ("qdel",), 10)] if j == 2 else []
+            width = len(letters) * (kw + 1) + sum(e[2] + 1 for e in extra) - 1
+            cx = (cols - width) // 2
+            for ch in letters:
+                cv.box(kr + 3 * j, cx, 3, kw, "round")
+                cv.put(kr + 3 * j + 1, cx + kw // 2, ch.upper(), BOLD)
+                cv.hit(kr + 3 * j, cx, 3, kw, ("letter", ch))
+                cx += kw + 1
+            for label, act, w in extra:
+                cv.center(kr + 3 * j + 1, cx, w, label, BOLD)
+                cv.hit(kr + 3 * j, cx, 3, w, act)
+                cx += w + 1
+        cv.nav(rows - 3, 4, cols - 8)
+        return ("tzsearch", rows, cols), None
+
+    def chord(self, *keys):
+        sup = "Cmd" if self.ans["cmd"] == "mac" else "Super"
+        return [sup if k == "S" else k for k in keys]
+
+    def tour_pages(self):
+        """(title, [(kind, payload)...]) per page; kinds: text, keys (a chord), art (lines)."""
+        where = {"mac": "Left Alt, the Cmd key", "alt": "Left Alt",
+                 "capslock": "Caps Lock"}.get("mac" if self.ans["cmd"] == "mac" else self.ans["mod"],
+                                               "the reMarkable key")
+        items = "  \u25a3   \U000f003b   1\u2022 2  3  4  5          12:30           \U000f05a9  \U000f00df  \U000f0079  \U000f0493   "
+        inner = len(items)
+        mid = "\u2502" + items + "\u2502"
+        col = {k: mid.index(ch) for k, ch in (("menu", "\u25a3"), ("apps", "\U000f003b"), ("ws", "1"), ("gear", "\U000f0493"))}
+
+        def pointer_row(marks):
+            row = [" "] * (inner + 2)
+            for c, text in marks:
+                for i, ch in enumerate(text):
+                    if 0 <= c + i < len(row):
+                        row[c + i] = ch
+            return "".join(row).rstrip()
+        v = "\u2502"
+        bar = ["\u256d" + "\u2500" * inner + "\u256e", mid, "\u2570" + "\u2500" * inner + "\u256f",
+               pointer_row([(col["menu"], v), (col["apps"], v), (col["ws"], v), (col["gear"], v)]),
+               pointer_row([(col["menu"], v), (col["apps"], v), (col["ws"], "\u2514 workspaces"),
+                            (col["gear"] - 9, "Settings \u2518")]),
+               pointer_row([(col["menu"], v), (col["apps"], "\u2514 Apps")]),
+               pointer_row([(col["menu"], "\u2514 Omarchy menu")])]
+        tiles = ["\U000f018d Terminal   \U000f05da KOReader   \U000f0f49 Xournal++   \U000f059f Brave",
+                 "\U000f024b Files      \U000f01ee Mail       \U000f0497 LocalSend   \U000f0493 Settings"]
+        return [
+            ("The Super key and the bar", [
+                ("text", "Every desktop shortcut uses one key, Super. In Mac style Super is Cmd: Left Alt = Cmd key."
+                         if self.ans["cmd"] == "mac" else
+                         "Every desktop shortcut uses one key, Super. Here Super is %s." % where),
+                ("text", "The bar at the top works with the pen or a finger. Tap any item:"),
+                ("art", bar)]),
+            ("Your apps", [
+                ("text", "Tap Apps in the bar, or press"), ("keys", self.chord("S", "Space")),
+                ("text", "Type a few letters to search, then tap a tile. Esc or the X closes the grid."),
+                ("art", tiles)]),
+            ("Workspaces 1 to 5", [
+                ("text", "Five desktops, numbered in the bar. Tap a number, or press"),
+                ("keys", self.chord("S", "1")), ("text", "to go to workspace 1 (2 to 5 the same way)."),
+                ("text", "Add Shift to take the window along:"), ("keys", self.chord("S", "Shift", "2"))]),
+            ("Lock and power", [
+                ("text", "The power button locks the screen once a PIN is set (Settings, PIN)."),
+                ("text", "The power menu (Lock, Reboot, Go to reMarkable, Power off) is on"),
+                ("keys", self.chord("S", "Esc")),
+                ("text", "or in the Omarchy menu at the left of the bar, under System. Each asks first.")]),
+            ("Help is one key away", [
+                ("text", "Every shortcut, grouped, on one screen:"), ("keys", self.chord("S", "K")),
+                ("text", "The Omarchy menu, from the keyboard:"), ("keys", self.chord("S", "Alt", "Space")),
+                ("text", "See this tour again: Settings, General, Help, Tour.")]),
+        ]
+
+    def draw_tour(self, cv):
+        rows, cols = cv.rows, cv.cols
+        title, items = self.tour_pages()[self.tour]
+        last = self.tour + 1 >= TOUR_PAGES
+        w = min(cols - 8, 76)
+        x = (cols - w) // 2
+        if not last:
+            lab = "Skip tour"
+            cv.link(1, cols - len(lab) - 4, lab, ("finish",))
+        cv.center(1, 0, cols, "Quick tour  %d / %d" % (self.tour + 1, TOUR_PAGES))
+        heights = []
+        for kind, data in items:
+            if kind == "text":
+                heights.append(len(textwrap.wrap(data, w)) + 1)
+            elif kind == "keys":
+                heights.append(4)
+            else:
+                heights.append(len(data) + 1)
+        body = sum(heights)
+        r = max(3, (rows - 6 - body) // 2)
+        cv.center(r, 0, cols, title, BOLD)
+        r += 2
+        for (kind, data), h in zip(items, heights):
+            if kind == "text":
+                cv.wrap(r, x, w, data)
+            elif kind == "keys":
+                kw = keycap_width(data)
+                keycaps(cv, r, (cols - kw) // 2, data)
+            else:
+                aw = max(len(ln) for ln in data)
+                for i, ln in enumerate(data):
+                    cv.put(r + i, (cols - aw) // 2, ln)
+            r += h
+        cv.nav(rows - 4, 6, cols - 12, back=("back",) if self.tour > 0 else None, fwd=("next",),
+               fwd_label=DONE if last else NEXT)
+        return ("tour", self.tour, rows, cols), None
+
+    def render(self, force=False):
+        rows, cols, xp, yp = self.term.size()
+        if xp and yp:
+            self.cell = (xp / cols, yp / rows)
+        cv = Canvas(rows, cols)
+        layout, logo_box = self.draw(cv)
+        layout = layout + (self.cell,)
+        self.hits = cv.hits
+        out = []
+        full = force or layout != self.layout or self.prev is None
+        if full:
+            out.append("\x1b[0m\x1b[2J")
+            if self.cell and logo_box:
+                out.append(self.logo_escape(logo_box))
+        cur = None
+        for r in range(rows):
+            new = cv.cells[r]
+            old = None if full else self.prev.cells[r]
+            c = 0
+            while c < cols:
+                if (full and new[c] == (" ", NORMAL)) or (not full and old[c] == new[c]):
+                    c += 1
+                    continue
+                out.append("\x1b[%d;%dH" % (r + 1, c + 1))
+                while c < cols and not ((full and new[c] == (" ", NORMAL)) or (not full and old[c] == new[c])):
+                    ch, a = new[c]
+                    if a != cur:
+                        out.append(SGR[a])
+                        cur = a
+                    out.append(ch)
+                    c += 1
+        if cur not in (None, NORMAL):
+            out.append(SGR[NORMAL])
+        self.term.write("".join(x if isinstance(x, str) else x.decode("latin-1") for x in out))
+        self.prev, self.layout = cv, layout
+        debug = os.environ.get("OMK_UI_DEBUG")
+        if debug:  # tests: where every button is, to tap it with synthetic input
+            import json
+            with open(debug + ".tmp", "w") as f:
+                json.dump({"step": self.step, "kind": self.kind, "rows": rows, "cols": cols,
+                           "cell": self.cell, "msg": self.msg, "entry_len": len(self.entry),
+                           "hits": [list(h[:4]) + list(h[4]) for h in self.hits]}, f)
+            os.rename(debug + ".tmp", debug)
+
+    def logo_escape(self, box):
+        r0, c0, h, w = box
+        cw, ch = self.cell
+        fit = self.logo.fit(int(w * cw), int(h * ch))
+        if not fit:
+            return ""
+        data, pw_, ph = fit
+        icols, irows = int(-(-pw_ // cw)), int(-(-ph // ch))
+        r = r0 + max(0, (h - irows) // 2)
+        c = c0 + max(0, (w - icols) // 2)
+        return "\x1b[%d;%dH" % (r + 1, c + 1) + data.decode("latin-1")
+
+    # ------------------------------------------------------------------ main loop
+    def run(self):
+        self.start()
+        if self.finished:
+            return self.rc
+        self.term = Term()
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_w, False)
+        signal.set_wakeup_fd(wake_w)
+        signal.signal(signal.SIGWINCH, lambda *_: None)
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
+            signal.signal(s, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(1))
+        try:
+            self.settle(wake_r)
+            buf, pending_since = b"", None
+            self.render(force=True)
+            while not self.finished:
+                timeout = None
+                if buf:
+                    timeout = 0.05
+                if self.wait_until:
+                    left = self.wait_until - time.monotonic()
+                    timeout = max(0.0, left) if timeout is None else min(timeout, max(0.0, left))
+                if self.mode == "lock":  # watch for a reset by root (poll)
+                    timeout = 2.0 if timeout is None else min(timeout, 2.0)
+                ready, _, _ = select.select([0, wake_r], [], [], timeout)
+                resized = False
+                if wake_r in ready:
+                    try:
+                        os.read(wake_r, 512)
+                    except BlockingIOError:
+                        pass
+                    resized = True
+                if 0 in ready:
+                    data = os.read(0, 4096)
+                    if not data:
+                        return 1
+                    buf += data
+                    pending_since = time.monotonic()
+                final = bool(buf) and pending_since is not None and 0 not in ready and \
+                    time.monotonic() - pending_since >= 0.05
+                events, buf = parse(buf, final)
+                for ev in events:
+                    if self.finished:
+                        break
+                    if ev[0] == "click":
+                        self.click(ev[1], ev[2])
+                    elif ev[0] == "cellsize":
+                        self.cell = (ev[2], ev[1])
+                    else:
+                        self.key(ev)
+                if self.wait_until and time.monotonic() >= self.wait_until:
+                    self.wait_until = 0.0
+                    self.msg = ""
+                self.poll()
+                if not self.finished:
+                    self.render(force=resized)
+        finally:
+            self.term.close()
+        return self.rc
+
+    def settle(self, wake_r):
+        """Wait until the window has its final (fullscreen) size: no resize for 0.3 s, at most 1.5 s."""
+        t_end = time.monotonic() + 1.5
+        quiet = time.monotonic() + 0.3
+        while time.monotonic() < min(t_end, quiet):
+            ready, _, _ = select.select([wake_r], [], [], max(0.0, min(t_end, quiet) - time.monotonic()))
+            if ready:
+                try:
+                    os.read(wake_r, 512)
+                except BlockingIOError:
+                    pass
+                quiet = time.monotonic() + 0.3
+        rows, cols, xp, yp = self.term.size()
+        if not (xp and yp):  # ask the terminal for its cell size (CSI 16 t)
+            self.term.write("\x1b[16t")
+            ready, _, _ = select.select([0], [], [], 0.5)
+            if ready:
+                ev, _ = parse(os.read(0, 256), True)
+                for e in ev:
+                    if e[0] == "cellsize":
+                        self.cell = (e[2], e[1])
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "wizard"
+    if mode == "status":
+        rc, kv, err = root_helper("status")
+        if not kv.get("kind"):
+            print("error: " + last_line(err, "no answer"), file=sys.stderr)
+            return 1
+        print(kv["kind"])
+        return 0
+    if mode not in ("wizard", "reconfigure", "pin", "pin-remove", "lock", "tour", "timezone"):
+        print("usage: omarkable-firstrun-ui wizard|reconfigure|pin|pin-remove|tour|timezone|lock|status",
+              file=sys.stderr)
+        return 2
+    if not os.isatty(0):
+        print("omarkable-firstrun-ui: needs a terminal (start omarkable-firstrun or omarkable-lock)",
+              file=sys.stderr)
+        return 1
+    rc = App(mode).run()
+    result = os.environ.get("OMK_UI_RESULT_FILE")
+    if rc == 0 and result:  # the wrappers read this, not foot's exit status
+        with open(result, "w") as f:
+            f.write("ok\n")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

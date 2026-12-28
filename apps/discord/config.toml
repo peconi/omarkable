@@ -1,0 +1,104 @@
+# omarkable's discordo configuration (apps/discord/config.toml), installed as
+# /usr/local/share/omarkable/discord/config.toml. omarkable-discord passes it with -config-path
+# unless ~/.config/discordo/config.toml exists: copy this file there to change it, and yours wins.
+# Keys: discordo's docs/config.md at the pinned commit. Every key left out keeps discordo's default.
+#
+# E-ink: black on white with no colors and no dim (gray) text, since gray and colored text dither
+# into dots on the panel; focus and state are shown by bold, reverse and underline. No avatars or
+# image previews (big redraws in dithered gray), no typing indicators (a redraw every few seconds
+# while someone types). Silent: discordo plays no sounds, and mentions only raise a desktop
+# notification, which has no sound on omarkable.
+
+# Mentions raise a desktop notification (silent); set enabled = false to turn them off.
+[notifications]
+enabled = true
+when_unfocused = true
+
+[typing_indicator]
+send = true
+receive = false
+
+[markdown]
+# chroma's black-and-white style for code blocks
+theme = "bw"
+
+[ui.messages_list]
+image_protocol = "halfblocks"
+
+[ui.messages_list.attachments]
+preview = false
+
+[ui.messages_list.avatars]
+preview = false
+
+[ui.autocomplete.mentions]
+preview = false
+
+[ui.autocomplete.emojis]
+preview = false
+
+[theme.title]
+normal_style = {}
+active_style = { attributes = "bold", underline = "solid" }
+
+[theme.footer]
+normal_style = {}
+active_style = { attributes = "bold" }
+
+[theme.border]
+normal_style = {}
+active_style = { attributes = "bold" }
+
+[theme.guilds_tree]
+graphics_color = "default"
+online_style = { attributes = "bold" }
+idle_style = {}
+dnd_style = { attributes = "italic" }
+offline_style = {}
+speaking_style = { attributes = "bold", underline = "solid" }
+voice_limit_style = {}
+
+[theme.members_tree]
+graphics_color = "default"
+online_style = { attributes = "bold" }
+idle_style = {}
+dnd_style = { attributes = "italic" }
+offline_style = {}
+
+[theme.scroll_bar]
+track_style = {}
+thumb_style = { attributes = "reverse" }
+
+[theme.messages_list]
+author_style = { attributes = "bold" }
+mention_style = { attributes = ["bold", "reverse"] }
+emoji_style = {}
+url_style = { underline = "solid" }
+attachment_style = { underline = "solid" }
+reaction_style = {}
+own_reaction_style = { attributes = "bold" }
+message_style = {}
+selected_message_style = { attributes = "reverse" }
+
+[theme.messages_list.embeds]
+provider_style = { attributes = "italic" }
+author_style = { attributes = "italic" }
+title_style = { attributes = "bold" }
+description_style = {}
+field_name_style = { attributes = "bold", underline = "solid" }
+field_value_style = {}
+footer_style = { attributes = "italic" }
+url_style = { underline = "solid" }
+
+[theme.autocomplete]
+selected_style = { attributes = "reverse" }
+
+[theme.dialog]
+style = {}
+background_style = {}
+
+[theme.help]
+short_key_style = { attributes = "bold" }
+short_desc_style = {}
+full_key_style = { attributes = "bold" }
+full_desc_style = {}

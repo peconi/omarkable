@@ -1,0 +1,45 @@
+# omarkable: yazi on the e-ink panel (~/.config/yazi/theme.toml, managed by omarkable-shell-profile:
+# replaced on updates until you edit it). Black on white: the hovered row is solid black with white
+# text instead of the file type's color (blue folders made a blue bar, which the fast black-and-white
+# mode turns into a gray dot pattern), folders are bold, the mode and tab badges and the markers are
+# black. Everything not named here is yazi's own light preset.
+
+[mgr]
+cwd = { fg = "#000000", bold = true }
+border_style = { fg = "#000000" }
+marker_copied = { fg = "#000000", bg = "#000000" }
+marker_cut = { fg = "#000000", bg = "#000000" }
+marker_marked = { fg = "#000000", bg = "#000000" }
+marker_selected = { fg = "#000000", bg = "#000000" }
+count_copied = { fg = "#ffffff", bg = "#000000" }
+count_cut = { fg = "#ffffff", bg = "#000000" }
+count_selected = { fg = "#ffffff", bg = "#000000" }
+
+[tabs]
+active = { fg = "#ffffff", bg = "#000000", bold = true }
+inactive = { fg = "#000000", bg = "#ffffff" }
+
+[mode]
+normal_main = { fg = "#ffffff", bg = "#000000", bold = true }
+normal_alt = { fg = "#000000", bg = "#ffffff" }
+select_main = { fg = "#ffffff", bg = "#000000", bold = true }
+select_alt = { fg = "#000000", bg = "#ffffff" }
+unset_main = { fg = "#ffffff", bg = "#000000", bold = true }
+unset_alt = { fg = "#000000", bg = "#ffffff" }
+
+[indicator]
+parent = { fg = "#ffffff", bg = "#000000" }
+current = { fg = "#ffffff", bg = "#000000", bold = true }
+preview = { underline = true }
+
+[status]
+progress_normal = { fg = "#000000", bg = "#ffffff" }
+
+# File colors: black text; folders bold, programs italic; a broken link stays marked.
+[filetype]
+rules = [
+	{ url = "*", is = "orphan", fg = "red" },
+	{ url = "*", is = "dummy", fg = "red" },
+	{ url = "*", is = "exec", italic = true },
+	{ url = "*/", bold = true },
+]

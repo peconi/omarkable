@@ -1,0 +1,73 @@
+#!/usr/bin/bash
+# omarkable: the omarkable command inside the omarkable root (full mode's system, the light-mode
+# session's terminal). On the reMarkable side of light mode, /home/root/omarkable/bin/omarkable is the
+# session launcher and knows the same update verbs.
+#
+#   omarkable update [OPTIONS]       update omarkable (omarkable-update: --yes, --channel C, --from FILE,
+#   omarkable --update [OPTIONS]     --rollback, --system, --kernel, --dry-run; see omarkable-update --help)
+#   omarkable update tui             the touch menu (Omarchy menu > Update > omarkable)
+#   omarkable update check           is there a newer version? (omarkable-update check; no PIN asked)
+#   omarkable --version              the installed version
+#   omarkable pin reset              root only (SSH from the computer you installed from): forget the
+#   omarkable pinreset, resetpin     PIN; the lock screen asks for a new one on the tablet at once, and
+#   omarkable pin --reset            that new PIN unlocks it. Nothing else changes
+#   omarkable pin restore            root only: undo the reset while no new PIN is set
+#   omarkable pin status             is a PIN set, or a reset waiting for a new one?
+#   omarkable keys list|remove N     the SSH keys that may log in as root (omarkable-keys)
+# Root runs the updater directly; the session user through sudo (it asks for the PIN where one is set).
+set -u
+here=$(dirname "$(readlink -f "$0")")
+upd=$here/omarkable-update
+[ -x "$upd" ] || upd=/usr/local/bin/omarkable-update
+case ${1:-help} in
+  update | --update)
+    shift
+    # The menu runs as the caller; it asks sudo for each step that changes something.
+    [ "${1:-}" = tui ] && { shift; exec bash "$upd" tui "$@"; }
+    # Omarchy's own update runs as this user and asks sudo itself (omarkable-update --system).
+    [ "${1:-}" = --system ] && exec bash "$upd" update "$@"
+    if [ -n "${OMK_UPDATE_TEST_ROOT:-}" ] || [ "$(id -u)" = 0 ]; then exec bash "$upd" update "$@"; fi
+    # The check alone has its own sudo rule without the PIN (setup-chroot.sh): `omarkable-update check`.
+    [ "${1:-}" = check ] && [ $# = 1 ] && exec sudo /usr/local/bin/omarkable-update check
+    exec sudo /usr/local/bin/omarkable-update update "$@" ;;
+  pin | resetpin | pinreset)
+    case $1 in resetpin | pinreset) set -- pin reset ;; esac
+    shift
+    case ${1:-status} in
+      reset | --reset) act=reset ;;
+      restore | --restore | undo) act=restore ;;
+      status | --status) act=status ;;
+      *) echo "omarkable pin: reset, restore or status (got $1)" >&2; exit 2 ;;
+    esac
+    helper=$here/omarkable-firstrun-root
+    if [ "$act" != status ] && { [ "$(id -u)" != 0 ] || [ "${SUDO_UID:-0}" != 0 ]; }; then
+      echo "omarkable pin $act: run it as root over SSH, from the computer you installed from:" >&2
+      echo "  ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 omarkable pin $act" >&2
+      echo "(Knowing the PIN, change it in Settings > General > PIN instead.)" >&2
+      exit 2
+    fi
+    if [ "$(id -u)" = 0 ]; then out=$(python3 -I "$helper" "$act" </dev/null 2>&1); rc=$?
+    else out=$(sudo -n "$helper" status </dev/null 2>&1); rc=$?; fi
+    res=$(printf '%s\n' "$out" | sed -n 's/^result=//p' | head -n 1)
+    kind=$(printf '%s\n' "$out" | sed -n 's/^kind=//p' | head -n 1)
+    what=PIN
+    [ "$kind" = passphrase ] && what=passphrase
+    case $act:$res:$kind in
+      status::pin | status::passphrase) echo "a $kind is set; the lock screen asks for it" ;;
+      status::reset) echo "the PIN was reset: the lock screen asks for a new one (undo: omarkable pin restore)" ;;
+      status::none) echo "no PIN is set: there is no lock screen (Settings > General > PIN sets one)" ;;
+      reset:ok:*) echo "The $what is reset. The lock screen on the tablet now asks for a new $what; setting it unlocks."
+                  echo "Changed your mind? omarkable pin restore brings the old $what back until a new one is set." ;;
+      reset:pending:*) echo "Already reset: the lock screen asks for a new PIN (omarkable pin restore undoes it)." ;;
+      reset:none:*) echo "No PIN is set, so there is nothing to reset." ;;
+      restore:ok:*) echo "The previous $what is back; the lock screen asks for it again." ;;
+      restore:none:*) echo "Nothing to undo: no PIN reset is waiting." ;;
+      restore:haspin:*) echo "A new PIN was already set after the reset; the old one is gone. Change it in Settings > General > PIN." ;;
+      *) printf '%s\n' "$out" >&2; exit "$(( rc == 0 ? 1 : rc ))" ;;
+    esac
+    exit 0 ;;
+  keys) shift; exec sh "$here/omarkable-keys" "$@" ;;
+  -V | --version | version) exec sh "$here/omarkable-version" --pretty ;;
+  -h | --help | help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "omarkable: unknown command $1 (inside the root: update, pin, keys, --version; start and stop run on the reMarkable side)" >&2; exit 2 ;;
+esac

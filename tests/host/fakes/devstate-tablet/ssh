@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fake ssh for tests/host/test-devstate.sh: the "tablet" is the folder FAKE_TABLET_ROOT on this
+# computer. Options and the destination are dropped and logged; the remote command runs here, with
+# the fake tablet's tools (FAKE_TABLET_BIN) first on PATH and OMK_DEVSTATE_ROOT pointing at the folder.
+while [ $# -gt 0 ]; do
+  case $1 in -o | -i | -p | -F | -l) shift 2 ;; -*) shift ;; *) host=$1; shift; break ;; esac
+done
+echo "ssh ${host:-none}" >>"${FAKE_LOG:?}"
+case ${host:-} in *nohost*) echo "ssh: connect to host $host port 22: Operation timed out" >&2; exit 255 ;; esac
+exec env OMK_DEVSTATE_ROOT="${FAKE_TABLET_ROOT:?}" OMK_DEVSTATE_SETTLE=0 PATH="${FAKE_TABLET_BIN:?}:$PATH" bash -c "$*"

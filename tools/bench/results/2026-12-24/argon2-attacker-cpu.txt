@@ -1,0 +1,22 @@
+argon2id on the attacker side: the same LUKS2 keyslot parameters timed on a 2013 server CPU
+(Intel Xeon E5-2697 v2, an 8-vCPU VM, cryptsetup 2.7.0, `open --test-passphrase`, 4 lanes).
+Header formatted with --pbkdf-force-iterations T --pbkdf-memory M --pbkdf-parallel 4.
+
+mem=65536 t=10 wall=0.26 user=0.79 sys=0.07 rss=73984
+mem=65536 t=10 wall=0.21 user=0.68 sys=0.06 rss=73728
+mem=65536 t=10 wall=0.22 user=0.69 sys=0.06 rss=73728
+mem=65536 t=21 wall=0.41 user=1.40 sys=0.08 rss=73856
+mem=65536 t=21 wall=0.41 user=1.39 sys=0.08 rss=73984
+mem=65536 t=21 wall=0.41 user=1.39 sys=0.08 rss=73984
+mem=131072 t=5 wall=0.24 user=0.72 sys=0.10 rss=139520
+mem=131072 t=5 wall=0.24 user=0.72 sys=0.10 rss=139264
+mem=131072 t=5 wall=0.24 user=0.72 sys=0.09 rss=139392
+mem=131072 t=10 wall=0.42 user=1.42 sys=0.09 rss=139392
+mem=131072 t=10 wall=0.44 user=1.44 sys=0.11 rss=139520
+mem=131072 t=10 wall=0.47 user=1.43 sys=0.09 rss=139264
+mem=262144 t=4 wall=0.43 user=1.22 sys=0.21 rss=270464
+mem=262144 t=4 wall=0.40 user=1.18 sys=0.19 rss=270464
+mem=262144 t=4 wall=0.39 user=1.20 sys=0.17 rss=270464
+mem=524288 t=4 wall=0.82 user=2.50 sys=0.36 rss=532480
+mem=524288 t=4 wall=0.80 user=2.44 sys=0.38 rss=532608
+mem=524288 t=4 wall=0.82 user=2.51 sys=0.37 rss=532608

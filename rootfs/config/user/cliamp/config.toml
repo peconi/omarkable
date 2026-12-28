@@ -1,0 +1,9 @@
+# Played once, the first time cliamp opens: the Omarchy anthem from Omarchy Radio.
+welcome_track = "https://radio.omarchy.org/tracks/kevin-koontz-we-can-fix-everything-the-ultimate-machine.mp3"
+
+# omarkable (apps/media): upstream's config above (config/cliamp/config.toml of the omarchy package),
+# plus the e-ink lines below. An animated spectrum redraws the panel many times a second, so no
+# visualizer and cliamp's slower screen updates. The colors are the terminal's (cliamp's default
+# theme), so the e-ink theme's black on white; t picks another theme, and cliamp saves it here.
+visualizer = "None"
+low_power = true

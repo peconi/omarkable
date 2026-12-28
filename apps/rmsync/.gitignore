@@ -1,0 +1,2 @@
+# bytecode the tests leave behind (the CLI is loaded as a module)
+__pycache__/

@@ -1,0 +1,38 @@
+#!/usr/bin/bash
+# omarkable (apps/tailscale): 'tailscale' against omarkable's daemon (omarkable-tailscale). Full mode talks to
+# upstream's tailscaled.service on its default socket; light mode to the session user's userspace daemon.
+# 'up' and 'login' start the daemon first (full mode: enable --now tailscaled.service), so the bar's toggle and
+# 'tailscale up' just work; other commands never start it (the bar polls 'tailscale status').
+# Called without a terminal (the bar's toggle), 'up' and 'login' also show the sign-in link the moment it
+# appears: omarkable-tailscale-login, a QR code and the link in a small window. In a terminal the CLI prints
+# the link itself, as upstream ('tailscale up --qr' adds a QR code).
+# An explicit --socket, or commands that need no daemon, go straight to the real CLI.
+REAL=${OMK_TS_CLI:-/usr/bin/tailscale}
+H=${OMK_TS_HELPER:-/usr/local/bin/omarkable-tailscale}
+LOGIN=${OMK_TS_LOGIN:-/usr/local/bin/omarkable-tailscale-login}
+case " $* " in *" --socket"*) exec "$REAL" "$@" ;; esac
+case "${1:-}" in "" | help | -h | --help | version | --version | completion) exec "$REAL" "$@" ;; esac
+
+sock=()
+[ "$("$H" mode)" = full ] || sock=(--socket="$("$H" socket)")
+case "${1:-}" in
+  up | login)
+    "$H" start || exit 1
+    args=()
+    while IFS= read -r -d '' a; do args+=("$a"); done < <("$H" up-args "$@")
+    [ ${#args[@]} -gt 0 ] && set -- "${args[@]}"
+    if ! [ -t 2 ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      # Pass every line on (the bar reads them) and open the sign-in window for the first link.
+      shown=""
+      "$REAL" "${sock[@]}" "$@" 2>&1 | while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [ -z "$shown" ] && [[ $line =~ (https://login\.tailscale\.com/a/[A-Za-z0-9]+) ]]; then
+          shown=1
+          setsid -f "$LOGIN" "${BASH_REMATCH[1]}" > /dev/null 2>&1 < /dev/null
+        fi
+      done
+      exit "${PIPESTATUS[0]}"
+    fi
+    ;;
+esac
+exec "$REAL" "${sock[@]}" "$@"

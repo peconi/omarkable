@@ -1,0 +1,8 @@
+# The venv of omarkable-rmsync (apps/rmsync/install.sh): rmscene reads and writes v6 .rm pages,
+# rmc draws them as SVG. All MIT. Installed with --require-hashes --no-deps, so every file is
+# pinned here; hashes from PyPI, the rmc tarball's hash from two downloads on 2026-12-25.
+packaging==23.2 --hash=sha256:8c491190033a9af7e1d931d0b5dacc2ef47509b34dd0de67ed209b5203fc88c7
+click==8.5.1 --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+rmscene==0.8.0 --hash=sha256:78f2bb8a746ceb6428005aa5fcb576eb7cf10ad537d043c49659c950633b01d1
+# rmc's PyPI release (0.3.0) still wants rmscene 0.6; this is its main branch at 2026-11-22.
+rmc @ https://github.com/ricklupton/rmc/archive/d140843eca0eed59a1211b26560a01cd530bcd65.tar.gz --hash=sha256:d25dd8efd84fb3c0ef90a25486ae8fdba8b2b460da2e8834945a31a825a4e311

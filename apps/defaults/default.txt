@@ -1,0 +1,97 @@
+# omarkable default app set: pacman package names, one per line, '#' starts a comment.
+# Source: Arch Linux ARM aarch64 [core] and [extra] only, so a stock ALARM pacman.conf installs it.
+# Every name was checked against the aarch64 repo databases on 2026-12-24
+# (http://mirror.archlinuxarm.org/aarch64/{core,extra,alarm}/*.db); re-check with packages/verify-aarch64.py.
+# Install with: pacman -S --needed - < <(sed 's/#.*//' default.txt | awk NF)
+# The session base (sway, seatd, portals, the bridge) belongs to rootfs/; duplicates here are harmless with --needed.
+# Rationale, RAM and disk per app: docs/packages.md. AUR and vendor apps: aur.txt, vendor.md.
+
+# --- Terminal and shell (Omarchy base) ---
+foot                    # Wayland terminal that draws with pixman on the CPU; run as foot --server + footclient
+foot-terminfo
+tmux                    # several shells on one surface; Omarchy base
+bash-completion
+starship                # Omarchy's prompt; static text, fine on e-ink
+
+# --- Everyday CLI (Omarchy base) ---
+fzf
+ripgrep
+fd
+eza
+zoxide
+bat                     # ship with a grayscale theme
+jq
+less
+man-db
+man-pages
+tldr                    # Omarchy's tldr client (Python; tealdeer started faster, but the rule is Omarchy's own tools)
+unzip
+zip
+rsync
+wget
+openssh
+gum                     # prompts for omarkable's own TUI scripts
+fastfetch
+btop                    # on demand only; ship an e-ink config (update_ms 5000, block graphs, gray theme)
+wl-clipboard
+xdg-utils
+
+# --- Code and AI-agent support ---
+git
+lazygit
+github-cli
+neovim                  # LazyVim config with animations off (see docs/packages.md)
+tree-sitter-cli         # LazyVim's nvim-treesitter needs it plus a C compiler
+base-devel              # gcc/make for Tree-sitter parsers and makepkg for aur.txt
+
+# --- Files, notes, reading, writing ---
+yazi                    # TUI file manager
+zk                      # plain-Markdown notes (Zettelkasten) with fzf; notes open in neovim or Omawrite
+papers                  # Omarchy's document viewer (GNOME Papers, GTK 4: PDF, DjVu, comics); KOReader stays the e-ink reader
+
+# --- Mail ---
+aerc                    # the mail TUI; IMAP, SMTP, JMAP, notmuch, Maildir; OAuth2 built in
+w3m                     # aerc's HTML filter; also the TUI web browser
+dante                   # socksify: aerc's HTML filter runs w3m with the network blocked
+
+# --- Web ---
+# The one browser is Brave (omarchy-repo.txt, brave-bin); omarkable ships no other (operator, 2026-12-26).
+
+# --- Passwords ---
+# The 1Password app and its CLI come from [omarchy] (omarchy-repo.txt); the app keeps its sign-in in the
+# Secret Service, as upstream Omarchy's base set provides it.
+gnome-keyring           # Secret Service for the 1Password app (Omarchy base)
+
+# --- VPN ---
+tailscale               # Omarchy's VPN; on the stock kernel it runs in userspace-networking mode (no TUN)
+wireguard-tools         # wg/wg-quick; needs a kernel with WireGuard, see docs/packages.md
+
+# --- Printing (Omarchy base: upstream's printing set; apps/printing configures it, docs/guide/printing.md) ---
+# Driverless only: IPP Everywhere and AirPrint printers on the network appear by themselves in the Print
+# dialog. About 93 MiB installed with their dependencies (aarch64 repository, 2026-12-25).
+avahi                   # finds printers on the network (avahi-daemon, enabled by apps/printing)
+nss-mdns                # resolves printer.local names (mdns_minimal in /etc/nsswitch.conf)
+cups                    # the print server, socket-activated (cups.socket and cups.path, as upstream enables them)
+cups-filters            # converts a document to what the printer takes
+ghostscript             # CUPS's PDF filter for driverless printers (upstream added it back for that)
+cups-pk-helper          # Print Settings manages printers through polkit instead of root
+system-config-printer   # Print Settings, the printer UI (Settings > Network > Printers)
+
+# --- Games (apps/doom: Chocolate Doom, omarkable's build, on the shareware DOOM1.WAD; both downloaded by the installer) ---
+sdl2-compat             # SDL2 over SDL3: Chocolate Doom's window, keyboard and software renderer on Wayland
+sdl2_mixer              # Chocolate Doom's sound effects (muted by default; Bluetooth headphones can turn them up)
+
+# --- Pictures, music, Wi-Fi and Bluetooth in the terminal (apps/media, apps/nettui; a TUI where one exists) ---
+# omaview (pictures, videos) and cliamp (the music TUI) come from [omarchy] (omarchy-repo.txt).
+kimageformats           # Qt's HEIC, AVIF and JPEG XL plugins: omaview opens iPhone photos with them (its README)
+libheif                 # the HEIF decoder kimageformats' HEIC plugin links (an optional dependency in Arch)
+chafa                   # pictures in the terminal: sixel in foot, HEIC through libheif
+impala                  # Omarchy 3's Wi-Fi TUI, on full mode's iwd (Quattro retired it; the owner wants it)
+bluetui                 # Omarchy 3's Bluetooth TUI, on full mode's BlueZ
+wiremix                 # Omarchy 3's sound mixer TUI, on full mode's PipeWire (sound goes to Bluetooth headphones)
+
+# --- Fonts the apps above expect ---
+ttf-jetbrains-mono
+ttf-nerd-fonts-symbols-mono   # icons for eza, yazi, lazygit, starship (2.6 MB instead of 243 MB of patched faces)
+ttf-dejavu                    # text font for GTK apps until rootfs picks a theme font
+ttf-liberation                # Omarchy's sans-serif and serif (50-omarchy.conf names them); Helvetica's and Arial's metrics for PDFs

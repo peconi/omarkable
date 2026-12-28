@@ -1,0 +1,5 @@
+#!/bin/sh
+# The host installer itself must never call these on the tablet.
+echo "${0##*/} $*" >>"$FAKE_LOG_DIR/forbidden.log"
+echo "fake device: ${0##*/} is forbidden for the host installer" >&2
+exit 99

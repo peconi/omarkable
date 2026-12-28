@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="1200" height="1200" viewBox="0 0 1200 1200" fill="#000000">
+  <path fill-rule="evenodd" d="M1200 1200H720V1120H1120V400H800V80H640V240H240V960H960V480H1040V1040H640V1200H0V0H880L1200 320Z
+    M80 1120H560V1040H160V640H80Z
+    M80 560H160V160H560V80H80Z
+    M880 113V320H1087Z"/>
+  <circle cx="420" cy="525" r="84"/>
+  <g fill="none" stroke="#000000" stroke-width="96" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M642 454L762 525L642 596"/>
+    <path d="M454 756C500 850 684 850 730 756"/>
+  </g>
+</svg>

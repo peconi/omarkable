@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=About this tablet
+Comment=omarkable and the tablet's hardware: SoC, display, battery, pen, keyboard, Wi-Fi
+Exec=omarkable-about
+TryExec=omarkable-about
+Icon=help-about
+Terminal=false
+Categories=System;
+Keywords=about;fastfetch;neofetch;system;hardware;specs;version;
+X-omarkable-app=fastfetch

@@ -1,0 +1,5 @@
+# Installed by apps/bluetooth/install.sh as /etc/sudoers.d/40-omarkable-bluetooth (mode 0440).
+# The stock system bus refuses the session user's uid, and Bluetooth hardware up/down needs root,
+# so omarkable-bt re-runs itself through sudo. It accepts only its fixed commands and checks every
+# device address.
+omk ALL=(root) NOPASSWD: /usr/local/bin/omarkable-bt

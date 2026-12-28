@@ -1,0 +1,37 @@
+#!/usr/bin/bash
+# omarkable-about: "About this tablet", omarkable's take on Omarchy's About screen (omarchy-launch-about):
+# fastfetch with the omarkable logo and the tablet's hardware in a floating terminal; any key closes it.
+#
+#   omarkable-about            open the About window (foot, floating, sized to the content)
+#   omarkable-about --render   draw it in this terminal and wait for a key (redraws when resized)
+#   omarkable-about --print    print it once (for screenshots from a terminal you already have)
+# Its own app id: the session floats it (rootfs sway config: for_window [app_id="omarkable-fastfetch"]),
+# and it is a color app (omarkable-display COLOR_APP_LIST): in color at every color level, off included.
+APP_ID=omarkable-fastfetch
+
+render() { printf '\e[H\e[2J\e[3J'; fastfetch; }
+
+case ${1:-} in
+  --print) exec fastfetch ;;
+  --render)
+    printf '\e[?25l'
+    trap 'printf "\e[?25h"' EXIT
+    resized=0
+    trap 'resized=1' WINCH
+    render
+    # A key closes the window; a read that fails for another reason (the terminal went away) too.
+    # Bash runs the WINCH trap only between reads, so redraw at most a second after a resize.
+    while :; do
+      IFS= read -r -s -n 1 -t 1 _ && exit 0
+      [ $? -gt 128 ] || exit 0
+      if [ "$resized" = 1 ]; then resized=0; render; fi
+    done
+    ;;
+  "")
+    # The layout is the config's: logo (2 + 32 + 4 columns with the image, 30 with text) beside
+    # 64 columns of boxes, the two credit lines and the color blocks; 40 rows hold every row plus the bottom padding. foot
+    # clamps nothing, sway keeps a floating window on the output, and a smaller screen still scrolls fine.
+    exec foot --app-id "$APP_ID" --title "About this tablet" --window-size-chars=104x40 -- "$0" --render
+    ;;
+  *) sed -n '2,8p' "$0" >&2; exit 2 ;;
+esac

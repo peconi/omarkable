@@ -1,0 +1,15 @@
+#!/usr/bin/bash
+# omarkable (apps/tailscale) shim for omarchy-launch-browser, first on the session's PATH (/usr/local/bin).
+# Upstream's Tailscale panel opens its sign-in link with omarchy-launch-browser. On the tablet the browser is
+# the heaviest app there is (about 400 MiB of 2 GB, slow to start on e-ink) and the sign-in happens on a
+# phone anyway, so a Tailscale sign-in link (https://login.tailscale.com/a/...) opens
+# omarkable-tailscale-login instead: a QR code and the link, B opens the browser after all. Every other
+# call runs upstream's script unchanged.
+for a in "$@"; do
+  case $a in
+    --private) continue ;;
+    https://login.tailscale.com/a/*) exec "${OMK_TS_LOGIN:-/usr/local/bin/omarkable-tailscale-login}" "$a" ;;
+  esac
+  break
+done
+exec "${OMK_TS_UPSTREAM_BROWSER:-/usr/bin/omarchy-launch-browser}" "$@"

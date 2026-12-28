@@ -1,0 +1,79 @@
+# omarkable full mode: light-root paths left out of the 4 GiB slot (rsync filter patterns,
+# anchored at the root of the copy; "+ PATTERN" keeps something a later line would leave out,
+# and the first matching line wins). Everything here can be brought back with pacman in full
+# mode, and the slot's pacman.conf keeps docs out of later installs too.
+# Why: the operator's budget is about 3.2 GB used in the slot (2026-12-24), and the light root is
+# 5 to 6 GB with the default apps.
+
+# package caches, logs, build leftovers
+/var/cache/pacman/pkg/*
+/var/log/journal/*
+/var/tmp/*
+/root/.cache/*
+/home/*/.cache/*
+# Codex's data and temp dir in light mode's home (125 MB): full mode's Codex starts its own in
+# full mode's home on the data partition
+/home/*/.codex/*
+
+# the LazyVim prewarm (about 250 MB in the session user's home, 88 MB in /etc/skel for new
+# users): neovim and the omarchy-nvim config stay, and the session fetches LazyVim's plugins again
+# once, in the background, at the first start in full mode with Wi-Fi (omarkable-shell-profile)
+/home/*/.local/share/nvim/*
+/etc/skel/.local/share/nvim/*
+
+# documentation, man pages included (about 200 MB; the light root keeps them)
+/usr/share/doc/*
+/usr/share/man/*
+/usr/share/info/*
+/usr/share/gtk-doc/*
+/usr/share/help/*
+# Full mode has the compiler toolchain, as light mode does: the C headers stay (they live on the
+# data partition, data-apps.txt), and so do CMake, pkg-config and autoconf files and glibc's static
+# libraries (libc_nonshared.a is part of every link; the others are stubs that -lpthread, -ldl
+# and the like resolve to). Other static libraries (about 150 MB) and the GObject introspection
+# XML (73 MB) are for building against those libraries statically or for bindings: left out.
++ /usr/lib/libc_nonshared.a
++ /usr/lib/libc.a
++ /usr/lib/libpthread.a
++ /usr/lib/libdl.a
++ /usr/lib/libm.a
++ /usr/lib/libm-*.a
++ /usr/lib/librt.a
++ /usr/lib/libutil.a
++ /usr/lib/libmvec.a
++ /usr/lib/libanl.a
++ /usr/lib/libresolv.a
++ /usr/lib/libg.a
++ /usr/lib/libmcheck.a
++ /usr/lib/libBrokenLocale.a
+/usr/lib/*.a
+/usr/share/gir-1.0/*
+
+# Omarchy's theme wallpapers and intro videos (about 230 MB) and Hyprland's default wallpapers
+# (48 MB): the session runs on sway, and omarkable-theme makes the e-ink themes' backgrounds from
+# the stills of the installed package on the data partition (pacman's cache or upstream's
+# repository at the installed version's tag, checked against the package's sha256; docs/rootfs.md)
+/usr/share/omarchy/themes/*/backgrounds/*
+/usr/share/hypr/*
+
+# translations other than en_US (the session runs in English)
++ /usr/share/locale/locale.alias
++ /usr/share/locale/en_US/***
+/usr/share/locale/*
+/usr/share/qt6/translations/*
++ /opt/brave-bin/locales/en-US.pak
++ /opt/brave-bin/locales/en-US.pak.info
+/opt/brave-bin/locales/*
+
+# JetBrains Mono Nerd Font: the session uses the four regular styles of "JetBrainsMono Nerd Font"
+# (foot, sway, waybar, fontconfig); the other 14 weights and the NL and Propo families (about
+# 210 MB) stay out
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFont-Italic.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFont-BoldItalic.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Bold.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Italic.ttf
++ /usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-BoldItalic.ttf
+/usr/share/fonts/TTF/JetBrainsMono*NerdFont*

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Refresh screen
+Comment=Full e-ink refresh (clears ghosting)
+Exec=omarkable-refresh full
+Icon=view-refresh
+Terminal=false
+Categories=System;

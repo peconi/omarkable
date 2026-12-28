@@ -1,0 +1,110 @@
+# Pen and touch
+
+The Paper Pro has a touch screen and a pressure-sensitive pen (the Marker). omarkable is keyboard-first, but everything on the bar, the app grid, Settings, the PIN pad and the menus has big targets you can tap.
+
+> [!NOTE]
+> Touch and pen were tested with synthetic taps written into the tablet's real touch and pen inputs: every tap landed within 1 pixel of its target. Tests with a real finger and the real pen in hand are in progress, so tell us if a tap misses. Gestures, palm rejection and pen mode were tested on the panel in full mode; light mode uses the same parts, checked by tests on a computer.
+
+## Touch
+
+- A tap is a click. Tap the bar, the app grid, Settings and the menus.
+- Tap the grid icon in the bar for the app grid, the gear for Settings, and any other item for its small panel (a dropdown, as in Omarchy; a tap outside closes it).
+- Palm rejection: while the pen is near the screen, touches are ignored, so your hand can rest on the glass while you write. It works in both modes; in light mode omarkable sets it up when it starts and removes it when you go back to reMarkable, so the reMarkable software is left as it was.
+- Palm rejection On: tap the reMarkable key on the Type Folio (alone, no other key) and touch turns off entirely, for writing with your whole hand on the glass; tap it again for Auto. A notification says which one is on (`Palm rejection: Auto` or `Palm rejection: On`), and Settings > General > Palm rejection shows and sets the same. The reMarkable key stays Super in every key chord.
+
+## Gestures
+
+Everything you do with Super and a key has a gesture too, so the Type Folio is optional. Swipes work with a finger or the pen.
+
+| Gesture | What it does |
+| --- | --- |
+| Swipe down from the top edge | Opens the Omarchy menu |
+| Swipe up from the bottom edge | Opens the app grid |
+| Swipe in from the left or right edge | Goes to the workspace before or after |
+| Tap with two fingers | Opens the Window menu: close, fullscreen, float, split, tabs, move to another workspace, hide, the keyboard, refresh the screen, screenshot |
+| Press and hold (about half a second, a little longer with the pen), then lift | Right-click at that spot |
+
+1. To close an app without the keyboard: tap with two fingers, then tap Close.
+2. Expected: the app closes, as with Super+W.
+
+Start a swipe right at the edge of the screen and move about 1.5 cm inward. In Xournal++ and KOReader the pen keeps drawing and selecting, so pen swipes and pen press-and-hold do nothing there; use a finger. Turn gestures off with `OMK_GESTURES=off` in `state/session.conf`.
+
+Gestures were tested with synthetic touches and pen strokes written into the tablet's real inputs in full mode; tests with a real hand, and on the panel in light mode, are in progress.
+
+## The pen
+
+- A pen tap is a click too, anywhere a finger works.
+- No cursor follows the pen while it hovers: on e-ink every cursor move would be a screen update.
+- A mouse or touchpad (Bluetooth or USB) brings the cursor: it shows while one is connected and goes away the moment the last one is unpaired or unplugged. Typing hides it until the mouse moves. While a mouse is connected the pen moves the same cursor.
+- Pressure and the eraser end reach the apps that use them, such as Xournal++.
+- The pen battery shows in the bar while the pen is connected or charges in its holder; tap it for its panel (charge, holder).
+
+## Writing and reading
+
+Two apps are made for the pen. Both open from the app grid.
+
+**Xournal++: handwritten notes and PDF annotation.**
+
+- Line width follows pressure. Turn the pen around and the eraser end erases.
+- The toolbar sits in a column on the side away from your writing hand, with five e-ink colors: black, two grays, red and blue.
+- Pages are plain white, and 100% zoom is paper size.
+- Touch scrolls the page instead of drawing.
+- To annotate a PDF, open it from a terminal with `xournalpp paper.pdf`, write on it, then use File > Export as PDF to save an annotated copy.
+
+**KOReader: books and PDFs.** It reads EPUB, PDF, CBZ, DjVu, FB2 and MOBI, and it was built for e-ink.
+
+- Tap with the pen to turn pages: one tap, one page.
+- Long-press to select text, then use the highlight menu with the pen for highlights and notes.
+- Your books go in `~/Documents/Books`. It starts with a few public-domain books: Walden, Pride and Prejudice, Alice's Adventures in Wonderland, Frankenstein, The Adventures of Sherlock Holmes, The Time Machine, Meditations and The Art of War from [Standard Ebooks](https://standardebooks.org), and the King James Bible from [eBible.org](https://ebible.org). They come with omarkable itself, no download needed. Delete any you do not want; they do not come back.
+- More books, on the tablet, over Wi-Fi: in KOReader's file browser open the top menu, tap the search (magnifier) tab, then OPDS catalog, then Standard Ebooks. Browse by subject, author or newest, or search, tap a book and choose the EPUB download. It lands in `~/Documents/Books`. KOReader's other free catalogs (Project Gutenberg, Internet Archive and more) are in the same list, and the + button adds your own. omarkable adds Standard Ebooks only once: if you remove it, it stays removed.
+- From a terminal: `koreader book.epub`.
+
+reMarkable's own notebook and reader app cannot run inside omarkable; your reMarkable notebooks stay in the reMarkable software.
+
+## Your writing hand
+
+Set it in the first-run questions or in Settings > Hand. It moves:
+
+- the app grid's close button,
+- the PIN pad on the lock screen,
+- the Xournal++ toolbar, sidebar and scrollbar (once; your own changes later are kept).
+
+It never turns the pen input around, so strokes always land where you write.
+
+## Pen mode: ink speed
+
+Pen mode is automatic, with nothing to switch on: as soon as the pen touches the screen, omarkable draws your ink the fastest way the panel allows. In Xournal++ the panel is told to draw your ink about 55 to 70 ms after the pen touches the screen (the median: 56 ms at interface size Large with color off, 69 ms at Medium with color on, [Benchmarks](../benchmarks.md)); the panel starts drawing about 0.1 s later. While you write, ink is drawn in the panel's pen waveform as solid black lines, and nothing else on the screen is cleaned up under your hand. About a second after you lift the pen, the written area is redrawn in true gray.
+
+The screen does not turn while the pen is on it or near it: auto-rotation waits until you lift the pen.
+
+## The e-ink screen
+
+omarkable picks the refresh for you:
+
+- While things change (typing, writing, scrolling), changed areas are drawn fast in black and white.
+- Once an area stops changing, it is redrawn in true gray (or in color, if you turned color on). How soon is the refresh level: calm (the default), balanced or crisp. See [Display and power](display-and-power.md).
+- A full refresh, with the usual e-ink flash, happens at the start and now and then when the screen is quiet.
+
+If you see ghosting (faint traces of earlier screens):
+
+1. Press Super+Ctrl+R, or open Settings > Display & power > Full refresh now.
+2. Expected: the screen flashes once and comes back clean.
+
+The speedometer glyph in the bar opens the refresh level's panel (Calm, Balanced, Crisp, Full refresh now). Super+Ctrl+Alt+R still cycles the drawing mode: auto (the default), always fast, always quality.
+
+## Front light
+
+- Settings > Front light: -, +, Off and Max, in 10% steps.
+- Or Super+Ctrl+Up and Super+Ctrl+Down.
+
+## On-screen keyboard
+
+Without the Type Folio, the on-screen keyboard appears by itself when you tap into a text field, and goes away when you leave it. Attach the folio and it goes away too. To show or hide it yourself:
+
+1. Tap the keyboard button in the bar (next to the app grid button), or press Super+Ctrl+K, or open Settings > Tools > on-screen keyboard.
+2. Expected: a keyboard appears on the screen and stays above other windows.
+3. Tap the button again to hide it.
+
+To keep it from showing by itself, set `OMK_OSK_AUTO=off` in `state/session.conf`.
+
+Settings > Network uses it for Wi-Fi passwords. On the lock screen the PIN pad works by touch, but a passphrase needs the Type Folio.

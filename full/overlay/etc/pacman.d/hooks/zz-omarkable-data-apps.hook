@@ -1,0 +1,22 @@
+# omarkable full mode: after pacman installed, upgraded or removed one of the large files kept on
+# the reMarkable's data partition (full/lib/data-apps.txt's "file" entries), move the new file
+# there and bind it again, or remove the old copy there. docs/storage.md section 11.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/bin/gh
+Target = usr/bin/op
+Target = usr/bin/gdb
+Target = usr/bin/tailscaled
+Target = usr/bin/tailscale
+Target = usr/bin/lazygit
+Target = usr/bin/yazi
+Target = usr/bin/node
+Target = usr/bin/cliamp
+
+[Action]
+Description = Moving large files to the reMarkable's data partition...
+When = PostTransaction
+Exec = /usr/bin/omarkable-storage apps-post

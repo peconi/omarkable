@@ -1,0 +1,482 @@
+#!/usr/bin/bash
+# omarkable-shell-profile: omarkable's tablet profile for Omarchy Shell, applied only through
+# upstream's own user-override files (nothing under /usr/share/omarchy changes). Runs as the session
+# user before the shell starts (omarkable-bar), and is safe to run again.
+#
+#   ~/.config/omarchy/shell.json       the bar floating on white (no background), upstream's panels
+#                                      (battery with the pen in its panel, Wi-Fi, Bluetooth, clock,
+#                                      weather) and omarkable's (front light, refresh, color,
+#                                      LocalSend, the gear's quick menu; the pen's own item where
+#                                      upstream's battery panel does not run), sway workspaces,
+#                                      the app grid button; idle screensaver and
+#                                      auto-lock off; desktop-only plugins off. An upstream panel whose
+#                                      service does not run here (shell-fallbacks.json: UPower,
+#                                      NetworkManager, BlueZ; light mode runs none) becomes its old
+#                                      status item or is left out; without NetworkManager the Wi-Fi
+#                                      item is omarkable's own iwd panel (plugins/omarkable.wifi)
+#   ~/.config/omarchy/plugins/omarkable.*
+#                                      links to omarkable's bar plugins (config/omarchy/plugins), where
+#                                      upstream's shell looks for third-party plugins
+#   ~/.config/omarchy/shell.toml       the font base for menus and panels from OMK_MENU_TEXT (Settings
+#                                      > Display & power > Menu text: small 11, medium 13, large 16;
+#                                      the environment wins over state/session.conf), the bar's size
+#                                      pinned so it does not follow it
+#   ~/.config/omarchy/extensions/omarchy-menu.jsonc
+#                                      Apps opens the touch grid; System is the power menu
+#   themes                             omarkable's e-ink themes (omarkable-theme install): Omarchy theme
+#                                      folders in ~/.config/omarchy/themes, the omarkable theme set
+#                                      once; a theme picked later stays
+#   ~/.config/<app>/...                the apps' tablet defaults from config/user/ (btop's light e-ink
+#                                      settings, yazi's black-on-white theme; docs/app-audit.md)
+#   upstream's /etc/skel               every app config the user lacks (tmux, starship, lazygit, git,
+#                                      ...), whole and once; ~/.bashrc while it is Arch's stock file
+#                                      (docs/app-integration.md)
+#   LazyVim's plugins                  fetched once, in the background, when the home has LazyVim's
+#                                      config but not its plugins (full mode's home starts without
+#                                      them): nvim --headless '+Lazy! sync' +qa, then a settle pass on a
+#                                      note (Tree-sitter parsers, language servers), niced, time-limited,
+#                                      so the first nvim opens ready, also offline
+#
+# Those three files (and the app defaults) are managed: a new omarkable version replaces them as long as you have not edited
+# them (the checksum of the copy last installed is in ~/.local/state/omarkable/managed/). Once you
+# change one (by hand or with the bar's own gestures), your copy stays.
+#   omarkable-shell-profile [--quiet] [--reset-bar] [--bar]
+#   omarkable-shell-profile --nvim-presync [--quiet]   only the LazyVim fetch, in the foreground (setup
+#                                      steps); exit 0 when the plugins are ready or another run fetches
+#
+# --bar rewrites shell.json alone and stops there (fast: omarkable-radio when Radio Atlas comes into
+# use or goes out of it, omarkable-display after Settings > Display & power > Status bar): the shell
+# watches the file and its keyed bar rows add or drop only what changed.
+# --reset-bar (Settings > General > Reset bar) puts the shipped shell.json back even when it was
+# edited, keeping the old copy as shell.json.omk-reset-<time>. A shell.json whose bar has nothing
+# left in its left and center sections is put back the same way at every run (session start): upstream's
+# drag-a-widget-off-the-bar editing emptied them on the tablet before TouchBar.qml turned it off.
+set -u
+S=${OMK_SHELL_PROFILE_SRC:-/usr/local/share/omarkable/config/omarchy}   # override: tests
+OP=${OMARCHY_PATH:-/usr/share/omarchy}
+SKEL=${OMK_SKEL:-/etc/skel}
+C=$HOME/.config/omarchy
+M=$HOME/.local/state/omarkable/managed
+quiet=0; reset=0; presync=0; baronly=0
+for a in "$@"; do
+  case "$a" in
+    --quiet) quiet=1 ;;
+    --reset-bar) reset=1 ;;
+    --nvim-presync) presync=1 ;;
+    --bar) baronly=1 ;;
+  esac
+done
+say() { [ "$quiet" = 1 ] || printf 'omarkable-shell-profile: %s\n' "$*"; }
+
+# LazyVim's plugins. Full mode's slot leaves light mode's prewarmed plugins out (full/slim-paths.txt),
+# so a fresh full-mode home has omarchy-nvim's LazyVim config and none of its plugins: the first nvim
+# showed Lazy's installer and compiled Tree-sitter parsers for minutes, and offline it had no plugins at
+# all. Fetch them once, as this user, while the network is there: nvim --headless '+Lazy! sync' +qa,
+# then a headless nvim on a note until it has had no helper process (git, gcc, curl, tar) for 20 s, so
+# LazyVim's parsers and language servers are made too; both niced and time-limited
+# (OMK_NVIM_PRESYNC_TIMEOUT seconds each, default 1200). A marker records a good fetch; in light mode
+# plugins that its setup prewarmed (apps/defaults) count as ready, but not in full mode, whose home is
+# a copy of light mode's with that marker and without the plugins (a first nvim that was cut off can
+# have left some there); a lock keeps two runs apart; a failed or cut-off fetch leaves no marker, so
+# the next shell start tries again. OMK_NVIM_PRESYNC=0 turns it off.
+NV_DATA=${XDG_DATA_HOME:-$HOME/.local/share}/nvim
+NV_STATE=$HOME/.local/state/omarkable
+NV_MARK=$NV_STATE/nvim-presynced
+FULL_MARK=${OMK_FULL_MARK:-/usr/lib/omarkable/full/boot-ok}   # only full mode's root has it (override: tests)
+nvim_ready() {
+  [ -d "$NV_DATA/lazy/lazy.nvim" ] && [ -d "$NV_DATA/lazy/LazyVim" ] &&
+    { [ -f "$NV_MARK" ] || { [ -f "$NV_STATE/nvim-prewarmed" ] && [ ! -e "$FULL_MARK" ]; }; }
+}
+nvim_wanted() {
+  [ "${OMK_NVIM_PRESYNC:-1}" != 0 ] && command -v nvim >/dev/null 2>&1 &&
+    [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua" ] && ! nvim_ready
+}
+nvim_presync() {
+  local lim=${OMK_NVIM_PRESYNC_TIMEOUT:-1200} netwait=${OMK_NVIM_PRESYNC_NET_WAIT:-600} t=0 note rc settle
+  nvim_wanted || return 0
+  mkdir -p "$NV_STATE" || return 1
+  local log=$NV_STATE/nvim-presync.log
+  if command -v flock >/dev/null 2>&1; then
+    exec 8> "$NV_STATE/nvim-presync.lock" || return 1   # in the home: the same file from any environment
+    flock -n 8 || { say "LazyVim's plugins: another run fetches them"; return 0; }
+  fi
+  until getent hosts github.com >/dev/null 2>&1; do   # LazyVim's plugins come from GitHub
+    if [ "$t" -ge "$netwait" ]; then
+      printf '%s no network after %s s; LazyVim is fetched at the next shell start\n' "$(date '+%F %T')" "$netwait" >> "$log"
+      return 1
+    fi
+    sleep 10; t=$((t + 10))
+  done
+  printf '%s fetching LazyVim plugins\n' "$(date '+%F %T')" >> "$log"
+  timeout -k 10 "$lim" nice -n 19 nvim --headless '+Lazy! sync' +qa >> "$log" 2>&1; rc=$?
+  if [ "$rc" != 0 ] || [ ! -d "$NV_DATA/lazy/lazy.nvim" ] || [ ! -d "$NV_DATA/lazy/LazyVim" ]; then
+    printf '%s Lazy sync failed (status %s)\n' "$(date '+%F %T')" "$rc" >> "$log"; return 1
+  fi
+  # A private folder, then the note in it: BSD mktemp (macOS, the host tests) keeps the X's of a
+  # template with a suffix, so parallel runs collided on one file; mktemp -d is the same everywhere.
+  notedir=$(mktemp -d "${TMPDIR:-/tmp}/omk-nvim-presync.XXXXXX") || return 1
+  note=$notedir/note.md
+  printf '# omarkable\n' > "$note"
+  # Quit after 20 quiet seconds (exit 0), or by itself shortly before the limit (exit 3: not settled).
+  settle="local q, t = 0, 0; local function tick() t = t + 1;"
+  settle="$settle if #vim.api.nvim_get_proc_children(vim.fn.getpid()) == 0 then q = q + 1 else q = 0 end;"
+  settle="$settle if q >= 20 then vim.cmd('qa!') elseif t >= $((lim > 60 ? lim - 30 : lim)) then vim.cmd('cquit 3')"
+  settle="$settle else vim.defer_fn(tick, 1000) end end; vim.defer_fn(tick, 1000)"
+  timeout -k 10 "$lim" nice -n 19 nvim --headless "$note" "+lua $settle" >> "$log" 2>&1; rc=$?
+  rm -rf "$notedir"
+  if [ "$rc" != 0 ]; then printf '%s settle pass did not finish (status %s)\n' "$(date '+%F %T')" "$rc" >> "$log"; return 1; fi
+  date '+%F %T' > "$NV_MARK"
+  printf '%s LazyVim ready: %s\n' "$(date '+%F %T')" "$(du -sh "$NV_DATA" 2>/dev/null | cut -f1)" >> "$log"
+  say "LazyVim's plugins are ready"
+}
+if [ "$presync" = 1 ]; then nvim_presync; exit $?; fi
+
+[ -d "$S" ] || { echo "omarkable-shell-profile: $S missing" >&2; exit 1; }
+mkdir -p "$C/extensions" "$M" "$HOME/.local/state/omarchy"
+
+if command -v sha256sum >/dev/null 2>&1; then sum() { sha256sum < "$1" | cut -d' ' -f1; }
+else sum() { shasum -a 256 < "$1" | cut -d' ' -f1; }; fi
+# btop rewrites its whole btop.conf when it quits (its own header and comments, every setting it knows,
+# in its own order) whenever the file's first line does not name the running btop's version, which the
+# shipped file's never does: a checksum would call every btop quit an edit and keep the file for good.
+# For btop.conf an edit is a setting that differs from the copy installed last (kept as .copy next to
+# its checksum), or a setting that copy does not name with a value other than btop's own default
+# (btop --default-config; without a btop to ask, any such setting is an edit).
+settings() {  # [FILE]: "name=value" per setting; comments, blank lines and the quotes around values dropped
+  sed -n 's/^[[:space:]]*\([A-Za-z0-9_]*\)[[:space:]]*=[[:space:]]*\(.*\)$/\1=\2/p' ${1:+"$1"} 2>/dev/null |
+    sed 's/[[:space:]]*$//; s/="\(.*\)"$/=\1/'
+}
+same_settings() {  # FILE COPY: 0 when FILE has COPY's settings, and btop's defaults for the others
+  [ -f "$1" ] && [ -f "$2" ] || return 1
+  # Three streams, each opened by a "#" line so an empty one (no btop) still counts: COPY, defaults, FILE.
+  awk 'FNR == 1 { f++ } /^#/ { next } { k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1) }
+    f == 1 { want[k] = v; next }
+    f == 2 { def[k] = v; nd++; next }
+    { seen[k] = 1; if (k in want) { if (v != want[k]) bad = 1 } else if (!(k in def) || v != def[k]) bad = 1 }
+    END { for (k in want) if (!(k in seen) && (nd == 0 || (k in def))) bad = 1; exit bad }' \
+    <(echo "#"; settings "$2") <(echo "#"; btop --default-config 2>/dev/null | settings) <(echo "#"; settings "$1")
+}
+# Omarchy Shell writes ~/.config/omarchy/shell.json itself (PluginRegistry.qml ensureConfigShape): in its
+# own formatting and key order, with every bar section it knows ("tray": [], "centerBegin": [], ...) and
+# "plugins": [] added when missing. A checksum would call that an edit and stop updating the bar for good.
+# For shell.json an edit is a change of the content: the file parsed, with empty bar sections, empty
+# "plugins" and "disabledPlugins" and string widget entries ("omarchy.tray" for {"id": "omarchy.tray"})
+# taken as the shell takes them, compared with the copy installed last (kept as .copy next to its checksum).
+same_json() {  # FILE COPY: 0 when both hold the same shell.json content
+  [ -f "$1" ] && [ -f "$2" ] || return 1
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+def norm(d):
+    if not isinstance(d, dict):
+        return d
+    d = dict(d)
+    for k in ("plugins", "disabledPlugins"):
+        if d.get(k) == []:
+            d.pop(k)
+    bar = d.get("bar")
+    if isinstance(bar, dict) and isinstance(bar.get("layout"), dict):
+        lay = {}
+        for s, v in bar["layout"].items():
+            if isinstance(v, list):
+                v = [{"id": e} if isinstance(e, str) else e for e in v]
+                if not v:
+                    continue
+            lay[s] = v
+        d["bar"] = dict(bar, layout=lay)
+    return d
+try:
+    a, b = (norm(json.load(open(p, encoding="utf-8"))) for p in sys.argv[1:3])
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if a == b else 1)
+PY
+}
+# managed SRC DST UPSTREAM_DEFAULT: install SRC at DST unless the user changed DST. A DST equal to
+# upstream's shipped default (the comments-only menu sample, the default shell.json) counts as unchanged.
+managed() {
+  local src=$1 dst=$2 up=$3 name new cur last selfw=0 jsonw=0
+  name=$(printf '%s' "${dst#"$HOME"/}" | tr '/' '_')
+  [ "${dst##*/}" = btop.conf ] && selfw=1
+  [ "$dst" = "$C/shell.json" ] && jsonw=1
+  new=$(sum "$src")
+  if [ -f "$dst" ]; then
+    cur=$(sum "$dst")
+    if [ "$cur" = "$new" ]; then echo "$new" > "$M/$name.sha256"; [ "$selfw$jsonw" = 00 ] || cp "$src" "$M/$name.copy"; return 0; fi
+    last=$(cat "$M/$name.sha256" 2>/dev/null || true)
+    if [ "$cur" != "$last" ] && { [ ! -f "$up" ] || [ "$cur" != "$(sum "$up")" ]; }; then
+      # btop's own rewrite of the shipped settings: left as btop wrote it (no rewrite at every start)
+      if [ "$selfw" = 1 ] && same_settings "$dst" "$src"; then cp "$src" "$M/$name.copy"; return 0; fi
+      # the shell's own rewrite of the shipped shell.json: the same, left as the shell wrote it
+      if [ "$jsonw" = 1 ] && same_json "$dst" "$src"; then cp "$src" "$M/$name.copy"; return 0; fi
+      if { [ "$selfw" = 0 ] || ! same_settings "$dst" "$M/$name.copy"; } &&
+         { [ "$jsonw" = 0 ] || ! same_json "$dst" "$M/$name.copy"; }; then
+        say "keeping your edited ${dst#"$HOME"/}"
+        return 0
+      fi
+    fi
+  fi
+  install -m 0644 "$src" "$dst.omk-new" && mv -f "$dst.omk-new" "$dst" && echo "$new" > "$M/$name.sha256" &&
+    { [ "$selfw$jsonw" = 00 ] || cp "$src" "$M/$name.copy"; } && say "installed ${dst#"$HOME"/}"
+}
+
+# The bar's timers follow the power profile (omarkable-display profile): saver polls the status items
+# and omarkable's plugins five times less often and the weather hourly, performance fetches the
+# weather every 15 minutes; balanced is the file as shipped. The shell watches shell.json, so a
+# rewrite takes effect without a restart (omarkable-display runs this script after a profile change).
+prof=$(sed -n 's/^[[:space:]]*OMK_POWER_PROFILE=["'\'']\{0,1\}\([a-z]*\).*/\1/p' \
+  "${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}" 2>/dev/null | tail -n 1)
+# Which services upstream's panels can read here (shell-fallbacks.json names each panel's): only a
+# booted root (full mode, systemd as PID 1) runs its own; light mode shares the reMarkable's system
+# bus, where neither UPower nor this root's NetworkManager, iwd or BlueZ answer, and runs no PipeWire.
+# OMK_BAR_SERVICES (a comma list) overrides the detection: tests.
+bar_services() {
+  if [ "${OMK_BAR_SERVICES+set}" = set ]; then printf '%s\n' "$OMK_BAR_SERVICES"; return; fi
+  [ -d /run/systemd/system ] || { echo; return; }
+  local have=() u
+  [ -f /usr/lib/systemd/system/upower.service ] && have+=(upower)
+  for u in NetworkManager:networkmanager iwd:iwd bluetooth:bluez; do
+    systemctl is-enabled --quiet "${u%%:*}.service" 2>/dev/null && have+=("${u#*:}")
+  done
+  # Sound goes only to Bluetooth headphones (no speaker, no sound card): upstream's audio panel once
+  # PipeWire's Bluetooth plugin and WirePlumber are installed (apps/audio).
+  [ -d /usr/lib/spa-0.2/bluez5 ] && [ -f /usr/lib/systemd/user/wireplumber.service ] && have+=(pipewire)
+  # Radio Atlas (apps/radio) plays through PipeWire: its globe goes on the bar where PipeWire runs and
+  # the plugin is in the user's plugin folder (the link below, or the user's own copy).
+  if [ -d /usr/lib/spa-0.2/bluez5 ] && [ -f /usr/lib/systemd/user/wireplumber.service ] &&
+     [ -f "$C/plugins/akshar.radio-atlas/manifest.json" ]; then
+    have+=(radio)
+    # in use: omarkable-radio watch marks it while the window is open or a station plays (not paused)
+    [ -e "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarkable-radio-in-use" ] && have+=(radio-in-use)
+  fi
+  (IFS=,; printf '%s\n' "${have[*]-}")
+}
+# Radio Atlas (apps/radio, github.com/AksharP5/omarchy-radio-atlas): upstream's shell loads user
+# plugins only from ~/.config/omarchy/plugins/<id>/, so the pinned copy apps/radio installs is linked
+# there once. A user who takes it off (`omarchy plugin remove akshar.radio-atlas`) keeps it off (the
+# record in $M); a link of ours whose copy is gone (apps/radio --remove) is taken away with the record.
+RA=${OMK_RADIO_PLUGIN:-/usr/local/lib/omarkable/radio-atlas/current}
+ral=$C/plugins/akshar.radio-atlas
+if [ -L "$ral" ] && [ "$(readlink "$ral")" = "$RA" ] && [ ! -f "$ral/manifest.json" ]; then
+  rm -f "$ral" "$M/radio-atlas-linked"
+fi
+if [ -f "$RA/manifest.json" ] && [ ! -e "$ral" ] && [ ! -L "$ral" ] && [ ! -e "$M/radio-atlas-linked" ]; then
+  mkdir -p "$C/plugins" "$M" && ln -s "$RA" "$ral" && : > "$M/radio-atlas-linked" && say "linked Radio Atlas"
+fi
+services=$(bar_services)
+# Status bar (Settings > Display & power, OMK_BAR_BACKGROUND): transparent is upstream's default
+# ("background": "none", as shipped), solid its "opaque" (the theme's background color behind the bar,
+# what `omarchy bar background opaque` sets). The environment wins over session.conf (omarkable-display
+# passes the new choice while its root helper is still saving it).
+barbg=${OMK_BAR_BACKGROUND:-$(sed -n 's/^[[:space:]]*OMK_BAR_BACKGROUND=["'\'']\{0,1\}\([a-z]*\).*/\1/p' \
+  "${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}" 2>/dev/null | tail -n 1)}
+shell_json=$S/shell.json
+tmps=()
+trap 'rm -rf ${tmps[@]+"${tmps[@]}"}' EXIT
+# The shipped file as it is when nothing needs changing (every panel's service runs, balanced);
+# otherwise a rewritten copy, managed the same way.
+if [ "$prof" = saver ] || [ "$prof" = performance ] || [ "$barbg" = solid ] ||
+   ! python3 - "$S/shell-fallbacks.json" "$services" <<'PY'
+import json, sys
+fb = json.load(open(sys.argv[1]))
+have = set(filter(None, sys.argv[2].split(",")))
+sys.exit(1 if any(v["needs"] not in have or v.get("record", v["needs"]) not in have
+                  for k, v in fb.items() if not k.startswith("//")) else 0)
+PY
+then
+  tdir=$(mktemp -d "${TMPDIR:-/tmp}/omk-shell.XXXXXX"); tmps+=("$tdir")
+  shell_json=$tdir/shell.json
+  python3 - "$S/shell.json" "$prof" "$S/shell-fallbacks.json" "$services" "$barbg" > "$shell_json" <<'PY' || cp "$S/shell.json" "$shell_json"
+import json, sys
+d = json.load(open(sys.argv[1]))
+saver = sys.argv[2] == "saver"
+fb = {k: v for k, v in json.load(open(sys.argv[3])).items() if not k.startswith("//")}
+have = set(filter(None, sys.argv[4].split(",")))
+if sys.argv[5] == "solid":
+    d["bar"]["background"] = "opaque"
+# a plugins[] record whose plugin is not here (fallbacks' "record") goes with it
+d["plugins"] = [p for p in d.get("plugins", []) if fb.get(p.get("id"), {}).get("record", "") in have | {""}]
+def resolve(e, f):
+    """The entries for one entry: itself while its service runs, else its fallback, which may name a
+    service and a fallback of its own (Wi-Fi: upstream's NetworkManager panel, omarkable's iwd panel,
+    the status item) and an "also" list of entries that follow it (the pen's own item beside the
+    battery status item, which full mode shows inside upstream's battery panel); [] when the chain
+    ends without one."""
+    while f and f["needs"] not in have:
+        if "fallback" not in f:
+            return []
+        e = dict(f["fallback"])
+        f = {k: e.pop(k) for k in ("needs", "fallback") if k in e} if "needs" in e else None
+    also = e.pop("also", []) if isinstance(e, dict) else []
+    return [e] + [dict(a) for a in also]
+for name, side in d["bar"]["layout"].items():
+    out = []
+    for e in (x for y in side for x in resolve(y, fb.get(y.get("id")))):
+        plugin = str(e.get("id", "")).startswith("omarkable.")
+        if (e.get("type") == "command" or plugin) and 0 < e.get("interval", 0) < 86400 and saver:
+            e["interval"] = e["interval"] * 5
+        if 0 < e.get("penInterval", 0) < 86400 and saver:
+            e["penInterval"] = e["penInterval"] * 5   # bar/TouchBar.qml's pen poll
+        if e.get("id") == "omarchy.weather" and sys.argv[2] in ("saver", "performance"):
+            e["refreshMinutes"] = 60 if saver else 15
+        out.append(e)
+    d["bar"]["layout"][name] = out
+json.dump(d, sys.stdout, indent=2)
+sys.stdout.write("\n")
+PY
+fi
+# A bar with empty left and center sections (or --reset-bar): back to the shipped layout. The managed
+# record is dropped so managed() below installs the shipped file over the edited one.
+if [ -f "$C/shell.json" ] && { [ "$reset" = 1 ] || python3 - "$C/shell.json" <<'PY'; }; then
+import json, sys
+try:
+    lay = json.load(open(sys.argv[1]))["bar"]["layout"]
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+empty = lambda k: not [e for e in (lay.get(k) or []) if isinstance(e, dict) and e.get("id")]
+sys.exit(0 if empty("left") and empty("center") else 1)
+PY
+  cp -p "$C/shell.json" "$C/shell.json.omk-reset-$(date +%Y%m%d-%H%M%S)" 2>/dev/null
+  rm -f "$M/.config_omarchy_shell.json.sha256" "$C/shell.json"
+  say "bar layout reset to omarkable's"
+fi
+managed "$shell_json" "$C/shell.json" "$OP/config/omarchy/shell.json"
+[ "$baronly" = 1 ] && exit 0
+# omarkable's bar plugins (front light, refresh, color, pen, LocalSend): upstream's shell finds
+# third-party plugins only in ~/.config/omarchy/plugins/<id>/ (a linked folder counts), so each is
+# linked there; links of ours whose plugin is gone are removed, anything else in the folder stays.
+PD=$C/plugins
+mkdir -p "$PD"
+for l in "$PD"/omarkable.*; do
+  [ -L "$l" ] || continue
+  case "$(readlink "$l")" in "$S/plugins/"*) [ -d "$l" ] || rm -f "$l" ;; esac
+done
+for p in "$S"/plugins/omarkable.*/; do
+  [ -f "${p}manifest.json" ] || continue
+  p=${p%/}
+  n=$PD/${p##*/}
+  [ "$(readlink "$n" 2>/dev/null)" = "$p" ] && continue
+  if [ -e "$n" ] && [ ! -L "$n" ]; then say "keeping your own ${n#"$HOME"/}"; continue; fi
+  ln -sfn "$p" "$n"
+done
+# Menu text: the shipped file is medium (base-size 13); the other two get their base-size line
+# rewritten. Omarchy Shell watches the file and reflows the menus at once.
+menu=${OMK_MENU_TEXT:-$(sed -n 's/^[[:space:]]*OMK_MENU_TEXT=["'\'']\{0,1\}\([a-z]*\).*/\1/p' \
+  "${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}" 2>/dev/null | tail -n 1)}
+case "$menu" in
+  small) base=11 ;;
+  large) base=16 ;;
+  *) base=13 ;;
+esac
+shell_toml=$S/shell.toml
+if [ "$base" != 13 ]; then
+  tdir2=$(mktemp -d "${TMPDIR:-/tmp}/omk-shell.XXXXXX"); tmps+=("$tdir2")
+  shell_toml=$tdir2/shell.toml
+  sed "s/^base-size = 13\$/base-size = $base/" "$S/shell.toml" > "$shell_toml" || cp "$S/shell.toml" "$shell_toml"
+fi
+managed "$shell_toml" "$C/shell.toml" /nonexistent
+managed "$S/extensions/omarchy-menu.jsonc" "$C/extensions/omarchy-menu.jsonc" "$OP/config/omarchy/extensions/omarchy-menu.jsonc"
+
+# The apps' tablet defaults (docs/app-audit.md): config/user/<app>/<file> becomes ~/.config/<app>/<file>,
+# managed like the files above. btop writes a default btop.conf (its dark Default theme) the first time it
+# runs; a file that still has those defaults and no record of ours was never edited, so it is moved aside
+# as btop.conf.omk-old and replaced.
+UC=${OMK_USER_CONFIG_SRC:-$(dirname "$S")/user}
+b=$HOME/.config/btop/btop.conf
+if [ -f "$b" ] && [ ! -f "$M/.config_btop_btop.conf.sha256" ] &&
+   grep -q '^color_theme = "Default"' "$b" && grep -q '^theme_background = true' "$b"; then
+  mv -f "$b" "$b.omk-old" && say "moved btop's own default btop.conf aside"
+fi
+if [ -d "$UC" ]; then
+  while IFS= read -r f; do
+    rel=${f#"$UC"/}
+    # A copy still as upstream ships it (cliamp's config, which an Omarchy migration copies into a home
+    # that has none) counts as unchanged, like shell.json above.
+    up=$OP/config/$rel
+    [ -f "$up" ] || up=/nonexistent
+    mkdir -p "$(dirname "$HOME/.config/$rel")" && managed "$f" "$HOME/.config/$rel" "$up"
+  done < <(find "$UC" -type f | sort)
+fi
+# btop's "current" theme is the current Omarchy theme's btop.theme, linked as upstream's installer does
+# (install/user/theme.sh); the session user was made before Omarchy was installed.
+mkdir -p "$HOME/.config/btop/themes"
+[ -L "$HOME/.config/btop/themes/current.theme" ] || [ -e "$HOME/.config/btop/themes/current.theme" ] ||
+  ln -sn "$HOME/.local/state/omarchy/current/theme/btop.theme" "$HOME/.config/btop/themes/current.theme"
+# Upstream's default keyring, created by upstream's own script as its installer does for its user
+# (install/user/default-keyring.sh: an empty, passwordless "Default keyring"). Without it gnome-keyring
+# answers no Secret Service call, waiting on a password prompt for a new login keyring that never shows,
+# so discordo's login (apps/discord) and anything else keeping a secret there hang. A user's own stays.
+dk=$OP/install/user/default-keyring.sh
+if [ ! -e "$HOME/.local/share/keyrings/default" ] && [ -f "$dk" ]; then
+  if bash "$dk"; then
+    say "created upstream's default keyring"
+    # A daemon started without it keeps waiting on its prompt (it is D-Bus activated and outlives the
+    # session): stop it so the next call starts it with the keyring. Only for the real home, never a test's.
+    [ "$HOME" = "$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)" ] && pkill -u "$(id -u)" -x gnome-keyring-d 2>/dev/null
+  else say "upstream's default-keyring.sh failed"; fi
+fi
+
+# What upstream's /etc/skel gives a new user and the session user (made before Omarchy was installed)
+# lacks: the rest of ~/.config/omarchy (branding texts, hook folders) and the record of migrations a
+# fresh install has already run. Missing files only; nothing is overwritten.
+for d in .config/omarchy .local/state/omarchy; do
+  # shellcheck disable=SC2015
+  [ -d "$SKEL/$d" ] && cp -Rn "$SKEL/$d/." "$HOME/$d/" 2>/dev/null
+done
+
+# Upstream's per-app user configs, the rest of /etc/skel (omarchy-settings: tmux, starship, lazygit, git,
+# herdr, qtengine and the configs of apps omarkable does not ship, which stay inert): every shipped app
+# gets upstream's integration (docs/app-integration.md). An app's config (its folder or file under
+# ~/.config) is copied whole when the user has none, never merged into one the user has, and only once:
+# a config the user deletes afterwards stays deleted (the names seeded are in $M/skel-seeded). Left out,
+# with the reason in docs/app-integration.md: Hyprland's (the compositor is sway), the XDG autostart
+# entries (programs omarkable does not ship, a tray applet without a tray), omarchy (merged file by file
+# above), nvim (omarchy-nvim-setup), foot and btop (omarkable's own e-ink configs).
+SKEL_SKIP=" autostart hypr hyprland-mimeapps.list hyprland-preview-share-picker xdg-desktop-portal omarchy nvim foot btop "
+if [ -d "$SKEL/.config" ]; then
+  mkdir -p "$M" "$HOME/.config"
+  touch "$M/skel-seeded"
+  for src in "$SKEL"/.config/* "$SKEL"/.config/.[!.]*; do
+    [ -e "$src" ] || [ -L "$src" ] || continue
+    name=${src##*/}
+    case $SKEL_SKIP in *" $name "*) continue ;; esac
+    grep -qxF "$name" "$M/skel-seeded" && continue
+    if [ ! -e "$HOME/.config/$name" ] && [ ! -L "$HOME/.config/$name" ]; then
+      cp -R "$src" "$HOME/.config/$name" 2>/dev/null || continue
+      say "added Omarchy's default ~/.config/$name"
+    fi
+    echo "$name" >> "$M/skel-seeded"
+  done
+fi
+# ~/.bashrc: upstream's (it sources Omarchy's bash defaults: the starship prompt, zoxide, eza, fzf's keys,
+# bat for man pages) while the user's is still Arch Linux's stock one, untouched (the bash package's
+# /etc/skel/.bashrc, which omarchy-settings replaced after the session user was made). The old copy stays
+# as ~/.bashrc.omk-arch; a ~/.bashrc with any change of the user's is left alone.
+ARCH_BASHRC_SHA256=959bc596166c9758fdd68836581f6b8f1d6fdb947d580bf24dce607998a077b8
+if [ -f "$SKEL/.bashrc" ] && grep -q 'default/bash/rc' "$SKEL/.bashrc" &&
+   { [ ! -e "$HOME/.bashrc" ] || { [ -f "$HOME/.bashrc" ] && [ "$(sum "$HOME/.bashrc")" = "$ARCH_BASHRC_SHA256" ]; }; }; then
+  [ -f "$HOME/.bashrc" ] && cp -p "$HOME/.bashrc" "$HOME/.bashrc.omk-arch"
+  install -m 0644 "$SKEL/.bashrc" "$HOME/.bashrc.omk-new" && mv -f "$HOME/.bashrc.omk-new" "$HOME/.bashrc" &&
+    say "installed Omarchy's ~/.bashrc (the old one is ~/.bashrc.omk-arch)"
+fi
+
+# The e-ink themes (paper and color variants, docs/rootfs.md "Themes"): every theme folder, the
+# omarkable theme once (also over Omarchy's white, the earlier default); a theme picked later stays.
+if command -v omarkable-theme >/dev/null; then
+  omarkable-theme install --quiet > "$HOME/.local/state/omarkable/theme-install.log" 2>&1 ||
+    say "omarkable-theme install failed (see ~/.local/state/omarkable/theme-install.log)"
+elif [ ! -s "$HOME/.local/state/omarchy/current/theme.name" ] && command -v omarchy-theme-set >/dev/null; then
+  say "setting Omarchy's white theme"
+  omarchy-theme-set white > "$HOME/.local/state/omarkable/theme-set.log" 2>&1 ||
+    say "omarchy-theme-set white failed (see ~/.local/state/omarkable/theme-set.log)"
+fi
+
+# LazyVim's plugins, once, in the background (nvim_presync above): the shell does not wait for it.
+if nvim_wanted; then
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f "$BASH" "$0" --nvim-presync --quiet < /dev/null > /dev/null 2>&1
+  else
+    ( "$BASH" "$0" --nvim-presync --quiet < /dev/null > /dev/null 2>&1 & )
+  fi
+  say "fetching LazyVim's plugins in the background (~/.local/state/omarkable/nvim-presync.log)"
+fi
+exit 0

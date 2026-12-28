@@ -1,0 +1,953 @@
+#!/usr/bin/python3
+"""omarkable-gestures: pen and finger gestures for the session, so nothing needs the keyboard.
+
+  omarkable-gestures [--dry-run]                the daemon
+  omarkable-gestures --supervise                the daemon, started again if it exits (sway runs this)
+  omarkable-gestures --help
+  (tests: --assume-detached treats the Type Folio as detached)
+
+Reads the touch screen and the pen passively (their evdev nodes, read-only and never grabbed, so
+every tap, scroll and stroke still reaches the apps through libinput) and acts on:
+
+  swipe down from the top edge     the Omarchy menu (Super+Alt+Space)
+  swipe up from the bottom edge    the app grid (Super+Space)
+  swipe in from the left edge      the workspace before (by number, 1 to 5 as the bar shows them)
+  swipe in from the right edge     the workspace after
+  drag up or down along the right edge
+                                   scroll the window under it (wheel steps through the virtual
+                                   pointer, one step of 3 notches per 8 mm), for apps that a pen or
+                                   finger does not scroll by itself (Brave with the pen, terminals)
+  two-finger tap                   the Window menu: close, fullscreen, float, split, move to a
+                                   workspace, keyboard, refresh (the Super+key window bindings)
+  long press (finger 0.6 s, pen 0.8 s, held still, then lifted)
+                                   a right-click at that spot (a virtual pointer; after the lift,
+                                   because sway gives a pointer button no target while a touch or the
+                                   pen tip is down)
+
+Edge swipes work with a finger or the pen; the pen does nothing in the pen apps (Xournal++ and
+KOReader draw and select with it), a finger long press does nothing in apps that have their own
+(browsers, Xournal++, KOReader), and no gesture acts while the lock screen or the first-run wizard
+is up. The edges follow the current rotation (the bridge's status file).
+
+On-screen keyboard: the daemon is also the session's input method (zwp_input_method_v2, it never
+grabs the keyboard and never types), so it learns when a text field gains or loses focus: while the
+Type Folio is detached, a focused text field shows wvkbd (omarkable-osk show) and leaving it hides
+the keyboard again; attaching the folio hides it.
+
+Settings in state/session.conf: OMK_GESTURES=off turns the gestures off, OMK_OSK_AUTO=off keeps
+the keyboard from showing by itself. Log: state/logs/user/gestures.log. docs/pen.md "Gestures".
+"""
+import errno
+import fcntl
+import json
+import math
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+PANEL_STATUS = os.path.join(RUN, "omarkable-panel.status")
+STATE_CONF = os.environ.get("OMK_STATE_CONF", "/var/lib/omarkable/state/session.conf")
+LOG = os.environ.get("OMK_GESTURES_LOG", "/var/lib/omarkable/state/logs/user/gestures.log")
+TOUCH_NAME = "Elan touch input"
+PEN_NAME = "Elan marker input"
+KEYBOARD_ID = "11997:1:rM_Keyboard"  # the Type Folio, present only while attached
+
+# Thresholds in millimetres on the panel and seconds.
+EDGE_MM = 6.0         # a swipe must start this close to an edge
+SWIPE_MM = 15.0       # ... and travel this far inward
+SWIPE_S = 1.0         # ... within this time
+DRIFT = 0.7           # sideways travel at most this share of the inward travel
+TAP2_GAP_S = 0.3      # two-finger tap: the second finger within this time of the first
+TAP2_S = 0.45         # ... both lifted within this time of the first touch
+TAP2_MOVE_MM = 4.0    # ... neither moving more than this
+HOLD_S = 0.6          # finger long press
+HOLD_MOVE_MM = 2.5
+PEN_HOLD_S = 0.8      # pen long press
+PEN_HOLD_MOVE_MM = 1.5
+PPMM = 229 / 25.4     # panel pixels per millimetre (229 ppi)
+STRIP_STEP_MM = 8.0   # right-edge scroll strip: one scroll step per this much vertical travel
+STRIP_DX_MM = 6.0     # ... while the contact stays this close to where it started sideways
+STRIP_NOTCHES = 3     # wheel notches per step
+# The top edge is as deep as the bar (44 logical px, shell.toml [bar] size-horizontal, times the
+# Interface size's output scale): a swipe down that starts anywhere on the bar is the menu gesture.
+# (Upstream's bar removed the widget under such a swipe until TouchBar.qml turned its editing off.)
+BAR_LOGICAL = 44
+DEFAULT_SCALE = 1.75  # Interface size Medium, omarkable-display's default
+DISPLAY_STATE = os.path.join(RUN, "omarkable-display.json")
+# The app grid and Settings (omarkable-grid) keep this file while they are on screen: they scroll by
+# themselves and have their scroll column at the right edge, under the close button.
+GRID_SHOWN = os.path.join(RUN, "omarkable-grid.shown")
+
+
+def bar_mm(scale):
+    """The bar's height on the panel in mm at an output scale, plus half a millimetre."""
+    try:
+        s = float(scale)
+    except (TypeError, ValueError):
+        s = DEFAULT_SCALE
+    return BAR_LOGICAL * (s if 0.5 <= s <= 4 else DEFAULT_SCALE) / PPMM + 0.5
+
+
+def display_palm():
+    """Palm rejection as omarkable-display keeps it: "on" means touch is off, so finger gestures rest."""
+    try:
+        with open(DISPLAY_STATE) as f:
+            return json.load(f).get("palm", "auto")
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+
+
+def display_scale():
+    try:
+        with open(DISPLAY_STATE) as f:
+            return json.load(f).get("scale", DEFAULT_SCALE)
+    except (OSError, ValueError, AttributeError):
+        return DEFAULT_SCALE
+
+# The digitizers report in the portrait panel's orientation; the bridge turns the output by
+# `rotate` degrees onto the panel. The same matrices as omarkable-session-conf's calibration.
+MATRIX = {0: (1, 0, 0, 0, 1, 0), 90: (0, 1, 0, -1, 0, 1), 180: (-1, 0, 1, 0, -1, 1), 270: (0, -1, 1, 1, 0, 0)}
+PEN_APPS = ("xournalpp", "koreader")
+OWN_LONGPRESS = PEN_APPS + ("brave", "chromium", "chrome")
+COMMANDS = {
+    ("edge", "top"): ["omarkable-bar", "menu", "root"],
+    ("edge", "bottom"): ["omarkable-grid", "apps"],
+    ("twotap",): ["omarkable-bar", "menu", "window"],
+}
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- pure logic (tested on the host)
+def to_output(rotate, dx, dy):
+    """Device-normalized (portrait panel) to output-normalized coordinates."""
+    a, b, c, d, e, f = MATRIX.get(rotate, MATRIX[90])
+    return (a * dx + b * dy + c, d * dx + e * dy + f)
+
+
+def output_mm(rotate):
+    w, h = round(1620 / PPMM, 1), round(2160 / PPMM, 1)
+    return (h, w) if rotate in (90, 270) else (w, h)
+
+
+class Recognizer:
+    """Edge swipes, the two-finger tap and long presses from output-normalized contacts.
+    Every method returns a list of actions: ("edge", side, "touch"|"pen"), ("twotap", x, y),
+    ("longpress", x, y, "touch"|"pen")."""
+
+    def __init__(self, size_mm, top_mm=None):
+        self.size = size_mm
+        self.top_mm = max(EDGE_MM, top_mm if top_mm is not None else bar_mm(2))
+        self.contacts = {}
+        self.sess = None
+        self.pen = None
+
+    def set_size(self, size_mm):
+        self.size = size_mm
+
+    def mm(self, x0, y0, x1, y1):
+        return math.hypot((x1 - x0) * self.size[0], (y1 - y0) * self.size[1])
+
+    def edge_of(self, x, y):
+        w, h = self.size
+        d = {"top": y * h, "bottom": (1 - y) * h, "left": x * w, "right": (1 - x) * w}
+        side = min(d, key=d.get)
+        if d[side] <= EDGE_MM:
+            return side
+        return "top" if d["top"] <= self.top_mm else None
+
+    def swipe(self, side, x0, y0, x1, y1, dt):
+        w, h = self.size
+        inward = {"top": (y1 - y0) * h, "bottom": (y0 - y1) * h, "left": (x1 - x0) * w, "right": (x0 - x1) * w}[side]
+        side_mm = abs(x1 - x0) * w if side in ("top", "bottom") else abs(y1 - y0) * h
+        return inward >= SWIPE_MM and side_mm <= DRIFT * inward and dt <= SWIPE_S
+
+    # --- fingers
+    def down(self, t, slot, x, y):
+        if not self.contacts:
+            self.sess = {"t0": t, "max_n": 0, "fired": False, "gap_bad": False, "done": [],
+                         "edge": self.edge_of(x, y)}
+        s = self.sess
+        self.contacts[slot] = {"t0": t, "seq": len(s["done"]) + len(self.contacts), "x0": x, "y0": y, "x": x, "y": y,
+                               "moved": 0.0}
+        s["max_n"] = max(s["max_n"], len(self.contacts))
+        if len(self.contacts) >= 2 and t - s["t0"] > TAP2_GAP_S:
+            s["gap_bad"] = True
+        return []
+
+    def move(self, t, slot, x, y):
+        c = self.contacts.get(slot)
+        if c:
+            c["x"], c["y"] = x, y
+            c["moved"] = max(c["moved"], self.mm(c["x0"], c["y0"], x, y))
+            s = self.sess
+            if s and s["edge"] == "right" and s["max_n"] == 1 and len(self.contacts) == 1:
+                return self.strip(s, c, x, y, "touch")
+        return []
+
+    def strip(self, s, c, x, y, kind):
+        """The right-edge scroll strip: a vertical drag that started at the right edge gives one
+        ("scroll", n, x, y, kind) per STRIP_STEP_MM; n > 0 scrolls down (the finger moved up, the
+        content follows it). Moving sideways (a workspace swipe) turns it off for this contact."""
+        w, h = self.size
+        if s.get("strip_off") or abs(x - c["x0"]) * w > STRIP_DX_MM:
+            s["strip_off"] = True
+            return []
+        last = s.get("strip_y", c["y0"])
+        n = int((last - y) * h / STRIP_STEP_MM)
+        if n == 0:
+            return []
+        s["strip_y"] = last - n * STRIP_STEP_MM / h
+        s["scrolled"] = True
+        return [("scroll", n, x, y, kind)]
+
+    def up(self, t, slot):
+        c = self.contacts.pop(slot, None)
+        s = self.sess
+        if c is None or s is None:
+            return []
+        c["t1"] = t
+        s["done"].append(c)
+        if self.contacts:
+            return []
+        self.sess = None
+        if s.get("scrolled"):
+            return []
+        if s["fired"]:
+            return [("longpress", c["x0"], c["y0"], "touch")] if s.get("held") and c["moved"] < HOLD_MOVE_MM else []
+        if s["max_n"] == 1 and s["edge"] and self.swipe(s["edge"], c["x0"], c["y0"], c["x"], c["y"], t - c["t0"]):
+            return [("edge", s["edge"], "touch")]
+        if (s["max_n"] == 2 and not s["gap_bad"] and t - s["t0"] <= TAP2_S
+                and all(d["moved"] < TAP2_MOVE_MM for d in s["done"])):
+            first = min(s["done"], key=lambda d: (d["t0"], d["seq"]))
+            return [("twotap", first["x0"], first["y0"])]
+        return []
+
+    # --- pen
+    def pen_down(self, t, x, y):
+        self.pen = {"t0": t, "x0": x, "y0": y, "x": x, "y": y, "moved": 0.0, "fired": False,
+                    "edge": self.edge_of(x, y)}
+        return []
+
+    def pen_move(self, t, x, y):
+        p = self.pen
+        if p:
+            p["x"], p["y"] = x, y
+            p["moved"] = max(p["moved"], self.mm(p["x0"], p["y0"], x, y))
+            if p["edge"] == "right":
+                return self.strip(p, p, x, y, "pen")
+        return []
+
+    def pen_up(self, t):
+        p, self.pen = self.pen, None
+        if p and p.get("scrolled"):
+            return []
+        if p and p["fired"]:
+            return [("longpress", p["x0"], p["y0"], "pen")] if p["moved"] < PEN_HOLD_MOVE_MM else []
+        if not p or not p["edge"]:
+            return []
+        if self.swipe(p["edge"], p["x0"], p["y0"], p["x"], p["y"], t - p["t0"]):
+            return [("edge", p["edge"], "pen")]
+        return []
+
+    def pen_tracking(self):
+        """Whether pen motion still matters (an edge swipe or a long press may still come)."""
+        p = self.pen
+        return bool(p) and (p["edge"] is not None or p["moved"] < PEN_HOLD_MOVE_MM)
+
+    # --- time
+    def _hold_candidate(self):
+        out = []
+        s = self.sess
+        if s and not s["fired"] and s["max_n"] == 1 and not s["edge"] and len(self.contacts) == 1:
+            c = next(iter(self.contacts.values()))
+            if c["moved"] < HOLD_MOVE_MM:
+                out.append(("touch", c, c["t0"] + HOLD_S))
+        p = self.pen
+        if p and not p["fired"] and not p["edge"] and p["moved"] < PEN_HOLD_MOVE_MM:
+            out.append(("pen", p, p["t0"] + PEN_HOLD_S))
+        return out
+
+    def tick(self, t):
+        """Marks a contact held long enough; the right-click itself comes with the lift (up, pen_up)."""
+        for kind, c, due in self._hold_candidate():
+            if t >= due:
+                if kind == "touch":
+                    self.sess["fired"] = self.sess["held"] = True
+                else:
+                    c["fired"] = True
+        return []
+
+    def next_deadline(self, t):
+        dues = [due for _, _, due in self._hold_candidate()]
+        return max(0.0, min(dues) - t) if dues else None
+
+
+def walk(tree):
+    stack = [tree or {}]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(n.get("nodes") or [])
+        stack.extend(n.get("floating_nodes") or [])
+
+
+def lock_shown(tree):
+    """True while omarkable's lock screen (app_id omarkable-lock) is on screen."""
+    return any(n.get("app_id") == "omarkable-lock" and n.get("visible", True) for n in walk(tree))
+
+
+def focused_app(tree):
+    for n in walk(tree):
+        if n.get("focused"):
+            return n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+    return ""
+
+
+def allowed(action, app, mode, locked):
+    """Whether an action may run: never over the lock screen or the first-run wizard (a sway mode
+    other than default); the pen does nothing in the pen apps; a finger long press does nothing in
+    apps with their own long press."""
+    if locked or mode != "default":
+        return False
+    app = (app or "").lower()
+    by = action[-1] if action[0] in ("edge", "longpress") else "touch"
+    if by == "pen" and any(p in app for p in PEN_APPS):
+        return False
+    if action[0] == "longpress" and by == "touch" and any(p in app for p in OWN_LONGPRESS):
+        return False
+    return True
+
+
+def grid_up(path=None):
+    """The grid's GRID_SHOWN file names a running process (a grid killed outright leaves the file)."""
+    try:
+        with open(path or GRID_SHOWN) as f:
+            pid = int(f.read().split()[0])
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def grid_blocks(action, shown):
+    """While the app grid or Settings is up: no right-edge scroll steps (the grid scrolls the same
+    drag itself, so the list moved twice as far) and no side-edge workspace swipes (a drag on the
+    scroll column under the close button starts at the right edge, and a workspace change under the
+    full-screen grid shows nothing)."""
+    if not shown:
+        return False
+    return action[0] == "scroll" or (action[0] == "edge" and action[1] in ("left", "right"))
+
+
+def command(action, ws=None):
+    """The command for an action; ws is the focused workspace's number (side edges step by number:
+    sway removes an empty workspace once it loses focus, so next_on_output would skip the bar's
+    empty 1 to 5)."""
+    if action[0] == "edge" and action[1] in ("left", "right"):
+        n = ws or 1
+        n = max(1, n - 1) if action[1] == "left" else min(n + 1, max(5, n))
+        return ["swaymsg", "workspace", "number", str(n)]
+    if action[0] == "edge":
+        return COMMANDS[("edge", action[1])]
+    if action[0] == "twotap":
+        return COMMANDS[("twotap",)]
+    return None
+
+
+class Osk:
+    """When the on-screen keyboard shows and hides: for a focused text field while the folio is
+    detached; hides only what it showed. Never over omarkable's PIN lock: the lock is a terminal (a
+    text field) with its own number pad, which the keyboard would cover."""
+
+    def __init__(self, auto=True):
+        self.auto = auto
+        self.shown = False
+
+    def text_field(self, active, keyboard, locked=False):
+        if not self.auto:
+            return None
+        if locked:
+            if self.shown:
+                self.shown = False
+                return "hide"
+            return None
+        if active and not keyboard and not self.shown:
+            self.shown = True
+            return "show"
+        if not active and self.shown:
+            self.shown = False
+            return "hide"
+        return None
+
+    def keyboard_attached(self):
+        if self.shown:
+            self.shown = False
+            return "hide"
+        return None
+
+
+# ---------------------------------------------------------------- sway IPC (i3 protocol)
+class Sway:
+    MAGIC = b"i3-ipc"
+
+    def __init__(self):
+        path = os.environ.get("SWAYSOCK") or next(
+            (os.path.join(RUN, n) for n in sorted(os.listdir(RUN)) if n.startswith("sway-ipc.") and n.endswith(".sock")), None)
+        if not path:
+            raise OSError("no sway IPC socket in %s" % RUN)
+        self.path = path
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+
+    def send(self, t, payload=b""):
+        self.s.sendall(self.MAGIC + struct.pack("=II", len(payload), t) + payload)
+
+    def _read(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("sway closed the IPC connection")
+            b += c
+        return b
+
+    def recv(self):
+        h = self._read(14)
+        n, t = struct.unpack("=II", h[6:])
+        return t, json.loads(self._read(n) or b"null")
+
+    def ask(self, t, payload=b""):
+        self.send(t, payload)
+        while True:
+            rt, data = self.recv()
+            if rt == t:
+                return data
+
+
+# ---------------------------------------------------------------- Wayland (raw wire protocol)
+class Wayland:
+    """Just enough of the Wayland wire protocol for a virtual pointer (right-clicks) and an input
+    method (text field focus). No libwayland: the root has no Python bindings for it."""
+
+    def __init__(self):
+        disp = os.environ.get("WAYLAND_DISPLAY", "wayland-1")
+        path = disp if disp.startswith("/") else os.path.join(RUN, disp)
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+        self.next = 2
+        self.buf = b""
+        self.globals = {}
+        self.handlers = {}
+        reg = self.new()
+        self.send(1, 1, struct.pack("<I", reg))           # wl_display.get_registry
+        self.handlers[reg] = self.on_registry
+        self.roundtrip()
+
+    def new(self):
+        i = self.next
+        self.next += 1
+        return i
+
+    def send(self, obj, op, payload=b""):
+        self.s.sendall(struct.pack("<IHH", obj, op, 8 + len(payload)) + payload)
+
+    @staticmethod
+    def string(s):
+        b = s.encode() + b"\0"
+        return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+    def on_registry(self, op, data):
+        if op == 0:  # global(name, interface, version)
+            name, ln = struct.unpack_from("<II", data)
+            iface = data[8:8 + ln - 1].decode()
+            ver = struct.unpack_from("<I", data, 8 + ln + (-ln % 4))[0]
+            self.globals[iface] = (name, ver)
+
+    def bind(self, iface, version):
+        name, ver = self.globals[iface]
+        obj = self.new()
+        self.send(2, 0, struct.pack("<I", name) + self.string(iface) + struct.pack("<II", min(ver, version), obj))
+        return obj
+
+    def roundtrip(self):
+        cb = self.new()
+        done = []
+        self.handlers[cb] = lambda op, data: done.append(1)
+        self.send(1, 0, struct.pack("<I", cb))             # wl_display.sync
+        while not done:
+            self.dispatch(block=True)
+
+    def dispatch(self, block=False):
+        if block or select.select([self.s], [], [], 0)[0]:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise OSError("compositor closed the connection")
+            self.buf += chunk
+        while len(self.buf) >= 8:
+            obj, op, size = struct.unpack_from("<IHH", self.buf)
+            if len(self.buf) < size:
+                break
+            data, self.buf = self.buf[8:size], self.buf[size:]
+            if obj == 1 and op == 0:
+                o, code = struct.unpack_from("<II", data)
+                raise OSError("wayland error on object %d: code %d %s" % (o, code, data[12:].split(b"\0")[0].decode(errors="replace")))
+            h = self.handlers.get(obj)
+            if h:
+                h(op, data)
+
+    def fileno(self):
+        return self.s.fileno()
+
+
+class Pointer:
+    """zwlr_virtual_pointer_v1: a right-click at an output position."""
+
+    def __init__(self, wl, seat):
+        mgr = wl.bind("zwlr_virtual_pointer_manager_v1", 1)
+        self.wl = wl
+        self.obj = wl.new()
+        wl.send(mgr, 0, struct.pack("<II", seat, self.obj))  # create_virtual_pointer(seat, id)
+
+    def click(self, x, y, w, h, button=0x111):  # BTN_RIGHT
+        ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        wl, o = self.wl, self.obj
+        wl.send(o, 1, struct.pack("<IIIII", ms, max(0, min(w - 1, int(x))), max(0, min(h - 1, int(y))), w, h))
+        wl.send(o, 4)                                       # frame
+        wl.send(o, 2, struct.pack("<III", ms, button, 1))  # button pressed
+        wl.send(o, 4)
+        wl.send(o, 2, struct.pack("<III", ms + 30, button, 0))
+        wl.send(o, 4)
+
+
+    def scroll(self, x, y, w, h, notches):
+        """Wheel notches (positive: down) at an output position: the pointer moves there first, so
+        the window under it gets them."""
+        ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        wl, o = self.wl, self.obj
+        wl.send(o, 1, struct.pack("<IIIII", ms, max(0, min(w - 1, int(x))), max(0, min(h - 1, int(y))), w, h))
+        wl.send(o, 4)                                                   # frame
+        wl.send(o, 5, struct.pack("<I", 0))                             # axis_source wheel
+        wl.send(o, 7, struct.pack("<IIii", ms, 0, int(15 * notches * 256), int(notches)))  # axis_discrete
+        wl.send(o, 4)
+
+
+class InputMethod:
+    """zwp_input_method_v2: activate / deactivate when a text field gains or loses focus, applied
+    at `done`. Never grabs the keyboard and never commits text."""
+
+    def __init__(self, wl, seat, on_change):
+        mgr = wl.bind("zwp_input_method_manager_v2", 1)
+        self.obj = wl.new()
+        wl.send(mgr, 0, struct.pack("<II", seat, self.obj))  # get_input_method(seat, id)
+        wl.handlers[self.obj] = self.event
+        self.pending = None
+        self.active = False
+        self.available = True
+        self.on_change = on_change
+
+    def event(self, op, data):
+        if op == 0:
+            self.pending = True
+        elif op == 1:
+            self.pending = False
+        elif op == 5:  # done
+            if self.pending is not None and self.pending != self.active:
+                self.active = self.pending
+                self.on_change(self.active)
+            self.pending = None
+        elif op == 6:
+            self.available = False
+            log("another input method owns the seat; the keyboard does not show by itself")
+
+
+# ---------------------------------------------------------------- evdev
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_X, ABS_MT_Y, ABS_MT_ID = 0x00, 0x01, 0x2f, 0x35, 0x36, 0x39
+BTN_TOUCH = 0x14a
+EVENT = struct.Struct("llHHi")
+
+
+def eviocgabs(code):
+    return (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + code)
+
+
+def find_device(name):
+    for n in sorted(os.listdir("/sys/class/input"), key=lambda s: (len(s), s)):
+        if not n.startswith("event"):
+            continue
+        try:
+            with open("/sys/class/input/%s/device/name" % n) as f:
+                if f.read().strip() == name:
+                    return "/dev/input/" + n
+        except OSError:
+            pass
+    return None
+
+
+def open_device(name, axes):
+    path = find_device(name)
+    if not path:
+        return None, None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        log("%s (%s): %s" % (name, path, e))
+        return None, None
+    rng = []
+    for code in axes:
+        rng.append(max(1, absinfo(fd, code)[2]))
+    return fd, rng
+
+
+def absinfo(fd, code):
+    """(value, minimum, maximum, ...) of an axis."""
+    buf = bytearray(24)
+    fcntl.ioctl(fd, eviocgabs(code), buf)
+    return struct.unpack("6i", bytes(buf))
+
+
+def mt_slots(fd, code, n=10):
+    """Every slot's current value of a multi-touch axis (EVIOCGMTSLOTS). The kernel drops an event
+    whose value equals the slot's last one, so a reader that starts late must begin from these, or
+    a finger landing at the last finger's x would be read at x = 0."""
+    buf = bytearray(4 + 4 * n)
+    struct.pack_into("I", buf, 0, code)
+    fcntl.ioctl(fd, (2 << 30) | (len(buf) << 16) | (ord("E") << 8) | 0x0a, buf)
+    return list(struct.unpack_from("%di" % n, bytes(buf), 4))
+
+
+def read_events(fd):
+    try:
+        data = os.read(fd, EVENT.size * 256)
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EINTR):
+            return []
+        raise
+    if not data:
+        raise OSError("device gone")
+    return [ev[2:] for ev in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size])]
+
+
+# ---------------------------------------------------------------- the daemon
+def read_conf():
+    v = {}
+    try:
+        with open(STATE_CONF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(OMK_[A-Z_]+)=[\"']?([^\"'#\s]*)", line)
+                if m:
+                    v[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return v
+
+
+def panel_rotate():
+    try:
+        with open(PANEL_STATUS) as f:
+            for line in f:
+                if line.startswith("rotate="):
+                    return int(line.split("=", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return 90
+
+
+class Daemon:
+    def __init__(self, dry_run=False, assume_detached=False):
+        conf = read_conf()
+        self.dry = dry_run
+        self.assume_detached = assume_detached
+        self.gestures = conf.get("OMK_GESTURES", "on") != "off"
+        self.rotate = panel_rotate()
+        self.rec = Recognizer(output_mm(self.rotate))
+        self.osk = Osk(auto=conf.get("OMK_OSK_AUTO", "on") != "off")
+        self.last_action = 0.0
+        self.touch, self.trange = open_device(TOUCH_NAME, (ABS_MT_X, ABS_MT_Y)) if self.gestures else (None, None)
+        self.pen, self.prange = open_device(PEN_NAME, (ABS_X, ABS_Y)) if self.gestures else (None, None)
+        self.slot = 0
+        self.slots = {}      # slot -> [tracking id, x, y, changed, tracking id at the last frame]
+        self.pen_state = [0, 0, 0, False]  # contact, x, y, moved
+        try:  # start from the devices' current values (see mt_slots)
+            if self.touch is not None:
+                self.slot = absinfo(self.touch, ABS_MT_SLOT)[0]
+                ids, xs, ys = (mt_slots(self.touch, c) for c in (ABS_MT_ID, ABS_MT_X, ABS_MT_Y))
+                self.slots = {i: [ids[i], xs[i], ys[i], False, ids[i]] for i in range(len(ids))}
+            if self.pen is not None:
+                self.pen_state = [0, absinfo(self.pen, ABS_X)[0], absinfo(self.pen, ABS_Y)[0], False]
+        except OSError as e:
+            log("reading the digitizers' state: %s" % e)
+        self.pointer = self.im = None
+        self.wl = None
+        try:
+            self.wl = Wayland()
+            seat = self.wl.bind("wl_seat", 1)
+            if "zwlr_virtual_pointer_manager_v1" in self.wl.globals:
+                self.pointer = Pointer(self.wl, seat)
+            if "zwp_input_method_manager_v2" in self.wl.globals and self.osk.auto:
+                self.im = InputMethod(self.wl, seat, self.text_field)
+            self.wl.roundtrip()
+        except (OSError, KeyError) as e:
+            log("wayland: %s" % e)
+        self.events = None
+        try:
+            self.events = Sway()
+            self.events.ask(2, json.dumps(["input"]).encode())
+        except OSError as e:
+            log("sway events: %s" % e)
+            self.events = None
+        log("start (touch %s, pen %s, right-click %s, keyboard on text fields %s)" % (
+            "yes" if self.touch is not None else "no", "yes" if self.pen is not None else "no",
+            "yes" if self.pointer else "no", "yes" if self.im else "no"))
+
+    # --- sway queries, one short connection each
+    def sway_state(self):
+        try:
+            s = Sway()
+            tree = s.ask(4)
+            mode = (s.ask(12) or {}).get("name", "default")
+            ws = next((w.get("num") for w in s.ask(1) if w.get("focused")), None)
+            s.s.close()
+            return focused_app(tree), mode, lock_shown(tree), ws
+        except OSError:
+            return "", "unknown", True, None
+
+    def keyboard_present(self):
+        if self.assume_detached:
+            return False
+        try:
+            s = Sway()
+            r = any(i.get("identifier") == KEYBOARD_ID for i in s.ask(100))
+            s.s.close()
+            return r
+        except OSError:
+            return True
+
+    def output_size(self):
+        try:
+            s = Sway()
+            outs = [o for o in s.ask(3) if o.get("active", True)]
+            s.s.close()
+            if outs:
+                return outs[0]["rect"]["width"], outs[0]["rect"]["height"]
+        except OSError:
+            pass
+        return 1080, 810
+
+    # --- actions
+    def run(self, action):
+        if grid_blocks(action, grid_up()):
+            return
+        if action[0] == "scroll":
+            # Not rate-limited or logged one by one: a drag gives a step every 8 mm.
+            if self.pointer and not self.dry:
+                w, h = self.output_size()
+                self.pointer.scroll(min(action[2] * w, w - 2), action[3] * h, w, h, action[1] * STRIP_NOTCHES)
+            return
+        now = time.monotonic()
+        if now - self.last_action < 0.5:
+            return
+        app, mode, locked, ws = self.sway_state()
+        ok = allowed(action, app, mode, locked)
+        log("%s in %s (mode %s%s): %s" % (" ".join(str(round(a, 3)) if isinstance(a, float) else str(a) for a in action),
+                                          app or "-", mode, ", locked" if locked else "", "run" if ok else "skipped"))
+        if not ok or self.dry:
+            return
+        self.last_action = now
+        if action[0] == "longpress":
+            if self.pointer:
+                w, h = self.output_size()
+                self.pointer.click(action[1] * w, action[2] * h, w, h)
+            return
+        cmd = command(action, ws if isinstance(ws, int) and ws > 0 else None)
+        if cmd:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+
+    def osk_do(self, what):
+        if not what:
+            return
+        log("on-screen keyboard: %s" % what)
+        if not self.dry:
+            subprocess.Popen(["omarkable-osk", what], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def text_field(self, active):
+        self.osk_do(self.osk.text_field(active, self.keyboard_present(), locked=self.pin_lock_up()))
+
+    def pin_lock_up(self):
+        """Whether omarkable's lock screen is up asking a PIN, whose number pad needs no keyboard (one
+        short sway connection; then omarkable-firstrun-ui status, only while the lock is up). A
+        passphrase lock keeps the keyboard; False without sway or an answer."""
+        try:
+            s = Sway()
+            tree = s.ask(4)
+            s.s.close()
+            if not lock_shown(tree):
+                return False
+            p = subprocess.run(["omarkable-firstrun-ui", "status"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=15)
+            return p.stdout.strip() == "pin"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    # --- input
+    def norm(self, x, y, rng):
+        return to_output(self.rotate, x / rng[0], y / rng[1])
+
+    def check_rotation(self):
+        r = panel_rotate()
+        if r != self.rotate:
+            self.rotate = r
+            self.rec.set_size(output_mm(r))
+        self.rec.top_mm = max(EDGE_MM, bar_mm(display_scale()))
+
+    def touch_events(self):
+        acts = []
+        t = time.monotonic()
+        for typ, code, val in read_events(self.touch):
+            if typ == EV_ABS:
+                if code == ABS_MT_SLOT:
+                    self.slot = val
+                    continue
+                s = self.slots.setdefault(self.slot, [-1, 0, 0, False, -1])
+                if code == ABS_MT_ID:
+                    s[0] = val
+                elif code == ABS_MT_X:
+                    s[1] = val
+                    s[3] = True
+                elif code == ABS_MT_Y:
+                    s[2] = val
+                    s[3] = True
+            elif typ == EV_SYN and code == 0:
+                for slot, s in self.slots.items():
+                    tid, prev = s[0], s[4]
+                    if tid >= 0 and prev < 0:
+                        if not self.rec.contacts:
+                            self.check_rotation()
+                            # Palm rejection On (touch off in sway): the fingers of this touch rest too.
+                            self.fingers_off = display_palm() == "on"
+                        if not getattr(self, "fingers_off", False):
+                            acts += self.rec.down(t, slot, *self.norm(s[1], s[2], self.trange))
+                    elif getattr(self, "fingers_off", False):
+                        pass
+                    elif tid < 0 and prev >= 0:
+                        acts += self.rec.up(t, slot)
+                    elif tid >= 0 and s[3]:
+                        acts += self.rec.move(t, slot, *self.norm(s[1], s[2], self.trange))
+                    s[3] = False
+                    s[4] = tid
+        return acts
+
+    def pen_events(self):
+        acts = []
+        t = time.monotonic()
+        p = self.pen_state
+        for typ, code, val in read_events(self.pen):
+            if typ == EV_KEY and code == BTN_TOUCH:
+                if val and not p[0]:
+                    self.check_rotation()
+                    p[0] = 2  # down, reported at the next SYN with its position
+                elif not val and p[0]:
+                    p[0] = 0
+                    acts += self.rec.pen_up(t)
+            elif typ == EV_ABS and code == ABS_X:
+                p[1] = val
+                p[3] = True
+            elif typ == EV_ABS and code == ABS_Y:
+                p[2] = val
+                p[3] = True
+            elif typ == EV_SYN and code == 0:
+                if p[0] == 2:
+                    p[0] = 1
+                    acts += self.rec.pen_down(t, *self.norm(p[1], p[2], self.prange))
+                elif p[0] == 1 and p[3] and self.rec.pen_tracking():
+                    acts += self.rec.pen_move(t, *self.norm(p[1], p[2], self.prange))
+                p[3] = False
+        return acts
+
+    def loop(self):
+        while True:
+            fds = [fd for fd in (self.touch, self.pen) if fd is not None]
+            if self.wl:
+                fds.append(self.wl.fileno())
+            if self.events:
+                fds.append(self.events.s.fileno())
+            dl = self.rec.next_deadline(time.monotonic())
+            r, _, _ = select.select(fds, [], [], dl)
+            acts = []
+            for fd in r:
+                try:
+                    if fd == self.touch:
+                        acts += self.touch_events()
+                    elif fd == self.pen:
+                        acts += self.pen_events()
+                    elif self.wl and fd == self.wl.fileno():
+                        self.wl.dispatch()
+                    elif self.events and fd == self.events.s.fileno():
+                        _, ev = self.events.recv()
+                        inp = (ev or {}).get("input") or {}
+                        if inp.get("identifier") == KEYBOARD_ID and ev.get("change") == "added":
+                            self.osk_do(self.osk.keyboard_attached())
+                except OSError as e:
+                    log("input: %s" % e)
+                    if fd == self.touch:
+                        self.touch = None
+                    elif fd == self.pen:
+                        self.pen = None
+                    elif self.events and fd == self.events.s.fileno():
+                        self.events = None
+                    else:
+                        return 1
+            acts += self.rec.tick(time.monotonic())
+            for a in acts:
+                self.run(a)
+
+
+def supervise(argv):
+    """Runs the daemon again whenever it exits, while sway runs; gives up after 5 quick failures."""
+    fails = 0
+    while True:
+        t0 = time.monotonic()
+        rc = subprocess.call([sys.executable, os.path.abspath(__file__)] + [a for a in argv if a != "--supervise"])
+        if subprocess.call(["swaymsg", "-t", "get_version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+            return 0
+        fails = fails + 1 if time.monotonic() - t0 < 30 else 0
+        log("daemon exited (%s)%s" % (rc, "; giving up" if fails >= 5 else "; starting it again"))
+        if fails >= 5:
+            return 1
+        time.sleep(2)
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    except OSError:
+        pass
+    if "--supervise" in argv:
+        return supervise(argv)
+    d = Daemon(dry_run="--dry-run" in argv, assume_detached="--assume-detached" in argv)
+    if d.touch is None and d.pen is None and d.im is None:
+        log("nothing to do (no touch, no pen, no input method); exiting")
+        return 0
+    return d.loop()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

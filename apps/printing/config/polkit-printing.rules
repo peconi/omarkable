@@ -1,0 +1,11 @@
+// omarkable (apps/printing): the session user manages printers in Print Settings
+// (system-config-printer) without a password prompt. Print Settings asks cups-pk-helper, and
+// cups-pk-helper asks polkit, as on upstream Omarchy. Upstream's user answers polkit's password
+// prompt; omarkable's session user has no password (the PIN guards sudo), and the session runs on
+// the tablet's own seat without a logind session, so polkit's "active local session" defaults never
+// apply to it. Only cups-pk-helper's own actions; install.sh writes the session user's name.
+polkit.addRule(function(action, subject) {
+  if (action.id.indexOf("org.opensuse.cupspkhelper.mechanism.") === 0 && subject.user === "omk") {
+    return polkit.Result.YES;
+  }
+});

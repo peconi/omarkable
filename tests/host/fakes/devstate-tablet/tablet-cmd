@@ -1,0 +1,27 @@
+#!/bin/sh
+# Fake tablet commands for tests/host/test-devstate.sh, one file linked under each name. Every call
+# is logged to FAKE_LOG; nothing here changes the computer.
+n=${0##*/}
+echo "$n $*" >>"${FAKE_LOG:?}"
+case $n in
+  systemctl | chown | omarkable-theme | omarkable-display) exit 0 ;;
+  bluetoothctl)
+    for f in "$OMK_DEVSTATE_ROOT"/var/lib/bluetooth/*/*/info; do
+      [ -f "$f" ] && echo "Device $(basename "$(dirname "$f")") $(sed -n 's/^Name=//p' "$f")"
+    done
+    exit 0 ;;
+  omarkable-rmsync)
+    echo "paired: yes"
+    echo "device token: ${FAKE_TOKEN:-none}"
+    exit 0 ;;
+  setpriv)
+    # setpriv ... -- env -i VAR=VALUE... CMD ARGS: run CMD here, with this PATH, logging SWAYSOCK
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+    shift
+    [ "${1:-}" = env ] && shift
+    while [ $# -gt 0 ]; do
+      case $1 in -i) shift ;; SWAYSOCK=*) echo "session $1" >>"$FAKE_LOG"; shift ;; *=*) shift ;; *) break ;; esac
+    done
+    exec "$@" ;;
+  *) echo "fake tablet: unexpected command $n" >&2; exit 97 ;;
+esac

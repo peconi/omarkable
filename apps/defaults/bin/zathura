@@ -1,0 +1,8 @@
+#!/usr/bin/bash
+# omarkable: zathura (GTK 4) on the CPU renderer; there is no GPU in light mode. When install.sh had to
+# bridge a library soname for the PDF/EPUB plugin, it is in /usr/local/lib/omarkable-compat.
+export GSK_RENDERER=${GSK_RENDERER:-cairo}
+if [ -d /usr/local/lib/omarkable-compat ]; then
+  export LD_LIBRARY_PATH=/usr/local/lib/omarkable-compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+fi
+exec /usr/bin/zathura "$@"

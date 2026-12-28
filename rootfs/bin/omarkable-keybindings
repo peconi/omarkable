@@ -1,0 +1,324 @@
+#!/usr/bin/python3 -I
+"""omarkable-keybindings: the key bindings, grouped, in large text for the e-ink screen (Super+K).
+
+  omarkable-keybindings            open the screen in its own full-screen window; a second call
+                                   (Super+K again) closes it
+  omarkable-keybindings --screen   draw the screen in the current terminal
+  omarkable-keybindings --print    the same list as plain text
+  omarkable-keybindings --sway     the sway bindings the list names, one per line (tests)
+
+Super reads as Cmd in Mac style (OMK_CMD_STYLE=mac in state/session.conf). The last group lists the
+user's own bindsym lines from ~/.config/sway/config. On the screen: q, Esc, Return or a tap on Close
+closes it, T or a tap on Tour starts the shortcut tour, arrows or a tap on the page link turn pages
+when the list needs more than one.
+"""
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+
+SHARE = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+STATE = os.environ.get("OMK_STATE_DIR") or "/var/lib/omarkable/state"
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+PIDF = os.path.join(RUN, "omarkable-keybindings.pid")
+
+# (group, [(keys with S for Super, what it does, the sway binding it stands for or None)]), in the
+# order the screen fills its columns: two columns of 15 pt text hold all six groups on one page in
+# landscape at Medium; narrower screens turn pages rather than cut a description (layout()).
+GROUPS = [
+    ("Apps", [
+        ("S+Return", "Terminal", "$mod+Return"),
+        ("S+Shift+B", "Browser (Brave)", "$mod+Shift+b"),
+        ("S+Shift+F", "Files", "$mod+Shift+f"),
+        ("S+Shift+N", "Editor (Neovim)", "$mod+Shift+n"),
+        ("S+Shift+S", "LocalSend", "$mod+Shift+s"),
+        ("S+Alt+Return", "Terminal in tmux", "$mod+Alt+Return"),
+        ("S+Shift+Alt+M", "Music (cliamp)", "$mod+Shift+Alt+m"),
+        # one row for the three (the page holds no more): W impala, B bluetui, M wiremix (apps/nettui)
+        ("S+Ctrl+Shift+W", "Wi-Fi TUI; B BT, M sound", "$mod+Ctrl+Shift+w"),
+    ]),
+    ("Menus", [
+        ("S+Space", "App grid", "$mod+Space"),
+        ("S+Alt+Space", "Omarchy menu", "$mod+Alt+Space"),
+        ("S+Esc", "Power menu", "$mod+Escape"),
+        ("S+Ctrl+Esc", "Settings", "$mod+Ctrl+Escape"),
+        ("S+Ctrl+B", "Bluetooth panel (full mode)", "$mod+Ctrl+b"),
+        ("S+K", "This screen", "$mod+k"),
+        ("S+Shift+Space", "Hide or show the bar", "$mod+Shift+Space"),
+    ]),
+    ("Tablet", [
+        ("S+Ctrl+R", "Full refresh; also RAlt+rM key", "$mod+Ctrl+r"),
+        ("S+Ctrl+K", "On-screen keyboard", "$mod+Ctrl+k"),
+        ("reMarkable key", "Palm rejection: Auto or On", "--release 134"),
+        ("S+Ctrl+Up/Down", "Front light", "$mod+Ctrl+Up"),
+        ("S+Ctrl+Alt+C", "Screenshot", "$mod+Ctrl+Alt+c"),
+        ("S+Ctrl+W", "Next wallpaper", "$mod+Ctrl+w"),
+        ("Power button", "Lock (once a PIN is set)", "XF86PowerOff"),
+    ]),
+    ("Windows", [
+        ("S+W", "Close", "$mod+w"),
+        ("S+Arrows", "Focus another window", "$mod+Left"),
+        ("S+Shift+Arrows", "Move the window", "$mod+Shift+Left"),
+        ("S+F", "Full screen", "$mod+f"),
+        ("S+T", "Floating", "$mod+t"),
+        ("S+J", "Side by side or stacked", "$mod+j"),
+        ("S+G", "Tabs", "$mod+g"),
+        ("Alt+Tab", "Next window", "Alt+Tab"),
+    ]),
+    ("Workspaces", [
+        ("S+1 ... 5", "Go to workspace 1 to 5", "$mod+1"),
+        ("S+Shift+1 ... 5", "Move the window there", "$mod+Shift+1"),
+        ("S+Tab", "Next workspace", "$mod+Tab"),
+        ("S+Ctrl+Tab", "Back to the last one", "$mod+Ctrl+Tab"),
+    ]),
+    ("Copy and paste", [
+        ("S+C", "Copy, in every app", "$mod+c"),
+        ("S+V", "Paste", "$mod+v"),
+        ("S+X", "Cut", "$mod+x"),
+        ("Ctrl+C", "Stop a program", None),
+    ]),
+]
+
+
+def conf_value(key, default):
+    try:
+        with open(os.path.join(STATE, "session.conf")) as f:
+            vals = re.findall(r"^\s*%s=[\"']?([a-z]+)" % key, f.read(), re.M)
+        return vals[-1] if vals else default
+    except OSError:
+        return default
+
+
+def super_name():
+    if conf_value("OMK_CMD_STYLE", "pc") == "mac":
+        return "Cmd", "Left Alt = Cmd key (Mac style)."
+    where = {"alt": "Left Alt", "capslock": "Caps Lock"}.get(conf_value("OMK_MOD_KEY", "meta"), "the reMarkable key")
+    return "Super", "Super is %s (PC style). Change it in Settings, Shortcuts." % where
+
+
+def user_bindings(sup):
+    """The user's own bindsym lines (~/.config/sway/config), as (keys, command)."""
+    out = []
+    try:
+        with open(os.path.expanduser("~/.config/sway/config")) as f:
+            for ln in f:
+                m = re.match(r"\s*bindsym\s+(?:--\S+\s+)*(\S+)\s+(.+)", ln)
+                if m:
+                    keys = m.group(1).replace("$mod", sup).replace("Mod4", sup)
+                    cmd = re.sub(r"^exec\s+", "", m.group(2).strip())
+                    out.append((keys, cmd))
+    except OSError:
+        pass
+    return out
+
+
+def groups():
+    sup, _ = super_name()
+    gs = [(g, [(k.replace("S+", sup + "+"), d) for k, d, _ in rows]) for g, rows in GROUPS]
+    mine = user_bindings(sup)
+    if mine:
+        gs.append(("Your own", mine[:12]))
+    return gs
+
+
+# ------------------------------------------------------------------------------------------ screen
+
+def split(gs, ncol, avail):
+    """Pages of at most ncol columns of groups, each column at most avail rows tall."""
+    pages, page, col, used = [], [[]], 0, 0
+    for g, items in gs:
+        h = len(items) + 2
+        if used and used + h > avail:
+            col, used = col + 1, 0
+            if col >= ncol:
+                pages.append(page)
+                page, col = [[]], 0
+            else:
+                page.append([])
+        page[col].append((g, items))
+        used += h
+    pages.append(page)
+    return pages
+
+
+def key_width(column, colw):
+    """The key column's width in a screen column (draw: descriptions start there)."""
+    return min(colw // 2, max(len(k) for _, items in column for k, _ in items) + 2) if column else 0
+
+
+def column_fits(column, colw):
+    """Every key and description of the column whole at this width (draw cuts what does not fit)."""
+    if not column:
+        return True
+    kw = key_width(column, colw)
+    keys = max(len(k) for _, items in column for k, _ in items)
+    descs = max(len(d) for _, items in column for _, d in items)
+    return keys <= kw - 1 and descs <= colw - kw - 2
+
+
+def layout(gs, rows, cols, top):
+    """Pages of columns of groups; each column is a list of (group, rows). The most columns (up to
+    three) whose texts all fit whole, the page's width shared by the columns it really uses (a page
+    that fills two columns gets halves, not thirds); where no layout fits, one column per page."""
+    avail = rows - top - 2
+    for ncol in (3, 2, 1):
+        if cols // ncol < 20:
+            continue
+        pages = split(gs, ncol, avail)
+        colw = cols // max(1, max(len(p) for p in pages))
+        if all(column_fits(c, colw) for p in pages for c in p):
+            return pages, colw
+    return split(gs, 1, avail), cols
+
+
+def draw(page_no, rows, cols):
+    sup, note = super_name()
+    pages, colw = layout(groups(), rows, cols, 4)
+    page_no = max(0, min(page_no, len(pages) - 1))
+    out = ["\x1b[0m\x1b[2J"]
+    hits = []
+
+    def at(r, c, text, sgr=""):
+        out.append("\x1b[%d;%dH%s%s\x1b[0m" % (r + 1, c + 1, sgr, text))
+
+    at(0, 2, "Key bindings", "\x1b[1m")
+    at(1, 2, note[:cols - 4])
+    close = "Close \u2715"
+    at(0, cols - len(close) - 2, close, "\x1b[1;4m")
+    hits.append((0, cols - len(close) - 5, 3, len(close) + 6, "close"))
+    tour = "Tour"
+    at(0, cols - len(close) - len(tour) - 8, tour, "\x1b[4m")
+    hits.append((0, cols - len(close) - len(tour) - 10, 3, len(tour) + 4, "tour"))
+    for ci, column in enumerate(pages[page_no]):
+        c0 = ci * colw + 2
+        r = 4
+        # one key column per screen column, so the descriptions line up across its groups
+        kw = key_width(column, colw)
+        for g, items in column:
+            at(r, c0, g, "\x1b[1;4m")
+            r += 1
+            for k, d in items:
+                at(r, c0, k[:kw - 1], "\x1b[1m")
+                at(r, c0 + kw, d[:colw - kw - 2])
+                r += 1
+            r += 1
+    if len(pages) > 1:
+        lab = "Page %d of %d  \u203a" % (page_no + 1, len(pages))
+        at(rows - 1, cols - len(lab) - 2, lab, "\x1b[4m")
+        hits.append((rows - 2, cols - len(lab) - 5, 2, len(lab) + 6, "page"))
+    return "".join(out), hits, len(pages)
+
+
+def screen():
+    import fcntl
+    import struct
+    import termios
+    import tty
+    saved = termios.tcgetattr(0)
+    tty.setraw(0)
+    os.write(1, b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h")
+    signal.signal(signal.SIGWINCH, lambda *_: None)
+    page, result = 0, None
+    try:
+        while True:
+            rows, cols = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+            text, hits, npages = draw(page, rows, cols)
+            os.write(1, text.encode())
+            try:
+                select.select([0], [], [])
+            except InterruptedError:
+                continue
+            data = os.read(0, 256)
+            if not data:
+                break
+            act = None
+            m = re.search(rb"\x1b\[<(\d+);(\d+);(\d+)M", data)
+            if m:
+                if int(m.group(1)) & 3 != 0:
+                    continue
+                y, x = int(m.group(3)) - 1, int(m.group(2)) - 1
+                for r0, c0, h, w, a in hits:
+                    if r0 <= y < r0 + h and c0 <= x < c0 + w:
+                        act = a
+                if act is None:
+                    continue
+            elif data.startswith(b"\x1b[<"):
+                continue  # a release or a wheel event
+            elif data in (b"q", b"\x1b", b"\r", b"\n"):
+                act = "close"
+            elif data in (b"t", b"T"):
+                act = "tour"
+            elif data in (b"\x1b[C", b"\x1b[B", b" ", b"\x1b[6~"):
+                act = "page"
+            elif data in (b"\x1b[D", b"\x1b[A", b"\x1b[5~"):
+                page = max(0, page - 1)
+                continue
+            if act == "close":
+                break
+            if act == "tour":
+                result = "tour"
+                break
+            if act == "page":
+                page = (page + 1) % npages
+    finally:
+        os.write(1, b"\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l")
+        termios.tcsetattr(0, termios.TCSAFLUSH, saved)
+    if result == "tour":
+        subprocess.Popen(["omarkable-firstrun", "--tour"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def toggle_window():
+    """Close an open screen (Super+K twice), else open one in its own foot window."""
+    try:
+        with open(PIDF) as f:
+            pid = int(f.read().split()[0])
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            if b"omarkable-keys" in f.read():
+                os.kill(pid, signal.SIGTERM)
+                os.unlink(PIDF)
+                return 0
+    except (OSError, ValueError, IndexError):
+        pass
+    p = subprocess.Popen(["foot", "-c", os.path.join(SHARE, "config", "firstrun", "foot.ini"),
+                          "-o", "main.font=JetBrainsMono Nerd Font:size=15", "-a", "omarkable-keys",
+                          "-T", "Key bindings", "--", os.path.realpath(__file__), "--screen"],
+                         start_new_session=True, stdin=subprocess.DEVNULL)
+    try:
+        with open(PIDF, "w") as f:
+            f.write("%d\n" % p.pid)
+    except OSError:
+        pass
+    return 0
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--print":
+        sup, note = super_name()
+        print("Key bindings. " + note)
+        for g, items in groups():
+            print("\n" + g)
+            kw = max(len(k) for k, _ in items) + 2
+            for k, d in items:
+                print("  %-*s %s" % (kw, k, d))
+        return 0
+    if arg == "--sway":
+        for _, rows in GROUPS:
+            for _, _, b in rows:
+                if b:
+                    print(b)
+        return 0
+    if arg == "--screen":
+        return screen()
+    if arg in ("", "--pager"):
+        return toggle_window()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

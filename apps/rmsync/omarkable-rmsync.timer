@@ -1,0 +1,13 @@
+# The quiet daily sync of the reMarkable library (apps/rmsync, docs/rmsync.md): a user timer, started
+# for every user by apps/rmsync/install.sh. The service skips quietly when Sync reMarkable library is
+# off, offline, on battery below 20 percent or when the last sync is younger than 20 hours.
+[Unit]
+Description=Daily quiet sync of the reMarkable library
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

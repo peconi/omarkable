@@ -1,0 +1,888 @@
+{
+  "version": 1,
+  "title": "Light or full: what each mode allows",
+  "subtitle": "omarkable on the reMarkable Paper Pro (i.MX 8M Mini QuadLite, 4 x Cortex-A53, 2 GB RAM, 64 GB eMMC). Facts as of 2026-12-25, stock OS 3.29.1.0.",
+  "rule": "Project rule: light and full stay in software parity (same root, same apps, same GUI). They differ only where the platform forces it, and this page lists exactly those places.",
+  "labels": {
+    "VERIFIED": "measured or read on the tablet, or in the source named",
+    "DESIGN": "planned or built but not yet run on the tablet",
+    "UNKNOWN": "not measured, not established",
+    "SOURCE CLAIM": "from reMarkable's published spec page, not measured by us"
+  },
+  "pick": {
+    "title": "Which one should I pick?",
+    "cards": [
+      {
+        "mode": "Full",
+        "headline": "The product: a dual boot, omarkable as the whole system.",
+        "points": [
+          "Boots straight into omarkable (about 26 s from a restart to the usable desktop on the test tablet), with no reMarkable software running underneath.",
+          "reMarkable stays installed on the other slot: Go to reMarkable in the power menu takes you back, and Ctrl + Alt + the reMarkable key twice on the Type Folio brings you here again (that launcher starts with every reMarkable start), or one command from a computer.",
+          "Sleeps on its own (auto-sleep, the power button, the folio cover) and can run omarkable's own kernel, built from reMarkable's source (TUN and WireGuard, loop devices, USB storage, the GPU): both verified on 2026-12-25.",
+          "Costs: the system lives in one 4 GiB slot (about 1.5 GB free on the test tablet; your home and the large apps live on the reMarkable's encrypted data partition, so full has the same apps as light), the system slot itself is not encrypted, a restart to reach your notebooks, and a reMarkable auto-update erases it (the installer asks you to turn auto-update off).",
+          "Built and verified on 2026-12-25: `./install-omarchy-full.sh` installs it end to end, and `./uninstall-omarchy.sh --full` puts the spare slot back exactly as it was."
+        ]
+      },
+      {
+        "mode": "Light",
+        "headline": "Try it: runs as an app on your reMarkable OS.",
+        "points": [
+          "Installs with one command and comes off with one (`./uninstall-omarchy.sh --light`), verified in a full round trip on 2026-12-25.",
+          "Never touches the system partitions: two taps or a reboot bring back the reMarkable UI, and your notebooks stay one tap away.",
+          "More disk: it lives in the 46 GiB encrypted home, so the whole app set fits and your files are encrypted at rest.",
+          "Same RAM and the same speed as full, within a few tens of MiB.",
+          "What light mode leaves to the reMarkable software: sleep (the tablet stays awake while omarkable runs) and the GPU (reMarkable's kernel has no driver for it). A light-mode session with the current desktop ran on the panel on 2026-12-25; the night's new features were checked on the panel in full mode."
+        ]
+      }
+    ],
+    "both": "Both: the same apps, look, speed and PIN lock, and both keep reMarkable installed so you can always go back. Both install and uninstall with one command from a Mac or Linux computer, and both need Developer Mode, which erases the tablet once."
+  },
+  "assumptions": {
+    "title": "What you assumed, checked",
+    "items": [
+      {
+        "claim": "Full gets the full system.",
+        "verdict": "Right",
+        "fact": "Full is the whole system from power on: Arch's systemd, iwd and sshd, no reMarkable userspace. It runs reMarkable's firmware and display engine, copied from your tablet at install time, and reMarkable's kernel or, if you choose, omarkable's own built from reMarkable's source."
+      },
+      {
+        "claim": "Full gets more RAM.",
+        "verdict": "Mostly wrong",
+        "fact": "Light stops the reMarkable app while it runs: 1,431 MiB stayed available with the desktop up. The stock services left running cost 42 MiB, only about 13 MiB of it reMarkable-only, so full saves tens of MiB at most. Light already gets 2.4 GiB of swap from the stock OS."
+      },
+      {
+        "claim": "Full gets its own kernel.",
+        "verdict": "Mostly right",
+        "fact": "Full can start omarkable's own kernel, built from reMarkable's published 3.29.1.0 source (release v6.12.49-omk4), and switch back to reMarkable's from either side: verified on the tablet on 2026-12-25, with the display engine, Wi-Fi and the session working on it. New installs start omarkable's kernel by default; reMarkable's stays a choice. Light mode always runs reMarkable's kernel."
+      },
+      {
+        "claim": "Light will always be slower.",
+        "verdict": "Wrong",
+        "fact": "Same four A53 cores, same kernel, same sway, same panel bridge, same e-ink waveforms. The one difference not yet measured: light reads all its files through disk encryption, full only its home and the large apps."
+      },
+      {
+        "claim": "Light has less disk.",
+        "verdict": "Wrong",
+        "fact": "Light lives in the 46 GiB encrypted home (32 GiB free on this tablet). Full gets one 4 GiB slot, and the light root with the default apps (4,935 MiB) does not fit, so full keeps a lean system in the slot and puts its home and the large apps on the reMarkable's encrypted data partition, with the same apps as light."
+      },
+      {
+        "claim": "Full owns suspend and battery.",
+        "verdict": "Mostly right",
+        "fact": "Full mode sleeps (suspend to RAM): auto-sleep after 5 to 60 minutes, the power button and the folio cover; a 64 s sleep woken by the RTC was verified on 2026-12-25. Light mode holds a wake lock and leaves sleep to the reMarkable OS. Battery life with the cable unplugged is not measured yet."
+      }
+    ]
+  },
+  "columns": [
+    "Topic",
+    "Light",
+    "Full",
+    "Status",
+    "Source"
+  ],
+  "groups": [
+    {
+      "title": "What it is",
+      "rows": [
+        {
+          "topic": "Where it lives",
+          "light": "An Arch Linux ARM root in `/home/root/omarkable/root`, run as a chroot beside the stock OS, on the encrypted home partition.",
+          "full": "The same root, slimmed, copied into the inactive system slot `root_b` (4 GiB) and started as the whole system. The stock OS stays on `root_a`.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 1 and 11"
+        },
+        {
+          "topic": "What runs underneath",
+          "light": "reMarkable's kernel and its system services (systemd, NetworkManager, wpa_supplicant, udev, D-Bus, the updater). Only the notebook app `xochitl` is stopped while omarkable runs.",
+          "full": "reMarkable's kernel (the stock `fitImage`, byte for byte), then Arch's own systemd, iwd, systemd-networkd, systemd-resolved and sshd. No reMarkable userspace.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (process list); docs/full-mode.md section 11"
+        },
+        {
+          "topic": "Status today",
+          "light": "Built: installs and uninstalls with one command; a session with the current Omarchy Shell desktop ran on the panel on 2026-12-25; what light mode does differently (a runtime palm rule, the Settings rows it leaves out, the stock power state given back) is covered by host tests; touch, pen and keyboard tested with synthetic input.",
+          "full": "Built: `./install-omarchy-full.sh` installs it end to end, it boots into the Omarchy Shell session, the way back to reMarkable and back again work, and `./uninstall-omarchy.sh --full` takes it off. Round trip passed 2026-12-25. Also verified that night: omarkable's own kernel as a choice, sleep, gestures, pen mode and palm rejection on the panel.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/install.md (Verified); docs/full-mode.md sections 11, 13 and 14; docs/rootfs.md (Light mode beside the stock OS); docs/pen.md"
+        }
+      ]
+    },
+    {
+      "title": "Install and the way back",
+      "rows": [
+        {
+          "topic": "What you need",
+          "light": "Developer Mode, a USB-C data cable, a Mac or Linux computer, Wi-Fi on the tablet, 4 GB free (about 5 GB with the default apps).",
+          "full": "The same: full builds its slot from the light root, so the installer installs light mode first when it is missing (that path is covered by the host tests; on the tablet light mode was already there).",
+          "status": "VERIFIED",
+          "source": "docs/install.md (Full mode, Verified); docs/full-mode.md section 3"
+        },
+        {
+          "topic": "How you install",
+          "light": "`./install-omarchy-light.sh`: about 800 MB download, root unpacked in about 1 min, base setup about 3 min, default apps about 6 min plus 3 min LazyVim prewarm.",
+          "full": "`./install-omarchy-full.sh` (or `./install-omarchy.sh --full`): asks `OFF` or `KEEP` for reMarkable's auto-update, builds the slot image on the tablet (7 minutes on the test tablet; allow up to 30), shows the plan, asks you to type `FULL`, then backs up and writes the spare slot, restarts into full mode and waits for its boot acknowledgement. 20 minutes end to end on the test tablet.",
+          "status": "VERIFIED",
+          "source": "docs/install.md (Full mode, Verified); docs/rootfs.md; docs/packages.md; docs/full-mode.md section 3"
+        },
+        {
+          "topic": "What it changes",
+          "light": "Only `/home/root/omarkable/`. No system partition is touched.",
+          "full": "Overwrites `root_b` (the previous stock release, the vendor's fallback copy) after a verified backup of it, changes the boot selection (eMMC boot partition field and the bootloader's counters), and sets reMarkable's `AutoUpdate=false` if you type `OFF`, recording the old value.",
+          "status": "VERIFIED",
+          "source": "docs/SPEC.md; docs/full-mode.md sections 3 and 11"
+        },
+        {
+          "topic": "reMarkable stays installed",
+          "light": "Yes: reMarkable is the running OS, and omarkable sits beside it.",
+          "full": "Yes: reMarkable stays on the other slot (`root_a`), untouched, so full can always go back too; the way back ran twice on 2026-12-25.",
+          "status": "VERIFIED",
+          "source": "docs/SPEC.md; docs/full-mode.md section 11; docs/install.md (Verified)"
+        },
+        {
+          "topic": "Back to reMarkable",
+          "light": "Settings > reMarkable > Go to reMarkable (two taps), `omarkable stop`, or a reboot.",
+          "full": "`omarkable-reboot-to-remarkable` (type `reMarkable`), the command behind Go to reMarkable in the power menu: the reMarkable UI about a minute later. A start that fails falls back to reMarkable by itself (covered by tests; not yet forced on the tablet).",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 11 and 13; docs/install.md (Verified); docs/recovery.md section 3"
+        },
+        {
+          "topic": "Back to omarkable",
+          "light": "`omarkable start` (over SSH today; no button in the reMarkable UI yet).",
+          "full": "Ctrl + Alt + the reMarkable key twice on the Type Folio (the reMarkable-side launcher, verified on 2026-12-25; it starts with every reMarkable start from one approved unit file on `root_a`), or `install-full.sh switch` over SSH from the reMarkable side (a dry run, then `--execute` with its plan id and `BOOT root_b`): full mode answered again 43 s later.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 5 and 11; docs/stock-launcher.md"
+        },
+        {
+          "topic": "From inside reMarkable",
+          "light": "Planned: start light mode from the reMarkable screen; today it takes one SSH command.",
+          "full": "The Type Folio launcher instead of a button: Ctrl + Alt + the reMarkable key, twice within 5 s, runs the same armed switch. The full installer adds it with `--persist`: one unit file on `root_a` (the owner's one approved exception) starts it with every reMarkable start; a reMarkable update removes it. A Boot omarkable app (AppLoad on xovi) was rejected: it crash-loops xochitl on 3.29.",
+          "status": {
+            "light": "DESIGN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/stock-launcher.md sections 5, 6 and 9"
+        },
+        {
+          "topic": "Removing it",
+          "light": "`./uninstall-omarchy.sh --light` (type `REMOVE`; `./install-omarchy.sh --uninstall` is the same) deletes `/home/root/omarkable`.",
+          "full": "`./uninstall-omarchy.sh --full` (type `reMarkable` if full mode runs, then `RESTORE root_b`): back to reMarkable, the saved slot written back (sha256 equal to the slot before omarkable), AutoUpdate as it was, full mode's files removed; `--all` removes both modes. Last resort if neither slot starts: reMarkable's USB recovery (`rm_recover restore`, turns Developer Mode off).",
+          "status": "VERIFIED",
+          "source": "docs/install.md (Undo, Verified); docs/recovery.md sections 2 and 9"
+        }
+      ]
+    },
+    {
+      "title": "Boot and start time",
+      "rows": [
+        {
+          "topic": "From power on",
+          "light": "The stock boot (kernel 0.3 s plus 7.3 s of userspace, bootloader not counted), the reMarkable UI, then `omarkable start`.",
+          "full": "Straight into omarkable: bootloader, the kernel (omarkable's by default), Arch's systemd, the home unlocked on the data partition, the session service, the PIN lock. On v1.0's build (v1.0.400, 2026-12-26) 26.3 s from the restart command to the complete desktop, SSH after 19.7 s; the benchmarks' earlier medians (docs/benchmarks.md) were 32.9 s from a restart and 24.7 s from the kernel's start; before the home moved to the data partition it was 334 ms kernel plus 10.8 s of userspace.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (systemd-analyze); docs/full-mode.md section 11; docs/install.md (Verified); docs/benchmarks.md (Start to OS)"
+        },
+        {
+          "topic": "Starting the desktop",
+          "light": "`omarkable start`: sway at 2 s, wallpaper at 3 s, panel bridge right after, bar at 4 s. Started with a command (over SSH) today; no button in the reMarkable UI yet.",
+          "full": "`omarkable-session.service` starts at boot; no extra step. The panel reported ready 3 s after the bridge started.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 4 and 11"
+        }
+      ]
+    },
+    {
+      "title": "RAM",
+      "rows": [
+        {
+          "topic": "Memory the system sees",
+          "light": "2 GB physical; Linux sees 1,962 MiB, of which 128 MiB is a CMA pool for the display.",
+          "full": "The same: same kernel, same device tree.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (/proc/meminfo)"
+        },
+        {
+          "topic": "Available while omarkable runs",
+          "light": "1,431 MiB (`MemAvailable`) with the desktop up (sway, bar, bridge) and `xochitl` stopped.",
+          "full": "1,293 MiB with the Omarchy Shell session idle (668 MiB of 1,962 used); with the first start's waybar desktop, 485 to 528 MiB were used.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (free); docs/full-mode.md sections 11 and 13"
+        },
+        {
+          "topic": "Cost of riding the stock OS",
+          "light": "The stock services left running use 42 MiB (PSS, 25 processes). About 13 MiB of that is reMarkable-only (memfaultd, swupdate, mdm-agent, marker-manager, metrics and crash uploaders); `xochitl` is stopped and costs nothing.",
+          "full": "Runs its own systemd, journald, udev, D-Bus, iwd, networkd and sshd instead, so it saves roughly the reMarkable-only part: tens of MiB, not hundreds.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "UNKNOWN"
+          },
+          "source": "tablet read 2026-12-24 (/proc/*/smaps_rollup)"
+        },
+        {
+          "topic": "Display bridge",
+          "light": "95 MiB (PSS) for the bridge with reMarkable's display engine.",
+          "full": "The same binary and engine: 127 MiB RSS in the idle Omarchy Shell session (RSS counts shared pages, so it reads higher than PSS).",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24; docs/bridge.md; docs/full-mode.md section 13"
+        },
+        {
+          "topic": "Swap",
+          "light": "2.4 GiB from the stock OS: zram 958 MiB (compressed RAM) plus the encrypted swap partition 1.5 GiB. 84 MiB in use.",
+          "full": "zram only (`zram-generator`, 980 MiB). The encrypted swap partition is never used: its key belongs to the stock OS.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (/proc/swaps); docs/full-mode.md sections 4 and 11"
+        },
+        {
+          "topic": "The desktop itself",
+          "light": "Idle sway plus bar with one terminal: about 135 MiB (RSS). With Omarchy Shell instead of waybar: about 346 MiB.",
+          "full": "Omarchy Shell session idle on the panel (2026-12-25): quickshell 158 MiB, panel bridge 127 MiB, sway 99 MiB, resident app grid 72 MiB, Omarchy's idle helper 37 MiB, swaybg 25 MiB, LocalSend 18 MiB, the rest under 10 MiB each: about 590 MiB RSS in all (shared pages counted twice); 668 MiB of 1962 used, 1293 MiB available; 1 % CPU over 30 s idle.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "spikes/omarchy-native/README.md; docs/full-mode.md section 13"
+        }
+      ]
+    },
+    {
+      "title": "Disk",
+      "rows": [
+        {
+          "topic": "Space for omarkable",
+          "light": "The encrypted home partition (48.7 GiB; a 46.3 GiB filesystem shared with your notebooks), 32.3 GiB free on this tablet.",
+          "full": "The 4 GiB `root_b` slot for the lean base: 2,668 MB used and 1,500 MB free on 2026-12-25 with light mode's app set; the home, the package cache and the large apps use the reMarkable's data partition (`/home/omarkable` on the reMarkable side, about 33 GB free there).",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (df); docs/full-mode.md sections 11 and 12; docs/install.md (Verified); docs/messaging.md"
+        },
+        {
+          "topic": "Does the default app set fit?",
+          "light": "Yes: the root with the default apps is 4,935 MiB (5,806 MiB on the test tablet with optional apps).",
+          "full": "Yes, with the large apps on the encrypted data partition (Brave 400 MiB, the 1Password app 614 MiB, Codex 490 MiB, Claude Code 334 MiB, the headers 203 MiB, gcc, KOReader 93 MiB, and the CLI binaries of 20 MiB or more): the slot holds a lean base, 2,778 MB used with 1,198 MB free with all of them installed (2026-12-26; it was 3,311 MB used, 857 MB free before the large apps moved). Docs, man pages, extra locales and font weights stay out of the slot.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/storage.md section 11; docs/packages.md; tablet read 2026-12-25 (df)"
+        },
+        {
+          "topic": "Phase 2: more disk for full",
+          "light": "Not needed: light already lives in the encrypted home.",
+          "full": "Built for the home: full mode opens the stock encrypted home with the stock key tools at every start and keeps `/home/omk` there (`/home/omarkable/full-home/omk`), so the slot holds only the system; moving the operator's home freed root_b from 89 MB to 837 MB. The large apps followed (Brave, 1Password, Codex, Claude Code, the compiler and more, bound from the data partition); an encrypted system slot is designed but not part of the installer yet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/storage.md sections 3, 9 and 11 (tablet runs 2026-12-25)"
+        }
+      ]
+    },
+    {
+      "title": "Speed",
+      "rows": [
+        {
+          "topic": "CPU and GPU",
+          "light": "4 Cortex-A53 cores up to 1.8 GHz (schedutil). The GPU (GC600, OpenGL ES 2.0 only) is off in the stock kernel.",
+          "full": "The same cores. The GPU stays off with reMarkable's kernel; omarkable's `omarkable-gpu` kernel turns it on (etnaviv, OpenGL ES 2.0, Settings > Graphics acceleration), but it measured slower for the panel (a typed key 78.9 ms against 30.8 ms on pixman), so it is off by default.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (cpuinfo, cpufreq); docs/hardware.md section 2.3; docs/testing.md (GPU kernel)"
+        },
+        {
+          "topic": "Memory bus",
+          "light": "reMarkable's kernel scales the memory bus between 3000 and 100 MT/s, and its USB controller holds it at 3000 for as long as a cable is in, so on battery it drops whenever the screen is still (the holders read from its source). Not measured in light mode.",
+          "full": "The same with reMarkable's kernel. omarkable's kernel (omk2) also raises the bus on every input event, so a key typed after a pause reaches the screen in about 76 ms instead of 318 ms. Measured: the bus scaling saves about 0.46 W on an idle desktop.",
+          "status": "VERIFIED",
+          "source": "docs/hardware.md section 8.3 (holders read from reMarkable's kernel source; measurements in full mode, 2026-12-25)"
+        },
+        {
+          "topic": "Drawing and typing",
+          "light": "Full-screen redraw 24 ms; typing costs sway about 1 % of a core; the bridge handles an update in 4.7 ms (median). The panel itself takes 0.44 s fast, 0.63 s quality, 1.12 s full refresh.",
+          "full": "Same compositor, bridge and panel, so expected the same; not measured in full mode. Measured there: a full refresh drives 177 to 235 panel frames, an idle desktop none.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "UNKNOWN"
+          },
+          "source": "spikes/omarchy-native/README.md; docs/bridge.md; docs/full-mode.md section 11"
+        },
+        {
+          "topic": "Hyprland (native Omarchy)",
+          "light": "Not viable: it needs OpenGL ES 3.0. On the CPU a full-screen redraw takes 320 to 560 ms and typing keeps 3 to 4 cores busy.",
+          "full": "Not viable either: with omarkable's GPU kernel Mesa reports OpenGL ES 2.0 on this core, below Hyprland's floor.",
+          "status": "VERIFIED",
+          "source": "spikes/omarchy-native/README.md; docs/hardware.md section 2.3"
+        },
+        {
+          "topic": "Disk reads",
+          "light": "Through dm-crypt (the encrypted home). The CPU has AES instructions, so the cost is likely small.",
+          "full": "Plain ext4 on the slot.",
+          "status": "UNKNOWN",
+          "source": "effect on app start times not measured"
+        }
+      ]
+    },
+    {
+      "title": "Kernel and drivers (VPN)",
+      "rows": [
+        {
+          "topic": "Kernel",
+          "light": "reMarkable's 6.12.49, always: it is the running OS.",
+          "full": "omarkable's own kernel by default (`6.12.49-omarkable-3.29.1.0`, release v6.12.49-omk4, built from reMarkable's published source); or reMarkable's, booted byte for byte from the stock `fitImage`, chosen at install (`--kernel stock`) or later (`omarkable-kernel set`), one armed attempt per change.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (uname); docs/full-mode.md sections 4, 11 and 14"
+        },
+        {
+          "topic": "Our own kernel",
+          "light": "Not possible: light runs inside the stock OS, on its kernel.",
+          "full": "Built and verified: started in full mode, recorded in the slot and switched both ways from either side on 2026-12-25, every start acknowledged in 20 to 24 s; reMarkable's kernel stays in the slot as the way back. New installs start omarkable's kernel by default (owner's ruling 2026-12-25).",
+          "status": "VERIFIED",
+          "source": "docs/full-mode.md section 14; docs/testing.md (kernel choice)"
+        },
+        {
+          "topic": "Extra kernel modules",
+          "light": "Modules built for the stock kernel load: the native-Omarchy spike loaded its own `vkms` (unsigned, symbol CRCs matched to the running kernel, kernel tainted) and removed it again.",
+          "full": "The same with the stock kernel. omarkable's kernel brings TUN, WireGuard, loop devices, USB storage with FAT and exFAT, USB network adapters and hidraw; USB storage, FAT, exFAT and USB network modules were loaded on the tablet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "spikes/omarchy-native/README.md; docs/full-mode.md section 14; docs/usb.md section 2"
+        },
+        {
+          "topic": "VPN today",
+          "light": "No TUN device and no WireGuard in the stock kernel, so only Tailscale in userspace mode works (a SOCKS5 and HTTP proxy; the login URL appeared, traffic not tested).",
+          "full": "Tailscale as Omarchy runs it (tailscaled.service, the bar's item), signed in with a QR code; on omarkable's kernel on the TUN device (firewall rules off, IPv4 only inside the tailnet), on reMarkable's kernel in userspace mode. The sign-in QR code appeared on the tablet; signing in and traffic not tested.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "tablet read 2026-12-24 (no /dev/net/tun); tablet run 2026-12-26 (tailscaled on TUN, the sign-in window); docs/packages.md (VPN); docs/guide/tailscale.md"
+        },
+        {
+          "topic": "Full VPN later",
+          "light": "Modules built for the stock kernel (the omarkable-kernel release carries such a set for light mode); light mode does not load them yet. They would bring kernel WireGuard, OpenVPN and normal Tailscale.",
+          "full": "Kernel WireGuard and OpenVPN through omarkable's TUN and WireGuard are the next test; nftables, xt_mark and policy routing in the kernel would give Tailscale its firewall rules and IPv6.",
+          "status": "DESIGN",
+          "source": "docs/packages.md (open decision 5); docs/full-mode.md section 14"
+        },
+        {
+          "topic": "zram and tuning",
+          "light": "Uses the stock OS's zram (958 MiB, already on) and its kernel settings as they are.",
+          "full": "Its own zram (980 MiB through `zram-generator`), its own systemd settings (hardware watchdog; logind's suspend masked, the session suspends by itself) and omarkable's own kernel as a choice.",
+          "status": "VERIFIED",
+          "source": "tablet read 2026-12-24 (/proc/swaps); docs/full-mode.md sections 4, 11 and 14; docs/rootfs.md (Display and power settings)"
+        }
+      ]
+    },
+    {
+      "title": "Display and pen",
+      "rows": [
+        {
+          "topic": "Panel path",
+          "light": "The bridge drives reMarkable's own display engine (`libqsgepaper.so`, read from your tablet, never shipped) from the stock paths.",
+          "full": "The same bridge on a copy of the engine and its libraries made on the tablet at install time; it drives the panel in the booted slot (`panel ready` after 43 to 58 display interrupts).",
+          "status": "VERIFIED",
+          "source": "docs/bridge.md; docs/full-mode.md section 11; docs/install.md (Verified)"
+        },
+        {
+          "topic": "Touch, pen, keyboard",
+          "light": "libinput on the tablet's devices: synthetic finger and pen taps landed within 1 pixel; Type Folio keys mapped.",
+          "full": "The same session and mapping: sway lists the Type Folio, touch and pen with the same calibration, and a pen tap opened and closed the power menu's confirmation.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 11 and 13"
+        },
+        {
+          "topic": "Gestures and on-screen keyboard",
+          "light": "The same helper: edge swipes for the menu, the app grid and workspaces, a two-finger tap for the Window menu, long press for right-click, the keyboard for text fields. In light mode sway gets the stock input group so the helper can read the digitizers; covered by host tests, not recorded on the panel.",
+          "full": "Verified on the panel with synthetic finger and pen input written into the real digitizer nodes (2026-12-25).",
+          "status": {
+            "light": "UNKNOWN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/pen.md (Pen-first control); docs/rootfs.md (Light mode beside the stock OS)"
+        },
+        {
+          "topic": "Palm rejection",
+          "light": "A runtime udev rule on the stock side for the session (only the two Elan digitizers are triggered), removed again at stop; nothing persistent on `root_a`. Covered by host tests, not recorded on the panel.",
+          "full": "The same rule in the root, read by full mode's own udev: a finger tap while the pen hovered 2 cm away reached nothing (synthetic input, on the panel).",
+          "status": {
+            "light": "UNKNOWN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/pen.md (Palm rejection in light mode; Palm rejection, auto-rotation and the menu's color)"
+        },
+        {
+          "topic": "Pen mode",
+          "light": "The same bridge with its pen fast path (ink in the Pen waveform as solid lines, no cleanup under the pen); not recorded on the panel in light mode.",
+          "full": "Verified on the panel (bridge 0.3.0): ink p50 55.8 ms, p90 72.5 ms from the pen event to the swap, 0 of 724 reports missed, no cleanup while writing.",
+          "status": {
+            "light": "UNKNOWN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/pen.md (Verified on the panel); docs/bridge.md (Refresh policy (pen))"
+        },
+        {
+          "topic": "One engine at a time",
+          "light": "`xochitl` must stay stopped while omarkable runs (two engines on one panel crash the tablet); the launcher guarantees it.",
+          "full": "No `xochitl` in the slot, so no conflict.",
+          "status": "VERIFIED",
+          "source": "docs/bridge.md; docs/full-mode.md sections 3 and 11"
+        }
+      ]
+    },
+    {
+      "title": "Apps",
+      "rows": [
+        {
+          "topic": "App set",
+          "light": "foot, tmux, neovim with LazyVim, lazygit, aerc, zk, Papers (Omarchy's document viewer), Folio (Omarchy's file manager), tldr, Omawrite, Brave (the one browser), Claude Code, Codex, 1Password (the app and its CLI), Tailscale, LocalSend, KOReader, Xournal++. reMarkable sync, Signal (gurk) and WhatsApp (a Brave web app) install the same way; not run in light mode yet.",
+          "full": "The same app set as light mode, the 1Password app, Codex and the compiler included (2026-12-26). The slot keeps a lean base; the large apps (Brave, 1Password, Codex, Claude Code, gcc, the C headers, KOReader, Signal's gurk, the reMarkable sync, and the GitHub CLI, 1Password CLI, gdb, Tailscale, lazygit, yazi, cliamp and Node.js binaries) live on the encrypted data partition and appear at their usual paths through bind mounts made at every start; pacman installs, upgrades and removes them there. Without the data partition the base desktop starts and the bar says the apps are off. Omarchy's Folio, Papers and tldr (the default set's new names) are not installed in full mode yet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/packages.md; docs/storage.md section 11; docs/full-mode.md; docs/messaging.md; docs/rmsync.md"
+        },
+        {
+          "topic": "GUI",
+          "light": "Omarchy Shell (upstream's Quickshell desktop shell, software Qt) on sway with omarkable's tablet profile, the touch app grid, Settings, the power menu, first-run wizard and PIN lock; waybar as the fallback. The same files as full mode; a light-mode session ran on the panel on 2026-12-25 (the bar's Wi-Fi glyph was fixed there). Light mode's Settings leaves out Auto-sleep and Graphics acceleration.",
+          "full": "The same session (one generator for both modes). Verified on the panel in full mode: Omarchy Shell bar, app grid, power menu with confirmations, lock at start and on the power key, first-run wizard.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/rootfs.md (Light mode beside the stock OS); docs/full-mode.md section 13"
+        },
+        {
+          "topic": "Wi-Fi and network",
+          "light": "The stock NetworkManager owns Wi-Fi; Settings asks it over D-Bus; the bar reads the signal with `iw`. USB networking at 10.11.99.1 is the stock one.",
+          "full": "iwd (as upstream Omarchy) with your saved stock Wi-Fi networks copied over (connected on the first start); its own USB gadget at 10.11.99.1, with or without a cable.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md section 11"
+        },
+        {
+          "topic": "Wake on LAN",
+          "light": "None: the reMarkable software puts the tablet to sleep, and omarkable cannot ask it to stay on the network; Settings shows the row grayed out.",
+          "full": "Settings > Network > Wake on LAN, off by default: Wake-on-WLAN armed before each sleep, so a magic packet or a network connection from another computer (`tools/wake-tablet.sh`, an SSH attempt) wakes the tablet. Verified on omarkable's kernel v6.12.49-omk4 (2026-12-26): a magic packet woke it 3 times out of 3, SSH answered 5.6 s later; a TCP connection woke it too (SSH 5.8 s). On reMarkable's kernel only a network connection wakes it.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/guide/network.md (Wake on LAN); docs/hardware.md section 7; QA pass 2026-12-26; omk4 device test 2026-12-26"
+        },
+        {
+          "topic": "Printing",
+          "light": "None: light mode runs none of omarkable's background services; Settings shows the Printers row grayed out (\"Needs full mode\").",
+          "full": "Omarchy's printing set (CUPS driverless, Avahi, Print Settings): IPP Everywhere and AirPrint printers appear in every app's Print dialog; Settings > Network > Printers counts them and opens Print Settings. On the tablet: two network printers found and listed in Papers' Print dialog and Print Settings, a test job through the whole driverless path to a test printer; no page on paper yet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "docs/guide/printing.md; apps/printing (2026-12-25 tablet test)"
+        },
+        {
+          "topic": "USB modes",
+          "light": "None: the cable belongs to the stock OS's network gadget, and reMarkable's kernel has no USB drive function; Settings says so.",
+          "full": "Settings > USB: Network, Drive and reMarkable files, back to Network after 120 s unless Keep is tapped. Needs omarkable's kernel v6.12.49-omk3 or later (the default for new installs): on it a Mac mounted the drive and wrote to it, and the automatic return worked; Keep and reMarkable files worked with a test build of the drive function before. On reMarkable's kernel Settings shows Network only.",
+          "status": "VERIFIED",
+          "source": "docs/usb.md sections 1, 5 and 5.1"
+        },
+        {
+          "topic": "Sending files",
+          "light": "LocalSend receiver in the background, Wi-Fi and USB; round trips checked by sha256.",
+          "full": "The same receiver runs in full mode (LocalSend in the bar, 18 MiB); a transfer was not tested there yet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "UNKNOWN"
+          },
+          "source": "docs/localsend.md; docs/full-mode.md section 13"
+        },
+        {
+          "topic": "reMarkable cloud sync",
+          "light": "The same app; not run in light mode yet.",
+          "full": "Paired with a real account: 98 documents mirrored (notebooks drawn to PDF), a new notebook uploaded, and a page and a stroke layer written into it in place, with a backup first and a stop if the cloud copy changes meanwhile (2026-12-25, from a terminal).",
+          "status": {
+            "light": "UNKNOWN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/rmsync.md sections 10a and 10b"
+        },
+        {
+          "topic": "Signal and WhatsApp",
+          "light": "The same tiles; not run in light mode yet.",
+          "full": "Both tiles open the QR code for the phone: gurk 32 MB at that screen, WhatsApp Web in Brave about 380 MB while open. Linking with a real phone not tested yet.",
+          "status": {
+            "light": "UNKNOWN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/messaging.md"
+        }
+      ]
+    },
+    {
+      "title": "Updates",
+      "rows": [
+        {
+          "topic": "reMarkable auto-update risk",
+          "light": "An update can change the display engine the bridge borrows (its API changed between OS 3.27 and 3.29). omarkable's files in `/home` survive; the installer accepts only tested releases (3.29.1.0 so far).",
+          "full": "An update writes the spare slot, which is omarkable's, and erases it (notebooks are safe). The installer asks you to type `OFF` (sets `AutoUpdate=false`, records the old value) or `KEEP`; the uninstaller puts the old value back. A reinstall needs the new release on the tested list.",
+          "status": "VERIFIED",
+          "source": "docs/bridge.md; docs/install.md (Full mode, Verified); docs/full-mode.md section 6"
+        },
+        {
+          "topic": "omarkable updates",
+          "light": "`omarkable update` (the launcher runs the updater inside the root) or an update sent from a computer (`./install-omarchy.sh --update`); rerunning the installer still works (it only changes what differs, `OMK_UPGRADE=1` also runs `pacman -Syu`). The updater in light mode is not yet tried on the tablet.",
+          "full": "`omarkable update` on the tablet (Omarchy menu > Update > omarkable, Settings > Update): the channel's commits checked and applied through the same applier as the dev loop, the changes restarted, one version kept for `--rollback`. Verified on the tablet: an update sent over Wi-Fi with `tools/push-update.sh` (the same as `./install-omarchy.sh --update`), a rollback and back (2026-12-26). `--system` updates packages from Omarchy's stable ARM mirrors (`pacman -Sy` from them verified), with the stock kernel, modules and firmware guarded in `pacman.conf`.",
+          "status": {
+            "light": "DESIGN",
+            "full": "VERIFIED"
+          },
+          "source": "docs/update.md; docs/testing.md (updates, 2026-12-26); docs/rootfs.md"
+        },
+        {
+          "topic": "OTA updates",
+          "light": "`omarkable update` fetches its channel (`main` by default, a branch or a tag) from the public GitHub repository over https, a partial clone with only the folders the tablet uses; a daily check is optional and never installs by itself.",
+          "full": "The same. While the repository was private GitHub asked for a login, so the pull from GitHub could not run on the tablet before v1.0; the same fetch ran against a copy of the repository in the session simulator.",
+          "status": "DESIGN",
+          "source": "docs/update.md; docs/testing.md (updates, 2026-12-26)"
+        }
+      ]
+    },
+    {
+      "title": "Security",
+      "rows": [
+        {
+          "topic": "PIN lock",
+          "light": "First-run wizard and lock: a 6-digit PIN or passphrase, hash readable only by root, 4 free tries then 30 s doubling to 15 min. A screen lock: root over SSH gets past it, and a reboot returns to the stock UI.",
+          "full": "The same files and paths. Verified in full mode: the lock at session start and on the power key. A reboot comes back to the lock, not to the stock UI (a real restart with the lock not yet run).",
+          "status": "VERIFIED",
+          "source": "docs/firstrun.md; docs/full-mode.md section 13"
+        },
+        {
+          "topic": "Encryption at rest",
+          "light": "Yes: omarkable sits inside the stock encrypted home (dm-crypt AES-XTS, key held by the tablet's CAAM hardware).",
+          "full": "Your files, yes; the system, no. The home (documents, app settings, browser profiles, the reMarkable sync's token and mirrored notebooks) and the package cache live on the reMarkable's encrypted data partition, opened at each start with the reMarkable's own hardware-bound key (dm-crypt AES-XTS, CAAM), as in light mode; so do the large apps (Brave, 1Password, Codex, Claude Code, the compiler; docs/storage.md section 11). The 4 GiB system slot is plain ext4, not encrypted: the base system, omarkable's Settings (`/var/lib/omarkable/state`) and the saved Wi-Fi passwords (`/var/lib/iwd`). No password layer of our own yet (LUKS2, docs/encryption.md).",
+          "status": {
+            "light": "VERIFIED",
+            "full": "VERIFIED"
+          },
+          "source": "tablet read 2026-12-24 (df); docs/storage.md sections 3, 9 and 11; docs/encryption.md"
+        },
+        {
+          "topic": "SSH",
+          "light": "The stock SSH server (dropbear) on 10.11.99.1: the root password from Settings, plus your key.",
+          "full": "OpenSSH with key logins only and its own host key, pinned by the installer as `omarkable-full` before the first start.",
+          "status": "VERIFIED",
+          "source": "docs/install.md (Full mode, Verified); docs/recovery.md section 6"
+        },
+        {
+          "topic": "Developer Mode",
+          "light": "Required. Turning it on erases the tablet once and marks it permanently unlocked.",
+          "full": "Required, the same. Full adds no fuse or bootloader change.",
+          "status": "VERIFIED",
+          "source": "docs/install.md; docs/full-mode.md"
+        }
+      ]
+    },
+    {
+      "title": "Battery and sleep",
+      "rows": [
+        {
+          "topic": "Sleep while running",
+          "light": "Never: the session holds a wake lock, because a stock resume would start a second display engine on top of ours. Leaving omarkable gives sleep back to the stock OS. Settings shows a Sleep note instead of Auto-sleep.",
+          "full": "Auto-sleep (5, 15, 30, 45 or 60 minutes, or Never; default 30), the power button and the folio cover suspend to RAM (`deep`); the e-paper power IC delays it about 30 s after the last update. Verified: 64 s asleep, woken by the RTC, with the bridge, Wi-Fi and USB back. A wake by the power button or the cover not yet tried by a person. Going to sleep can take 2 to 4 automatic attempts: the e-paper power IC refuses the first.",
+          "status": "VERIFIED",
+          "source": "docs/bridge.md; docs/rootfs.md (Display and power settings); docs/hardware.md section 8.2"
+        },
+        {
+          "topic": "Battery drain",
+          "light": "Not measured. The idle desktop uses 0 to 0.3 % of a core; the panel draws power only when it refreshes. The cable holds the memory bus High here too.",
+          "full": "Not measured on battery. On the cable the idle desktop drew an estimated 1.7 to 2.3 W depending on front light and profile, but the cable itself holds the memory bus High: with USB data off (what the bus sees on battery) the idle input was 1.0 to 1.5 W, about 15 to 25 h on a full battery (ESTIMATE).",
+          "status": "UNKNOWN",
+          "source": "spikes/omarchy-native/README.md (idle CPU); docs/hardware.md sections 8.2 and 8.3"
+        }
+      ]
+    },
+    {
+      "title": "Risks",
+      "rows": [
+        {
+          "topic": "What can go wrong",
+          "light": "Low risk: a crash ends the session and the stock UI comes back. Known trap: a fifth `xochitl` start within 10 minutes reboots the tablet (seen once; the launcher now resets the counter).",
+          "full": "Higher: it writes a partition and the boot selection. The older bootloader in slot b starts the newer kernel (verified). The first start gets one attempt; a start that never acknowledges itself (SSH and the panel) restarts within 10 minutes and returns to the stock OS. That fallback is covered by tests, not yet forced on the tablet.",
+          "status": {
+            "light": "VERIFIED",
+            "full": "DESIGN"
+          },
+          "source": "docs/bridge.md; docs/full-mode.md sections 4 and 11; docs/recovery.md section 3"
+        },
+        {
+          "topic": "What it depends on",
+          "light": "The running stock OS: its kernel, display engine, NetworkManager, D-Bus and udev. A reMarkable update can change any of them.",
+          "full": "reMarkable's firmware and display engine as copied at install time, frozen until you reinstall, and its kernel unless omarkable's is chosen; not the stock userspace.",
+          "status": "VERIFIED",
+          "source": "docs/rootfs.md; docs/full-mode.md sections 3 and 11"
+        }
+      ]
+    }
+  ],
+  "hardware": {
+    "title": "Full hardware specs of the tablet",
+    "intro": "reMarkable Paper Pro, codename ferrari. VERIFIED values were read on this tablet (read-only, 2026-12-24) or come from the doc named; SOURCE CLAIM values are reMarkable's published specs, not measured.",
+    "rows": [
+      {
+        "part": "Model",
+        "value": "reMarkable Paper Pro; the device tree says `reMarkable Ferrari`.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/device-tree/model)"
+      },
+      {
+        "part": "SoC",
+        "value": "NXP i.MX 8M Mini QuadLite (`MIMX8MM5`: four Cortex-A53 cores, video engine fused off), `fsl,imx8mm`, silicon revision 1.0.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (device tree; /sys/devices/soc0); docs/hardware.md section 2.1 (variant fuse, read-only, 2026-12-25)"
+      },
+      {
+        "part": "CPU",
+        "value": "4 x Arm Cortex-A53 (r0p4) at 600, 1,200 or 1,800 MHz (schedutil); Armv8 crypto extensions (AES, SHA1, SHA2, PMULL).",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/cpuinfo; cpufreq)"
+      },
+      {
+        "part": "GPU",
+        "value": "Vivante GC600 revision 4653 (NXP calls the 3D core GCNanoUltra), OpenGL ES 2.0 through Mesa's etnaviv.",
+        "status": "VERIFIED",
+        "source": "docs/hardware.md section 2.3 (etnaviv and eglinfo with omarkable's GPU kernel, 2026-12-25)"
+      },
+      {
+        "part": "GPU in use",
+        "value": "None: `gpu@38000000` is `disabled` in the stock device tree and no GPU driver is bound. omarkable renders in software (pixman, Qt Quick software). omarkable's `omarkable-gpu` kernel (full mode) turns it on; it stays off by default because it measured slower for the panel.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (device tree; /sys/bus/platform/drivers); docs/rootfs.md; docs/hardware.md section 2.3"
+      },
+      {
+        "part": "RAM",
+        "value": "2 GB LPDDR4.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "RAM seen by Linux",
+        "value": "2,016 MiB in the device tree memory node; 1,962 MiB `MemTotal`, 128 MiB of it a CMA pool.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (device tree; /proc/meminfo)"
+      },
+      {
+        "part": "Storage",
+        "value": "eMMC, part `TY2964` (manufacturer id 0x70, Kingston), 58.3 GiB (62.6 GB); sold as 64 GB, about 46 GB free for the user.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/block/mmcblk0); reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro) for the 46 GB"
+      },
+      {
+        "part": "Display",
+        "value": "11.8 in Canvas Color display (custom stack on E Ink Gallery 3), 4:3, 229 ppi, color, 12 ms latency.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "Resolution",
+        "value": "2160 x 1620; reMarkable's engine framebuffer is 1620 x 2160 portrait, RGB32, on `/dev/dri/card0`.",
+        "status": "VERIFIED",
+        "source": "docs/bridge.md; tablet read 2026-12-24 (/dev/dri)"
+      },
+      {
+        "part": "Front light",
+        "value": "Reading light `rm_frontlight`, levels 0 to 2047; Settings steps it by 10 %.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/class/backlight); docs/rootfs.md"
+      },
+      {
+        "part": "Touch",
+        "value": "Elan touch controller, multitouch (`ABS_MT_SLOT`, `ABS_MT_PRESSURE`, `ABS_MT_TOOL_TYPE`), raw range 2064 x 2832.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/bus/input/devices); docs/rootfs.md"
+      },
+      {
+        "part": "Pen",
+        "value": "Elan marker input: pressure, hover distance, tilt X and Y, tip, eraser and button events; raw range 11,180 x 15,340.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/bus/input/devices); docs/rootfs.md"
+      },
+      {
+        "part": "Pen pressure",
+        "value": "4,096 levels; palm rejection.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "Pen battery",
+        "value": "Reported as `elants-marker-battery` and `nfc-marker-battery`; the tablet carries NFC charger firmware.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/class/power_supply); docs/full-mode.md"
+      },
+      {
+        "part": "Keyboard",
+        "value": "Type Folio `rM_Keyboard` (vendor id 0x2edd): Caps Lock LED, backlight `rm_keyboard_backlight` 0 to 255. No Left Meta and no F keys; the reMarkable key is Right Meta.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/bus/input/devices; /sys/class/backlight); docs/rootfs.md"
+      },
+      {
+        "part": "Cover sensor",
+        "value": "Hall effect sensors report the folio cover (`SW_LID`).",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/proc/bus/input/devices)"
+      },
+      {
+        "part": "Wi-Fi and Bluetooth",
+        "value": "NXP IW61x combo chip on SDIO (`0471:0205`, driver `wlan_sdio`, firmware `sd_w61x`). Bluetooth firmware is on the tablet, but stock 3.29.1.0 registers no Bluetooth device.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/class/net/wlan0; /lib/firmware/nxp; /sys/class/bluetooth)"
+      },
+      {
+        "part": "Wi-Fi bands",
+        "value": "2.4 GHz and 5 GHz; WPA2 and WPA3 personal, WPA2 enterprise.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "Battery",
+        "value": "Lithium-ion, 5,030 mAh at 4 V; up to 2 weeks per charge, 90 days standby, 0 to 90 % in 90 minutes.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "Battery as read",
+        "value": "MAX1726x fuel gauge (`max1726x_battery`) with a MAX77963 charger; the gauge's learned full charge reads 5,655 mAh.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/class/power_supply)"
+      },
+      {
+        "part": "USB",
+        "value": "USB-C port (Type-C class `port0`), two ChipIdea USB controllers; over the cable the tablet is a USB Ethernet gadget (RNDIS and CDC ECM) at 10.11.99.1.",
+        "status": "VERIFIED",
+        "source": "tablet read 2026-12-24 (/sys/class/typec; /sys/class/udc); docs/SPEC.md"
+      },
+      {
+        "part": "Connectors and buttons",
+        "value": "USB 2.0 Type-C port, accessory port (Type Folio), power button.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      },
+      {
+        "part": "Security hardware",
+        "value": "CAAM crypto unit and OP-TEE keep the home encryption key; Developer Mode leaves secure boot `unlocked`.",
+        "status": "VERIFIED",
+        "source": "docs/full-mode.md"
+      },
+      {
+        "part": "Size and weight",
+        "value": "196.6 x 274.1 x 5.1 mm, 525 g.",
+        "status": "SOURCE CLAIM",
+        "source": "reMarkable spec page (support.remarkable.com, About reMarkable Paper Pro)"
+      }
+    ],
+    "partitions": {
+      "title": "eMMC partition layout",
+      "status": "VERIFIED",
+      "source": "docs/full-mode.md; tablet read 2026-12-24 (/proc/partitions)",
+      "columns": [
+        "Device",
+        "Name",
+        "Size",
+        "Content"
+      ],
+      "rows": [
+        [
+          "`mmcblk0p1`",
+          "`data`",
+          "100 MiB",
+          "boot-reason files, OP-TEE secure storage"
+        ],
+        [
+          "`mmcblk0p2`",
+          "`root_a`",
+          "4 GiB",
+          "stock OS 3.29.1.0, running"
+        ],
+        [
+          "`mmcblk0p3`",
+          "`root_b`",
+          "4 GiB",
+          "the previous stock release (the vendor's fallback); full mode's slot"
+        ],
+        [
+          "`mmcblk0p4`",
+          "`swap`",
+          "1.6 GiB",
+          "encrypted swap, stock hibernation images"
+        ],
+        [
+          "`mmcblk0p5`",
+          "`home`",
+          "48.7 GiB",
+          "encrypted home: notebooks, settings, and light mode"
+        ],
+        [
+          "`mmcblk0boot0`",
+          "none",
+          "4 MiB",
+          "bootloader for slot a"
+        ],
+        [
+          "`mmcblk0boot1`",
+          "none",
+          "4 MiB",
+          "bootloader for slot b, plus the read-only persist area"
+        ]
+      ]
+    }
+  },
+  "readings": {
+    "title": "Read on the tablet for this page",
+    "when": "2026-12-24 23:24 EST, stock OS 3.29.1.0, a light session running, read-only commands",
+    "items": [
+      {
+        "what": "RAM",
+        "value": "MemTotal 2,009,204 kB; MemAvailable 1,465,080 kB; CmaTotal 131,072 kB",
+        "how": "free, /proc/meminfo"
+      },
+      {
+        "what": "Swap",
+        "value": "/dev/zram0 981,056 kB; /dev/dm-1 1,572,860 kB; 85,792 kB used",
+        "how": "/proc/swaps"
+      },
+      {
+        "what": "Stock-side processes",
+        "value": "25 stock services 42,751 kB PSS; reMarkable-only among them 13,065 kB; omarkable-panel 96,839 kB",
+        "how": "/proc/*/root and /proc/*/smaps_rollup"
+      },
+      {
+        "what": "Disk",
+        "value": "/home 46.3G, 13.5G used, 32.3G free; light root 5,806 MiB",
+        "how": "df -h, du -sxm"
+      },
+      {
+        "what": "Boot",
+        "value": "323 ms kernel + 7.265 s userspace",
+        "how": "systemd-analyze"
+      },
+      {
+        "what": "CPU",
+        "value": "4 cores, CPU part 0xd03 (Cortex-A53), max 1,800,000 kHz, schedutil",
+        "how": "/proc/cpuinfo, cpufreq"
+      },
+      {
+        "what": "Kernel",
+        "value": "6.12.49+git-imx8mm-ferrari-geadc2c7b4701; no /dev/net/tun, /dev/loop-control or /dev/fuse",
+        "how": "uname -r, ls"
+      },
+      {
+        "what": "Hardware",
+        "value": "model, SoC, memory node, GPU status, eMMC size and partitions, input devices, backlights, Wi-Fi device, power supplies, USB ports",
+        "how": "device tree, /sys/devices/soc0, /proc/partitions, /proc/bus/input/devices, /sys/class/{backlight,net,power_supply,typec,udc}"
+      },
+      {
+        "what": "Auto-update",
+        "value": "no `AutoUpdate` line in xochitl.conf (the stock default applies)",
+        "how": "grep, read-only"
+      }
+    ]
+  },
+  "footer": "Generated by tools/render-modes.py from docs/modes.json; edit the JSON, then run the script. omarkable.org"
+}

@@ -1,0 +1,84 @@
+#!/usr/bin/bash
+# omarkable-session-booted: the desktop session when this root is the booted system (full mode),
+# run as root by omarkable-session.service. Same session as light mode's `omarkable _run`:
+# seatd, sway as the session user (headless output + libinput), then the panel bridge on the
+# display runtime copied by bridge/device/collect-vendor.sh. Any of the three exiting ends the
+# session with an error, and systemd restarts it; sway exiting with 0 (menu: Exit) ends it cleanly.
+# Not yet run on a booted slot (light mode is what has been tested); paths can be overridden in
+# /etc/omarkable/booted.env:
+#   OMK_VENDOR_DIR   collect-vendor.sh --copy destination (vendor/lib, vendor/bin/devconfig)
+#   OMK_PANEL_BIN    the bridge binary
+set -u
+S=/usr/local/share/omarkable
+STATE=/var/lib/omarkable/state
+U=omk
+UID_OMK=1000
+OMK_VENDOR_DIR=/usr/lib/omarkable/vendor
+OMK_PANEL_BIN=/usr/lib/omarkable/panel/omarkable-panel
+OMK_ROTATE=90
+OMK_PANEL_ARGS=""
+# shellcheck disable=SC1091
+[ -f /etc/omarkable/booted.env ] && . /etc/omarkable/booted.env
+# Only the keys the bridge needs; the sway settings come from omarkable-session-conf.
+if [ -r "$STATE/session.conf" ]; then
+  r=$(sed -n 's/^[[:space:]]*OMK_ROTATE=\([0-9]*\).*/\1/p' "$STATE/session.conf" | tail -n 1)
+  [ -n "$r" ] && OMK_ROTATE=$r
+  a=$(sed -n 's/^[[:space:]]*OMK_PANEL_ARGS=["'\'']\{0,1\}\([A-Za-z0-9 =_.-]*\).*/\1/p' "$STATE/session.conf" | tail -n 1)
+  [ -n "$a" ] && OMK_PANEL_ARGS=$a
+fi
+mkdir -p "$STATE/logs" /run/omarkable
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+RUNDIR=/run/user/$UID_OMK
+mkdir -p "$RUNDIR" && chown "$UID_OMK:$UID_OMK" "$RUNDIR" && chmod 0700 "$RUNDIR"
+"$S/libexec/omarkable-session-conf" > /etc/omarkable/session.conf.new && mv -f /etc/omarkable/session.conf.new /etc/omarkable/session.conf
+lang=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | head -n 1)
+
+pids=()
+cleanup() { for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done; wait; }
+trap cleanup EXIT
+trap 'exit 143' INT TERM
+
+rm -f /run/seatd.sock
+seatd -g seat -l info >> "$STATE/logs/seatd.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 1 20); do [ -S /run/seatd.sock ] && break; sleep 0.25; done
+[ -S /run/seatd.sock ] || { log "seatd did not start"; exit 1; }
+
+rm -f "$RUNDIR"/wayland-* "$RUNDIR"/sway-ipc.*
+# A D-Bus session bus for the session (Omarchy Shell's notifications, tray, portals), as in light mode.
+dbus=""; [ -x /usr/bin/dbus-run-session ] && dbus="dbus-run-session --"
+# shellcheck disable=SC2086
+setpriv --reuid=$U --regid=$U --init-groups -- env -i -C /home/$U HOME=/home/$U USER=$U LOGNAME=$U SHELL=/usr/bin/bash \
+  LANG="${lang:-C.UTF-8}" NO_AT_BRIDGE=1 GTK_A11Y=none PATH=/usr/local/sbin:/usr/local/bin:/usr/bin XDG_RUNTIME_DIR="$RUNDIR" \
+  XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway TERMINAL=foot OMARCHY_PATH=/usr/share/omarchy \
+  WLR_BACKENDS=headless,libinput WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 \
+  LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock $dbus sway >> "$STATE/logs/sway.log" 2>&1 &
+sway_pid=$!
+pids+=("$sway_pid")
+sock=""
+for _ in $(seq 1 60); do
+  for s in "$RUNDIR"/wayland-[0-9]; do [ -S "$s" ] && sock=$s; done
+  [ -n "$sock" ] && break
+  kill -0 "$sway_pid" 2>/dev/null || break
+  sleep 0.5
+done
+[ -n "$sock" ] || { log "sway did not start"; exit 1; }
+log "sway up on $sock"
+
+# The bridge on the copied stock runtime (docs/bridge.md "Full mode"); it writes
+# /run/omarkable/panel-ready after the first refresh.
+# shellcheck disable=SC2086
+PATH=$OMK_VENDOR_DIR/bin:/usr/bin XDG_RUNTIME_DIR=$RUNDIR WAYLAND_DISPLAY=$sock \
+  "$OMK_VENDOR_DIR/lib/ld-linux-aarch64.so.1" --library-path "$OMK_VENDOR_DIR/lib" \
+  "$OMK_PANEL_BIN" --vendor "$OMK_VENDOR_DIR/lib" --rotate "$OMK_ROTATE" $OMK_PANEL_ARGS >> "$STATE/logs/panel.log" 2>&1 &
+panel_pid=$!
+pids+=("$panel_pid")
+log "panel bridge started (pid $panel_pid)"
+
+while :; do
+  if ! kill -0 "$sway_pid" 2>/dev/null; then rc=0; wait "$sway_pid" || rc=$?; log "sway exited ($rc)"; [ "$rc" = 0 ] && exit 0; exit 1; fi
+  if ! kill -0 "$panel_pid" 2>/dev/null; then log "panel bridge exited"; exit 1; fi
+  if ! kill -0 "${pids[0]}" 2>/dev/null; then log "seatd exited"; exit 1; fi
+  sleep 1
+done

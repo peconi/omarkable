@@ -1,0 +1,16 @@
+# omarkable full mode: the start's "desktop on the panel" point. Pulled in by omarkable-session.service
+# (Wants=); done once the session has written /run/omarkable/panel-ready, that is once the panel bridge
+# has visibly driven the panel. omarkable-boot-ok is ordered after it, so the acknowledgement starts only
+# with the desktop on the panel (and still checks everything itself). The session stays a plain service
+# that is active from its first moment, as everything that asks `systemctl is-active` expects.
+# docs/full-mode.md section 4a.
+[Unit]
+Description=omarkable: the desktop is on the panel
+Documentation=file:///usr/share/doc/omarkable/full-mode.md
+After=omarkable-session.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omarkable/full/session-ready
+TimeoutStartSec=6min

@@ -1,0 +1,2542 @@
+#!/usr/bin/python3
+"""omarkable-theme: e-ink themes for the Omarchy Shell session.
+
+Every theme comes in two variants, and the color level picks one (state/session.conf OMK_COLOR: off
+means paper, any other level color):
+
+  paper  grayscale-safe: white page, black text, no meaning in hue alone, no light-gray text, flat
+         fills only (the panel draws fast updates in black and white with ordered dithering, so a
+         tinted page or a gray text color turns into dots)
+  color  the same page and text, plus a muted accent and terminal palette the color panel
+         reproduces (the bridge draws color only where the color level puts a zone)
+
+The themes are omarkable's own (rootfs/themes/omarkable.toml) and a curated set of Omarchy's
+(rootfs/themes/*.toml name the upstream folder): their palettes are derived on the tablet from
+upstream's colors.toml, so no upstream file is copied into omarkable. Each becomes an Omarchy theme
+folder in ~/.config/omarchy/themes/<folder> (colors.toml, a few shell.toml sections, its
+backgrounds), switched with Omarchy's own omarchy-theme-set; omarkable's parts (wallpaper, terminal
+colors, GTK selection colors, lock screen, app grid, bar accent) follow from
+~/.local/state/omarkable/theme/current.json.
+
+  omarkable-theme list                    id, folder, installed or missing, name
+  omarkable-theme current                 the current theme as JSON
+  omarkable-theme install [--quiet]       write every theme folder (the variant of the color level);
+                                          set the omarkable theme once on a new profile; fast when
+                                          nothing changed
+  omarkable-theme set NAME [--variant V]  switch live (NAME: id, folder or name); V auto|paper|color
+  omarkable-theme variant [auto|paper|color]  the current theme again in the variant of the color level
+  omarkable-theme sync                    omarkable's own parts only (Omarchy's theme-set hook)
+  omarkable-theme refresh                 the current theme's art again (after a branding style change)
+  omarkable-theme art ID VARIANT          after a switch: the chosen background first (shown the moment it is
+                                          made), then its portrait file and the lock screens, then a prebuild
+  omarkable-theme background [current|list|next|prev|set NAME]
+                                          the current theme's backgrounds, Omarchy's way: the user's
+                                          own pictures, then the theme's; next shows the next one
+  omarkable-theme backgrounds build [ID ...|all] [--variant paper|color|both] [--offline]
+                                          make every background up front (Omarchy's own stills
+                                          from the installed package; the brand wallpapers)
+  omarkable-theme backgrounds credits     every picture with its credit and license
+  omarkable-theme backgrounds prebuild    make every background file ahead of time, on idle CPU only
+                                          (resumable; exits at once while another one runs; log:
+                                          ~/.local/state/omarkable/theme/backgrounds.log)
+  omarkable-theme backgrounds kick        start that prebuild detached (as the session user when root
+                                          runs it: the pacman hook after omarchy-themes-backgrounds changes)
+  omarkable-theme bar-tone top SIZE TEXT BACKGROUND [--background FILE] [--screen WxH]
+                                          a Transparent bar's glyph color over the shown wallpaper:
+                                          #ffffff on a dark strip, #000000 on a light one (the
+                                          omarchy-bar-text-color shim; prints TEXT when it cannot tell)
+  omarkable-theme bar-mark FILE           a white copy of a black bar picture (the logo over a dark strip)
+  omarkable-theme palette ID VARIANT      print the generated colors.toml (tests)
+  omarkable-theme menu-rows               the Omarchy menu rows for Style > Theme (JSONC lines)
+  omarkable-theme size                    bytes per installed theme folder
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11 (host tests on an old macOS python)
+    tomllib = None
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SHARE = os.environ.get("OMK_SHARE") or os.path.normpath(os.path.join(HERE, ".."))
+SRC = os.environ.get("OMK_THEMES_SRC") or os.path.join(SHARE, "themes")
+OP = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
+# omarchy-theme-set and its helpers read $OMARCHY_PATH (templates, browser policy) and fail without it,
+# leaving current/theme without btop.theme, foot.ini and shell.toml; agents and tools run this from
+# shells without the session's environment, so the commands started here get the default.
+os.environ["OMARCHY_PATH"] = OP
+BRAND = os.environ.get("OMK_BRANDING_DIR") or os.path.join(SHARE, "branding")
+STATE_CONF = os.environ.get("OMK_STATE_CONF") or "/var/lib/omarkable/state/session.conf"
+HOME = os.path.expanduser("~")
+USER_THEMES = os.path.join(HOME, ".config", "omarchy", "themes")
+OMARCHY_CURRENT = os.path.join(HOME, ".local", "state", "omarchy", "current")
+STATE = os.environ.get("OMK_THEME_STATE") or os.path.join(HOME, ".local", "state", "omarkable", "theme")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+CTL = os.path.join(RUN, "omarkable-panel.ctl")
+MARK = "omarkable-variant"   # in every folder this tool writes (theme-set copies only non-hidden files)
+GEN_VERSION = "1"
+QUIET = False
+
+WHITE, BLACK = "#ffffff", "#000000"
+BRAND_ACCENT = "#678549"   # the green in branding/dist/*-accent*.png
+LAND, PORT = (2160, 1620), (1620, 2160)
+ANSI = ("red", "green", "yellow", "blue", "magenta", "cyan")
+
+
+def slurp(path, binary=False):
+    with open(path, "rb" if binary else "r") as f:
+        return f.read()
+
+
+def say(*a):
+    if not QUIET:
+        print("omarkable-theme:", *a, file=sys.stderr)
+
+
+# ------------------------------------------------------------------------------------ color math
+
+def hex_rgb(h):
+    h = h.strip().lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def rgb_hex(c):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(v * 255))) for v in c)
+
+
+def _lin(v):
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _gam(v):
+    return 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+
+def oklch(h):
+    r, g, b = (_lin(v) for v in hex_rgb(h))
+    l_ = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    m_ = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    s_ = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    A = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    B = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    import math
+    return L, math.hypot(A, B), math.degrees(math.atan2(B, A)) % 360
+
+
+def _from_oklch(L, C, H):
+    import math
+    A, B = C * math.cos(math.radians(H)), C * math.sin(math.radians(H))
+    l_ = (L + 0.3963377774 * A + 0.2158037573 * B) ** 3
+    m_ = (L - 0.1055613458 * A - 0.0638541728 * B) ** 3
+    s_ = (L - 0.0894841775 * A - 1.2914855480 * B) ** 3
+    r = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_
+    g = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_
+    b = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_
+    return r, g, b
+
+
+def from_oklch(L, C, H):
+    """sRGB hex for an OKLCH color, chroma reduced until it fits the gamut."""
+    for _ in range(40):
+        lin = _from_oklch(L, C, H)
+        if all(-1e-4 <= v <= 1.0001 for v in lin):
+            return rgb_hex(_gam(max(0.0, min(1.0, v))) for v in lin)
+        C *= 0.92
+    return rgb_hex(_gam(max(0.0, min(1.0, v))) for v in _from_oklch(L, 0, H))
+
+
+def luminance(h):
+    r, g, b = (_lin(v) for v in hex_rgb(h))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def spread(h):
+    """Largest channel difference in 0..255: the bridge treats a pixel as color above 24."""
+    c = [round(v * 255) for v in hex_rgb(h)]
+    return max(c) - min(c)
+
+
+def tone(h, L, cmin, cmax, min_contrast=0.0, min_spread=0):
+    """The hue of h at lightness L, chroma clamped to [cmin, cmax]; darker until it has min_contrast
+    on white, more chroma until the bridge sees color (min_spread)."""
+    _, C, H = oklch(h)
+    C = max(cmin, min(cmax, C)) if C > 0.02 else 0.0
+    out = from_oklch(L, C, H)
+    while min_contrast and contrast(out, WHITE) < min_contrast and L > 0.2:
+        L -= 0.01
+        out = from_oklch(L, C, H)
+    while min_spread and spread(out) <= min_spread and C < 0.25 and C > 0:
+        C += 0.01
+        out = from_oklch(L, C, H)
+    return out
+
+
+# ------------------------------------------------------------------------------------ definitions
+
+def _strip_comment(ln):
+    out, q = [], False
+    for ch in ln:
+        if ch == '"':
+            q = not q
+        elif ch == "#" and not q:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def read_toml(path):
+    """TOML with tomllib; on an older Python the subset our files and colors.toml use (sections,
+    arrays of tables, strings, numbers, booleans, arrays of strings or numbers)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if tomllib:
+        return tomllib.loads(data.decode("utf-8"))
+    root = cur = {}
+    for ln in data.decode("utf-8").splitlines():
+        ln = _strip_comment(ln)
+        if not ln:
+            continue
+        m = re.match(r"^\[\[([A-Za-z0-9_-]+)\]\]$", ln)
+        if m:
+            cur = {}
+            root.setdefault(m.group(1), []).append(cur)
+            continue
+        m = re.match(r"^\[([A-Za-z0-9_-]+)\]$", ln)
+        if m:
+            cur = root.setdefault(m.group(1), {})
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", ln)
+        if not m:
+            raise ValueError("cannot read line: %s" % ln)
+        cur[m.group(1)] = json.loads(m.group(2))
+    return root
+
+
+def definitions():
+    defs = []
+    for p in sorted(glob.glob(os.path.join(SRC, "*.toml"))):
+        try:
+            d = read_toml(p)
+        except (OSError, ValueError) as e:
+            say("skipping %s: %s" % (p, e))
+            continue
+        d["id"] = os.path.basename(p)[:-5]
+        d.setdefault("folder", d["id"])
+        d.setdefault("name", d["id"])
+        d.setdefault("order", 50)
+        d["_src"] = p
+        defs.append(d)
+    return sorted(defs, key=lambda d: (d["order"], d["id"]))
+
+
+def find_def(name, defs=None):
+    n = (name or "").strip().lower()
+    for d in defs or definitions():
+        if n in (d["id"], d["folder"], d["name"].lower()):
+            return d
+    return None
+
+
+def upstream_colors_path(d):
+    return os.path.join(OP, "themes", d["upstream"], "colors.toml") if d.get("upstream") else None
+
+
+def source_colors(d):
+    """The palette a theme is derived from: upstream's colors.toml, or the definition's [base]."""
+    if d.get("upstream"):
+        p = upstream_colors_path(d)
+        if not os.path.isfile(p):
+            return None
+        raw = read_toml(p)
+    else:
+        raw = dict(d.get("base", {}))
+    c = {k: v for k, v in raw.items() if isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", v)}
+    for k in ANSI:
+        c.setdefault("bright_" + k, c.get(k, BLACK))
+    c.setdefault("orange", c.get("red", BLACK))
+    c.setdefault("brown", c.get("orange", BLACK))
+    return c
+
+
+def palette(d, variant, src=None):
+    """The colors.toml values of a theme variant (a dict, ordered as written)."""
+    src = src if src is not None else source_colors(d)
+    if src is None:
+        return None
+    p = {"mode": "light"}
+    if variant == "paper":
+        accent = BLACK
+    else:
+        a = d.get("accent", "accent")
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", a):
+            accent = a.lower()
+        else:
+            accent = tone(src.get(a) or src.get("accent") or src.get("blue") or BRAND_ACCENT,
+                          0.52, 0.08, 0.14, min_contrast=3.0, min_spread=40)
+    p.update(accent=accent, selection=BLACK, selection_foreground=WHITE, selection_background=BLACK,
+             muted="#5c5c5c", background=WHITE, dark_background=WHITE, darker_background=WHITE,
+             lighter_background=WHITE, foreground=BLACK, dark_foreground="#5c5c5c", light_foreground=BLACK,
+             bright_foreground=BLACK)
+    for k in ANSI + ("orange", "brown"):
+        for pre in ("", "bright_") if k in ANSI else ("",):
+            s = src.get(pre + k) or src.get(k) or BLACK
+            if variant == "paper":
+                # Dark tones: solid strokes in the fast black-and-white mode; the hue stays for
+                # screenshots and apps, the panel shows them as near-black.
+                p[pre + k] = tone(s, 0.36 if pre else 0.30, 0.0, 0.06)
+            else:
+                # Muted tones the color panel reproduces, dark enough for text on white.
+                p[pre + k] = tone(s, 0.44 if pre else 0.50, 0.06, 0.13, min_contrast=4.5)
+    return p
+
+
+def colors_toml(d, variant, p):
+    lines = ["# %s, %s variant: generated by omarkable-theme from %s; do not edit (it is rewritten)."
+             % (d["name"], variant, ("Omarchy's %s theme" % d["upstream"]) if d.get("upstream") else "omarkable's own palette"),
+             'mode = "light"', ""]
+    for k, v in p.items():
+        if k != "mode":
+            lines.append('%s = "%s"' % (k, v))
+    return "\n".join(lines) + "\n"
+
+
+def ansi16(p):
+    """Terminal colors 0..15 (omarkable's convention: 0 black, 7 dark gray, 15 white, not upstream's
+    background and foreground, so black text stays readable on the white page)."""
+    return [BLACK, p["red"], p["green"], p["yellow"], p["blue"], p["magenta"], p["cyan"], "#5c5c5c",
+            "#444444", p["bright_red"], p["bright_green"], p["bright_yellow"], p["bright_blue"],
+            p["bright_magenta"], p["bright_cyan"], WHITE]
+
+
+def shell_sections(p, variant):
+    """shell.<section>.toml overrides (Omarchy's templates replace these sections whole): no
+    translucent fills or gradients; the menu's current row is underlined (black on paper, the accent
+    in color), its text stays black."""
+    fg, bg, acc = p["foreground"], p["background"], p["accent"]
+    mark = fg if variant == "paper" else acc
+    s = {}
+    s["hyprland"] = 'active-border = "%s"\nactive-border-foreground = "%s"\n' % (fg, fg)
+    s["bar"] = 'background = "%s"\nbackground-alpha = 1.0\ntext = "%s"\nactive = "%s"\n' % (
+        bg, fg, fg if variant == "paper" else p["red"])
+    s["controls"] = "".join('%s-color = "%s"\n%s-fill-alpha = 0\n%s-border = "%s"\n%s-border-width = %d\n%s-border-alpha = 1.0\n'
+                            % (k, fg, k, k, fg, k, w, k) for k, w in (("normal", 1), ("hover-cursor", 2), ("focus", 2), ("selected", 3)))
+    s["controls"] += "pressed-fill-alpha = 0\nselection-fill-alpha = 1.0\n"
+    for sec in ("menu", "launcher"):
+        s[sec] = ('background = "%s"\nbackground-alpha = 1.0\ntext = "%s"\nborder = "%s"\nborder-alpha = 1.0\n'
+                  'scrim = "%s"\nscrim-alpha = 0\nselected-background = "%s"\nselected-background-alpha = 0\n'
+                  'selected-text = "%s"\nselected-border = "%s"\nselected-border-alpha = 1.0\n'
+                  'selected-border-width = "0 0 4 0"\n') % (bg, fg, fg, bg, bg, fg, mark)
+    for sec in ("popups", "notifications", "tooltip", "polkit"):
+        s[sec] = 'background = "%s"\nbackground-alpha = 1.0\ntext = "%s"\nborder = "%s"\nborder-alpha = 1.0\n' % (bg, fg, fg)
+    s["notifications"] += 'countdown = "%s"\n' % mark
+    s["polkit"] += 'text-error = "%s"\nborder-error = "%s"\nscrim = "%s"\nscrim-alpha = 0\naccent = "%s"\n' % (fg, fg, bg, mark)
+    s["image-picker"] = 'text = "%s"\nselected-border = "%s"\nselected-border-alpha = 1.0\nunselected-border = "%s"\nunselected-border-alpha = 1.0\n' % (fg, mark, fg)
+    return s
+
+
+def tmux_conf(p, d, variant):
+    """tmux's own lines on paper: the status line, session label, window list, messages, popups,
+    menus and copy-mode selection in the theme's black on white, the accent for the current window
+    and the status flags. Upstream Omarchy's ~/.config/tmux/tmux.conf names ANSI colors (the label
+    and the selection black on blue, the window list bright black), which assume ANSI 0 is the page
+    color; omarkable's palette keeps ANSI 0 black and its blue dark, so those lines came out black
+    on dark blue. /etc/tmux.conf (rootfs/config/tmux/tmux.conf) sources this file after the user's
+    config through tmux's hooks; everything else in upstream's file stays as it is."""
+    fg, bg, acc = p["foreground"], p["background"], p["accent"]
+    muted = p.get("muted", "#5c5c5c")
+    sel_bg, sel_fg = p.get("selection_background", fg), p.get("selection_foreground", bg)
+    name = (d or {}).get("name", "no omarkable theme")
+    lines = [
+        "# omarkable-theme: tmux on e-ink for %s (%s variant). Generated; rewritten on every theme switch." % (name, variant),
+        'set -g status-style "bg=%s,fg=%s"' % (bg, fg),
+        'set -g status-left "#[fg=%s,bg=%s,bold] [#S] #[nobold]"' % (fg, bg),
+        'set -g status-right "#[fg=%s,bold]#{?pane_in_mode,COPY ,}#{?client_prefix,PREFIX ,}#{?window_zoomed_flag,ZOOM ,}'
+        '#[fg=%s,nobold]#h "' % (acc, fg),
+        'set -g window-status-format "#[fg=%s,bg=%s] #I:#W "' % (fg, bg),
+        'set -g window-status-current-format "#[fg=%s,bg=%s,bold,underscore] #I:#W "' % (acc, bg),
+        'set -g pane-border-style "fg=%s"' % muted,
+        'set -g pane-active-border-style "fg=%s"' % acc,
+        'set -g message-style "bg=%s,fg=%s,bold"' % (bg, fg),
+        'set -g message-command-style "bg=%s,fg=%s,bold"' % (bg, fg),
+        'set -g mode-style "bg=%s,fg=%s"' % (sel_bg, sel_fg),
+        'set -g copy-mode-match-style "bg=%s,fg=%s,underscore"' % (bg, fg),
+        'set -g copy-mode-current-match-style "bg=%s,fg=%s"' % (sel_bg, sel_fg),
+        'set -g popup-style "bg=%s,fg=%s"' % (bg, fg),
+        'set -g popup-border-style "fg=%s"' % fg,
+        'set -g menu-style "bg=%s,fg=%s"' % (bg, fg),
+        'set -g menu-selected-style "bg=%s,fg=%s"' % (sel_bg, sel_fg),
+        'set -g menu-border-style "fg=%s"' % fg,
+        'setw -g clock-mode-colour "%s"' % acc,
+        # Upstream's prefix q reads ~/.config/tmux/tmux.conf again, which would bring its dark lines
+        # back: the same key and note, then this file again.
+        'bind -N "Reload configuration" q source-file ~/.config/tmux/tmux.conf \\; source-file -q %s \\; '
+        'display "Configuration reloaded"' % os.path.join(STATE, "tmux.conf"),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def tmux_apply(path):
+    """The style into every running tmux server of this user (the default socket), as Omarchy's
+    omarchy-theme-set-tmux restyles running sessions; nothing when no server runs."""
+    try:
+        if subprocess.run(["tmux", "list-sessions"], capture_output=True, timeout=5).returncode == 0:
+            subprocess.run(["tmux", "source-file", "-q", path], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def foot_ini(p, d, variant):
+    a = ansi16(p)
+    out = ["# omarkable-theme: terminal colors of %s (%s); rewritten on every theme change." % (d["name"], variant),
+           "[colors-light]", "alpha=1.0", "background=%s" % p["background"][1:], "foreground=%s" % p["foreground"][1:],
+           "selection-background=%s" % p["selection_background"][1:], "selection-foreground=%s" % p["selection_foreground"][1:]]
+    out += ["regular%d=%s" % (i, a[i][1:]) for i in range(8)] + ["bright%d=%s" % (i, a[i + 8][1:]) for i in range(8)]
+    return "\n".join(out) + "\n"
+
+
+def gtk_css(p, d, variant):
+    return ("/* omarkable-theme: %s (%s). Managed: rewritten on every theme change while this line is\n"
+            "   here; delete the line to keep your own edits. */\n"
+            "@define-color theme_selected_bg_color %s;\n@define-color theme_selected_fg_color %s;\n"
+            "@define-color accent_bg_color %s;\n@define-color accent_color %s;\n"
+            "selection, *:selected { background-color: %s; color: %s; }\n"
+            % (d["name"], variant, p["selection_background"], p["selection_foreground"],
+               p["accent"] if variant == "color" else BLACK, p["accent"] if variant == "color" else BLACK,
+               p["selection_background"], p["selection_foreground"]))
+
+
+# ------------------------------------------------------------------------------------ wallpapers
+
+def matrix_filters(accent):
+    """feColorMatrix filters that split a branding PNG (black, white and the brand green) into its
+    ink (black, alpha = ink coverage) and its accent parts (painted in this theme's accent): both
+    are linear in the pixel's red and green, so antialiased edges keep their coverage."""
+    ar, ag, _ = hex_rgb(BRAND_ACCENT)
+    kg = 1 / (ag - ar)                       # accent coverage = kg * (G - R)
+    ka = kg * (1 - ar)                       # ink coverage = 1 - R - ka * (G - R)
+    tr, tg, tb = hex_rgb(accent)
+    ink = "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  %.5f %.5f 0 0 1" % (ka - 1, -ka)
+    acc = "0 0 0 0 %.5f  0 0 0 0 %.5f  0 0 0 0 %.5f  %.5f %.5f 0 0 0" % (tr, tg, tb, -kg, kg)
+    return ('<filter id="ink" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">'
+            '<feColorMatrix type="matrix" values="%s"/></filter>'
+            '<filter id="acc" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">'
+            '<feColorMatrix type="matrix" values="%s"/></filter>' % (ink, acc))
+
+
+_ROLES = {}
+
+
+def brand_role(role):
+    """A branding file for the session's branding style (omarkable-brand), or None."""
+    if role not in _ROLES:
+        _ROLES[role] = _brand_role(role)
+    return _ROLES[role]
+
+
+def _brand_role(role):
+    env = dict(os.environ, OMK_BRANDING_DIR=BRAND, OMK_BRAND_PLAIN="1")
+    try:
+        r = subprocess.run([os.path.join(HERE, "omarkable-brand"), "file", role], capture_output=True,
+                           text=True, timeout=10, env=env)
+        p = r.stdout.strip()
+        return p if r.returncode == 0 and os.path.isfile(p) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def data_uri(path):
+    import base64
+    with open(path, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
+def rasterize(svg, out, w, h):
+    tool = shutil.which("rsvg-convert")
+    if not tool:
+        return False
+    tmp = out + ".svg.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        f.write(svg)
+    try:
+        r = subprocess.run([tool, "-w", str(w), "-h", str(h), "-b", "white", tmp, "-o", out + ".tmp"],
+                           capture_output=True, timeout=120)
+        if r.returncode != 0:
+            say("rsvg-convert failed: %s" % r.stderr.decode(errors="replace").strip()[:200])
+            return False
+        os.replace(out + ".tmp", out)
+        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        say("rsvg-convert: %s" % e)
+        return False
+    finally:
+        for f in (tmp, out + ".tmp"):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+
+
+ART = {  # art name: (branding role in paper, branding role in color, size)
+    "wallpaper-landscape": ("wallpaper", "wallpaper_accent", LAND),
+    "wallpaper-portrait": ("lockscreen_portrait", "lockscreen_portrait_accent", PORT),
+    "lock-landscape": ("lockscreen_landscape", "lockscreen_landscape_accent", LAND),
+    "lock-portrait": ("lockscreen_portrait", "lockscreen_portrait_accent", PORT),
+}
+
+
+def art_dir(d):
+    return os.path.join(USER_THEMES, d["folder"], "omarkable")
+
+
+_STYLE = []
+
+
+def brand_style():
+    """The branding style id (omarkable-brand style): the art is drawn from that style's files."""
+    if not _STYLE:
+        try:
+            r = subprocess.run([os.path.join(HERE, "omarkable-brand"), "style"], capture_output=True, text=True,
+                               timeout=10, env=dict(os.environ, OMK_BRANDING_DIR=BRAND))
+            _STYLE.append(re.sub(r"[^a-z0-9_-]", "", r.stdout.strip()) or "default")
+        except (OSError, subprocess.SubprocessError):
+            _STYLE.append("default")
+    return _STYLE[0]
+
+
+def art_path(d, variant, name):
+    return os.path.join(art_dir(d), "%s-%s-%s.png" % (variant, brand_style(), name))
+
+
+def draw_art(d, variant, name, p=None, src=None):
+    """One brand wallpaper or lock screen of a theme variant: the branding style's artwork with its
+    accent parts in the theme's accent (the theme's last background and its lock screens). Returns
+    the file, or the plain branding file when nothing needs drawing or rsvg-convert is missing."""
+    role_paper, role_color, (w, h) = ART[name]
+    src = src if src is not None else source_colors(d)
+    p = p or palette(d, variant, src)
+    plain = brand_role(role_paper)
+    accent_file = brand_role(role_color) if variant == "color" else None
+    if variant == "paper" or not accent_file:
+        return plain
+    if p["accent"].lower() == BRAND_ACCENT:
+        return accent_file
+    out = art_path(d, variant, name)
+    key = hashlib.sha256(("%s|%s|%s|%s" % (GEN_VERSION, p["accent"], accent_file,
+                                           os.path.getsize(accent_file))).encode()).hexdigest()[:16]
+    stamp = out + ".key"
+    try:
+        if os.path.isfile(out) and slurp(stamp).strip() == key:
+            return out
+    except OSError:
+        pass
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
+             "<defs>%s</defs>" % matrix_filters(p["accent"]), '<rect width="%d" height="%d" fill="#ffffff"/>' % (w, h)]
+    uri = data_uri(accent_file)
+    parts.append('<image href="%s" x="0" y="0" width="%d" height="%d" filter="url(#ink)"/>' % (uri, w, h))
+    parts.append('<image href="%s" x="0" y="0" width="%d" height="%d" filter="url(#acc)"/>' % (uri, w, h))
+    parts.append("</svg>")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if not rasterize("\n".join(parts), out, w, h):
+        return plain
+    with open(stamp, "w") as f:
+        f.write(key + "\n")
+    return out
+
+
+# ------------------------------------------------------------------------------------ backgrounds
+
+# The upstream themes' backgrounds are Omarchy's own stills: the files the installed package
+# omarchy-themes-backgrounds puts in /usr/share/omarchy/themes/<theme>/backgrounds/, in upstream's
+# order (name order, as omarchy-theme-bg-next cycles them). The list and every file's sha256 come
+# from pacman's database on the tablet (the package's mtree), so the backgrounds follow whatever
+# package version is installed and nothing of them is kept in omarkable's repository. Full mode's
+# slot leaves the picture files out (full/slim-paths.txt), so a file that is not on disk is taken
+# from the package in pacman's cache, else downloaded once from upstream's source repository at the
+# installed version's tag; either way it must match the sha256 pacman recorded, or it is left out.
+# The omarkable theme keeps omarkable's own brand wallpapers (branding/dist/bg-*.png).
+#
+#   paper  a careful grayscale (a channel mix, local contrast so shapes separate, a tone curve,
+#          light sharpening), then error diffusion to the panel's four gray states (ffmpeg's
+#          paletteuse, Floyd-Steinberg): the grain of a print, and nothing left for the engine's
+#          8x8 ordered dither to cross-hatch
+#   color  saturation and contrast raised for the color panel's small gamut, the same sharpening,
+#          kept smooth: the panel's engine dithers color itself through its calibrated lookup table
+#          to the pigment states, and a pre-dither to pure primaries turned grays purple
+#
+# The theme folder's backgrounds/ links the ready files of the current variant in cycling order;
+# `omarkable-theme background next` steps through them (Omarchy's bg-next, for swaybg).
+OMARCHY_BG_PKG = "omarchy-themes-backgrounds"
+OMARCHY_BG_SOURCE = "https://raw.githubusercontent.com/omacom/omarchy-themes-backgrounds/v%s/%s/%s"
+PACKAGED = os.environ.get("OMARCHY_PACKAGED_THEMES_PATH") or "/usr/share/omarchy/themes"
+PACMAN_DB = os.environ.get("OMK_PACMAN_DB") or "/var/lib/pacman"
+PACMAN_CACHE = os.environ.get("OMK_PACMAN_CACHE") or "/var/cache/pacman/pkg"
+BG_HOME = os.environ.get("OMK_BG_DIR") or os.path.join(HOME, ".local", "share", "omarkable", "backgrounds")
+BG_SRC = os.environ.get("OMK_BG_SRC") or os.path.join(HOME, ".cache", "omarkable", "backgrounds")
+BG_VERSION = "2"
+BG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+BG_BLEED = 96          # extra pixels on every side, so the local-contrast blur has no dark rim
+PAPER_GRAYS = (0, 85, 170, 255)   # the panel's four gray states (docs/hardware.md, "Color")
+OFFLINE = os.environ.get("OMK_BG_OFFLINE") == "1"
+# The prebuild: how many pictures it converts at once (each takes one core and up to about 200 MB).
+_JOBS = os.environ.get("OMK_BG_JOBS") or "2"
+PREBUILD_JOBS = max(1, int(_JOBS)) if _JOBS.isdigit() else 2
+SESSION_USER = os.environ.get("OMK_SESSION_USER") or "omk"
+SESSION_RUN = None      # the session user's runtime directory for the root-run kick (default /run/user/<uid>)
+BUSY = object()         # bg_render(wait=False): another process is making that file right now
+_omarchy_pkg_cache = {}
+# Light versions (the owner, 2026-12-27: "if any theme has 'something' that is mostly dark, let's
+# replace it with a light version ... photos like kanagawa and everforest can stay as they are").
+# A theme's `background_recipe` says light = "auto" (the default), "on" or "off", and lists upstream
+# files to force either way (light_on, light_off: "catppuccin/1-totoro", the file name without its
+# extension). "auto" looks at the original once on the tablet: a mostly dark picture (mean CIE L*
+# below LIGHT_DARK_L) that is a graphic or an illustration, not a photo (at least LIGHT_FLAT of its
+# neighboring pixels in a 160 px thumbnail differ by less than 1 L*: flat fills and smooth fades,
+# where a photo has grain and detail everywhere), gets the light version. Measured on the package
+# 2026.12.21-1: the logos on black, Mocha's Totoro, waves and eye, Tokyo Night's omakub, oma and
+# cityscape are L* 8 to 24 and flat 0.62 to 0.97; the darkest photos and paintings (Gruvbox's flower
+# basket L* 29 flat 0.56, Nord's night hawks L* 32, Everforest's treetops L* 41) and Tokyo Night's
+# bright sunset illustrations (L* 35 to 39) stay as they are.
+LIGHT_MODES = ("auto", "on", "off")
+LIGHT_DEFAULT = "auto"
+LIGHT_DARK_L = 30.0
+LIGHT_FLAT = 0.6
+LIGHT_KEYS = ("light", "light_ink", "light_mid", "light_paper", "light_tint")
+# light_gray: the light version in plain neutral grays, no tint and no hue (the owner on Catppuccin's
+# Totoro: "in light mode looks better if just light gray rather than a zombie funky looking fella").
+LIGHT_GRAY = {"light_ink": "#555555", "light_mid": "#a8a8a8", "light_paper": "#f2f2f2", "light_tint": 1.0}
+
+
+def omarchy_pkg():
+    """The installed omarchy-themes-backgrounds from pacman's local database: {"version", "license",
+    "files": {"<theme>/<file>": sha256}} with only the stills (no intros/ or loops/), or None."""
+    if "pkg" in _omarchy_pkg_cache:
+        return _omarchy_pkg_cache["pkg"]
+    out = None
+    base = os.path.join(PACMAN_DB, "local")
+    try:
+        dirs = sorted(x for x in os.listdir(base) if re.fullmatch(re.escape(OMARCHY_BG_PKG) + r"-[^-/]+-[^-/]+", x))
+    except OSError:
+        dirs = []
+    if dirs:
+        d = os.path.join(base, dirs[-1])
+        try:
+            desc = slurp(os.path.join(d, "desc"))
+        except OSError:
+            desc = ""
+        fields = {}
+        for block in desc.split("\n\n"):
+            ln = block.strip().splitlines()
+            if len(ln) >= 2 and re.fullmatch(r"%[A-Z]+%", ln[0]):
+                fields[ln[0].strip("%")] = ln[1:]
+        files = {}
+        try:
+            import gzip
+            with gzip.open(os.path.join(d, "mtree"), "rt", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    m = re.match(r"^\./usr/share/omarchy/themes/([a-z0-9-]+)/backgrounds/([A-Za-z0-9._-]+) .*\bsha256digest=([0-9a-f]{64})\b", ln)
+                    if m and m.group(2).lower().endswith(BG_EXT):
+                        files["%s/%s" % (m.group(1), m.group(2))] = m.group(3)
+        except (OSError, EOFError):
+            pass
+        ver = (fields.get("VERSION") or [""])[0]
+        if ver and files:
+            out = {"version": ver, "license": ", ".join(fields.get("LICENSE") or []) or "see the package",
+                   "files": files}
+    _omarchy_pkg_cache["pkg"] = out
+    return out
+
+
+def omarchy_backgrounds(theme):
+    """Omarchy's stills for an upstream theme folder, in upstream's (name) order: [(file, sha256 or None)].
+    From the installed package; without it, the files on disk (as upstream's own scripts find them)."""
+    pkg = omarchy_pkg()
+    if pkg:
+        return sorted((rel.split("/", 1)[1], sha) for rel, sha in pkg["files"].items() if rel.split("/", 1)[0] == theme)
+    base = os.path.join(PACKAGED, theme, "backgrounds")
+    try:
+        return [(f, None) for f in sorted(os.listdir(base))
+                if f.lower().endswith(BG_EXT) and os.path.isfile(os.path.join(base, f))]
+    except OSError:
+        return []
+
+
+def tidy_title(fname):
+    """A short name from an upstream file name: "0-liftoff.webp" -> "Liftoff"."""
+    stem = os.path.splitext(os.path.basename(fname))[0]
+    t = re.sub(r"[-_]+", " ", re.sub(r"^\d+[-_]", "", stem)).strip() or stem
+    return t[:1].upper() + t[1:]
+
+
+def bg_recipe(d):
+    """The theme's `background_recipe` table: numeric color_* and paper_* recipe keys applied to
+    every one of Omarchy's stills it shows (anything else in the table is ignored)."""
+    r = d.get("background_recipe")
+    if not isinstance(r, dict):
+        return {}
+    return {k: float(v) for k, v in r.items()
+            if re.fullmatch(r"(color|paper)_[a-z]+", str(k)) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def bg_light_conf(d):
+    """The theme's light setting: {"mode": auto|on|off, "files": {"<theme>/<file stem>": on|off|gray}}.
+    Anything but the three words reads as off."""
+    r = d.get("background_recipe")
+    r = r if isinstance(r, dict) else {}
+    mode = r.get("light", LIGHT_DEFAULT)
+    mode = mode if mode in LIGHT_MODES else "off"
+    files = {}
+    for key, val in (("light_off", "off"), ("light_on", "on"), ("light_gray", "gray")):
+        for x in r.get(key) or []:
+            if isinstance(x, str) and re.fullmatch(r"[a-z0-9-]+/[A-Za-z0-9._-]+", x):
+                files[x] = val
+    return {"mode": mode, "files": files}
+
+
+def bg_light_tint(d):
+    """The colors a light version is tinted toward, from the theme's own palette: a pale paper (its
+    light background, or its lightest tone made pale), its dark ink and a mid tone in its accent."""
+    src = source_colors(d) or {}
+    bg, fg = src.get("background", WHITE), src.get("foreground", BLACK)
+    lo, hi = sorted((bg, fg), key=luminance)
+    paper = hi if luminance(hi) > 0.75 else tone(hi, 0.96, 0.0, 0.025)
+    ink = lo if luminance(lo) < 0.12 else tone(lo, 0.34, 0.0, 0.06)
+    p = palette(d, "color", src) if src else None
+    mid = tone((p or {}).get("accent") or src.get("accent") or ink, 0.70, 0.05, 0.12)
+    return {"light_ink": ink.lower(), "light_mid": mid.lower(), "light_paper": paper.lower()}
+
+
+def _light_cache_path():
+    return os.path.join(BG_SRC, "light.json")
+
+
+def _light_id(bg):
+    sha = str(bg.get("sha256", "")).lower()
+    return sha[:16] if re.fullmatch(r"[0-9a-f]{64}", sha) else str(bg.get("omarchy", ""))
+
+
+def bg_light_measure(path):
+    """(mean CIE L*, share of flat neighbor pairs) of a picture, from a 160 px thumbnail."""
+    kind, mod = _img_backend()
+    if kind == "gdk":
+        pb = mod.Pixbuf.new_from_file_at_scale(path, 160, 160, True)
+        if pb.get_has_alpha():
+            pb = pb.composite_color_simple(pb.get_width(), pb.get_height(), mod.InterpType.BILINEAR, 255, 8,
+                                           0xffffff, 0xffffff)
+        w, h, rs, n, px = pb.get_width(), pb.get_height(), pb.get_rowstride(), pb.get_n_channels(), pb.get_pixels()
+        rows = [[(px[y * rs + x * n], px[y * rs + x * n + 1], px[y * rs + x * n + 2]) for x in range(w)] for y in range(h)]
+    elif kind == "pil":
+        im = mod.open(path).convert("RGB")
+        im.thumbnail((160, 160), mod.BILINEAR)
+        w, h = im.size
+        data = list(im.getdata())
+        rows = [data[y * w:(y + 1) * w] for y in range(h)]
+    else:
+        raise OSError("no image library (python-gobject with GdkPixbuf, or Pillow)")
+    lut = []
+    for v in range(256):
+        lut.append(_lin(v / 255.0))
+    total, flat, pairs = 0.0, 0, 0
+    for row in rows:
+        prev = None
+        for r, g, b in row:
+            y = 0.2126 * lut[r] + 0.7152 * lut[g] + 0.0722 * lut[b]
+            L = 116 * y ** (1 / 3.0) - 16 if y > 0.008856 else 903.3 * y
+            total += L
+            if prev is not None:
+                pairs += 1
+                flat += abs(L - prev) < 1.0
+            prev = L
+    return round(total / max(1, w * h), 2), round(flat / max(1, pairs), 4)
+
+
+def _light_cache():
+    try:
+        c = json.loads(slurp(_light_cache_path()))
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def bg_light_classify(bg, src):
+    """Measure an "auto" still's original once (kept in light.json beside the cached originals)."""
+    if bg.get("light") != "auto" or not src:
+        return
+    c = _light_cache()
+    key = _light_id(bg)
+    if key in c:
+        return
+    try:
+        c[key] = list(bg_light_measure(src))
+    except Exception as e:      # a picture the library cannot read (GLib.Error too): no light version
+        say("%s: %s" % (bg.get("omarchy"), e))
+        c[key] = [100.0, 0.0]
+    try:
+        c.update({k: v for k, v in _light_cache().items() if k not in c})
+        write(_light_cache_path(), json.dumps(c, indent=1, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def bg_light_verdict(m):
+    """auto's rule on (mean L*, flat share): a mostly dark graphic or illustration."""
+    return bool(m) and float(m[0]) < LIGHT_DARK_L and float(m[1]) >= LIGHT_FLAT
+
+
+def bg_light_on(bg):
+    """Whether a still gets the light version: True, False, or None ("auto" and its original not
+    measured yet; bg_light_classify does that when the file is made)."""
+    mode = bg.get("light")
+    if mode == "on":
+        return True
+    if mode != "auto":
+        return False
+    m = _light_cache().get(_light_id(bg))
+    return None if m is None else bg_light_verdict(m)
+
+
+def bg_effective(bg):
+    """The recipe a still is made with: the light keys only when it gets the light version, so a
+    still that stays as it is keeps the key (and the made file) it had before light versions."""
+    on = bg_light_on(bg)
+    out = {k: v for k, v in bg.items() if k not in LIGHT_KEYS}
+    if on is None:
+        out["light"] = "pending"
+    elif on:
+        out["light"] = 1
+        for k in LIGHT_KEYS[1:]:
+            if k in bg:
+                out[k] = bg[k]
+    return out
+
+
+def backgrounds(d):
+    """The theme's backgrounds in cycling order, each with its stem: Omarchy's own stills for an
+    upstream theme (their file stems, "1-kanagawa"; a set listed in `omarchy_backgrounds_also`
+    follows with its folder in front, "catppuccin-1-totoro"), the listed ones otherwise ("2-mark");
+    a theme without brand wallpapers of its own ends with the branding's wallpaper in its accent.
+    Every one gets a short title: omarkable's own "omarkable 1", "omarkable 2", ... ("omarkable"
+    when a theme has one), upstream's its file name tidied ("Liftoff"), numbered when two read alike."""
+    out = []
+    if d.get("omarchy_backgrounds") and d.get("upstream"):
+        pkg = omarchy_pkg()
+        lic = "%s (%s %s)" % (pkg["license"], OMARCHY_BG_PKG, pkg["version"]) if pkg else "Omarchy's (%s)" % OMARCHY_BG_PKG
+        extra = [x for x in (d.get("omarchy_backgrounds_also") or []) if isinstance(x, str) and re.fullmatch(r"[a-z0-9-]+", x)]
+        recipe = bg_recipe(d)
+        light = bg_light_conf(d)
+        tint = None
+        for theme in [d["upstream"]] + [x for x in extra if x != d["upstream"]]:
+            for fname, sha in omarchy_backgrounds(theme):
+                stem = os.path.splitext(fname)[0]
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", stem):
+                    continue
+                if theme != d["upstream"]:
+                    stem = "%s-%s" % (theme, stem)
+                b = dict(recipe)
+                b.update({"name": stem.lower(), "stem": stem, "omarchy": "%s/%s" % (theme, fname),
+                          "title": tidy_title(fname), "credit": "from Omarchy", "license": lic})
+                if sha:
+                    b["sha256"] = sha
+                rel = "%s/%s" % (theme, os.path.splitext(fname)[0])
+                mode = light["files"].get(rel, light["mode"])
+                if rel in (d.get("background_original") or []) and mode != "off":
+                    # `background_original`: upstream's still as it is first, under its own name (the
+                    # theme's default when it leads), then its light version right after it ("-light",
+                    # "Totoro light"). The owner, 2026-12-27, on Catppuccin: "make its default purple one
+                    # main, second would be gray version we create".
+                    out.append(dict(b))
+                    b.update({"name": b["name"] + "-light", "stem": b["stem"] + "-light", "copy": "light"})
+                if mode == "gray":
+                    b["light"] = "on"
+                    b.update(LIGHT_GRAY)
+                elif mode != "off":
+                    tint = tint or bg_light_tint(d)
+                    b["light"] = mode
+                    b.update(tint)
+                out.append(b)
+        # `background_first`: upstream files (without extension) the theme starts on, in that order
+        # (Catppuccin: Mocha's Totoro before Latte's color fade).
+        first = [x for x in (d.get("background_first") or []) if isinstance(x, str)]
+        rank = {x: i for i, x in enumerate(first)}
+        out.sort(key=lambda b: rank.get(os.path.splitext(b["omarchy"])[0], len(first)))
+    for i, bg in enumerate(d.get("background") or []):
+        if not isinstance(bg, dict) or not re.fullmatch(r"[a-z0-9-]+", str(bg.get("name", ""))):
+            continue
+        b = dict(bg)
+        b["stem"] = "%d-%s" % (i + 1, b["name"])
+        out.append(b)
+    if not any(b.get("brandart") or b.get("brand") for b in out):
+        # After Omarchy's own names in name order ("omarchy" < "omarkable"), as upstream lists files.
+        out.append({"name": "omarkable", "brandart": True, "stem": "omarkable",
+                    "title": "omarkable", "license": "MIT (omarkable)"})
+    own = [b for b in out if b.get("brand") or b.get("brandart")]
+    for i, b in enumerate(own):
+        b["title"] = "omarkable" if len(own) == 1 else "omarkable %d" % (i + 1)
+    seen = {}
+    for b in out:
+        if b.get("brand") or b.get("brandart"):
+            continue
+        t = tidy_title(b["omarchy"] if b.get("omarchy") else b["stem"]) + (" light" if b.get("copy") == "light" else "")
+        seen[t] = seen.get(t, 0) + 1
+        b["title"] = t if seen[t] == 1 else "%s %d" % (t, seen[t])
+    return out
+
+
+def bg_kind(bg):
+    for k in ("omarchy", "brand", "brandart"):
+        if bg.get(k):
+            return k
+    return None
+
+
+def bg_file(d, bg, variant, orient="landscape"):
+    """Where a background's file for a variant and orientation lives (it may not exist yet)."""
+    kind = bg_kind(bg)
+    if kind == "brand":
+        name = "%s-%s%s.png" % (bg["brand"], variant, "-portrait" if orient == "portrait" else "")
+        style_dir = os.path.dirname(brand_role("wallpaper") or os.path.join(BRAND, "x"))
+        for base in (style_dir, BRAND):
+            if os.path.isfile(os.path.join(base, name)):
+                return os.path.join(base, name)
+        return os.path.join(BRAND, name)
+    if kind == "brandart":
+        # draw_art's file: the branding's own (paper, or omarkable's green) or the recolored copy.
+        name = "wallpaper-landscape" if orient == "landscape" else "wallpaper-portrait"
+        if variant == "paper":
+            return brand_role(ART[name][0]) or ""
+        src = source_colors(d)
+        p = palette(d, variant, src) if src is not None else None
+        if p is None or p["accent"].lower() == BRAND_ACCENT:
+            return brand_role(ART[name][1]) or brand_role(ART[name][0]) or ""
+        return art_path(d, variant, name)
+    # Paper is dithered to four grays: PNG keeps it exact (and small); color stays a smooth JPEG.
+    return os.path.join(BG_HOME, d["id"], variant, "%s%s.%s" % (bg["stem"], "-portrait" if orient == "portrait" else "",
+                                                                "png" if variant == "paper" else "jpg"))
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _keep_if(tmp, want, cache, what):
+    """Move a fetched file into the cache when its sha256 is the one pacman recorded."""
+    got = _sha256(tmp)
+    if got != want:
+        say("%s: not the installed package's file (sha256 %s); left out" % (what, got[:16]))
+        return None
+    os.replace(tmp, cache)
+    return cache
+
+
+def _from_pkg_cache(pkg, rel, want, cache):
+    """The file out of the installed version's package in pacman's cache, if it is there."""
+    member = "usr/share/omarchy/themes/%s/backgrounds/%s" % tuple(rel.split("/", 1))
+    pkgs = sorted(glob.glob(os.path.join(PACMAN_CACHE, "%s-%s-*.pkg.tar*" % (OMARCHY_BG_PKG, pkg["version"]))))
+    pkgs = [p for p in pkgs if not p.endswith(".sig")]
+    if not pkgs:
+        return None
+    tmp = cache + ".part.%d" % os.getpid()
+    try:
+        if shutil.which("bsdtar"):
+            with open(tmp, "wb") as f:
+                r = subprocess.run(["bsdtar", "-xOf", pkgs[-1], member], stdout=f, stderr=subprocess.DEVNULL, timeout=300)
+            if r.returncode != 0:
+                return None
+        else:
+            import tarfile
+            with tarfile.open(pkgs[-1]) as t, t.extractfile(member) as src, open(tmp, "wb") as f:
+                shutil.copyfileobj(src, f)
+        return _keep_if(tmp, want, cache, os.path.basename(pkgs[-1]) + ":" + member)
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as e:
+        say("%s: %s" % (pkgs[-1], e))
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _from_url(url, want, cache):
+    tmp = cache + ".part.%d" % os.getpid()
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "omarkable-theme/2 (+https://omarkable.org)"})
+        with urllib.request.urlopen(req, timeout=90) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        return _keep_if(tmp, want, cache, url)
+    except (OSError, ValueError) as e:
+        say("%s: %s" % (url, e))
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def bg_source(bg, fetch=True):
+    """The original picture on this tablet: the installed package's file when it is on disk (and
+    matches pacman's sha256), else a checked copy in the cache, made from the package in pacman's
+    cache or (fetch set) downloaded from upstream's repository at the installed version's tag.
+    None when it cannot be had."""
+    if bg_kind(bg) != "omarchy":
+        return None
+    rel = bg["omarchy"]
+    theme, _, fname = rel.partition("/")
+    want = str(bg.get("sha256", "")).lower()
+    ondisk = os.path.join(PACKAGED, theme, "backgrounds", fname)
+    if not re.fullmatch(r"[0-9a-f]{64}", want):
+        # No database to check against: only the installed file itself will do.
+        return ondisk if os.path.isfile(ondisk) else None
+    if os.path.isfile(ondisk) and _sha256(ondisk) == want:
+        return ondisk
+    ext = os.path.splitext(fname)[1].lower() or ".img"
+    cache = os.path.join(BG_SRC, want[:16] + ext)
+    if os.path.isfile(cache):
+        return cache
+    pkg = omarchy_pkg()
+    if not pkg:
+        return None
+    os.makedirs(BG_SRC, exist_ok=True)
+    got = _from_pkg_cache(pkg, rel, want, cache)
+    if got or not fetch or OFFLINE:
+        return got
+    ver = re.sub(r"^\d+:", "", pkg["version"]).rsplit("-", 1)[0]
+    return _from_url(OMARCHY_BG_SOURCE % (ver, theme, fname), want, cache)
+
+
+def bg_prune(defs):
+    """Remove made files and cached originals that no theme lists any more (pictures a theme
+    dropped, a theme that is gone); only files named the way this tool names them."""
+    stems = {d["id"]: {b["stem"] for b in backgrounds(d)} for d in defs}
+    # Mid-upgrade pacman's entry for the package is briefly gone and the list falls back to the files
+    # on disk (none in full mode's slot): then an upstream theme's made files are kept as they are.
+    unread = omarchy_pkg() is None
+    upstream_ids = {d["id"] for d in defs if d.get("omarchy_backgrounds")}
+    try:
+        ids = os.listdir(BG_HOME)
+    except OSError:
+        ids = []
+    pat = re.compile(r"^(.+?)(-portrait)?\.(jpg|png)(\.key|\.bar)?$")
+    for tid in ids:
+        if unread and tid in upstream_ids:
+            continue
+        for v in ("paper", "color"):
+            ext = "png" if v == "paper" else "jpg"
+            vd = os.path.join(BG_HOME, tid, v)
+            try:
+                names = os.listdir(vd)
+            except OSError:
+                continue
+            for n in names:
+                m = pat.match(n)
+                if m and (m.group(1) not in stems.get(tid, ()) or m.group(3) != ext):
+                    try:
+                        os.unlink(os.path.join(vd, n))
+                    except OSError:
+                        pass
+            for x in (vd, os.path.join(BG_HOME, tid)):
+                try:
+                    os.rmdir(x)      # only when empty
+                except OSError:
+                    pass
+    if omarchy_pkg() is None:
+        return
+    keep = {b["sha256"][:16] for d in defs for b in backgrounds(d) if b.get("sha256")}
+    try:
+        names = os.listdir(BG_SRC)
+    except OSError:
+        names = []
+    for n in names:
+        m = re.match(r"^([0-9a-f]{16})\.[a-z]+$", n)
+        if m and m.group(1) not in keep:
+            try:
+                os.unlink(os.path.join(BG_SRC, n))
+            except OSError:
+                pass
+
+
+# Image backends: GdkPixbuf on the tablet (python-gobject, its loaders read JPEG and WebP), Pillow
+# on a computer (the host tests). Both crop and scale with a high-quality filter and write JPEG.
+def _img_backend():
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        return "gdk", GdkPixbuf
+    except (ImportError, ValueError):
+        pass
+    try:
+        from PIL import Image
+        return "pil", Image
+    except ImportError:
+        return None, None
+
+
+def _img_open(path):
+    kind, mod = _img_backend()
+    if kind == "gdk":
+        im = mod.Pixbuf.new_from_file(path)
+        if im.get_has_alpha():
+            im = im.composite_color_simple(im.get_width(), im.get_height(), mod.InterpType.NEAREST, 255, 8,
+                                           0xffffff, 0xffffff)
+        return kind, mod, im, im.get_width(), im.get_height()
+    if kind == "pil":
+        im = mod.open(path).convert("RGB")
+        return kind, mod, im, im.size[0], im.size[1]
+    raise OSError("no image library (python-gobject with GdkPixbuf, or Pillow)")
+
+
+def _img_scaled(img, box, size, out):
+    """The box (x0, y0, x1, y1 in source pixels) of an opened image, scaled to size, as PNG."""
+    kind, mod, im, sw, sh = img
+    x0, y0, x1, y1 = (max(0, box[0]), max(0, box[1]), min(sw, box[2]), min(sh, box[3]))
+    if kind == "gdk":
+        ix0, iy0 = int(x0), int(y0)
+        sub = im.new_subpixbuf(ix0, iy0, max(1, int(round(x1)) - ix0), max(1, int(round(y1)) - iy0))
+        sub.scale_simple(size[0], size[1], mod.InterpType.HYPER).savev(out, "png", [], [])
+    else:
+        im.resize(size, mod.LANCZOS, box=(x0, y0, x1, y1)).save(out, "PNG")
+
+
+def _img_jpeg(png, out, quality=92):
+    kind, mod = _img_backend()
+    if kind == "gdk":
+        mod.Pixbuf.new_from_file(png).savev(out, "jpeg", ["quality"], [str(quality)])
+    else:
+        mod.open(png).convert("RGB").save(out, "JPEG", quality=quality, subsampling=0, optimize=True)
+
+
+def _num(bg, key, default):
+    try:
+        return float(bg.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def tone_table(contrast=1.0, gamma=1.0, black=0.0, white=1.0, n=33):
+    """feFunc table values: levels (black, white), gamma, then an S-curve (contrast 1 = none, 1.5 =
+    a full smoothstep) that keeps pure black and white where they were."""
+    c = max(0.0, min(0.5, contrast - 1.0)) * 2
+    out = []
+    for i in range(n):
+        x = i / (n - 1)
+        y = (x - black) / max(1e-3, white - black)
+        y = max(0.0, min(1.0, y)) ** gamma
+        y = (1 - c) * y + c * y * y * (3 - 2 * y)
+        out.append("%.4f" % y)
+    return " ".join(out)
+
+
+def bg_filter(bg, variant, fid="f"):
+    """The SVG filter that makes the paper or color version (sRGB arithmetic, as the panel sees it)."""
+    pre = "paper_" if variant == "paper" else "color_"
+    local = _num(bg, pre + "local", 0.25 if variant == "paper" else 0.15)
+    sharpen = _num(bg, pre + "sharpen", 0.6)
+    contrast = _num(bg, pre + "contrast", 1.12 if variant == "paper" else 1.14)
+    gamma = _num(bg, pre + "gamma", 1.0)
+    black = _num(bg, pre + "black", 0.0)
+    white = _num(bg, pre + "white", 1.0)
+    f = ['<filter id="%s" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">' % fid]
+    last = "SourceGraphic"
+    if bg.get("light") == 1:
+        # The light version: every channel inverted, then the hue turned back half a circle, so
+        # lightness is inverted and the hue kept (a navy field becomes a pale blue paper, a light
+        # figure its dark outline); then blended toward the theme's own ink, mid tone and paper by
+        # the picture's lightness (in paper, those become grays).
+        ink, mid, paper = (hex_rgb(str(bg.get(k) or dflt)) for k, dflt in
+                           (("light_ink", BLACK), ("light_mid", "#808080"), ("light_paper", WHITE)))
+        t = max(0.0, min(1.0, _num(bg, "light_tint", 0.55)))
+        f.append('<feComponentTransfer in="%s" result="inv"><feFuncR type="table" tableValues="1 0"/>'
+                 '<feFuncG type="table" tableValues="1 0"/><feFuncB type="table" tableValues="1 0"/></feComponentTransfer>' % last)
+        f.append('<feColorMatrix in="inv" type="hueRotate" values="180" result="kept"/>')
+        row = "0.2126 0.7152 0.0722 0 0"
+        f.append('<feColorMatrix in="kept" type="matrix" values="%s %s %s 0 0 0 1 0" result="lum"/>' % (row, row, row))
+        f.append('<feComponentTransfer in="lum" result="duo">%s</feComponentTransfer>' % "".join(
+            '<feFunc%s type="table" tableValues="%.4f %.4f %.4f"/>' % (ch, ink[i], mid[i], paper[i])
+            for i, ch in enumerate("RGB")))
+        f.append('<feComposite in="kept" in2="duo" operator="arithmetic" k1="0" k2="%.4f" k3="%.4f" k4="0" result="light"/>'
+                 % (1 - t, t))
+        last = "light"
+    if local > 0:
+        f.append('<feGaussianBlur in="%s" stdDeviation="%g" result="big"/>' % (last, BG_BLEED / 3))
+        f.append('<feComposite in="%s" in2="big" operator="arithmetic" k1="0" k2="%.4f" k3="%.4f" k4="0" result="lc"/>'
+                 % (last, 1 + local, -local))
+        last = "lc"
+    if sharpen > 0:
+        f.append('<feGaussianBlur in="%s" stdDeviation="1.1" result="soft"/>' % last)
+        f.append('<feComposite in="%s" in2="soft" operator="arithmetic" k1="0" k2="%.4f" k3="%.4f" k4="0" result="sh"/>'
+                 % (last, 1 + sharpen, -sharpen))
+        last = "sh"
+    if variant == "paper":
+        mix = bg.get("paper_mix") or [0.30, 0.59, 0.11]
+        tot = sum(float(v) for v in mix) or 1.0
+        r, g, b = (float(v) / tot for v in mix[:3])
+        row = "%.4f %.4f %.4f 0 0" % (r, g, b)
+        f.append('<feColorMatrix in="%s" type="matrix" values="%s %s %s 0 0 0 1 0" result="gray"/>' % (last, row, row, row))
+        last = "gray"
+    else:
+        hue = _num(bg, "color_hue", 0.0)
+        if hue:
+            # A theme's own grade (`background_recipe`): turns hues the panel cannot show as meant
+            # toward ones it can (Everforest's cyan-gray fog, which the panel draws purple).
+            f.append('<feColorMatrix in="%s" type="hueRotate" values="%.1f" result="hue"/>' % (last, hue))
+            last = "hue"
+        f.append('<feColorMatrix in="%s" type="saturate" values="%.3f" result="sat"/>'
+                 % (last, _num(bg, "color_saturation", 1.55)))
+        last = "sat"
+    t = tone_table(contrast, gamma, black, white)
+    f.append('<feComponentTransfer in="%s"><feFuncR type="table" tableValues="%s"/><feFuncG type="table" tableValues="%s"/>'
+             '<feFuncB type="table" tableValues="%s"/></feComponentTransfer>' % (last, t, t, t))
+    f.append("</filter>")
+    return "".join(f)
+
+
+def bg_layout(bg, sw, sh, w, h):
+    """Source boxes for a background: (cover box, cover size) for the full-bleed picture and, for
+    fit = frame, (print box, print size, print position)."""
+    cx0, cy0, cx1, cy1 = (bg.get("crop") or [0, 0, 1, 1])[:4]
+    ax0, ay0, aw, ah = cx0 * sw, cy0 * sh, (cx1 - cx0) * sw, (cy1 - cy0) * sh
+    fx, fy = (bg.get("focus") or [0.5, 0.5])[:2]
+    zoom = max(1.0, _num(bg, "zoom", 1.0))
+    W, H = w + 2 * BG_BLEED, h + 2 * BG_BLEED
+    s = max(W / aw, H / ah) * zoom            # source pixels -> output pixels
+    bw, bh = W / s, H / s
+    bx0 = ax0 + max(0.0, min(aw - bw, fx * aw - bw / 2))
+    by0 = ay0 + max(0.0, min(ah - bh, fy * ah - bh / 2))
+    cover = ((bx0, by0, bx0 + bw, by0 + bh), (W, H))
+    if bg.get("fit") != "frame":
+        return cover, None
+    margin = int(_num(bg, "frame_margin", 110))
+    ps = min((w - 2 * margin) / aw, (h - 2 * margin) / ah)
+    pw, ph = int(round(aw * ps)), int(round(ah * ps))
+    return cover, ((ax0, ay0, ax0 + aw, ay0 + ah), (pw, ph), ((w - pw) // 2, (h - ph) // 2))
+
+
+def bg_svg(bg, variant, w, h, frame_box=None):
+    """The SVG that renders a prepared background (a.png: the full-bleed picture; b.png: the print
+    for fit = frame) at w x h."""
+    o = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h), "<defs>",
+         bg_filter(bg_effective(bg), variant, "f")]
+    if frame_box:
+        # The wall behind the print: the picture itself, very soft and pale, then the print with a
+        # thin keyline and a soft shadow.
+        wash = _num(bg, "frame_wash", 0.80 if variant == "paper" else 0.55)
+        o.append('<filter id="wall" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">'
+                 '<feGaussianBlur stdDeviation="120"/>%s'
+                 '<feComponentTransfer><feFuncR type="linear" slope="%.3f" intercept="%.3f"/>'
+                 '<feFuncG type="linear" slope="%.3f" intercept="%.3f"/><feFuncB type="linear" slope="%.3f" intercept="%.3f"/>'
+                 '</feComponentTransfer></filter>'
+                 % ('<feColorMatrix type="saturate" values="0"/>' if variant == "paper" else "",
+                    1 - wash, wash, 1 - wash, wash, 1 - wash, wash))
+        o.append('<filter id="shadow" x="-0.2" y="-0.2" width="1.4" height="1.4"><feGaussianBlur stdDeviation="18"/></filter>')
+    o.append("</defs>")
+    if frame_box:
+        (pw, ph), (px, py) = frame_box
+        o.append('<image href="a.png" x="%d" y="%d" width="%d" height="%d" preserveAspectRatio="none" filter="url(#wall)"/>'
+                 % (-BG_BLEED, -BG_BLEED, w + 2 * BG_BLEED, h + 2 * BG_BLEED))
+        o.append('<rect x="%d" y="%d" width="%d" height="%d" fill="#000000" fill-opacity="0.35" filter="url(#shadow)"/>'
+                 % (px + 6, py + 14, pw, ph))
+        o.append('<g filter="url(#f)"><image href="b.png" x="%d" y="%d" width="%d" height="%d" preserveAspectRatio="none"/></g>'
+                 % (px, py, pw, ph))
+        o.append('<rect x="%d" y="%d" width="%d" height="%d" fill="none" stroke="#000000" stroke-opacity="0.55" stroke-width="2"/>'
+                 % (px - 1, py - 1, pw + 2, ph + 2))
+    else:
+        o.append('<g filter="url(#f)"><image href="a.png" x="%d" y="%d" width="%d" height="%d" preserveAspectRatio="none"/></g>'
+                 % (-BG_BLEED, -BG_BLEED, w + 2 * BG_BLEED, h + 2 * BG_BLEED))
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def bg_key(bg, variant, orient):
+    keep = {k: v for k, v in bg_effective(bg).items() if k not in ("title", "credit", "license", "page", "stem")}
+    dither = variant == "paper" and bool(shutil.which("ffmpeg"))
+    return hashlib.sha256(("%s|%s|%s|%s|%s" % (BG_VERSION, variant, orient, dither,
+                                              json.dumps(keep, sort_keys=True))).encode()).hexdigest()[:16]
+
+
+def palette_ppm(grays):
+    """A 16 x 16 palette image (ffmpeg's paletteuse takes 256 entries) of the gray levels, repeated."""
+    px = [grays[i % len(grays)] for i in range(256)]
+    return b"P6\n16 16\n255\n" + bytes(v for g in px for v in (g, g, g))
+
+
+def _dither_paper(png, out):
+    """Floyd-Steinberg to the panel's four gray states (ffmpeg's paletteuse); False without ffmpeg."""
+    if not shutil.which("ffmpeg"):
+        return False
+    pal = png + ".pal.ppm"
+    with open(pal, "wb") as f:
+        f.write(palette_ppm(PAPER_GRAYS))
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", png, "-i", pal, "-lavfi",
+                        "[0:v][1:v]paletteuse=dither=floyd_steinberg", "-frames:v", "1", "-f", "image2",
+                        "-c:v", "png", out], stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    if r.returncode != 0:
+        say("ffmpeg: %s" % r.stderr.decode(errors="replace").strip()[:200])
+        return False
+    return True
+
+
+def bg_ready(d, bg, variant, orient="landscape"):
+    """The background's file when it is there (and current), else None."""
+    kind = bg_kind(bg)
+    out = bg_file(d, bg, variant, orient)
+    if kind in ("brand", "brandart"):
+        return out if out and os.path.isfile(out) else None
+    try:
+        if os.path.isfile(out) and slurp(out + ".key").strip() == bg_key(bg, variant, orient):
+            return out
+    except OSError:
+        pass
+    return None
+
+
+def _file_lock(path, wait=True):
+    """An flock for one file being made (in the runtime directory), or None when wait is False and
+    another process holds it."""
+    import fcntl
+    os.makedirs(RUN, exist_ok=True)
+    f = open(os.path.join(RUN, "omarkable-bg-%s.lock" % hashlib.sha256(path.encode()).hexdigest()[:16]), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def bg_render(d, bg, variant, orient="landscape", fetch=True, wait=True):
+    """Make one background file (paper or color, landscape or portrait). Returns it, or None (BUSY
+    when wait is False and another process is making it). Only that one file is locked, so the
+    picture a switch waits for never queues behind a whole build."""
+    kind = bg_kind(bg)
+    if kind == "brand":
+        return bg_ready(d, bg, variant, orient)
+    if kind != "brandart":
+        done = bg_ready(d, bg, variant, orient)
+        if done:
+            return done
+    lk = _file_lock(bg_file(d, bg, variant, orient) or "%s/%s" % (d["id"], bg["stem"]), wait)
+    if lk is None:
+        return BUSY
+    try:
+        return _bg_make(d, bg, variant, orient, fetch)
+    finally:
+        lk.close()
+
+
+def _bg_make(d, bg, variant, orient, fetch):
+    kind = bg_kind(bg)
+    if kind == "brandart":
+        return draw_art(d, variant, "wallpaper-landscape" if orient == "landscape" else "wallpaper-portrait")
+    done = bg_ready(d, bg, variant, orient)
+    if done or kind == "brand":
+        return done
+    src = bg_source(bg, fetch=fetch)
+    if src and bg_light_on(bg) is None:
+        # First look at an "auto" still: measure it, then a file already made the same way stays.
+        bg_light_classify(bg, src)
+        done = bg_ready(d, bg, variant, orient)
+        if done:
+            return done
+    if not src or not shutil.which("rsvg-convert"):
+        return None
+    out = bg_file(d, bg, variant, orient)
+    w, h = LAND if orient == "landscape" else PORT
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix=".work-", dir=os.path.dirname(out))
+    t0 = time.time()
+    try:
+        img = _img_open(src)
+        cover, frame = bg_layout(bg, img[3], img[4], w, h)
+        if frame:
+            # The wall is blurred anyway: a quarter of the size is plenty.
+            box, (cw, ch) = cover
+            _img_scaled(img, box, (cw // 4, ch // 4), os.path.join(tmp, "a.png"))
+            _img_scaled(img, frame[0], frame[1], os.path.join(tmp, "b.png"))
+        else:
+            _img_scaled(img, cover[0], cover[1], os.path.join(tmp, "a.png"))
+        img = None
+        with open(os.path.join(tmp, "bg.svg"), "w") as f:
+            f.write(bg_svg(bg, variant, w, h, frame[1:] if frame else None))
+        r = subprocess.run(["rsvg-convert", "-w", str(w), "-h", str(h), "-b", "white", "bg.svg", "-o", "out.png"],
+                           cwd=tmp, capture_output=True, timeout=600)
+        if r.returncode != 0:
+            say("rsvg-convert: %s" % r.stderr.decode(errors="replace").strip()[:200])
+            return None
+        if variant == "paper":
+            if not _dither_paper(os.path.join(tmp, "out.png"), out + ".tmp"):
+                shutil.copyfile(os.path.join(tmp, "out.png"), out + ".tmp")   # smooth: the panel dithers it
+        else:
+            _img_jpeg(os.path.join(tmp, "out.png"), out + ".tmp")
+        os.replace(out + ".tmp", out)
+        with open(out + ".key", "w") as f:
+            f.write(bg_key(bg, variant, orient) + "\n")
+        try:
+            bar_profile(out)   # the bar's contrast reads this number at a switch (bar_tone_cmd)
+        except (OSError, ValueError):
+            pass
+        say("%s %s %s %s in %.1f s" % (d["id"], bg["stem"], variant, orient, time.time() - t0))
+        return out
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        say("%s %s: %s" % (d["id"], bg.get("stem"), e))
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------------- bar contrast
+# The owner, 2026-12-27: with the status bar Transparent the wallpaper shows through it, and over a
+# dark picture (Tokyo Night's rocket in space) black icons vanish. Upstream's bar already asks a
+# helper for the text color of a clear bar (omarchy-bar-text-color POSITION SIZE TEXT BACKGROUND,
+# run again whenever ~/.local/state/omarchy/current changes: a theme or a background switch), but
+# its script needs ImageMagick and hyprctl, so on the tablet it always answered the theme's text
+# color. rootfs/shims/omarchy-bar-text-color stands in for it and runs `omarkable-theme bar-tone`:
+# white (#ffffff) over a dark strip, black (#000000) over a light one. A Solid bar never asks
+# (upstream keeps the theme's text on the theme's page).
+#
+# The strip is measured in the made file that is shown (the current/background link: the paper or
+# color version), once per file: a profile of its top rows, 4 x 4 pixel cells averaged as the eye
+# averages the paper dither, each band of 4 rows as (mean luma, share of dark cells), kept next to
+# the file as <file>.bar (made with the file by the background build; measured on first use for a
+# file made before). A switch then only reads numbers: the bar's height at the output's scale picks
+# the bands. White wins when most of the strip is dark (or its mean is low), black when little of it
+# is dark and its mean is light; in between the last answer holds (hysteresis), so a picture right
+# at the line does not flip the bar back and forth.
+BAR_PROFILE_ROWS = 320        # top rows profiled (a bar up to 320 panel pixels tall)
+BAR_BLOCK = 4                 # cells of 4 x 4 picture pixels
+BAR_DARK_CELL = 0.40          # a cell darker than this (sRGB luma, 0 black .. 1 white) is dark
+BAR_WHITE_WHEN = (0.60, 0.33)   # dark share at least, or mean at most: white glyphs
+BAR_BLACK_WHEN = (0.40, 0.47)   # dark share at most and mean at least: black glyphs
+BAR_TONE_HEX = {"dark": "#ffffff", "light": "#000000"}
+
+
+def bar_profile(path, save=True):
+    """The top rows of a picture as bands of BAR_BLOCK rows: [mean luma, dark share] each, cached in
+    <path>.bar while the picture is unchanged (size and mtime)."""
+    st = os.stat(path)
+    stamp = "%d:%d" % (st.st_size, st.st_mtime_ns)
+    side = path + ".bar"
+    try:
+        c = json.loads(slurp(side))
+        if isinstance(c, dict) and c.get("stamp") == stamp and c.get("block") == BAR_BLOCK and c.get("bands"):
+            return c
+    except (OSError, ValueError):
+        pass
+    kind, mod, im, w, h = _img_open(path)
+    rows = max(BAR_BLOCK, min(h, BAR_PROFILE_ROWS) // BAR_BLOCK * BAR_BLOCK)
+    cw, ch = max(1, w // BAR_BLOCK), max(1, rows // BAR_BLOCK)
+    if kind == "gdk":
+        small = im.new_subpixbuf(0, 0, w, min(h, rows)).scale_simple(cw, ch, mod.InterpType.TILES)
+        data, stride, n = small.get_pixels(), small.get_rowstride(), small.get_n_channels()
+    else:
+        small = im.crop((0, 0, w, min(h, rows))).resize((cw, ch), mod.BOX)
+        data, stride, n = small.tobytes(), cw * 3, 3
+    im = small = None
+    bands = []
+    for y in range(ch):
+        o = y * stride
+        total = dark = 0.0
+        for x in range(o, o + cw * n, n):
+            v = (0.299 * data[x] + 0.587 * data[x + 1] + 0.114 * data[x + 2]) / 255.0
+            total += v
+            dark += v < BAR_DARK_CELL
+        bands.append([round(total / cw, 4), round(dark / cw, 4)])
+    c = {"stamp": stamp, "w": w, "h": h, "block": BAR_BLOCK, "bands": bands}
+    if save:
+        try:
+            write(side, json.dumps(c, separators=(",", ":")) + "\n")
+        except OSError:
+            pass   # a picture in a folder we cannot write: measured each time
+    return c
+
+
+def bar_strip(c, screen_w, screen_h, bar):
+    """(mean luma, dark share) of what a top bar `bar` logical pixels tall covers on a screen_w x
+    screen_h (logical) output that shows the picture filled (swaybg: scaled to cover, centered),
+    or None."""
+    w, h, blk, bands = c["w"], c["h"], c["block"], c["bands"]
+    if min(w, h, screen_w, screen_h, bar) <= 0:
+        return None
+    s = max(screen_w / float(w), screen_h / float(h))     # logical pixels per picture pixel
+    y0 = (h * s - screen_h) / 2.0 / s
+    y1 = y0 + bar / s
+    b0 = int(y0 // blk)
+    b1 = max(b0 + 1, int(-(-y1 // blk)))
+    got = bands[b0:b1]
+    if not got:
+        return None
+    return (sum(b[0] for b in got) / len(got), sum(b[1] for b in got) / len(got))
+
+
+def bar_tone(mean, dark, prev=None):
+    """"dark" (white glyphs) or "light" (black glyphs) for a strip; between the two thresholds the
+    previous answer stays."""
+    if dark >= BAR_WHITE_WHEN[0] or mean <= BAR_WHITE_WHEN[1]:
+        return "dark"
+    if dark <= BAR_BLACK_WHEN[0] and mean >= BAR_BLACK_WHEN[1]:
+        return "light"
+    if prev in ("dark", "light"):
+        return prev
+    return "dark" if dark >= 0.5 or mean < 0.40 else "light"
+
+
+def bar_mark(src):
+    """A white copy of a black bar picture (the logo button over a dark strip), kept in the runtime
+    folder per picture: Qt's software renderer on the tablet cannot tint it live."""
+    st = os.stat(src)
+    key = hashlib.sha256(("%s|%d|%d" % (src, st.st_size, st.st_mtime_ns)).encode()).hexdigest()[:12]
+    out = os.path.join(RUN, "omarkable-mark-white-%s.png" % key)
+    if os.path.isfile(out):
+        return out
+    kind, mod = _img_backend()
+    if kind == "gdk":
+        pb = mod.Pixbuf.new_from_file(src)
+        if not pb.get_has_alpha():
+            pb = pb.add_alpha(False, 0, 0, 0)
+        w, h, rs, n = pb.get_width(), pb.get_height(), pb.get_rowstride(), pb.get_n_channels()
+        px = bytearray(pb.get_pixels())
+        for y in range(h):
+            for x in range(y * rs, y * rs + w * n, n):
+                px[x] = px[x + 1] = px[x + 2] = 255
+        from gi.repository import GLib
+        mod.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(px)), mod.Colorspace.RGB, True, 8, w, h, rs).savev(
+            out + ".tmp", "png", [], [])
+    elif kind == "pil":
+        im = mod.open(src).convert("RGBA")
+        white = mod.new("RGBA", im.size, (255, 255, 255, 255))
+        white.putalpha(im.split()[3])
+        white.save(out + ".tmp", "PNG")
+    else:
+        raise OSError("no image library (python-gobject with GdkPixbuf, or Pillow)")
+    os.replace(out + ".tmp", out)
+    return out
+
+
+def _sway_screen():
+    """The first active output's logical size (sway's rect: rotation and scale applied), or None."""
+    try:
+        r = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], capture_output=True, text=True, timeout=5)
+        for o in json.loads(r.stdout or "[]"):
+            if o.get("active") and o.get("rect"):
+                return o["rect"]["width"], o["rect"]["height"]
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+        pass
+    return None
+
+
+def bar_tone_cmd(a):
+    """omarkable-theme bar-tone POSITION SIZE TEXT BACKGROUND [--background FILE] [--screen WxH]
+    [--spans ...]: upstream's omarchy-bar-text-color arguments; prints the glyph color, or TEXT
+    (upstream's own fallback) when it cannot tell."""
+    opts, pos = {}, []
+    i = 0
+    while i < len(a):
+        if a[i] in ("--background", "--screen", "--spans"):
+            opts[a[i]] = a[i + 1] if i + 1 < len(a) else ""
+            i += 2
+        else:
+            pos.append(a[i])
+            i += 1
+    text = pos[2] if len(pos) > 2 and re.fullmatch(r"#[0-9A-Fa-f]{6}", pos[2]) else "#000000"
+    answer = text
+    try:
+        if len(pos) < 2 or pos[0] != "top" or not pos[1].isdigit():
+            raise ValueError("measures a top bar only")
+        pic = opts.get("--background") or os.path.realpath(os.path.join(OMARCHY_CURRENT, "background"))
+        m = re.fullmatch(r"(\d+)x(\d+)", opts.get("--screen", ""))
+        screen = (int(m.group(1)), int(m.group(2))) if m else _sway_screen()
+        if not screen or not os.path.isfile(pic):
+            raise ValueError("no screen or picture")
+        got = bar_strip(bar_profile(pic), screen[0], screen[1], int(pos[1]))
+        if got is None:
+            raise ValueError("empty strip")
+        last = os.path.join(RUN, "omarkable-bar-tone")
+        try:
+            prev = slurp(last).strip()
+        except OSError:
+            prev = None
+        tone = bar_tone(got[0], got[1], prev)
+        if tone != prev:
+            try:
+                write(last, tone + "\n")
+            except OSError:
+                pass
+        answer = BAR_TONE_HEX[tone]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    print(answer)
+    return 0
+
+
+def bg_choices_path():
+    return os.path.join(STATE, "backgrounds.json")
+
+
+def bg_chosen_stem(d):
+    """The remembered choice (a stem or a path). A stem whose number no longer fits (the theme's list
+    was reordered or shortened since) means the same picture at its new number."""
+    try:
+        want = json.loads(slurp(bg_choices_path())).get(d["id"])
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(want, str) and want and not os.path.isabs(want):
+        stems = [b["stem"] for b in backgrounds(d)]
+        if want not in stems:
+            name = re.sub(r"^\d+-", "", want)
+            return next((s for s in stems if re.sub(r"^\d+-", "", s) == name), want)
+    return want
+
+
+def bg_remember(d, stem):
+    try:
+        c = json.loads(slurp(bg_choices_path()))
+        if not isinstance(c, dict):
+            c = {}
+    except (OSError, ValueError):
+        c = {}
+    c[d["id"]] = stem
+    write(bg_choices_path(), json.dumps(c, indent=1, sort_keys=True) + "\n")
+
+
+def user_backgrounds(d):
+    """The user's own pictures for this theme (~/.config/omarchy/backgrounds/<folder>/, as Omarchy)."""
+    base = os.path.join(HOME, ".config", "omarchy", "backgrounds", d["folder"])
+    try:
+        return sorted(os.path.join(base, f) for f in os.listdir(base)
+                      if f.lower().endswith(BG_EXT) and os.path.isfile(os.path.join(base, f)))
+    except OSError:
+        return []
+
+
+def bg_cycle(d, variant):
+    """What `background next` steps through, in Omarchy's order (the user's pictures, then the
+    theme's): (stem or path, landscape file) for every one that is ready in this variant."""
+    out = [(p, p) for p in user_backgrounds(d)]
+    for bg in backgrounds(d):
+        f = bg_ready(d, bg, variant)
+        if f:
+            out.append((bg["stem"], f))
+    return out
+
+
+def bg_current(d, variant, fallback=False):
+    """(landscape file, portrait file or None, stem or path) of the theme's chosen background (the
+    user's choice, else its default, else its first), or Nones while it is not made yet: the switch
+    then shows the theme's paper color and the picture the moment it is made, never another one
+    first. With fallback, the first other one that is ready (a picture that cannot be had)."""
+    bgs = backgrounds(d)
+    want = bg_chosen_stem(d)
+    if want and os.path.isabs(want) and os.path.isfile(want):
+        return want, None, want
+    first = bg_wanted(d)
+    order = [first] + ([bg for bg in bgs if bg["stem"] != first["stem"]] if fallback else [])
+    for bg in order:
+        land = bg_ready(d, bg, variant)
+        if land:
+            return land, bg_ready(d, bg, variant, "portrait"), bg["stem"]
+    return None, None, None
+
+
+def link_backgrounds(d, variant):
+    """The theme folder's backgrounds/: one link per ready background of the variant, in cycling
+    order (absolute links: omarchy-theme-set copies the folder elsewhere)."""
+    t = os.path.join(USER_THEMES, d["folder"], "backgrounds")
+    os.makedirs(t, exist_ok=True)
+    want = {}
+    for bg in backgrounds(d):
+        f = bg_ready(d, bg, variant)
+        if f:
+            want["%s%s" % (bg["stem"], os.path.splitext(f)[1])] = f
+    for old in os.listdir(t):
+        if old not in want:
+            try:
+                os.unlink(os.path.join(t, old))
+            except OSError:
+                pass
+    for name, f in want.items():
+        link(os.path.join(t, name), f)
+    return want
+
+
+def bg_wanted(d):
+    """The background a theme should show: the user's last choice, else its default, else its first."""
+    bgs = backgrounds(d)
+    want = bg_chosen_stem(d)
+    for bg in bgs:
+        if bg["stem"] == want:
+            return bg
+    for bg in bgs:
+        if bg["name"] == d.get("default_background"):
+            return bg
+    return bgs[0]
+
+
+def bg_build(d, variants, fetch=True, chosen_first=True):
+    """Make every background of a theme for the variants (the chosen one first, landscape and
+    portrait; the others landscape). Returns the number of files that are ready."""
+    bgs = backgrounds(d)
+    want = bg_wanted(d)["stem"]
+    if chosen_first:
+        bgs = sorted(bgs, key=lambda b: b["stem"] != want)
+    n = 0
+    for v in variants:
+        for bg in bgs:
+            for orient in (("landscape", "portrait") if bg["stem"] == want else ("landscape",)):
+                if bg_render(d, bg, v, orient, fetch=fetch):
+                    n += 1
+    return n
+
+
+# ------------------------------------------------------------------------------------ state
+
+def read_conf():
+    c = {}
+    try:
+        with open(STATE_CONF, encoding="utf-8") as f:
+            for ln in f:
+                m = re.match(r"""\s*([A-Z0-9_]+)=["']?([^"'\n]*)""", ln)
+                if m:
+                    c[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return c
+
+
+def wanted_variant(arg="auto"):
+    if arg in ("paper", "color"):
+        return arg
+    return "paper" if read_conf().get("OMK_COLOR", "wallpaper") in ("", "off") else "color"
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    tmp = path + ".omk-new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return True
+
+
+def link(path, target):
+    if os.path.islink(path) and os.readlink(path) == target:
+        return
+    tmp = path + ".omk-new"
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    os.symlink(target, tmp)
+    os.replace(tmp, path)
+
+
+def current_name():
+    try:
+        with open(os.path.join(OMARCHY_CURRENT, "theme.name")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def materialize(d, variant, src=None, draw=True):
+    """Write a theme folder for a variant. Returns its palette, or None when the theme's upstream
+    palette is missing."""
+    src = src if src is not None else source_colors(d)
+    p = palette(d, variant, src)
+    if p is None:
+        return None
+    t = os.path.join(USER_THEMES, d["folder"])
+    write(os.path.join(t, MARK), "%s %s\n" % (d["id"], variant))
+    write(os.path.join(t, "colors.toml"), colors_toml(d, variant, p))
+    want = set()
+    for sec, body in shell_sections(p, variant).items():
+        fn = "shell.%s.toml" % sec
+        want.add(fn)
+        write(os.path.join(t, fn), "# omarkable-theme (%s variant)\n[%s]\n%s" % (variant, sec, body))
+    for old in glob.glob(os.path.join(t, "shell.*.toml")):
+        if os.path.basename(old) not in want:
+            os.unlink(old)
+    # Backgrounds of its own (the ready ones of this variant), so omarchy-theme-set never draws one
+    # with ImageMagick (slow here); at least the branding's wallpaper in the theme's accent.
+    if draw:
+        # Only the quick ones here (a picture takes about 17 s on the tablet, longer than the
+        # bridge hold of a switch): a chosen brand wallpaper at once; pictures come ready from the
+        # prebuild, or from the switch job right after (the paper color shows meanwhile).
+        want = bg_wanted(d)
+        if bg_kind(want) in ("brand", "brandart"):
+            bg_render(d, want, variant, fetch=False)
+    if not link_backgrounds(d, variant):
+        wp = brand_role("wallpaper")
+        if wp and os.path.isfile(wp):
+            link(os.path.join(t, "backgrounds", "omarkable.png"), wp)
+    return p
+
+
+def install(quiet=False):
+    defs = definitions()
+    variant = wanted_variant()
+    h = hashlib.sha256()
+    h.update(GEN_VERSION.encode() + variant.encode())
+    h.update(slurp(os.path.realpath(__file__), True))
+    for d in defs:
+        h.update(slurp(d["_src"], True))
+        up = upstream_colors_path(d)
+        if up and os.path.isfile(up):
+            h.update(slurp(up, True))
+    h.update(json.dumps(sorted(os.listdir(BRAND)) if os.path.isdir(BRAND) else []).encode())
+    stamp = os.path.join(STATE, "install.stamp")
+    key = h.hexdigest()
+    same = os.path.isfile(stamp) and slurp(stamp).strip() == key
+    if not same:
+        os.makedirs(USER_THEMES, exist_ok=True)
+        ours = set()
+        for d in defs:
+            if materialize(d, variant, draw=False) is None:
+                say("%s: Omarchy's %s theme is not installed; left out" % (d["name"], d.get("upstream")))
+                continue
+            ours.add(d["folder"])
+        # Folders this tool wrote for themes that are gone (marker inside, no definition now).
+        for m in glob.glob(os.path.join(USER_THEMES, "*", MARK)):
+            folder = os.path.basename(os.path.dirname(m))
+            if folder not in ours and current_name() != folder:
+                shutil.rmtree(os.path.dirname(m), ignore_errors=True)
+        write(stamp, key + "\n")
+        say("themes written (%s variant): %s" % (variant, ", ".join(sorted(ours))))
+    hook()
+    # Every background made ahead of time (after an install, an update or a new picture package):
+    # a switch then only points swaybg at a ready file.
+    bg_kick_if_missing(defs)
+    # The first time: omarkable's own theme (also over Omarchy's white, omarkable's earlier default).
+    first = os.path.join(STATE, "default-set")
+    if not os.path.exists(first) and current_name() in ("", "white") and find_def("omarkable", defs):
+        if not set_theme(find_def("omarkable", defs), variant, headless=not shell_running()):
+            return 1
+        write(first, time.strftime("%F %T") + "\n")
+    elif not os.path.exists(first):
+        write(first, "kept %s\n" % current_name())
+    else:
+        # The color level changed while no session ran: the current theme in the other variant.
+        cur = find_def(current_name(), defs)
+        try:
+            applied = slurp(os.path.join(OMARCHY_CURRENT, "theme", MARK)).split()[1]
+        except (OSError, IndexError):
+            applied = ""
+        if cur and applied != variant:
+            set_theme(cur, variant, headless=not shell_running())
+    return 0
+
+
+HOOK = """#!/bin/bash
+# omarkable: after Omarchy switches the theme (omarchy-theme-set, the menu), bring omarkable's own
+# parts along: wallpaper, terminal colors, lock screen, app grid. Managed by omarkable-theme.
+command -v omarkable-theme >/dev/null && omarkable-theme sync >/dev/null 2>&1
+exit 0
+"""
+
+
+def hook():
+    write(os.path.join(HOME, ".config", "omarchy", "hooks", "theme-set.d", "50-omarkable"), HOOK, 0o755)
+
+
+def shell_running():
+    try:
+        return subprocess.run(["pgrep", "-x", "quickshell"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ctl(cmd):
+    try:
+        fd = os.open(CTL, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, (cmd + "\n").encode())
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def sway(*cmd):
+    env = None
+    if not os.environ.get("SWAYSOCK"):
+        socks = sorted(glob.glob(os.path.join(RUN, "sway-ipc.*.sock")), key=lambda p: os.path.getmtime(p))
+        if socks:
+            env = dict(os.environ, SWAYSOCK=socks[-1])
+    try:
+        return subprocess.run(["swaymsg"] + list(cmd), capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def landscape_output():
+    r = sway("-t", "get_outputs", "-r")
+    try:
+        o = json.loads(r.stdout)[0]["current_mode"]
+        return o["width"] >= o["height"]
+    except (AttributeError, ValueError, IndexError, KeyError, TypeError):
+        return True
+
+
+def retint_terminals(colors):
+    """OSC color sequences to every running foot terminal (as omarchy-theme-set-foot does, with
+    omarkable's terminal palette instead of upstream's light-theme mapping)."""
+    osc = "".join("\033]4;%d;%s\007" % (i, c) for i, c in enumerate(colors["ansi"]))
+    osc += "\033]10;%s\007\033]11;%s\007\033]12;%s\007\033]17;%s\007\033]19;%s\007" % (
+        colors["foreground"], colors["background"], colors["foreground"], colors["selection_background"],
+        colors["selection_foreground"])
+    try:
+        pids = subprocess.run(["pgrep", "-x", "foot"], capture_output=True, text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return
+    seen = set()
+    for pid in pids:
+        for fdinfo in glob.glob("/proc/%s/fdinfo/*" % pid):
+            try:
+                with open(fdinfo) as f:
+                    m = re.search(r"^tty-index:\s*(\d+)", f.read(), re.M)
+            except OSError:
+                continue
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                try:
+                    with open("/dev/pts/" + m.group(1), "w") as t:
+                        t.write(osc)
+                except OSError:
+                    pass
+
+
+def wallpaper_cmd(d, p, files, land=True):
+    """sway's command for the wallpaper: the theme's file (made at the output's size, so fill draws
+    it pixel for pixel); for omarkable's theme whose chosen background is not made yet, the theme's
+    paper color (never another picture); for a theme that is not omarkable's, the branding style's."""
+    f = files.get("wallpaper" if land else "wallpaper_portrait")
+    if f and re.fullmatch(r"[A-Za-z0-9_./@-]+", f):
+        return "output * bg %s fill #ffffff" % f
+    if d:
+        bg = str(p.get("background") or "#ffffff")
+        return "output * bg %s solid_color" % (bg if re.fullmatch(r"#[0-9A-Fa-f]{6}", bg) else "#ffffff")
+    f = brand_role("wallpaper" if land else "lockscreen_portrait")
+    return "output * bg %s fill #ffffff" % f if f and re.fullmatch(r"[A-Za-z0-9_./@-]+", f) else None
+
+
+def sync(d=None, variant=None, wallpaper=True, fallback=False):
+    """omarkable's own parts for the current theme: state file, terminal colors, GTK, wallpaper."""
+    defs = definitions()
+    if d is None:
+        cur = current_name()
+        d = find_def(cur, defs)
+        if d and variant is None:
+            try:
+                variant = slurp(os.path.join(USER_THEMES, d["folder"], MARK)).split()[1]
+            except (OSError, IndexError):
+                variant = wanted_variant()
+    variant = variant or wanted_variant()
+    if d:
+        src = source_colors(d)
+        p = palette(d, variant, src)
+        files = {}
+        land, port, stem = bg_current(d, variant, fallback)
+        if land:
+            files["wallpaper"] = land
+        if port:
+            files["wallpaper_portrait"] = port
+        for name, key in (("lock-landscape", "lockscreen_landscape"), ("lock-portrait", "lockscreen_portrait")):
+            f = art_path(d, variant, name)
+            if os.path.isfile(f):
+                files[key] = f
+            elif variant == "color" and p["accent"].lower() == BRAND_ACCENT:
+                files[key] = brand_role(ART[name][1])   # the branding's own accent artwork
+            # else: the branding style's plain file (consumers fall back to it)
+        if land:
+            # Omarchy's own record of the background (omarchy-theme-bg-current and its picker).
+            try:
+                link(os.path.join(OMARCHY_CURRENT, "background"), land)
+                write(os.path.join(HOME, ".local", "state", "omarchy", "theme-backgrounds", d["folder"]), land + "\n")
+            except OSError:
+                pass
+        info = {"id": d["id"], "folder": d["folder"], "name": d["name"], "ours": True, "variant": variant,
+                "accent": p["accent"], "foreground": p["foreground"], "background": p["background"],
+                "files": files, "background": stem,
+                "lock_logo_role": "lockscreen_landscape_accent" if variant == "color" else "lockscreen_landscape"}
+        colors = dict(p, ansi=ansi16(p))
+    else:
+        cur = current_name()
+        info = {"id": cur, "folder": cur, "name": cur, "ours": False, "variant": "paper", "accent": BLACK,
+                "foreground": BLACK, "background": WHITE, "files": {}, "lock_logo_role": "lockscreen_landscape"}
+        p = {"foreground": BLACK, "background": WHITE, "selection_background": BLACK, "selection_foreground": WHITE,
+             "accent": BLACK}
+        colors = None
+    info["generation"] = int(time.time() * 1000)
+    old = {}
+    try:
+        old = json.loads(slurp(os.path.join(STATE, "current.json")))
+    except (OSError, ValueError):
+        pass
+    write(os.path.join(STATE, "foot.ini"), foot_ini(p, d, variant) if d else "# omarkable-theme: no omarkable theme active\n")
+    tmux_file = os.path.join(STATE, "tmux.conf")
+    write(tmux_file, tmux_conf(p, d, variant or "paper"))
+    tmux_apply(tmux_file)
+    css = os.path.join(HOME, ".config", "gtk-3.0", "gtk.css")
+    try:
+        mine = not os.path.exists(css) or slurp(css).startswith("/* omarkable-theme")
+    except OSError:
+        mine = False
+    if mine and d:
+        write(css, gtk_css(p, d, variant))
+    if colors:
+        retint_terminals(colors)
+    changed = {k: v for k, v in info.items() if k != "generation"} != {k: v for k, v in old.items() if k != "generation"}
+    if changed or not old:
+        write(os.path.join(STATE, "current.json"), json.dumps(info, indent=1, sort_keys=True) + "\n")
+    if wallpaper and read_conf().get("OMK_WALLPAPER", "") == "":
+        cmd = wallpaper_cmd(d, p, info["files"], landscape_output())
+        if cmd:
+            # Only when it changed: every `output bg` restarts swaybg, a panel update of its own.
+            f = cmd.split()[3]
+            sig = "%s %d" % (cmd, int(os.stat(f).st_mtime) if os.path.isfile(f) else 0)
+            last = os.path.join(RUN, "omarkable-theme.wallpaper")
+            try:
+                same = slurp(last) == sig
+            except OSError:
+                same = False
+            if not same:
+                sway(cmd)
+                write(last, sig)
+    return info
+
+
+def set_theme(d, variant, headless=False, hold=True):
+    t0 = time.time()
+    held = hold and not headless and os.environ.get("OMK_THEME_HOLD", "1") == "1" and ctl("hold 30")
+    try:
+        if materialize(d, variant) is None:
+            say("%s: Omarchy's %s theme is missing" % (d["name"], d.get("upstream")))
+            return False
+        env = dict(os.environ, OMARCHY_THEME_SKIP_BACKGROUND="1")
+        if headless:
+            env["OMARCHY_THEME_HEADLESS"] = "1"
+        try:
+            r = subprocess.run(["omarchy-theme-set", d["folder"]], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=120, env=env)
+            if r.returncode != 0:
+                say("omarchy-theme-set %s: %s" % (d["folder"], (r.stderr or r.stdout).strip()[:300]))
+        except (OSError, subprocess.SubprocessError) as e:
+            say("omarchy-theme-set: %s" % e)
+        sync(d, variant)
+    finally:
+        if held:
+            time.sleep(0.8)   # the shell redraws the bar after its theme IPC: into the held frame
+            ctl("release")
+    say("%s (%s) in %.1f s" % (d["name"], variant, time.time() - t0))
+    if not headless:
+        # The lock screens and the portrait wallpaper, after the switch is on screen.
+        subprocess.Popen([os.path.realpath(__file__), "art", d["id"], variant, "--then-sync"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    return True
+
+
+def size_of(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            fp = os.path.join(root, f)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return total
+
+
+def swap_in(d, variant, fallback=False):
+    """Show the current theme's chosen background now that it is made (with fallback: the first
+    one that is ready), as one held bridge frame. False when d is not the current theme, nothing is
+    ready or it is on screen already."""
+    if current_name() != d["folder"] or folder_variant(d) != variant:
+        return False
+    land = bg_current(d, variant, fallback)[0]
+    if not land:
+        return False
+    try:
+        if slurp(os.path.join(RUN, "omarkable-theme.wallpaper")).startswith("output * bg %s " % land):
+            return False
+    except OSError:
+        pass
+    held = os.environ.get("OMK_THEME_HOLD", "1") == "1" and ctl("hold 10")
+    try:
+        link_backgrounds(d, variant)
+        sync(d, variant, fallback=fallback)
+    finally:
+        if held:
+            time.sleep(1.5)   # swaybg starts again and decodes the picture into the held frame
+            ctl("release")
+    return True
+
+
+def switch_job(d, variant):
+    """After a switch, in the background: the chosen background first when the prebuild has not made
+    it yet (its file only: never waiting for another build) and on screen the moment it is made, then
+    its portrait file and the theme's lock screens, then a prebuild for everything else."""
+    want = bg_wanted(d)
+    if not bg_ready(d, want, variant):
+        made = bg_render(d, want, variant)
+        if current_name() == d["folder"]:
+            swap_in(d, variant, fallback=not made)
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    bg_render(d, want, variant, "portrait")
+    src = source_colors(d)
+    for name in ART:
+        draw_art(d, variant, name, None, src)
+    if current_name() == d["folder"]:
+        link_backgrounds(d, variant)
+        sync(d, variant)
+    kick_prebuild()
+
+
+def bg_missing(defs, current_variant=None):
+    """The background files not made yet as (def, background, variant, orientation), in the order the
+    prebuild makes them: every theme's chosen picture in the current variant (the current theme's
+    first), then in the other variant, the other pictures in the current variant, the chosen ones'
+    portrait files, the rest. Portrait files only of the chosen pictures (the others on demand)."""
+    cv = current_variant or wanted_variant()
+    ov = "paper" if cv == "color" else "color"
+    cur = current_name()
+    items = []
+    for d in defs:
+        if source_colors(d) is None:
+            continue
+        want = bg_wanted(d)["stem"]
+        for bg in backgrounds(d):
+            if bg_kind(bg) not in ("omarchy", "brandart"):
+                continue
+            chosen = bg["stem"] == want
+            for v in (cv, ov):
+                for o in (("landscape", "portrait") if chosen else ("landscape",)):
+                    if chosen:
+                        stage = {("landscape", cv): 0, ("landscape", ov): 1, ("portrait", cv): 3}.get((o, v), 5)
+                    else:
+                        stage = 2 if v == cv else 4
+                    items.append(((stage, d["folder"] != cur), d, bg, v, o))
+    items.sort(key=lambda t: t[0])
+    return [(d, bg, v, o) for _k, d, bg, v, o in items if not bg_ready(d, bg, v, o)]
+
+
+def pwd_entry():
+    import pwd
+    try:
+        return pwd.getpwnam(SESSION_USER)
+    except KeyError:
+        try:
+            return pwd.getpwuid(1000)
+        except KeyError:
+            return None
+
+
+def kick_prebuild():
+    """Start `backgrounds prebuild` detached (it exits at once while another one runs). Run by root
+    (the pacman hook), it starts it as the session user, and only while that user's session runs:
+    the next session start kicks it otherwise."""
+    argv = [sys.executable or "/usr/bin/python3", os.path.realpath(__file__), "backgrounds", "prebuild"]
+    env, preexec = dict(os.environ), None
+    if os.geteuid() == 0:
+        pw = pwd_entry()
+        if pw is None or pw.pw_uid == 0 or not os.path.isdir(pw.pw_dir):
+            return False
+        run = SESSION_RUN or "/run/user/%d" % pw.pw_uid
+        if not os.path.isdir(run):
+            return False
+        env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "XDG_RUNTIME_DIR": run,
+               "PATH": "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+        for k in ("OMK_SHARE", "OMARCHY_PATH", "OMK_BRANDING_DIR"):
+            if os.environ.get(k):
+                env[k] = os.environ[k]
+        uid, gid, name = pw.pw_uid, pw.pw_gid, pw.pw_name
+
+        def drop():
+            os.setgid(gid)
+            os.initgroups(name, gid)
+            os.setuid(uid)
+        preexec = drop
+    try:
+        subprocess.Popen(argv, env=env, preexec_fn=preexec, start_new_session=True, cwd="/", close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        say("prebuild: %s" % e)
+        return False
+    return True
+
+
+def bg_kick_if_missing(defs):
+    """kick_prebuild when any background file is not made yet (OMK_BG_PREBUILD=0: never)."""
+    if os.environ.get("OMK_BG_PREBUILD", "1") == "0" or not bg_missing(defs):
+        return False
+    return kick_prebuild()
+
+
+def idle_priority():
+    """Idle CPU only: SCHED_IDLE where the kernel has it (inherited by rsvg-convert and ffmpeg), and
+    nice 19. The prebuild then takes every core the session leaves free and yields the moment a
+    pen stroke, a key or a window needs one."""
+    try:
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    except (AttributeError, OSError):
+        pass
+    try:
+        os.nice(19 - os.nice(0))
+    except OSError:
+        pass
+
+
+def prebuild(defs, jobs=None, worker=False):
+    """Make every background file ahead of time (bg_missing's order; files already made are kept, so
+    a stopped run goes on where it was), PREBUILD_JOBS at a time (worker processes). The current
+    theme's chosen picture goes on screen the moment it is made. Then the lock screens of every
+    theme's color variant, the theme folders' links and the prune. Returns 0."""
+    import fcntl
+    lf = None
+    if not worker:
+        os.makedirs(RUN, exist_ok=True)
+        lf = open(os.path.join(RUN, "omarkable-theme-prebuild.lock"), "w")
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            say("prebuild: one runs already")
+            lf.close()
+            return 0
+    t0 = time.time()
+    kids = []
+    if not worker:
+        for _ in range(max(0, (jobs or PREBUILD_JOBS) - 1)):
+            try:
+                kids.append(subprocess.Popen([sys.executable or "/usr/bin/python3", os.path.realpath(__file__),
+                                              "backgrounds", "prebuild", "--worker"], stdin=subprocess.DEVNULL,
+                                             stderr=sys.stderr if hasattr(sys.stderr, "fileno") else None))
+            except OSError as e:
+                say("prebuild: %s" % e)
+    made = failed = 0
+    tried = set()
+    while True:
+        todo = [t for t in bg_missing(defs) if (t[0]["id"], t[1]["stem"], t[2], t[3]) not in tried]
+        if not todo:
+            break
+        progressed = False
+        for d, bg, v, o in todo:
+            r = bg_render(d, bg, v, o, wait=False)
+            if r is BUSY:
+                continue
+            tried.add((d["id"], bg["stem"], v, o))
+            progressed = True
+            if r:
+                made += 1
+                if o == "landscape" and bg["stem"] == bg_wanted(d)["stem"]:
+                    swap_in(d, v)
+            else:
+                failed += 1
+            break
+        if not progressed:
+            time.sleep(1)      # the rest is being made by the other workers
+    for k in kids:
+        k.wait()
+    if worker:
+        return 0
+    for d in defs:
+        src = source_colors(d)
+        if src is None:
+            continue
+        for name in ART:
+            draw_art(d, "color", name, None, src)
+        if os.path.isdir(os.path.join(USER_THEMES, d["folder"])):
+            link_backgrounds(d, folder_variant(d))
+    bg_prune(defs)
+    say("prebuild: %d made, %d left out (no source), %.0f s; %.1f MB made in %s" % (
+        made, failed, time.time() - t0, size_of(BG_HOME) / 1e6, BG_HOME))
+    lf.close()
+    return 0
+
+
+def menu_rows():
+    out = []
+    for d in definitions():
+        folder = d["folder"]
+        row = {"icon": "\U000f0e0c", "label": d["name"],
+               "when": "[[ -f $HOME/.config/omarchy/themes/%s/colors.toml ]]" % folder,
+               "checked": "[[ $(cat $HOME/.local/state/omarchy/current/theme.name 2>/dev/null) == %s ]]" % folder,
+               "action": "omarkable-theme set %s" % d["id"]}
+        out.append("  %s: %s," % (json.dumps("appearance.theme.omk-" + d["id"]), json.dumps(row, ensure_ascii=False, separators=(",", ":"))))
+    return "\n".join(out)
+
+
+def bg_lock():
+    """One background build at a time (an flock in the runtime directory; waits for the other)."""
+    import contextlib
+    import fcntl
+
+    @contextlib.contextmanager
+    def held():
+        os.makedirs(RUN, exist_ok=True)
+        with open(os.path.join(RUN, "omarkable-theme-bg.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+    return held()
+
+
+def folder_variant(d):
+    try:
+        return slurp(os.path.join(USER_THEMES, d["folder"], MARK)).split()[1]
+    except (OSError, IndexError):
+        return wanted_variant()
+
+
+def apply_background(d, variant, choice):
+    """Remember a choice (a stem or a path) for the theme and show it as one panel refresh."""
+    bg_remember(d, choice)
+    held = os.environ.get("OMK_THEME_HOLD", "1") == "1" and ctl("hold 10")
+    try:
+        link_backgrounds(d, variant)
+        sync(d, variant)
+    finally:
+        if held:
+            time.sleep(1.5)   # swaybg starts again and decodes the picture into the held frame
+            ctl("release")
+    # The portrait file of the new choice, for the next rotation.
+    bg = next((b for b in backgrounds(d) if b["stem"] == choice), None)
+    if bg and not bg_ready(d, bg, variant, "portrait") and bg_kind(bg) == "omarchy":
+        subprocess.Popen([os.path.realpath(__file__), "backgrounds", "portrait", d["id"], variant, choice],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def background_cmd(a, defs):
+    """omarkable-theme background [current|list|next|prev|set NAME]"""
+    sub = a[0] if a else "current"
+    d = find_def(current_name(), defs)
+    if not d:
+        print("omarkable-theme: the current theme is not one of omarkable's", file=sys.stderr)
+        return 1
+    v = folder_variant(d)
+    if sub == "current":
+        land, port, stem = bg_current(d, v)
+        print("%s\t%s\t%s" % (stem or "-", land or "-", port or "-"))
+        return 0
+    if sub == "list":
+        cur = bg_current(d, v)[2]
+        for p in user_backgrounds(d):
+            print("%s %s\tready\tyours" % ("*" if p == cur else " ", p))
+        for bg in backgrounds(d):
+            st = "ready" if bg_ready(d, bg, v) else "not made yet"
+            print("%s %s\t%s\t%s\t%s" % ("*" if bg["stem"] == cur else " ", bg["stem"], st,
+                                          bg.get("title", bg["name"]), bg.get("license", "")))
+        return 0
+    cyc = bg_cycle(d, v)
+    if not cyc:
+        print("omarkable-theme: no background is ready yet (omarkable-theme backgrounds build)", file=sys.stderr)
+        return 1
+    if sub in ("next", "prev"):
+        cur = bg_current(d, v)[2]
+        keys = [k for k, _ in cyc]
+        i = keys.index(cur) if cur in keys else -1
+        choice = keys[(i + (1 if sub == "next" else -1)) % len(keys)] if i >= 0 else keys[0]
+    elif sub == "set" and len(a) > 1:
+        n = a[1]
+        choice = next((k for k, _ in cyc if n in (k, k.split("-", 1)[-1], os.path.basename(k))), None)
+        if not choice:
+            print("omarkable-theme: no ready background %r (omarkable-theme background list)" % n, file=sys.stderr)
+            return 2
+    else:
+        print(background_cmd.__doc__, file=sys.stderr)
+        return 2
+    apply_background(d, v, choice)
+    print(choice)
+    return 0
+
+
+def backgrounds_cmd(a, defs):
+    """omarkable-theme backgrounds build [ID ...] [--variant paper|color|both] [--offline]
+    omarkable-theme backgrounds prebuild | kick | credits"""
+    global OFFLINE
+    sub = a[0] if a else "credits"
+    if sub == "credits":
+        for d in defs:
+            for bg in backgrounds(d):
+                if bg_kind(bg) == "omarchy":
+                    print("%s\t%s\t%s\t%s\t%s" % (d["id"], bg["stem"], bg.get("title", ""), bg.get("credit", ""),
+                                                  bg.get("license", "")))
+        return 0
+    if sub == "kick":
+        kick_prebuild()
+        return 0
+    if sub == "prebuild":
+        idle_priority()
+        if "--worker" not in a:
+            log = os.path.join(STATE, "backgrounds.log")
+            try:
+                os.makedirs(STATE, exist_ok=True)
+                if os.path.getsize(log) > 256 * 1024:
+                    os.replace(log, log + ".old")
+            except OSError:
+                pass
+            try:
+                sys.stderr = open(log, "a", buffering=1)
+                say(time.strftime("%F %T"), "prebuild starts")
+            except OSError:
+                pass
+        return prebuild(defs, worker="--worker" in a)
+    if sub == "portrait" and len(a) >= 4:
+        d = find_def(a[1], defs)
+        bg = next((b for b in backgrounds(d) if b["stem"] == a[3]), None) if d else None
+        if bg and a[2] in ("paper", "color"):
+            with bg_lock():
+                if bg_render(d, bg, a[2], "portrait") and current_name() == d["folder"]:
+                    sync(d, a[2])
+        return 0
+    if sub != "build":
+        print(backgrounds_cmd.__doc__, file=sys.stderr)
+        return 2
+    if "--offline" in a:
+        OFFLINE = True
+    v = a[a.index("--variant") + 1] if "--variant" in a and a.index("--variant") + 1 < len(a) else "both"
+    variants = ["paper", "color"] if v == "both" else [wanted_variant(v)]
+    names = [x for x in a[1:] if not x.startswith("--") and x not in ("paper", "color", "both")]
+    todo = [d for d in defs if not names or "all" in names or find_def(names[0], defs) is d or d["id"] in names]
+    rc = 0
+    with bg_lock():
+        for d in todo:
+            if source_colors(d) is None:
+                continue
+            total = len(backgrounds(d)) * len(variants)
+            n = bg_build(d, variants)
+            if os.path.isdir(os.path.join(USER_THEMES, d["folder"])):
+                link_backgrounds(d, folder_variant(d))
+            print("%s: %d of %d ready" % (d["id"], sum(1 for vv in variants for bg in backgrounds(d) if bg_ready(d, bg, vv)), total))
+            if n == 0:
+                rc = 1
+        bg_prune(defs)
+    return rc
+
+
+def main(argv):
+    global QUIET
+    a = [x for x in argv if x != "--quiet"]
+    QUIET = len(a) != len(argv)
+    cmd = a[0] if a else "current"
+    if cmd == "bar-tone":
+        return bar_tone_cmd(a[1:])
+    if cmd == "bar-mark" and len(a) >= 2:
+        try:
+            print(bar_mark(a[1]))
+        except (OSError, ValueError) as e:
+            print("omarkable-theme: %s" % e, file=sys.stderr)
+            return 1
+        return 0
+    defs = definitions()
+    if cmd == "list":
+        for d in defs:
+            ok = source_colors(d) is not None
+            print("%s\t%s\t%s\t%s" % (d["id"], d["folder"], "installed" if ok and os.path.isdir(os.path.join(USER_THEMES, d["folder"])) else ("available" if ok else "missing"), d["name"]))
+    elif cmd == "current":
+        try:
+            print(slurp(os.path.join(STATE, "current.json")), end="")
+        except OSError:
+            print(json.dumps({"id": current_name(), "ours": False}))
+    elif cmd == "install":
+        return install()
+    elif cmd == "set" and len(a) >= 2:
+        d = find_def(a[1], defs)
+        if not d:
+            print("omarkable-theme: no theme %r (omarkable-theme list)" % a[1], file=sys.stderr)
+            return 2
+        v = a[a.index("--variant") + 1] if "--variant" in a and a.index("--variant") + 1 < len(a) else "auto"
+        return 0 if set_theme(d, wanted_variant(v)) else 1
+    elif cmd == "variant":
+        d = find_def(current_name(), defs)
+        v = wanted_variant(a[1] if len(a) > 1 else "auto")
+        if not d:
+            sync()
+            return 0
+        try:
+            have = slurp(os.path.join(USER_THEMES, d["folder"], MARK)).split()[1]
+        except (OSError, IndexError):
+            have = ""
+        if have == v and "--force" not in a:
+            return 0
+        for other in defs:   # every folder in the new variant, so Omarchy's own picker agrees
+            if other is not d and source_colors(other) is not None:
+                materialize(other, v, draw=False)
+        return 0 if set_theme(d, v) else 1
+    elif cmd == "sync":
+        sync()
+    elif cmd == "refresh":
+        # After a branding style change: the current theme's art from the new style, then sync.
+        d = find_def(current_name(), defs)
+        if d:
+            v = wanted_variant()
+            src = source_colors(d)
+            for name in ART:
+                draw_art(d, v, name, None, src)
+            materialize(d, v, src)
+        sync()
+    elif cmd == "art" and len(a) >= 3:
+        # After a switch, in the background (switch_job): the chosen background first, then the rest.
+        d = find_def(a[1], defs)
+        if not d or a[2] not in ("paper", "color"):
+            return 2
+        switch_job(d, a[2])
+    elif cmd in ("background", "bg"):
+        return background_cmd(a[1:], defs)
+    elif cmd == "backgrounds":
+        return backgrounds_cmd(a[1:], defs)
+    elif cmd == "palette" and len(a) >= 3:
+        d = find_def(a[1], defs)
+        p = palette(d, a[2]) if d else None
+        if p is None:
+            return 1
+        print(colors_toml(d, a[2], p), end="")
+    elif cmd == "menu-rows":
+        print(menu_rows())
+    elif cmd == "size":
+        total = 0
+        for d in defs:
+            t = os.path.join(USER_THEMES, d["folder"])
+            if os.path.isdir(t):
+                n = size_of(t)
+                total += n
+                print("%s\t%d" % (d["folder"], n))
+        print("total\t%d" % total)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,22 @@
+# omarkable full mode: the Paper Pro's Bluetooth controller (the NXP IW612's Bluetooth core on UART3).
+# reMarkable's /etc/modprobe.d/btnxpuart.conf blacklists the driver (a vendor file copied into the slot
+# and kept under its manifest), which stops only udev's alias loading at boot, and systemd-modules-load
+# would honour it; modprobe by name loads it. The driver powers the core, downloads the stock firmware
+# (nxp/uartspi_n61x_v1.bin.se, about 2 s) and registers hci0; upstream's bluetooth.service then runs
+# bluetoothd, and the on/off state is the rfkill switch (omarchy-bluetooth-power, systemd-rfkill keeps
+# it). Wi-Fi is not touched: Bluetooth has its own reset line, and the shared WIFI_3V3 rail only gains
+# a second user (docs/bluetooth.md).
+[Unit]
+Description=omarkable: Bluetooth controller (btnxpuart)
+ConditionPathExists=/usr/lib/firmware/nxp/uartspi_n61x_v1.bin.se
+Before=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/modprobe btnxpuart
+ExecStart=-/usr/bin/modprobe uhid
+
+[Install]
+WantedBy=multi-user.target

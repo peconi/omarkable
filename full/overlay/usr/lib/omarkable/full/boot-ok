@@ -1,0 +1,47 @@
+#!/bin/sh
+# boot-ok: clear this slot's boot error counter once the system is usable.
+#
+# Verified on the tablet 2026-12-25 (docs/full-mode.md section 11).
+#
+# U-Boot raises the counter before every start and falls back to the stock slot at 3.
+# "Usable" means the way back works without the screen (SSH on 10.11.99.1 over USB-C) and
+# the screen works (the panel bridge wrote /run/omarkable/panel-ready after its first
+# refresh, and the desktop service that wrote it still runs). The first-run wizard is not
+# waited for. Ack as late as possible: an early ack would turn a half-working start into a
+# "good" one and disable the fallback. The unit starts after omarkable-session-ready (the
+# desktop on the panel, docs/full-mode.md section 4a), so the first check usually passes.
+set -u
+. /usr/lib/omarkable/full/omk-slot.sh
+pin=/usr/lib/omarkable/full/stock-pin.env
+want=$(sed -n 's/^omarkable_slot=//p' "$pin")
+case $want in a | b) ;; *) echo "boot-ok: no omarkable_slot in $pin" >&2; exit 1 ;; esac
+# Usable within 310 s of the kernel's start: what "5 minutes from this unit's start" meant when
+# it started with multi-user.target, counted from the start itself so that waiting for the
+# desktop never lengthens it. A run started later checks once.
+within=310
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+usable() {
+  [ "$(omk_root_part)" = "$want" ] || { echo "running slot is not root_$want" >&2; return 1; }
+  ip -4 -o addr show dev usb1 2>/dev/null | grep -q ' inet 10\.11\.99\.1/' \
+    || ip -4 -o addr show dev usb0 2>/dev/null | grep -q ' inet 10\.11\.99\.1/' || return 1
+  ss -Htln 'sport = :22' 2>/dev/null | grep -q . || return 1
+  [ -e /run/omarkable/panel-ready ] || return 1
+  # The mark counts only while its desktop runs (the session removes it when it ends, and a
+  # new start clears one left by a killed run before it begins).
+  systemctl is-active --quiet omarkable-session.service || return 1
+}
+
+until usable; do
+  if [ "$(uptime_s)" -ge "$within" ]; then
+    echo "boot-ok: not usable within $within s of the start; not acknowledging (the deadline timer reboots)" >&2
+    exit 1
+  fi
+  sleep 1
+done
+# shellcheck disable=SC2034  # read by omk-slot.sh
+OMK_EXECUTE=1
+omk_ack_boot || exit 1
+mkdir -p /run/omarkable
+: > /run/omarkable/boot-ok
+echo "boot-ok: root_$want acknowledged"

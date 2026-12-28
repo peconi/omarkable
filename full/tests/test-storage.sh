@@ -1,0 +1,595 @@
+#!/bin/sh
+# Offline tests for full mode's user data on the reMarkable's data partition: full/lib/omk-storage.sh
+# and full/overlay/usr/bin/omarkable-storage (docs/storage.md). A fake tablet tree with fake mount,
+# dmsetup, blkid, unshare (the unlock), systemctl, rsync, stat and rmsync tools; the fakes record
+# every call, so each test can assert what was (and was not) done.
+# Run: sh full/tests/test-storage.sh   (OMK_FULL_UNDER_TEST=DIR tests another copy of full/)
+set -u
+here=$(cd "$(dirname "$0")" && pwd -P)
+full=${OMK_FULL_UNDER_TEST:-$here/..}
+tool=$full/overlay/usr/bin/omarkable-storage
+lib=$full/lib/omk-storage.sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/omk-storage-test.XXXXXX") || exit 1
+work=$(cd "$work" && pwd -P)
+trap 'rm -rf "$work"' EXIT
+pass=0; fail=0
+ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && [ -f "$2" ] && sed 's/^/     | /' "$2" | tail -n 40; }
+check() { if eval "$2"; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+
+for f in "$tool" "$lib"; do
+  [ -f "$f" ] || { echo "FAIL missing $f"; echo "0 passed, 1 failed"; exit 1; }
+done
+BASH_BIN=$(command -v bash)
+
+# ---- fake tools (FAKE points at the state directory of the current tablet)
+bin=$work/bin; mkdir -p "$bin"
+cat > "$bin/mountpoint" <<'EOF'
+#!/bin/sh
+[ "$1" = -q ] && shift
+p=$(printf '%s' "$1" | sed 's:/*$::')
+grep -qx -- "$p .*" "$FAKE/mounts" 2>/dev/null || awk -v p="$p" '$1 == p { f = 1 } END { exit f ? 0 : 1 }' "$FAKE/mounts" 2>/dev/null
+EOF
+cat > "$bin/mount" <<'EOF'
+#!/bin/sh
+echo "mount $*" >> "$FAKE/calls"
+t=; o=; bind=0; priv=0
+while [ $# -gt 0 ]; do
+  case $1 in -t) t=$2; shift ;; -o) o=$2; shift ;; --bind) bind=1 ;; --make-private) priv=1 ;; *) break ;; esac
+  shift
+done
+[ "$priv" = 1 ] && exit 0
+case $o in remount*) exit 0 ;; esac
+if [ $# = 1 ]; then src=; dst=$1; else src=$1; dst=$2; fi
+dst=$(printf '%s' "$dst" | sed 's:/*$::')
+if [ -f "$FAKE/mount-fail" ] && grep -qF -- "$dst" "$FAKE/mount-fail"; then exit 32; fi
+echo "$dst $src ${t:-bind} $o" >> "$FAKE/mounts"
+# A bind onto an empty directory shows the source there (the slot view of free-old and setup).
+if [ "$bind" = 1 ] && [ -d "$dst" ] && [ -z "$(ls -A "$dst")" ] && [ -d "$src" ]; then rmdir "$dst" && ln -s "$src" "$dst"; fi
+exit 0
+EOF
+cat > "$bin/umount" <<'EOF'
+#!/bin/sh
+echo "umount $*" >> "$FAKE/calls"
+for a in "$@"; do case $a in -*) ;; *) dst=$a ;; esac; done
+dst=$(printf '%s' "$dst" | sed 's:/*$::')
+if [ -f "$FAKE/umount-busy" ] && grep -qxF -- "$dst" "$FAKE/umount-busy"; then exit 32; fi
+awk -v p="$dst" '$1 != p' "$FAKE/mounts" > "$FAKE/mounts.new" 2>/dev/null; mv "$FAKE/mounts.new" "$FAKE/mounts"
+[ -L "$dst" ] && rm "$dst" && mkdir "$dst"
+exit 0
+EOF
+cat > "$bin/dmsetup" <<'EOF'
+#!/bin/sh
+echo "dmsetup $*" >> "$FAKE/calls"
+case $1 in
+  create) mkdir -p "$OMK_STORAGE_ROOT/dev/mapper" && : > "$OMK_STORAGE_ROOT/dev/mapper/$2" ;;
+  remove) rm -f "$OMK_STORAGE_ROOT/dev/mapper/$2" ;;
+esac
+EOF
+cat > "$bin/blkid" <<'EOF'
+#!/bin/sh
+last=; for a in "$@"; do last=$a; done
+key=; prev=; for a in "$@"; do [ "$prev" = -s ] && key=$a; prev=$a; done
+case $last in
+  /dev/mmcblk0p5) [ -f "$FAKE/p5-plain" ] && echo ext4; exit 0 ;;
+  *mapper*)
+    if [ "$key" = TYPE ]; then cat "$FAKE/mapper-type" 2>/dev/null || echo ext4; else cat "$FAKE/mapper-label" 2>/dev/null || echo home; fi ;;
+esac
+EOF
+cat > "$bin/dumpe2fs" <<'EOF'
+#!/bin/sh
+echo "Filesystem state:         $(cat "$FAKE/fs-state" 2>/dev/null || echo clean)"
+EOF
+cat > "$bin/unshare" <<'EOF'
+#!/bin/sh
+echo "unshare $*" >> "$FAKE/calls"
+case $(cat "$FAKE/unlock" 2>/dev/null || echo ok) in
+  ok) mkdir -p "$OMK_STORAGE_ROOT/dev/mapper" && : > "$OMK_STORAGE_ROOT/dev/mapper/omarkable-rmhome" ;;
+  hang) exec sleep 1000 ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "$bin/timeout" <<'EOF'
+#!/usr/bin/env python3
+import subprocess, sys
+a = sys.argv[1:]
+if a and a[0] == "-k": a = a[2:]
+secs = float(a[0]); cmd = a[1:]
+p = subprocess.Popen(cmd)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    p.kill(); p.wait(); sys.exit(124)
+EOF
+cat > "$bin/stat" <<'EOF'
+#!/usr/bin/env python3
+# GNU stat -c for the tests (macOS has BSD stat): %n %F %a %u %g %s %Y %d %U
+import os, sys, stat as S, pwd
+args = sys.argv[1:]; fmt = None; follow = False; files = []
+i = 0
+while i < len(args):
+    if args[i] == "-c": fmt = args[i + 1]; i += 2; continue
+    if args[i] == "-L": follow = True; i += 1; continue
+    files.append(args[i]); i += 1
+prefix = os.environ.get("FAKE_DATA_DEV_PREFIX", "")
+rc = 0
+for f in files:
+    try:
+        st = os.stat(f) if follow else os.lstat(f)
+    except OSError:
+        sys.stderr.write("stat: cannot stat '%s'\n" % f); rc = 1; continue
+    real = os.path.realpath(f)
+    dev = "2" if (prefix and (real == prefix or real.startswith(prefix + "/")) and not os.environ.get("FAKE_SAME_DEV")) else "1"
+    if os.environ.get("FAKE_ALL_DATA_DEV"): dev = "2"
+    t = "directory" if S.S_ISDIR(st.st_mode) else "symbolic link" if S.S_ISLNK(st.st_mode) else "regular file" if S.S_ISREG(st.st_mode) else "other"
+    try: user = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError: user = str(st.st_uid)
+    m = {"n": f, "F": t, "a": "%o" % S.S_IMODE(st.st_mode), "u": str(st.st_uid), "g": str(st.st_gid),
+         "s": str(st.st_size), "Y": str(int(st.st_mtime)), "d": dev, "U": user}
+    out = ""; j = 0
+    while j < len(fmt):
+        if fmt[j] == "%" and j + 1 < len(fmt): out += m.get(fmt[j + 1], ""); j += 2
+        else: out += fmt[j]; j += 1
+    print(out)
+sys.exit(rc)
+EOF
+cat > "$bin/rsync" <<'EOF'
+#!/usr/bin/env python3
+# rsync -a ... SRC/ DST/ for the tests: mirror SRC into DST (symlinks, modes, times; --delete)
+import os, shutil, sys
+a = [x for x in sys.argv[1:] if not x.startswith("-")]
+with open(os.environ["FAKE"] + "/calls", "a") as c: c.write("rsync " + " ".join(sys.argv[1:]) + "\n")
+if os.path.exists(os.environ["FAKE"] + "/rsync-fail"): sys.exit(23)
+src, dst = a[0].rstrip("/"), a[1].rstrip("/")
+os.makedirs(dst, exist_ok=True)
+def mirror(s, d):
+    names = set(os.listdir(s))
+    for n in os.listdir(d):
+        if n not in names:
+            p = os.path.join(d, n)
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+    for n in names:
+        sp, dp = os.path.join(s, n), os.path.join(d, n)
+        if os.path.islink(sp):
+            if os.path.lexists(dp): os.remove(dp)
+            os.symlink(os.readlink(sp), dp)
+            l = os.lstat(sp); os.utime(dp, ns=(l.st_atime_ns, l.st_mtime_ns), follow_symlinks=False)
+        elif os.path.isdir(sp):
+            os.makedirs(dp, exist_ok=True); mirror(sp, dp); shutil.copystat(sp, dp)
+        else:
+            shutil.copy2(sp, dp)
+mirror(src, dst); shutil.copystat(src, dst)
+EOF
+cat > "$bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "systemctl $*" >> "$FAKE/calls"
+case $1 in
+  is-active) [ -f "$FAKE/session-active" ] ;;
+  stop) rm -f "$FAKE/session-active" ;;
+  start) : > "$FAKE/session-active" ;;
+esac
+EOF
+cat > "$bin/pgrep" <<'EOF'
+#!/bin/sh
+[ -s "$FAKE/omk-pids" ] && { cat "$FAKE/omk-pids"; exit 0; }
+exit 1
+EOF
+cat > "$bin/df" <<'EOF'
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/root 4096000 3000000 $(cat "$FAKE/df-free" 2>/dev/null || echo 2000000) 60% /"
+EOF
+cat > "$bin/omarkable-rmsync" <<'EOF'
+#!/bin/sh
+echo "omarkable-rmsync $*" >> "$FAKE/calls"
+case $1 in
+  status) echo "cloud:     https://example.invalid"; echo "paired:    $(cat "$FAKE/rmsync-paired" 2>/dev/null || echo 'yes (token in ~/.config/omarkable/rmsync/rmapi.conf, mode 600)')" ;;
+  sync) echo "cloud: 3 documents; new $(cat "$FAKE/rmsync-new" 2>/dev/null || echo 0), changed 0, moved 0, removed 0, unchanged 3" ;;
+esac
+EOF
+if ! command -v sha256sum >/dev/null 2>&1; then printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$bin/sha256sum"; fi
+# BusyBox's xargs (the stock OS) has no -0: the library must not need it.
+realxargs=$(command -v xargs)
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = -0 ] && { echo "xargs: invalid option -- 0" >&2; exit 1; }; done\nexec %s "$@"\n' "$realxargs" > "$bin/xargs"
+chmod +x "$bin"/*
+
+TUID=$(id -u); TGID=$(id -g)
+# ---- a fake full-mode tablet: the slot's /home/omk with the reMarkable sync's token and a mirror
+tablet() {   # name
+  T=$work/$1; rm -rf "$T"; mkdir -p "$T"
+  FAKE=$T/fake; mkdir -p "$FAKE"; : > "$FAKE/mounts"; : > "$FAKE/calls"
+  : > "$T/fake-tablet"
+  mkdir -p "$T/proc" "$T/sys/class/block/mmcblk0p5" "$T/etc/omarkable" "$T/etc/skel/.config" "$T/run" \
+    "$T/var/cache/pacman/pkg" "$T/home/omk/.config/omarkable/rmsync" "$T/home/omk/.local/state/omarkable/rmsync" \
+    "$T/home/omk/reMarkable/Notes" "$T/home/omk/.cache/BraveSoftware" "$T/dev/mapper"
+  echo "console=ttymxc1,115200 root=/dev/mmcblk0p3 rootwait=5 ro" > "$T/proc/cmdline"
+  printf 'MAJOR=179\nMINOR=5\nDEVNAME=mmcblk0p5\nPARTN=5\nPARTNAME=home\n' > "$T/sys/class/block/mmcblk0p5/uevent"
+  echo 102055869 > "$T/sys/class/block/mmcblk0p5/size"
+  echo "skel" > "$T/etc/skel/.bashrc"
+  printf 'devicetoken: fake-device\nusertoken: fake-user-1\n' > "$T/home/omk/.config/omarkable/rmsync/rmapi.conf"; chmod 600 "$T/home/omk/.config/omarkable/rmsync/rmapi.conf"
+  echo "11111111-2222" > "$T/home/omk/.config/omarkable/rmsync/author"
+  echo '{"docs": 3}' > "$T/home/omk/.local/state/omarkable/rmsync/state.json"
+  echo "%PDF notes" > "$T/home/omk/reMarkable/Notes/a.pdf"
+  echo "cache" > "$T/home/omk/.cache/BraveSoftware/x"
+  ln -s reMarkable/Notes "$T/home/omk/notes-link"
+  echo "pkg" > "$T/var/cache/pacman/pkg/a.pkg.tar.zst"
+  # the data partition once mounted: the reMarkable's own home with xochitl's files
+  mkdir -p "$T/run/omarkable/data/root/.local/share/remarkable/xochitl"
+  echo "notebook" > "$T/run/omarkable/data/root/.local/share/remarkable/xochitl/doc.metadata"
+  export FAKE
+}
+st() {   # args... : run the tool on the current tablet
+  OMK_STORAGE_ROOT=$T OMK_STORAGE_LIB=$lib OMK_STORAGE_TEST_UID=$TUID OMK_STORAGE_TEST_GID=$TGID \
+    FAKE_DATA_DEV_PREFIX=$T/run/omarkable/data PATH="$bin:$PATH" "$BASH_BIN" "$tool" "$@"
+}
+state() { sed -n "s/^$1=//p" "$T/run/omarkable/storage.state" 2>/dev/null | tr -d '"'; }
+called() { grep -q -- "$1" "$FAKE/calls"; }
+xochitl_untouched() { [ "$(cat "$T/run/omarkable/data/root/.local/share/remarkable/xochitl/doc.metadata")" = notebook ] && [ "$(ls -A "$T/run/omarkable/data/root/.local/share/remarkable/xochitl")" = doc.metadata ]; }
+set_data() { echo "OMK_STORAGE=data" > "$T/etc/omarkable/storage.env"; }
+populate_data() {   # a verified home on the data partition
+  d=$T/run/omarkable/data/omarkable; mkdir -p "$d/full-home/omk" "$d/full-cache/pacman"; echo x > "$d/.omarkable-data"
+  echo "data home" > "$d/full-home/omk/hello"
+}
+
+# ---------------------------------------------------------------- the library
+tablet lib
+# shellcheck source=full/lib/omk-storage.sh
+. "$lib"
+D=$T/run/omarkable/data
+check "lib: no omarkable directory on a fresh data partition" '[ "$(omk_data_top_state "$D")" = absent ] && [ "$(omk_data_home_state "$D")" = absent ]'
+omk_data_make_dirs "$D" "$TUID" "$TGID" > "$T/out" 2>&1
+check "lib: make_dirs creates the marker, full-home/omk (0700) and full-cache/pacman" \
+  '[ "$(omk_data_top_state "$D")" = ours ] && [ "$(omk_data_home_state "$D")" = empty ] && [ "$(PATH="$bin:$PATH" stat -c %a "$D/omarkable/full-home/omk")" = 700 ] && [ -d "$D/omarkable/full-cache/pacman" ]' "$T/out"
+omk_data_make_dirs "$D" "$TUID" "$TGID" > "$T/out2" 2>&1
+check "lib: make_dirs again changes nothing" '[ "$(omk_data_top_state "$D")" = ours ] && [ ! -s "$T/out2" ]'
+mkdir -p "$work/foreign/omarkable"
+check "lib: a directory without the marker is foreign and refused" \
+  '[ "$(omk_data_top_state "$work/foreign")" = foreign ] && ! omk_data_make_dirs "$work/foreign" "$TUID" "$TGID" 2>/dev/null && [ ! -e "$work/foreign/omarkable/full-home" ]'
+mkdir -p "$work/foreign2" && ln -s /tmp "$work/foreign2/omarkable"
+check "lib: a symlink in its place is foreign" '[ "$(omk_data_top_state "$work/foreign2")" = foreign ]'
+check "lib: xochitl's files on the data partition are untouched" 'xochitl_untouched'
+check "lib: the tally counts files and bytes with BusyBox's tools (no xargs -0)" \
+  '[ "$(PATH="$bin:$PATH"; omk_tally "$T/home/omk")" = "files=6 bytes=91" ] && [ "$(PATH="$bin:$PATH"; omk_manifest "$T/home/omk" | wc -l | tr -d " ")" -gt 6 ]'
+# Over 2 GiB: BusyBox awk's printf %d stops at 2147483647 (the uninstaller showed "bytes=2147483647" for a
+# home of several GB on the tablet, 2026-12-26), so the sum is printed with %.0f.
+mkdir -p "$work/bigbin"
+printf '#!/bin/sh\nshift 2\nfor f in "$@"; do echo 3000000000; done\n' > "$work/bigbin/stat"; chmod +x "$work/bigbin/stat"
+nreg=$(find "$T/home/omk" -xdev -type f | wc -l | tr -d ' ')
+check "lib: the tally adds sizes past 2 GiB exactly ($nreg files of 3000000000 bytes)" \
+  '[ "$(PATH="$work/bigbin:$bin:$PATH"; omk_tally "$T/home/omk")" = "files=6 bytes=$((nreg * 3000000000))" ] && [ "$nreg" -ge 2 ]'
+check "lib: the tally never prints its sum with %d (BusyBox awk clamps it at 2147483647)" \
+  '! grep -n "printf \"%d\", s" "$here/../lib/omk-storage.sh"'
+(PATH="$bin:$PATH"; omk_storage_copy "$T/home/omk" "$D/omarkable/full-home/omk") > /dev/null 2>&1
+(PATH="$bin:$PATH"; omk_storage_verify "$T/home/omk" "$D/omarkable/full-home/omk") > "$T/v" 2>&1
+check "lib: a faithful copy verifies (count, bytes, manifest, token sha256 and mode)" 'grep -q "token and state files: 3 identical by sha256" "$T/v" && grep -q "reMarkable sync token: mode 600" "$T/v"' "$T/v"
+printf 'devicetoken: fake-devicX\nusertoken: fake-user-1\n' > "$D/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf"
+touch -r "$T/home/omk/.config/omarkable/rmsync/rmapi.conf" "$D/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf"
+(PATH="$bin:$PATH"; omk_storage_verify "$T/home/omk" "$D/omarkable/full-home/omk") > "$T/v" 2>&1
+check "lib: one changed byte in the token fails the verification" '! (PATH="$bin:$PATH"; omk_storage_verify "$T/home/omk" "$D/omarkable/full-home/omk") >/dev/null 2>&1 && grep -q "differ" "$T/v"' "$T/v"
+cp -p "$T/home/omk/.config/omarkable/rmsync/rmapi.conf" "$D/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf"
+chmod 644 "$D/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf"
+check "lib: a token readable by others fails the verification" '! (PATH="$bin:$PATH"; omk_storage_verify "$T/home/omk" "$D/omarkable/full-home/omk") >/dev/null 2>&1'
+chmod 600 "$D/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf"
+rm "$D/omarkable/full-home/omk/reMarkable/Notes/a.pdf"
+check "lib: a missing file fails the verification" '! (PATH="$bin:$PATH"; omk_storage_verify "$T/home/omk" "$D/omarkable/full-home/omk") >/dev/null 2>&1'
+
+# ---------------------------------------------------------------- boot
+tablet boot-off
+st boot > "$T/out" 2>&1; rc=$?
+check "boot: without storage.env the home stays in the slot, nothing unlocked or mounted" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = slot ] && ! called unshare && ! called "^mount"' "$FAKE/calls"
+
+tablet boot-ok; set_data; populate_data
+st boot > "$T/out" 2>&1; rc=$?
+check "boot: storage on, unlock works: the data home is bound to /home/omk, the pacman cache too" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = data ] && called unshare && grep -q "^$T/home/omk $T/run/omarkable/data/omarkable/full-home/omk bind" "$FAKE/mounts" && grep -q "^$T/var/cache/pacman/pkg " "$FAKE/mounts"' "$FAKE/calls"
+check "boot: the data partition is mounted rw,nosuid,nodev,noatime (never formatted, never checked here)" \
+  'grep -q "^$T/run/omarkable/data .*ext4 rw,nosuid,nodev,noatime" "$FAKE/mounts" && ! called mkfs && ! called e2fsck && ! called fsck' "$FAKE/mounts"
+check "boot: xochitl's files are untouched" 'xochitl_untouched'
+st boot > /dev/null 2>&1
+check "boot: a second run maps nothing again" '[ "$(grep -c "^unshare" "$FAKE/calls")" = 1 ] && [ "$(grep -c "^$T/home/omk " "$FAKE/mounts")" = 1 ]' "$FAKE/calls"
+st shutdown > "$T/out" 2>&1
+check "shutdown: binds, the data partition and the mapping are released" \
+  '[ ! -s "$FAKE/mounts" ] && called "dmsetup remove omarkable-rmhome" && [ ! -e "$T/run/omarkable/storage.state" ]' "$FAKE/calls"
+
+tablet boot-busy; set_data; populate_data; st boot > /dev/null 2>&1; echo "$T/home/omk" > "$FAKE/umount-busy"
+st shutdown > "$T/out" 2>&1; rc=$?
+check "shutdown: a busy home is left for systemd's final unmount; the mapping stays open under it" \
+  '[ $rc = 0 ] && ! called "dmsetup remove" && grep -q "^$T/home/omk " "$FAKE/mounts"' "$FAKE/calls"
+
+tablet boot-fail; set_data; populate_data; echo fail > "$FAKE/unlock"
+st boot > "$T/out" 2>&1; rc=$?
+check "boot: a failed unlock still exits 0 with a temporary home (tmpfs) and the reason" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = fallback ] && grep -q "^$T/home/omk omarkable-temp-home tmpfs size=256m" "$FAKE/mounts" && grep -q "not lost" "$T/home/omk/STORAGE-NOT-MOUNTED.txt" && [ -n "$(state OMK_STORAGE_REASON)" ]' "$FAKE/calls"
+check "boot: a failed unlock is recorded" '[ -f "$T/var/lib/omarkable/storage/unlock-failed" ]'
+: > "$FAKE/calls"; : > "$FAKE/mounts"; rm -f "$T/run/omarkable/storage.state"
+st boot > "$T/out" 2>&1
+check "boot: after a failed unlock the next start does not try again (each try counts in the key store)" \
+  '! called unshare && [ "$(state OMK_STORAGE_STATE)" = fallback ] && grep -q "retry" "$T/run/omarkable/storage.state"' "$FAKE/calls"
+echo ok > "$FAKE/unlock"; : > "$FAKE/mounts"
+st retry > "$T/out" 2>&1
+check "retry: forgets the failure and opens the data partition" '[ ! -f "$T/var/lib/omarkable/storage/unlock-failed" ] && [ "$(state OMK_STORAGE_STATE)" = data ]' "$T/out"
+
+tablet boot-hang; set_data; populate_data; echo hang > "$FAKE/unlock"
+t0=$(date +%s)
+(OMK_STORAGE_UNLOCK_TIMEOUT=2; export OMK_STORAGE_UNLOCK_TIMEOUT; st boot) > "$T/out" 2>&1; rc=$?
+t1=$(date +%s)
+check "boot: a hanging unlock is cut off by its time limit (no hang), temporary home" \
+  '[ $rc = 0 ] && [ $((t1 - t0)) -lt 15 ] && [ "$(state OMK_STORAGE_STATE)" = fallback ]' "$T/out"
+
+tablet boot-plain; set_data; populate_data; : > "$FAKE/p5-plain"
+st boot > /dev/null 2>&1
+check "boot: a data partition that is plain ext4 is never touched (stock would encrypt it in place)" \
+  '! called unshare && [ "$(state OMK_STORAGE_STATE)" = fallback ]'
+
+tablet boot-wrongfs; set_data; populate_data; echo crypto_garbage > "$FAKE/mapper-type"
+st boot > /dev/null 2>&1
+check "boot: an unlocked device that is not the reMarkable's home filesystem is closed again, never mounted" \
+  'called "dmsetup remove omarkable-rmhome" && ! grep -q "run/omarkable/data " "$FAKE/mounts" && [ "$(state OMK_STORAGE_STATE)" = fallback ]' "$FAKE/calls"
+
+tablet boot-errors; set_data; populate_data; echo "clean with errors" > "$FAKE/fs-state"
+st boot > /dev/null 2>&1
+check "boot: a filesystem with recorded errors is left for the reMarkable's own check" \
+  '! grep -q "run/omarkable/data " "$FAKE/mounts" && [ "$(state OMK_STORAGE_STATE)" = fallback ] && grep -q "errors" "$T/run/omarkable/storage.state"'
+
+tablet boot-notsetup; set_data
+st boot > /dev/null 2>&1
+check "boot: storage on but no home on the data partition: temporary home, data partition closed again" \
+  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && called "dmsetup remove" && grep -q "setup" "$T/run/omarkable/storage.state"' "$FAKE/calls"
+
+tablet ensure; set_data
+st ensure-home > /dev/null 2>&1
+check "ensure-home: storage on but nothing mounted (the service did not finish): temporary home" \
+  'grep -q "^$T/home/omk omarkable-temp-home tmpfs" "$FAKE/mounts" && [ "$(state OMK_STORAGE_STATE)" = fallback ]'
+tablet ensure-off
+st ensure-home > /dev/null 2>&1
+check "ensure-home: storage off: nothing mounted" '[ ! -s "$FAKE/mounts" ]'
+
+tablet unlock-ns; echo "$T/run/omarkable/storage-stock" > "$FAKE/mount-fail"
+st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
+check "unlock: a failing step inside the namespace returns 1 and its cleanup runs without errors" \
+  '[ $rc = 1 ] && ! grep -q "unbound variable" "$T/out" "$T/var/log/omarkable/storage.log" 2>/dev/null' "$T/out"
+
+# ---------------------------------------------------------------- the bar (low-space guard)
+tablet bar; echo 120000 > "$FAKE/df-free"
+check "bar: under 300 MB free in the slot it warns with the number, short enough for the bar" '[ "$(st bar | sed "s/^[^ ]* //")" = "117 MB" ]'
+echo 900000 > "$FAKE/df-free"
+check "bar: with enough space it prints nothing" '[ -z "$(st bar)" ]'
+mkdir -p "$T/run/omarkable"; printf 'OMK_STORAGE_STATE=fallback\n' > "$T/run/omarkable/storage.state"
+check "bar: a temporary home is shown" 'st bar | grep -q "temp home"'
+
+# ---------------------------------------------------------------- setup
+tablet setup; : > "$FAKE/session-active"
+st setup > "$T/plan" 2>&1; rc=$?
+check "setup: the dry run prints a plan id and the moves, copies nothing, writes no storage.env" \
+  '[ $rc = 0 ] && grep -q "^PLAN_ID=" "$T/plan" && ! called rsync && [ ! -e "$T/etc/omarkable/storage.env" ] && [ ! -e "$T/run/omarkable/data/omarkable" ] && [ -f "$FAKE/session-active" ]' "$T/plan"
+pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st setup --execute --plan-id 0000000000000000 --confirm "HOME root_b" > "$T/out" 2>&1; rc=$?
+check "setup: a wrong plan id is refused (4)" '[ $rc = 4 ] && ! called rsync' "$T/out"
+st setup --execute --plan-id "$pid" --confirm "home root_b" > "$T/out" 2>&1 </dev/null; rc=$?
+check "setup: a wrong phrase is refused (5)" '[ $rc = 5 ] && ! called rsync' "$T/out"
+echo "4242 4243" > "$FAKE/omk-pids"
+st setup --execute --plan-id "$pid" --confirm "HOME root_b" > "$T/out" 2>&1; rc=$?
+check "setup: refused while processes of omk still run after the desktop stopped; the desktop comes back" \
+  '[ $rc = 3 ] && ! called rsync && [ -f "$FAKE/session-active" ] && [ ! -e "$T/etc/omarkable/storage.env" ]' "$T/out"
+rm -f "$FAKE/omk-pids"
+st setup --execute --plan-id "$pid" --confirm "HOME root_b" > "$T/out" 2>&1; rc=$?
+H=$T/run/omarkable/data/omarkable/full-home/omk
+check "setup: copies, verifies, writes storage.env=data, binds and restarts the desktop" \
+  '[ $rc = 0 ] && called rsync && [ "$(sed -n "s/^OMK_STORAGE=//p" "$T/etc/omarkable/storage.env")" = data ] && grep -q "^$T/home/omk $H bind" "$FAKE/mounts" && [ -f "$FAKE/session-active" ] && grep -q "token and state files: 3 identical by sha256" "$T/out"' "$T/out"
+check "setup: the token keeps its bytes and mode 0600 in the new home" \
+  'cmp -s "$T/home/omk/.config/omarkable/rmsync/rmapi.conf" "$H/.config/omarkable/rmsync/rmapi.conf" && [ "$(PATH="$bin:$PATH" stat -c %a "$H/.config/omarkable/rmsync/rmapi.conf")" = 600 ]'
+check "setup: the old copy stays in the slot; xochitl untouched; no incomplete marker left" \
+  '[ -f "$T/home/omk/reMarkable/Notes/a.pdf" ] && xochitl_untouched && [ ! -e "$T/run/omarkable/data/omarkable/full-home/.omarkable-copy-incomplete" ] && [ -f "$T/var/lib/omarkable/storage/migrated.env" ]'
+n_rsync=$(grep -c '^rsync' "$FAKE/calls")
+st setup > "$T/out2" 2>&1; rc=$?
+check "setup: run again, nothing to do and nothing copied" '[ $rc = 0 ] && grep -q "^NOTHING_TO_DO" "$T/out2" && [ "$(grep -c "^rsync" "$FAKE/calls")" = "$n_rsync" ]' "$T/out2"
+
+tablet setup-keep; populate_data
+st setup > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st setup --execute --plan-id "$pid" --confirm "HOME root_b" > "$T/out" 2>&1; rc=$?
+check "setup: a home already on the data partition is kept, never overwritten by the slot's copy" \
+  '[ $rc = 0 ] && grep -q "^keep: omarkable/full-home/omk already holds a home" "$T/plan" && ! called rsync && [ "$(cat "$T/run/omarkable/data/omarkable/full-home/omk/hello")" = "data home" ]' "$T/out"
+
+tablet setup-foreign; mkdir -p "$T/run/omarkable/data/omarkable"
+st setup > "$T/plan" 2>&1; rc=$?
+check "setup: an omarkable directory without the marker is refused (3)" '[ $rc = 3 ] && grep -q "BLOCKED: omarkable/ on the data partition is not omarkable" "$T/plan"' "$T/plan"
+
+tablet setup-copyfail; echo 1 > "$FAKE/rsync-fail"
+st setup > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st setup --execute --plan-id "$pid" --confirm "HOME root_b" > "$T/out" 2>&1; rc=$?
+check "setup: a failed copy leaves storage.env alone, binds nothing, keeps the incomplete marker (6)" \
+  '[ $rc = 6 ] && [ ! -e "$T/etc/omarkable/storage.env" ] && ! grep -q "^$T/home/omk " "$FAKE/mounts" && [ -e "$T/run/omarkable/data/omarkable/full-home/.omarkable-copy-incomplete" ]' "$T/out"
+
+# ---------------------------------------------------------------- free-old
+migrated() {   # a tablet after setup
+  tablet "$1"
+  st setup > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+  st setup --execute --plan-id "$pid" --confirm "HOME root_b" > "$T/setup.out" 2>&1
+}
+migrated free; : > "$FAKE/calls"
+st free-old > "$T/plan" 2>&1; rc=$?
+check "free-old: the dry run lists the rmsync checks and removes nothing" \
+  '[ $rc = 0 ] && grep -q "will check: omarkable-rmsync status says paired" "$T/plan" && [ -f "$T/home/omk/reMarkable/Notes/a.pdf" ] && ! called omarkable-rmsync' "$T/plan"
+pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+echo "no (omarkable-rmsync pair)" > "$FAKE/rmsync-paired"
+st free-old --execute --plan-id "$pid" --confirm "FREE root_b" > "$T/out" 2>&1; rc=$?
+check "free-old: refused when the new home is not paired" '[ $rc = 3 ] && [ -f "$T/home/omk/reMarkable/Notes/a.pdf" ]' "$T/out"
+rm "$FAKE/rmsync-paired"; echo 2 > "$FAKE/rmsync-new"
+st free-old --execute --plan-id "$pid" --confirm "FREE root_b" > "$T/out" 2>&1; rc=$?
+check "free-old: refused when a dry-run sync would download something" '[ $rc = 3 ] && [ -f "$T/home/omk/reMarkable/Notes/a.pdf" ]' "$T/out"
+rm "$FAKE/rmsync-new"
+(FAKE_ALL_DATA_DEV=1; export FAKE_ALL_DATA_DEV; st free-old) > "$T/plan2" 2>&1; rc=$?
+check "free-old: refused when the old copy is not on the slot's filesystem (never the data partition)" \
+  '[ $rc = 3 ] && grep -q "BLOCKED: the old copy is not on the slot" "$T/plan2" && [ -f "$H/hello" -o -f "$T/run/omarkable/data/omarkable/full-home/omk/reMarkable/Notes/a.pdf" ]' "$T/plan2"
+NT=$T/run/omarkable/data/omarkable/full-home/omk/.config/omarkable/rmsync/rmapi.conf
+printf 'devicetoken: another-device\nusertoken: fake-user-1\n' > "$NT"
+st free-old > "$T/plan3" 2>&1; rc=$?
+check "free-old: refused when the device token in the new home is not the old copy's" \
+  '[ $rc = 3 ] && grep -q "BLOCKED: the reMarkable sync.s device token in the new home is not the one" "$T/plan3" && [ -f "$T/home/omk/reMarkable/Notes/a.pdf" ]' "$T/plan3"
+# rmapi renews the user token beside the device token on every run: that alone is no reason to refuse
+printf 'devicetoken: fake-device\nusertoken: fake-user-2-renewed\n' > "$NT"
+st free-old > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st free-old --execute --plan-id "$pid" --confirm "FREE root_b" > "$T/out" 2>&1; rc=$?
+check "free-old: after the user token was renewed, removes the slot's old copy and package cache, keeps the directories and the data copy" \
+  '[ $rc = 0 ] && [ -d "$T/home/omk" ] && [ -z "$(ls -A "$T/home/omk")" ] && [ -z "$(ls -A "$T/var/cache/pacman/pkg")" ] && [ -f "$T/run/omarkable/data/omarkable/full-home/omk/reMarkable/Notes/a.pdf" ] && grep -q "^freed: slot free space" "$T/out" && xochitl_untouched' "$T/out"
+st free-old > "$T/out2" 2>&1; rc=$?
+check "free-old: run again, nothing to do" '[ $rc = 0 ] && grep -q "^NOTHING_TO_DO" "$T/out2"' "$T/out2"
+
+tablet free-early
+st free-old > "$T/out" 2>&1; rc=$?
+check "free-old: refused before setup (the home is not on the data partition)" '[ $rc = 3 ] && [ -f "$T/home/omk/reMarkable/Notes/a.pdf" ]' "$T/out"
+
+# ---------------------------------------------------------------- status
+migrated status
+st status > "$T/out" 2>&1
+check "status: names where the home is and the slot's free space" 'grep -q "^state=data" "$T/out" && grep -q "^slot_free_mb=" "$T/out" && grep -q "/home/omarkable/full-home/omk on the reMarkable side" "$T/out"' "$T/out"
+st status --json > "$T/out" 2>&1
+check "status --json: one JSON object" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d[\"state\"]==\"data\" and d[\"low\"] is False" "$T/out"' "$T/out"
+
+# ---------------------------------------------------------------- app directories on the data partition
+# data-apps.txt in the slot (a test list here, with two entries that must be ignored)
+apps_list() {
+  mkdir -p "$T/usr/lib/omarkable/full"
+  printf '# test list\n/opt/1Password  1password\n/usr/lib/openai-codex openai-codex\n/usr/lib/gcc gcc\n/etc/passwd evil\n/usr/lib/.. dots\n/usr/lib/a/b/c deep\n/usr /usr\n' > "$T/usr/lib/omarkable/full/data-apps.txt"
+}
+tablet apps; set_data; populate_data; apps_list
+A=$T/run/omarkable/data/omarkable/full-apps
+mkdir -p "$A/opt/1Password" "$T/opt/1Password"; echo elf > "$A/opt/1Password/1password"   # prepared on the data partition
+mkdir -p "$T/usr/lib/gcc/aarch64"; echo cc1 > "$T/usr/lib/gcc/aarch64/cc1"                     # installed in the slot only
+st boot > "$T/out" 2>&1; rc=$?
+check "apps: boot binds an app directory kept on the data partition over its empty mount point in the slot" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = data ] && grep -q "^$T/opt/1Password $A/opt/1Password bind" "$FAKE/mounts"' "$FAKE/calls"
+check "apps: a listed directory the slot does not have gets an empty one on the data partition, bound (pacman installs land there)" \
+  '[ -d "$A/usr/lib/openai-codex" ] && grep -q "^$T/usr/lib/openai-codex $A/usr/lib/openai-codex bind" "$FAKE/mounts"' "$FAKE/mounts"
+check "apps: a directory whose files are in the slot (none on the data partition) stays in the slot" \
+  '! grep -q "^$T/usr/lib/gcc " "$FAKE/mounts" && [ -f "$T/usr/lib/gcc/aarch64/cc1" ] && [ ! -e "$A/usr/lib/gcc" ]' "$FAKE/mounts"
+check "apps: entries outside /opt, /usr/lib, /usr/share and /usr/local/lib/omarkable, deeper ones or dot names are ignored" \
+  '! grep -q -e "passwd" -e "/usr/lib/\.\." -e "/usr/lib/a/" -e "^$T/usr " "$FAKE/mounts" && [ ! -e "$A/etc" ] && [ ! -e "$A/usr/lib/a" ] && xochitl_untouched' "$FAKE/mounts"
+check "lib: the list takes two levels (a font family directory), /usr/include and single files, a program in /usr/bin only as a file" \
+  '[ "$(printf "/usr/share/fonts/noto-cjk noto-fonts-cjk\n/usr/include headers\n/opt/google/chrome/x y\n/usr/lib/claude-code claude-code file\n/usr/bin/gh github-cli file\n/usr/bin dir\n/usr/bin/x x\n" > "$T/l2"; omk_data_apps_list "$T/l2")" = "$(printf "/usr/share/fonts/noto-cjk noto-fonts-cjk dir\n/usr/include headers dir\n/usr/lib/claude-code claude-code file\n/usr/bin/gh github-cli file")" ]'
+st status > "$T/out" 2>&1
+check "apps: status says where each app directory lives" \
+  'grep -q "^app: /opt/1Password (1password): data partition" "$T/out" && grep -q "^app: /usr/lib/gcc (gcc): slot" "$T/out"' "$T/out"
+st boot > /dev/null 2>&1
+check "apps: a second start binds nothing twice" '[ "$(grep -c "^$T/opt/1Password " "$FAKE/mounts")" = 1 ]' "$FAKE/mounts"
+printf 'opt/1Password/libxul.so\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps guard: pacman may change an app directory that is bound" '[ $rc = 0 ]' "$T/out"
+st shutdown > "$T/out" 2>&1
+check "apps: shutdown unbinds the app directories and the home and closes the data partition" \
+  '[ ! -s "$FAKE/mounts" ] && called "dmsetup remove omarkable-rmhome"' "$FAKE/calls"
+printf 'opt/1Password/libxul.so\nusr/bin/1password\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps guard: refuses while the directory is not bound (pacman would fill the slot) and says why" \
+  '[ $rc = 1 ] && grep -q "/opt/1Password" "$T/out" && grep -q "data partition" "$T/out"' "$T/out"
+printf 'usr/bin/vim\nusr/share/vim/x\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps guard: a transaction that touches no listed directory passes" '[ $rc = 0 ]' "$T/out"
+rm "$T/etc/omarkable/storage.env"
+printf 'opt/1Password/libxul.so\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps guard: with the home in the slot (storage off) pacman installs into the slot as before" '[ $rc = 0 ]' "$T/out"
+
+tablet apps-fail; set_data; populate_data; apps_list; echo fail > "$FAKE/unlock"
+st boot > /dev/null 2>&1
+check "apps: a failed unlock binds no app directory (the temporary home only)" \
+  '! grep -q "/usr/lib/" "$FAKE/mounts" && [ "$(state OMK_STORAGE_STATE)" = fallback ]' "$FAKE/mounts"
+tablet apps-busy; set_data; populate_data; apps_list; st boot > /dev/null 2>&1; echo "$T/usr/lib/openai-codex" > "$FAKE/umount-busy"
+st shutdown > /dev/null 2>&1
+check "apps: a busy app directory is left for systemd's final unmount; the data partition stays open under it" \
+  '! called "dmsetup remove" && grep -q "^$T/usr/lib/openai-codex " "$FAKE/mounts" && ! grep -q "^$T/opt/1Password " "$FAKE/mounts"' "$FAKE/calls"
+
+# omarkable-storage apps: the apps installed in the slot before the move go to the data partition
+tablet apps-move; set_data; populate_data; apps_list
+A=$T/run/omarkable/data/omarkable/full-apps
+mkdir -p "$T/opt/1Password/browser" "$T/var/lib/pacman/local/1password-1.0-1"
+echo xul > "$T/opt/1Password/libxul.so"; echo pref > "$T/opt/1Password/browser/omarkable.js"; ln -s libxul.so "$T/opt/1Password/libxul-link.so"
+st boot > /dev/null 2>&1
+check "apps move: boot leaves an app that is still in the slot where it is" \
+  '! grep -q "^$T/opt/1Password " "$FAKE/mounts" && [ -f "$T/opt/1Password/libxul.so" ] && [ ! -e "$A/opt/1Password" ]' "$FAKE/mounts"
+st apps > "$T/plan" 2>&1; rc=$?
+check "apps move: the dry run lists the move with a plan id and copies nothing" \
+  '[ $rc = 0 ] && grep -q "^PLAN_ID=" "$T/plan" && grep -q "would: copy /opt/1Password to omarkable/full-apps/opt/1Password" "$T/plan" && [ ! -e "$A/opt/1Password" ] && ! called rsync' "$T/plan"
+pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st apps --execute --plan-id "$pid" --confirm "apps root_b" > "$T/out" 2>&1 </dev/null; rc=$?
+check "apps move: a wrong phrase is refused (5)" '[ $rc = 5 ] && ! called rsync' "$T/out"
+st apps --execute --plan-id "$pid" --confirm "APPS root_b" > "$T/out" 2>&1; rc=$?
+check "apps move: copies, verifies, binds the copy over the slot's place and removes the slot's copy" \
+  '[ $rc = 0 ] && [ -f "$A/opt/1Password/libxul.so" ] && [ -L "$A/opt/1Password/libxul-link.so" ] && grep -q "^$T/opt/1Password $A/opt/1Password bind" "$FAKE/mounts" && [ -d "$T/opt/1Password" ] && [ -z "$(ls -A "$T/opt/1Password")" ] && grep -q "slot free space" "$T/out" && xochitl_untouched' "$T/out"
+check "apps move: the bind allows the sandbox helpers' setuid bit like the slot did, never device files" 'grep -q "remount,bind,suid,nodev $T/opt/1Password" "$FAKE/calls"' "$FAKE/calls"
+st apps > "$T/out2" 2>&1; rc=$?
+check "apps move: run again, nothing to do" '[ $rc = 0 ] && grep -q "^NOTHING_TO_DO" "$T/out2"' "$T/out2"
+st status > "$T/out" 2>&1
+check "apps move: status shows the app on the data partition" 'grep -q "^app: /opt/1Password (1password): data partition$" "$T/out"' "$T/out"
+
+tablet apps-copyfail; set_data; populate_data; apps_list; mkdir -p "$T/opt/1Password"; echo xul > "$T/opt/1Password/libxul.so"
+st boot > /dev/null 2>&1; echo 1 > "$FAKE/rsync-fail"
+st apps > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st apps --execute --plan-id "$pid" --confirm "APPS root_b" > "$T/out" 2>&1; rc=$?
+check "apps move: a failed copy binds nothing and keeps the slot's copy (6)" \
+  '[ $rc = 6 ] && [ -f "$T/opt/1Password/libxul.so" ] && ! grep -q "^$T/opt/1Password " "$FAKE/mounts"' "$T/out"
+tablet apps-early; apps_list
+st apps > "$T/out" 2>&1; rc=$?
+check "apps move: refused while the home is not on the data partition" '[ $rc = 3 ] && grep -q "BLOCKED: the home is not on the data partition" "$T/out"' "$T/out"
+
+tablet apps-bar; set_data; apps_list; mkdir -p "$T/var/lib/pacman/local/1password-1.0-1" "$T/run/omarkable"
+printf 'OMK_STORAGE_STATE=data\n' > "$T/run/omarkable/storage.state"
+check "bar: an installed app whose directory is neither bound nor in the slot: the bar says the apps are unavailable" 'st bar | grep -q "no apps"'
+printf 'OMK_STORAGE_STATE=fallback\n' > "$T/run/omarkable/storage.state"
+check "bar: a temporary home says the apps are unavailable too" 'st bar | grep -q "temp home, no apps"'
+mkdir -p "$T/opt/1Password"; echo x > "$T/opt/1Password/libxul.so"
+printf 'opt/1Password/libxul.so\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps guard: an app still in the slot is updated in place, as before" '[ $rc = 0 ]' "$T/out"
+
+# one large file (Claude Code's binary): bound over an empty file; pacman replaces it through the hooks
+tablet apps-file; set_data; populate_data
+mkdir -p "$T/usr/lib/omarkable/full" "$T/var/lib/pacman/local/claude-code-1.0-1"
+printf '/usr/lib/claude-code claude-code file\n/opt/1Password 1password\n' > "$T/usr/lib/omarkable/full/data-apps.txt"
+A=$T/run/omarkable/data/omarkable/full-apps
+mkdir -p "$T/usr/lib"; printf 'ELF claude 1\n' > "$T/usr/lib/claude-code"; chmod 755 "$T/usr/lib/claude-code"
+st boot > /dev/null 2>&1
+check "apps file: boot leaves a file that is still in the slot where it is" '! grep -q "^$T/usr/lib/claude-code " "$FAKE/mounts" && [ -s "$T/usr/lib/claude-code" ]' "$FAKE/mounts"
+st apps > "$T/plan" 2>&1; pid=$(sed -n 's/^PLAN_ID=//p' "$T/plan")
+st apps --execute --plan-id "$pid" --confirm "APPS root_b" > "$T/out" 2>&1; rc=$?
+check "apps file: apps copies it, leaves an empty file of the same mode in the slot and binds the copy over it" \
+  '[ $rc = 0 ] && [ "$(cat "$A/usr/lib/claude-code")" = "ELF claude 1" ] && [ -f "$T/usr/lib/claude-code" ] && [ ! -s "$T/usr/lib/claude-code" ] && [ "$(PATH="$bin:$PATH" stat -c %a "$T/usr/lib/claude-code")" = 755 ] && grep -q "^$T/usr/lib/claude-code $A/usr/lib/claude-code bind" "$FAKE/mounts"' "$T/out"
+st apps > "$T/out2" 2>&1
+check "apps file: run again, nothing to do" 'grep -q "^NOTHING_TO_DO" "$T/out2"' "$T/out2"
+printf 'usr/lib/claude-code\n' | st apps-guard > "$T/out" 2>&1; rc=$?
+check "apps file: before pacman replaces it, the hook unbinds it (a mount point cannot be replaced)" \
+  '[ $rc = 0 ] && ! grep -q "^$T/usr/lib/claude-code " "$FAKE/mounts" && called "umount -l $T/usr/lib/claude-code"' "$FAKE/calls"
+printf 'ELF claude 2 newer\n' > "$T/usr/lib/claude-code"   # what pacman writes
+st apps-post > "$T/out" 2>&1
+check "apps file: after pacman, the new file moves to the data partition and is bound again; the slot keeps an empty file" \
+  '[ "$(cat "$A/usr/lib/claude-code")" = "ELF claude 2 newer" ] && [ ! -s "$T/usr/lib/claude-code" ] && grep -q "^$T/usr/lib/claude-code " "$FAKE/mounts"' "$FAKE/calls"
+printf 'usr/lib/claude-code\n' | st apps-guard > /dev/null 2>&1; rm -f "$T/usr/lib/claude-code"   # pacman -R
+st apps-post > "$T/out" 2>&1
+check "apps file: after pacman removed it, its copy on the data partition is removed too" '[ ! -e "$A/usr/lib/claude-code" ] && ! grep -q "claude-code" "$FAKE/mounts"' "$FAKE/mounts"
+
+# ---------------------------------------------------------------- wiring
+hook=$full/overlay/etc/pacman.d/hooks/00-omarkable-data-apps.hook
+post=$full/overlay/etc/pacman.d/hooks/zz-omarkable-data-apps.hook
+hook_dirs=$(sed -n 's:^Target = :/:p' "$hook" 2>/dev/null | sort)
+list_dirs=$(sed 's/#.*//' "$full/lib/data-apps.txt" 2>/dev/null | awk 'NF >= 2 { print $1 ($3 == "file" ? "" : "/*") }' | sort)
+post_files=$(sed -n 's:^Target = :/:p' "$post" 2>/dev/null | sort)
+list_files=$(sed 's/#.*//' "$full/lib/data-apps.txt" 2>/dev/null | awk 'NF >= 3 && $3 == "file" { print $1 }' | sort)
+check "wiring: data-apps.txt keeps Brave, 1Password, Codex, Claude Code, the compiler and KOReader on the data partition, and no Firefox (not shipped)" \
+  '! grep -qi firefox "$full/lib/data-apps.txt" "$hook" "$post" && (for x in "/opt/brave-bin/*" "/opt/1Password/*" "/usr/lib/openai-codex/*" "/usr/lib/claude-code/*" "/usr/lib/gcc/*" "/usr/include/*" "/usr/local/lib/omarkable/koreader/*" /usr/bin/gh; do printf "%s\n" "$list_dirs" | grep -qxF -- "$x" || exit 1; done)'
+check "wiring: the pacman hook after a transaction moves exactly data-apps.txt's files" \
+  '[ -n "$list_files" ] && [ "$post_files" = "$list_files" ] && grep -q "^When = PostTransaction" "$post" && grep -q "^Exec = /usr/bin/omarkable-storage apps-post" "$post"'
+check "wiring: the pacman hook guards exactly data-apps.txt's directories, before the transaction, and aborts on a refusal" \
+  '[ -n "$list_dirs" ] && [ "$hook_dirs" = "$list_dirs" ] && grep -q "^When = PreTransaction" "$hook" && grep -q "^AbortOnFail" "$hook" && grep -q "^NeedsTargets" "$hook" && grep -q "^Exec = /usr/bin/omarkable-storage apps-guard" "$hook"'
+check "wiring: the installer copies data-apps.txt into the slot beside the library" 'grep -q "omk-slot.sh omk-storage.sh data-apps.txt" "$full/install-full.sh"'
+# The session starts beside omarkable-storage and waits for it in its script (full/tests/test-boot.sh
+# covers the order); the stop order comes from omarkable-session-home.target.
+check "wiring: the session only wants omarkable-storage, waits for it in its script, and stops before it" \
+  'grep -q "^Wants=omarkable-storage.service" "$full/overlay/etc/systemd/system/omarkable-session.service" && ! grep -q "^Requires=omarkable-storage" "$full/overlay/etc/systemd/system/omarkable-session.service" && grep -q "systemctl start omarkable-storage.service" "$full/overlay/usr/lib/omarkable/full/session" && grep -q "^After=omarkable-storage.service" "$full/overlay/etc/systemd/system/omarkable-session-home.target" && grep -q "^Before=omarkable-session.service" "$full/overlay/etc/systemd/system/omarkable-session-home.target"'
+check "wiring: the session script calls ensure-home before the desktop" 'grep -q "omarkable-storage ensure-home" "$full/overlay/usr/lib/omarkable/full/session"'
+check "wiring: the installer enables omarkable-storage.service and copies the library into the slot" \
+  'grep -q "^OMK_ENABLE_IN_FULL=.*omarkable-storage.service" "$full/install-full.sh" && grep -q "omk-slot.sh omk-storage.sh" "$full/install-full.sh"'
+check "wiring: the service never blocks the start for long and releases the data partition at shutdown" \
+  'grep -q "^TimeoutStartSec=150" "$full/overlay/etc/systemd/system/omarkable-storage.service" && grep -q "^ExecStop=/usr/bin/omarkable-storage shutdown" "$full/overlay/etc/systemd/system/omarkable-storage.service"'
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning -s bash "$tool" > "$work/sc" 2>&1 && shellcheck -S warning -s sh "$lib" >> "$work/sc" 2>&1; sc_rc=$?
+  check "shellcheck: omarkable-storage and omk-storage.sh" '[ $sc_rc = 0 ]' "$work/sc"
+fi
+
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

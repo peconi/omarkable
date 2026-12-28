@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "idle": {
+    "screensaver": 0,
+    "lock": 0
+  },
+  "bar": {
+    "position": "top",
+    "background": "none",
+    "layout": {
+      "left": [
+        { "id": "omarkable-menu", "type": "qml", "source": "/usr/local/share/omarkable/config/omarchy/bar/OmarkableMenu.qml" },
+        { "id": "omarkable-apps", "type": "command", "exec": "omarkable-status glyph apps", "interval": 86400, "tooltip": "Apps", "onClick": "omarkable-grid apps" },
+        { "id": "omarkable-osk", "type": "command", "exec": "omarkable-status glyph keyboard", "interval": 86400, "tooltip": "Keyboard", "onClick": "omarkable-osk toggle" },
+        { "id": "omarkable-workspaces", "type": "qml", "fontSize": 24, "source": "/usr/local/share/omarkable/config/omarchy/bar/SwayWorkspaces.qml" }
+      ],
+      "centerBegin": [
+        { "id": "omarkable-overlay", "type": "qml", "source": "/usr/local/share/omarkable/config/omarchy/bar/ShellOverlay.qml" },
+        { "id": "omarkable-touch", "type": "qml", "penInterval": 300, "source": "/usr/local/share/omarkable/config/omarchy/bar/TouchBar.qml" },
+        { "id": "omarchy.weather", "refreshMinutes": 30 }
+      ],
+      "center": [
+        { "id": "omarchy.clock", "format": "HH:mm", "formatAlt": "ddd d MMM HH:mm", "verticalFormat": "HH\nmm" }
+      ],
+      "centerEnd": [],
+      "right": [
+        { "id": "omarchy.tray" },
+        { "id": "omarkable-update", "type": "command", "fontSize": 20, "exec": "omarkable-status update", "interval": 1800, "tooltip": "omarkable update", "onClick": "omarkable-update tui" },
+        { "id": "omarkable-storage", "type": "command", "fontSize": 20, "exec": "omarkable-status storage", "interval": 300, "tooltip": "Storage: omarkable-storage status", "onClick": "omarkable-grid settings" },
+        { "id": "omarkable.localsend", "fontSize": 20, "interval": 60 },
+        { "id": "omarkable.color" },
+        { "id": "omarchy.bluetooth" },
+        { "id": "omarchy.audio" },
+        { "id": "omarchy.network" },
+        { "id": "omarkable.frontlight", "fontSize": 20, "interval": 60 },
+        { "id": "omarchy.power", "showPercentage": true },
+        { "id": "omarkable.refresh" },
+        { "id": "omarkable.settings" }
+      ],
+      "tray": [
+        { "id": "akshar.radio-atlas" }
+      ]
+    }
+  },
+  "disabledPlugins": [
+    "omarchy.background",
+    "omarchy.dock",
+    "omarchy.lock",
+    "omarchy.battery",
+    "omarchy.nightlight",
+    "omarchy.remote-session",
+    "omarchy.local-models",
+    "omarchy.system-update",
+    "omarchy.media"
+  ],
+  "plugins": [
+    { "id": "akshar.radio-atlas" }
+  ]
+}

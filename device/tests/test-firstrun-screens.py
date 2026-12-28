@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""test-firstrun-screens.py: render every first-run screen off the device and check the layout.
+
+Loads rootfs/bin/omarkable-firstrun-ui as a module (no terminal, no root helper), draws each step
+for both writing hands at the panel's terminal size (34 rows x 102 columns: foot 13 pt full screen
+on the 2160x1620 scale-2 output, measured on the tablet) and a smaller one, and checks:
+  - no two tap targets overlap (the welcome screen's whole-screen target excepted), all inside the screen
+  - the PIN screen offers "No PIN for now" at the first run and when none is set, never once a PIN exists
+  - the reMarkable's settings preselect Mac style and the layout (state/remarkable.env)
+  - the time zone grid starts with the system's zone, search finds cities, UTC reads "UTC"
+  - five tour pages, each with Next (Done on the last) and a Skip link on all but the last
+  - Back and Next as real buttons (9 mm or more) in the bottom row of every step, Next going on with
+    the screen's choice; Done ends the last screen; Finnish is not in the layout grid's last corner
+  - Settings > PIN (modes pin and pin-remove, a fake root helper): only the PIN screens, the current
+    PIN first, no secret drawn; the root helper's pin command itself (crypt stubbed)
+  - the lock screen's Forgot PIN? button and its two lines; a PIN reset by root (omarkable pin reset):
+    the lock asks for a new PIN at once and that is the unlock; the root helper's reset and restore
+Host only (python3 3.9+ with zoneinfo and a tz database). Exit 0 when every check passed.
+  device/tests/test-firstrun-screens.py [--show STEP]   (--show prints that screen as text)
+"""
+import atexit
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+UI = os.environ.get("OMK_FIRSTRUN_UI") or os.path.join(HERE, "..", "..", "rootfs", "bin", "omarkable-firstrun-ui")
+failed = 0
+
+
+def ok(m):
+    print("ok   " + m)
+
+
+def bad(m):
+    global failed
+    failed = 1
+    print("FAIL " + m)
+
+
+state = tempfile.mkdtemp(prefix="omk-fr-state.")
+atexit.register(shutil.rmtree, state, True)
+os.environ["OMK_STATE_DIR"] = state
+with open(os.path.join(state, "session.conf"), "w") as f:
+    f.write("# test\nOMK_TIMEZONE=America/New_York\n")
+with open(os.path.join(state, "remarkable.env"), "w") as f:
+    f.write("RM_INPUT_FLAVOR=Apple\nRM_INPUT_LOCALE=de_DE\n")
+
+loader = importlib.machinery.SourceFileLoader("fui", UI)
+spec = importlib.util.spec_from_loader("fui", loader)
+assert spec is not None
+fui = importlib.util.module_from_spec(spec)
+loader.exec_module(fui)
+fui.logo_path = lambda **_: None  # no branding here: the screens draw without the logo
+
+
+def render(app, rows=34, cols=102):
+    cv = fui.Canvas(rows, cols)
+    app.draw(cv)
+    return cv
+
+
+def text(cv):
+    return "\n".join("".join(ch for ch, _ in row).rstrip() for row in cv.cells)
+
+
+def overlaps(cv):
+    hs = [h for h in cv.hits if not (h[0] == 0 and h[1] == 0 and h[2] >= cv.rows and h[3] >= cv.cols)]
+    out = []
+    for i, a in enumerate(hs):
+        if a[0] < 0 or a[1] < 0 or a[2] > cv.rows + 1 or a[3] > cv.cols + 3:
+            out.append(("outside", a))
+        for b in hs[i + 1:]:
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                out.append((a, b))
+    return out
+
+
+def app(mode="wizard", hand="right"):
+    a = fui.App(mode)
+    a.hand = a.ans["hand"] = hand
+    return a
+
+
+show = sys.argv[sys.argv.index("--show") + 1] if "--show" in sys.argv else None
+steps = ["welcome", "pin", "pin2", "style", "mod", "layout", "hand", "tz", "tzsearch", "done", "saving"]
+for size in ((34, 102), (28, 90)):
+    for hand in ("right", "left"):
+        for st in steps:
+            a = app(hand=hand)
+            a.go(st)
+            if st == "tzsearch":
+                a.query = "new"
+            cv = render(a, *size)
+            if show == st and size == (34, 102) and hand == "right":
+                print(text(cv))
+            ov = overlaps(cv)
+            if ov:
+                bad("%s %s %dx%d: overlapping or outside targets %s" % (st, hand, size[0], size[1], ov[:2]))
+        for t in range(fui.TOUR_PAGES):
+            a = app(hand=hand)
+            a.go("tour")
+            a.tour = t
+            cv = render(a, *size)
+            if show == "tour%d" % (t + 1) and size == (34, 102):
+                print(text(cv))
+            acts = [h[4][0] for h in cv.hits]
+            last = t == fui.TOUR_PAGES - 1
+            if overlaps(cv) or "next" not in acts or (("finish" in acts) == last):
+                bad("tour page %d (%s, %dx%d): targets %s" % (t + 1, hand, size[0], size[1], acts))
+ok("every screen and tour page: tap targets inside the screen, none overlapping (2 sizes, both hands)")
+
+a = app()
+a.go("pin")
+acts = [h[4][0] for h in render(a).hits]
+ok("first run offers No PIN for now") if "nopin" in acts else bad("no nopin link at the first run: %s" % acts)
+a = app("reconfigure")
+a.has_pin, a.old = True, "123456"
+a.go("pin")
+acts = [h[4][0] for h in render(a).hits]
+ok("a set PIN cannot be dropped in reconfigure") if "nopin" not in acts else bad("nopin offered with a PIN set")
+a = app("reconfigure")
+a.go("pin")
+acts = [h[4][0] for h in render(a).hits]
+ok("reconfigure without a PIN still offers No PIN for now") if "nopin" in acts else bad("reconfigure without PIN: %s" % acts)
+
+a = app()
+if a.ans["cmd"] == "mac" and a.from_rm["cmd"] and a.ans["layout"] == "de" and a.from_rm["layout"]:
+    ok("reMarkable settings preselect Mac style and the German layout")
+else:
+    bad("preselection: %s %s" % (a.ans, a.from_rm))
+a.go("style")
+if a.options()[a.sel][0] == "mac" and "reMarkable" in text(render(a)):
+    ok("style screen: Mac focused, says it came from the reMarkable")
+else:
+    bad("style screen preselection")
+a.go("tz")
+opts = a.options()
+if opts[0][0] == "America/New_York" and opts[-1][0] == "@search" and dict((o[0], o[1]) for o in opts).get("UTC") == "UTC":
+    ok("time zones: system zone first, Search last, UTC reads UTC")
+else:
+    bad("time zone options %s" % (opts[:2],))
+a.query = "oslo"
+a.go("tzsearch")
+a.query = "oslo"
+res = a.options()
+ok("search 'oslo' finds Europe/Oslo") if res and res[0][0] == "Europe/Oslo" else bad("search oslo: %s" % (res[:3],))
+a.query = "new york"
+res = a.options()
+ok("search 'new york' finds America/New_York") if res and res[0][0] == "America/New_York" else bad("search new york: %s" % (res[:3],))
+a.query = "par"
+res = a.options()
+ok("search 'par': Paris first") if res and res[0][0] == "Europe/Paris" else bad("search par: %s" % (res[:3],))
+
+# flow: style mac skips the Super key question; hand leads to tz; nopin leads to style
+a = app()
+a.go("pin")
+a.action(("nopin",))
+s1 = a.step
+a.choose(1 if a.options()[1][0] == "mac" else 0)
+s2 = a.step
+a.go("hand")
+a.choose(0)
+s3 = a.step
+if (s1, s2, s3) == ("style", "layout", "tz") and a.secret_kind == "none":
+    ok("flow: No PIN -> style -> (Mac) layout ... hand -> time zone")
+else:
+    bad("flow %s %s %s %s" % (s1, s2, s3, a.secret_kind))
+
+# Back and Next on every step (the operator, 2026-12-26: \"do not make the < Back so small. Make it a
+# proper button, and next to it add Next >\"): real buttons in the bottom row, Back on the left and
+# Next on the right, each at least 9 mm both ways at the panel's cell size (2160 x 1620 px at 229 ppi
+# over 34 x 102 cells), Next going on with what the screen shows; Done on the last screen.
+MM = 25.4 / 229
+BACK, NEXT, DONE = "\u2039 Back", "Next \u203a", "Done"  # the operator's words
+
+
+def label(cv, h):
+    row = cv.cells[min(cv.rows - 1, (h[0] + h[2] - 1) // 2)]
+    return "".join(ch for ch, _ in row[h[1]:h[3]]).strip(" \u2502\u2503")
+
+
+def nav_hits(cv):
+    return {h[4][0]: h for h in cv.hits if h[4][0] in ("back", "fwd", "next", "finish")}
+
+
+cell = (2160 / 102, 1620 / 34)
+nav_bad = []
+for size in ((34, 102), (28, 90)):
+    for hand in ("right", "left"):
+        for st in ("pin", "pin2", "style", "mod", "layout", "hand", "tz", "tzsearch"):
+            a = app(hand=hand)
+            a.go(st)
+            cv = render(a, *size)
+            n = nav_hits(cv)
+            bk, fw = n.get("back"), n.get("fwd")
+            where = "%s %s %dx%d" % (st, hand, size[0], size[1])
+            if not (bk and fw):
+                nav_bad.append("%s: no Back or Next (%s)" % (where, sorted(n)))
+                continue
+            if label(cv, bk) != BACK or label(cv, fw) != NEXT:
+                nav_bad.append("%s: labels %r %r" % (where, label(cv, bk), label(cv, fw)))
+            if bk[0] != fw[0] or bk[3] > fw[1] or fw[2] < size[0] - 2:
+                nav_bad.append("%s: not one bottom row, Back left of Next: %s %s" % (where, bk[:4], fw[:4]))
+            if size == (34, 102):
+                for h in (bk, fw):
+                    mm_h, mm_w = (h[2] - h[0]) * cell[1] * MM, (h[3] - h[1]) * cell[0] * MM
+                    if mm_h < 9 or mm_w < 9:
+                        nav_bad.append("%s: %s is %.1f x %.1f mm" % (where, h[4][0], mm_w, mm_h))
+        a = app(hand=hand)
+        a.secret_kind = "none"
+        a.go("done")
+        cv = render(a, *size)
+        n = nav_hits(cv)
+        if "back" in n or "finish" not in n or label(cv, n["finish"]) != DONE:
+            nav_bad.append("done %s %s: %s" % (hand, size, sorted(n)))
+        a = app(hand=hand)
+        a.go("tour")
+        a.tour = fui.TOUR_PAGES - 1
+        cv = render(a, *size)
+        n = nav_hits(cv)
+        if "next" not in n or label(cv, n["next"]) != DONE or "back" not in n:
+            nav_bad.append("last tour page %s %s: %s" % (hand, size, sorted(n)))
+ok("Back and Next buttons on every step (9 mm or more), Done on the last screen and tour page") if not nav_bad \
+    else bad("navigation buttons: %s" % nav_bad[:4])
+
+# Next takes what the screen shows: the typed PIN, the focused (preselected) choice, the search result.
+a = app()
+a.go("pin")
+for d in "135790":
+    a.entry += d
+a.action(("fwd",))
+s1 = a.step
+a.entry = "135790"
+a.action(("fwd",))
+s2 = a.step
+a.go("layout")
+pre = a.options()[a.sel][0]
+a.action(("fwd",))
+s3, lay = a.step, a.ans["layout"]
+a.save = lambda: None  # no root helper here
+a.go("tzsearch")
+a.query = "oslo"
+a.action(("fwd",))
+saved = []
+a2 = app()
+a2.save = lambda: saved.append(a2.ans["tz"])
+a2.go("tz")
+first = a2.options()[a2.sel][0]
+a2.action(("fwd",))
+a3 = app()
+a3.go("pin")
+a3.action(("fwd",))
+if (s1, s2, s3, lay) == ("pin2", "style", "hand", "de") and pre == "de" and a.ans["tz"] == "Europe/Oslo" \
+        and saved == [first] and a3.step == "pin" and "6 digits" in a3.msg:
+    ok("Next: PIN entered -> again -> style; preselected layout kept; search result taken; time zone saves")
+else:
+    bad("Next: %s %s %s %s pre=%s tz=%s saved=%s empty-pin=%s %r" % (s1, s2, s3, lay, pre, a.ans["tz"], saved,
+                                                                   a3.step, a3.msg))
+
+# Finnish no longer sits in the grid's bottom right corner, where people look for a way on.
+a = app()
+a.ans["layout"] = "us"
+a.go("layout")
+names = [o[1] for o in a.options()]
+if names[-2:] == ["Finnish", "Danish"]:
+    ok("layout grid: Finnish then Danish (Danish in the bottom right corner)")
+else:
+    bad("layout order %s" % names)
+
+# Settings > General > PIN (the operator, 2026-12-26: "When I went to set up my pin, it went through the
+# whole setup. We should have just a pin/password change option"): the pin modes open only the PIN
+# screens, ask the current PIN before a change or removal, save through the root helper's pin
+# command (secrets on its stdin only) and never draw a secret.
+class FakeRoot:
+    def __init__(self, kind, current="111111"):
+        self.kind, self.current, self.calls = kind, current, []
+
+    def __call__(self, cmd, data=""):
+        self.calls.append((cmd, data))
+        kv = dict(ln.split("=", 1) for ln in data.splitlines() if "=" in ln)
+        if cmd == "status":
+            return 0, {"kind": self.kind, "wait": "0"}, ""
+        if cmd == "verify":
+            return (0, {"result": "ok"}, "") if data.strip() == self.current else (1, {"result": "wrong", "wait": "0"}, "")
+        if cmd == "pin":
+            if self.kind != "none" and kv.get("old") != self.current:
+                return 1, {"result": "wrong", "wait": "0"}, ""
+            if self.kind == "none" and kv.get("kind") == "none":
+                return 2, {"result": "none"}, ""
+            return 0, {"result": "ok"}, ""
+        return 2, {}, "unexpected command " + cmd
+
+
+def pin_app(mode, kind):
+    fake = FakeRoot(kind)
+    fui.root_helper = fake
+    a = fui.App(mode)
+    a.render = lambda *_a, **_k: None
+    a.start()
+    return a, fake
+
+
+def type_pin(a, digits):
+    for d in digits:
+        a.action(("digit", d))
+
+
+seen, pin_bad = [], []
+
+
+def look(a):
+    for size in ((34, 102), (28, 90)):
+        for hand in ("right", "left"):
+            a.hand = hand
+            cv = render(a, *size)
+            seen.append(text(cv))
+            if overlaps(cv):
+                pin_bad.append("%s %s %s %s: overlapping targets" % (a.mode, a.step, hand, size))
+            acts = [h[4][0] for h in cv.hits]
+            if "nopin" in acts:
+                pin_bad.append("%s %s: No PIN for now offered" % (a.mode, a.step))
+    a.hand = "right"
+
+
+real_helper = fui.root_helper
+# Change: current PIN, new one twice, saved alone; no other step on the way
+a, fake = pin_app("pin", "pin")
+steps = [a.step]
+look(a)
+type_pin(a, "111111")
+steps.append(a.step)
+look(a)
+type_pin(a, "222222")
+steps.append(a.step)
+type_pin(a, "222222")
+steps.append(a.step)
+look(a)
+saves = [c for c in fake.calls if c[0] in ("pin", "apply")]
+if steps == ["current", "pin", "pin2", "pindone"] and len(saves) == 1 and saves[0][0] == "pin" \
+        and "kind=pin\nsecret=222222\n" in saves[0][1] and "old=111111" in saves[0][1] and "mod=" not in saves[0][1] \
+        and a.note[0] == "PIN changed":
+    ok("Change PIN: current PIN, new PIN twice, saved with the pin command alone, then PIN changed and Done")
+else:
+    bad("Change PIN flow %s, saves %s, note %s" % (steps, [c[0] for c in saves], getattr(a, "note", None)))
+cv = render(a)
+n = nav_hits(cv)
+ok("the PIN's last screen ends in Done") if "finish" in n and label(cv, n["finish"]) == DONE and "back" not in n \
+    else bad("pindone targets %s" % sorted(n))
+# Set: no current PIN asked when none is set
+a, fake = pin_app("pin", "none")
+s0 = a.step
+look(a)
+type_pin(a, "333333")
+type_pin(a, "333333")
+saves = [c for c in fake.calls if c[0] in ("pin", "apply")]
+if s0 == "pin" and a.step == "pindone" and len(saves) == 1 and "old=" not in saves[0][1] and a.note[0] == "PIN set":
+    ok("Set PIN with none set: straight to Choose a PIN, saved without an old one")
+else:
+    bad("Set PIN: first step %s, now %s, saves %s, note %s" % (s0, a.step, saves, getattr(a, "note", None)))
+# Remove: a wrong PIN is refused, the right one removes it
+a, fake = pin_app("pin-remove", "pin")
+s0 = a.step
+type_pin(a, "999999")
+wrong = (a.step, a.msg)
+type_pin(a, "111111")
+pins = [c[1] for c in fake.calls if c[0] == "pin"]
+if s0 == "current" and wrong[0] == "current" and wrong[1].startswith("Wrong PIN") and a.step == "pindone" \
+        and a.note[0] == "PIN removed" and pins == ["kind=none\nold=999999\n", "kind=none\nold=111111\n"]:
+    ok("Remove PIN: the current PIN first (a wrong one refused), then removed through the pin command")
+else:
+    bad("Remove PIN: %s %s %s %s %s" % (s0, wrong, a.step, getattr(a, "note", None), pins))
+a, fake = pin_app("pin-remove", "none")
+ok("Remove PIN with none set: says so, nothing sent") if a.step == "pindone" and a.note[0] == "No PIN is set" \
+    and not [c for c in fake.calls if c[0] == "pin"] else bad("remove without PIN: %s %s" % (a.step, fake.calls))
+# Back on the first screen closes with nothing changed
+a, fake = pin_app("pin", "pin")
+a.action(("back",))
+ok("Back on Enter your current PIN closes, nothing saved") if a.finished and a.rc == 0 and \
+    [c[0] for c in fake.calls] == ["status"] else bad("back from current: %s %s" % (a.finished, fake.calls))
+leaks = [t for t in seen if any(x in t for x in ("111111", "222222", "333333"))]
+ok("no PIN screen draws a typed PIN; no target overlaps; No PIN for now never offered") if not leaks and not pin_bad \
+    else bad("pin screens: %d with a PIN drawn, %s" % (len(leaks), pin_bad[:3]))
+fui.root_helper = real_helper
+
+# The lock screen's Forgot PIN? (the owner, 2026-12-27): only a button at the bottom by default, a
+# proper touch target like Back and Next; a tap, a pen tap or Tab shows two lines (where to run what,
+# then the exact ssh command with the installer's key from state/install.env and the Wi-Fi addresses),
+# a second tap hides them. The owner again (2026-12-27, seen on the panel): only the button until it is
+# tapped, and the tap REPLACES the button with the two lines (a tap on them or any key hides them):
+# "SSH as root to this tablet. Known addresses: ..." with only the addresses there now (the cable's
+# 10.11.99.1 only while it is up), then the command with "root@<one of known IPs>" (the owner's words), never the
+# cable's address as if it were the only one.
+fui.wifi_addresses = lambda: ["192.0.2.7", "198.51.100.9", "omarkable.local"]
+fui.usb_up = lambda: True
+with open(os.path.join(state, "install.env"), "w") as f:
+    f.write("OMK_SSH_KEY_HINT=~/.ssh/agents_key\nOMK_SSH_KEY_FINGERPRINT=SHA256:abc\n")
+hint_bad = []
+for full in (True, False):
+    fui.FULL_MODE = full
+    for size in ((34, 102), (28, 90)):
+        for hand in ("right", "left"):
+            a, fake = pin_app("lock", "pin")
+            a.hand = hand
+            where = "%s %s %dx%d" % ("full" if full else "light", hand, size[0], size[1])
+            cv = render(a, *size)
+            hb = [h for h in cv.hits if h[4][0] == "hint"]
+            if a.step != "lock" or len(hb) != 1 or "ssh -i" in text(cv) or overlaps(cv):
+                hint_bad.append("%s: hidden state %s %s %s" % (where, a.step, hb, overlaps(cv)[:1]))
+                continue
+            h = hb[0]
+            if label(cv, h) != "Forgot PIN?" or h[2] < size[0] - 1 or \
+                    (size == (34, 102) and ((h[2] - h[0]) * cell[1] * MM < 9 or (h[3] - h[1]) * cell[0] * MM < 9)):
+                hint_bad.append("%s: button %s %r" % (where, h[:4], label(cv, h)))
+            a.action(("hint",))
+            cv = render(a, *size)
+            t = text(cv)
+            lines = [ln.strip() for ln in t.splitlines() if "SSH as root" in ln or "ssh -i" in ln]
+            cmd = "omarkable pin reset" if full else "omarkable/bin/omarkable pin reset"
+            want2 = next(w2 for w2 in ("ssh -i ~/.ssh/agents_key root@%s %s" % (ph, cmd)
+                                       for ph in ("<one of known IPs>", "<IP>"))
+                         if len(w2) <= size[1] - 4)
+            hb = [h for h in cv.hits if h[4][0] == "hint"]
+            if len(lines) != 2 or lines[1] != want2 or any(len(ln) > size[1] - 4 for ln in lines) or overlaps(cv):
+                hint_bad.append("%s: shown %r %s" % (where, lines, overlaps(cv)[:1]))
+            elif not lines[0].startswith("SSH as root to this tablet. Known addresses: 10.11.99.1, 192.0.2.7"):
+                hint_bad.append("%s: line 1 %r" % (where, lines[0]))
+            elif size == (34, 102) and lines[0] != ("SSH as root to this tablet. Known addresses: 10.11.99.1, "
+                                                     "192.0.2.7, 198.51.100.9, omarkable.local"):
+                hint_bad.append("%s: not every known address: %r" % (where, lines[0]))
+            elif "Forgot PIN?" in t or len(hb) != 1 or hb[0][2] < size[0] - 1:
+                hint_bad.append("%s: the button stays beside the lines (%s)" % (where, hb))
+            a.action(("hint",))
+            t2 = text(render(a, *size))
+            if "ssh -i" in t2 or "Forgot PIN?" not in t2:
+                hint_bad.append("%s: a second tap did not bring the button back" % where)
+            a.key(("tab",))
+            k1 = a.hint
+            a.key(("char", "?"))
+            if not k1 or a.hint:
+                hint_bad.append("%s: Tab and ? do not toggle (%s %s)" % (where, k1, a.hint))
+            a.key(("tab",))
+            a.key(("char", "5"))
+            if a.hint or not a.entry.endswith("5"):
+                hint_bad.append("%s: a key did not hide the lines (or was lost): %s %r" % (where, a.hint, a.entry))
+            a.entry = ""
+            if [c[0] for c in fake.calls] != ["status"]:
+                hint_bad.append("%s: the help called the helper: %s" % (where, fake.calls))
+fui.FULL_MODE = True
+l1, l2 = fui.hint_lines(98, [], usb=True)
+n1, n2 = fui.hint_lines(98, ["192.0.2.7"], usb=False)
+ok("lock screen: Forgot PIN? alone by default (9 mm or more), tap/Tab/? replaces it with the two lines "
+   "(the addresses there now, the recorded key, the command), a tap or any key hides them; both modes, sizes, hands") \
+    if not hint_bad and l1 == "SSH as root to this tablet. Known addresses: 10.11.99.1" and \
+    n1 == "SSH as root to this tablet. Known addresses: 192.0.2.7" and "10.11.99" not in l2 + n2 \
+    else bad("Forgot PIN? %s %r %r" % (hint_bad[:3], l1, n1))
+os.unlink(os.path.join(state, "install.env"))
+ok("no install record: the help names ~/.ssh/omarkable_ed25519") \
+    if fui.hint_lines(98, [], usb=True)[1] == "ssh -i ~/.ssh/omarkable_ed25519 root@<one of known IPs> omarkable pin reset" \
+    else bad("default key hint %r" % (fui.hint_lines(98, [], usb=True),))
+
+
+# `omarkable pin reset` (root over SSH): the lock screen asks for a new PIN on the tablet at once,
+# without a session restart, and that new PIN is the unlock; no Back, no way past it without one.
+class ResetRoot(FakeRoot):
+    def __call__(self, cmd, data=""):
+        if cmd == "pin" and self.kind == "reset":
+            self.calls.append((cmd, data))
+            return 0, {"result": "ok"}, ""
+        if cmd == "verify" and self.kind == "reset":
+            self.calls.append((cmd, data))
+            return 5, {"result": "reset"}, ""
+        return FakeRoot.__call__(self, cmd, data)
+
+
+def reset_app(kind):
+    fake = ResetRoot(kind)
+    fui.root_helper = fake
+    a = fui.App("lock")
+    a.render = lambda *_a, **_k: None
+    a.start()
+    return a, fake
+
+
+rs_bad = []
+a, fake = reset_app("reset")
+cv = render(a)
+n = nav_hits(cv)
+title_ok = any(ln.strip() == "Set a new PIN" for ln in text(cv).splitlines()) and "Your PIN was reset" in text(cv)
+if a.step != "pin" or not title_ok or "back" in n or "nopin" in [h[4][0] for h in cv.hits] or overlaps(cv):
+    rs_bad.append("start: %s back=%s" % (a.step, "back" in n))
+a.action(("back",))
+a.key(("esc",))
+if a.finished:
+    rs_bad.append("Back or Esc ended the lock without a new PIN")
+type_pin(a, "424242")
+type_pin(a, "424242")
+saves = [c for c in fake.calls if c[0] == "pin"]
+if not (a.finished and a.rc == 0 and len(saves) == 1 and saves[0][1] == "kind=pin\nsecret=424242\n"):
+    rs_bad.append("new PIN: finished %s rc %s saves %s" % (a.finished, a.rc, saves))
+# a reset while the lock screen waits: its next check (or a typed PIN) switches to Set a new PIN
+a, fake = reset_app("pin")
+fake.kind = "reset"
+with open(fui.RESET_MARK, "w") as f:
+    f.write("reset pin\n")
+a.poll_at = 0.0
+a.poll()
+s1 = a.step
+os.unlink(fui.RESET_MARK)
+fake.kind = "pin"
+a.poll_at = 0.0
+a.poll()
+s2 = a.step
+a2, fake2 = reset_app("pin")
+fake2.kind = "reset"
+type_pin(a2, "111111")
+if (s1, s2, a2.step, a2.finished) != ("pin", "lock", "pin", False):
+    rs_bad.append("live switch: %s %s, typed PIN after a reset %s finished %s" % (s1, s2, a2.step, a2.finished))
+ok("PIN reset: the lock screen asks for a new PIN at once (its watch, or the next PIN typed), no Back, "
+   "the new PIN saved without the old one is the unlock; an undo returns to Enter your PIN") \
+    if not rs_bad else bad("reset flow: %s" % rs_bad)
+fui.root_helper = real_helper
+
+# The root helper's pin command (host: the sha512-crypt and the file owner stubbed, OMK_FIRSTRUN_SYSTEM=0
+# except for the removal's order check): only the PIN changes, the current PIN is needed whenever one
+# is set, and a removal takes the PIN sudoers rule away before it locks the password.
+import contextlib  # noqa: E402
+import hashlib  # noqa: E402
+import io  # noqa: E402
+rstate = tempfile.mkdtemp(prefix="omk-fr-root.")
+atexit.register(shutil.rmtree, rstate, True)
+os.environ["OMK_STATE_DIR"], os.environ["OMK_FIRSTRUN_SYSTEM"] = rstate, "0"
+ROOT = os.path.join(HERE, "..", "..", "rootfs", "bin", "omarkable-firstrun-root")
+rl = importlib.machinery.SourceFileLoader("frr", ROOT)
+frr = importlib.util.module_from_spec(importlib.util.spec_from_loader("frr", rl))
+rl.exec_module(frr)
+frr.crypt6 = lambda secret, salt: "$6$%s$%s" % (salt, hashlib.sha512((salt + secret).encode()).hexdigest())
+real_fchown = os.fchown
+os.fchown = lambda *_a: None
+CONF_TEXT = "# test\nOMK_CMD_STYLE=mac\n"
+with open(os.path.join(rstate, "session.conf"), "w") as f:
+    f.write(CONF_TEXT)
+
+
+def helper(cmd, data):
+    out = io.StringIO()
+    sys.stdin = io.StringIO(data)
+    code = 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            getattr(frr, "cmd_" + cmd)()
+        except SystemExit as e:
+            code = e.code
+    sys.stdin = sys.__stdin__
+    return code, out.getvalue()
+
+
+HASHF = os.path.join(rstate, "pin.hash")
+res = [helper("pin", "kind=none\n")]
+res.append(helper("pin", "kind=pin\nsecret=246810\n"))
+mode = oct(os.stat(HASHF).st_mode & 0o777) if os.path.exists(HASHF) else None
+h1 = open(HASHF).read() if os.path.exists(HASHF) else ""
+res.append(helper("pin", "kind=pin\nsecret=135791\n"))
+res.append(helper("pin", "kind=pin\nsecret=135791\nold=000000\n"))
+same = os.path.exists(HASHF) and open(HASHF).read() == h1
+res.append(helper("pin", "kind=passphrase\nsecret=correct horse\nold=246810\n"))
+res.append(helper("verify", "correct horse\n"))
+res.append(helper("pin", "kind=none\nold=correct horse\n"))
+gone = not os.path.exists(HASHF)
+codes = [(c, o.split("\n")[0]) for c, o in res]
+want = [(2, "result=none"), (0, "result=ok"), (4, "result=needold"), (1, "result=wrong"), (0, "result=ok"),
+        (0, "result=ok"), (0, "result=ok")]
+untouched = open(os.path.join(rstate, "session.conf")).read() == CONF_TEXT and \
+    not os.path.exists(os.path.join(rstate, "firstrun.done"))
+if codes == want and mode == "0o600" and same and gone and untouched:
+    ok("pin command: set without an old PIN, needs the current one, wrong refused, change, remove; "
+       "session.conf and firstrun.done untouched")
+else:
+    bad("pin command: %s (mode %s, kept after wrong %s, gone %s, untouched %s)" % (codes, mode, same, gone, untouched))
+# removal with the system step: the sudoers rule first, then the password; a rule that cannot go stops it
+order = []
+frr.SYSTEM = True
+frr.SUDOERS_DST = os.path.join(rstate, "20-omarkable-firstrun")
+real_unlink, real_run = os.unlink, frr.subprocess.run
+
+
+def fake_unlink(path, *a, **k):
+    if path == frr.SUDOERS_DST:
+        order.append("sudoers")
+    return real_unlink(path, *a, **k)
+
+
+class Done:
+    returncode, stdout, stderr = 0, "", ""
+
+
+def fake_run(argv, **k):
+    order.append(" ".join(argv) + " " + k.get("input", "").strip())
+    return Done()
+
+
+os.unlink, frr.subprocess.run = fake_unlink, fake_run
+try:
+    helper("pin", "kind=pin\nsecret=112233\n")  # installs the rule (visudo stubbed)
+    installed = os.path.exists(frr.SUDOERS_DST)
+    order.clear()
+    r1 = helper("pin", "kind=none\nold=112233\n")
+    o1 = list(order)
+    helper("pin", "kind=pin\nsecret=445566\n")
+    os.mkdir(frr.SUDOERS_DST + ".d")
+    frr.SUDOERS_DST += ".d"  # a directory: unlink fails
+    r2 = helper("pin", "kind=none\nold=445566\n")
+    kept = os.path.exists(HASHF)
+finally:
+    os.unlink, frr.subprocess.run, os.fchown = real_unlink, real_run, real_fchown
+if installed and r1[1].startswith("result=ok") and o1 == ["sudoers", "chpasswd -e omk:!"] and \
+        r2[1].startswith("result=failed") and kept:
+    ok("removal: the PIN sudoers rule goes before the password is locked; when it cannot go, the PIN stays")
+else:
+    bad("removal order %s %s, refused %s, PIN kept %s" % (r1, o1, r2, kept))
+
+# The root helper's reset and restore (`omarkable pin reset` / `restore`): root only, never through the
+# session user's sudo; pin.hash moves to pin.hash.undo (0600) and pin.reset (0644) makes status say
+# reset and verify answer reset (never none, which would unlock); a new PIN without the old one ends
+# it and drops the undo copy; restore brings the old hash back while no new PIN is set; logged, no secrets.
+os.fchown = lambda *_a: None
+frr.SYSTEM = False
+for f in ("pin.hash", "pin.reset", "pin.hash.undo"):
+    if os.path.exists(os.path.join(rstate, f)):
+        os.unlink(os.path.join(rstate, f))
+RESETF, UNDOF = os.path.join(rstate, "pin.reset"), os.path.join(rstate, "pin.hash.undo")
+LOGF = os.path.join(rstate, "logs", "pin.log")
+r = [helper("reset", "")]
+helper("pin", "kind=pin\nsecret=111111\n")
+before = open(HASHF).read()
+os.environ["SUDO_UID"] = "1000"
+r.append(helper("reset", ""))
+r.append(helper("restore", ""))
+kept = os.path.exists(HASHF)
+del os.environ["SUDO_UID"]
+os.environ["SSH_CONNECTION"] = "192.0.2.50 51000 10.11.99.1 22"
+r.append(helper("reset", ""))
+modes = tuple(oct(os.stat(f).st_mode & 0o777) if os.path.exists(f) else None for f in (UNDOF, RESETF))
+r.append(helper("status", ""))
+r.append(helper("verify", "111111\n"))
+r.append(helper("reset", ""))
+r.append(helper("restore", ""))
+back = os.path.exists(HASHF) and open(HASHF).read() == before and not os.path.exists(RESETF) \
+    and not os.path.exists(UNDOF)
+r.append(helper("verify", "111111\n"))
+r.append(helper("reset", ""))
+r.append(helper("pin", "kind=pin\nsecret=525252\n"))
+done = not os.path.exists(RESETF) and not os.path.exists(UNDOF)
+r.append(helper("restore", ""))
+r.append(helper("verify", "525252\n"))
+log = open(LOGF).read() if os.path.exists(LOGF) else ""
+got = [(c, o.split("\n")[0]) for c, o in r]
+want = [(2, "result=none"), (5, "result=refused"), (5, "result=refused"), (0, "result=ok"),
+        (0, "kind=reset"), (5, "result=reset"), (0, "result=pending"), (0, "result=ok"),
+        (0, "result=ok"), (0, "result=ok"), (0, "result=ok"), (4, "result=haspin"), (0, "result=ok")]
+secret_in_log = any(x in log for x in ("111111", "525252", "$6$")) or before.split()[1] in log
+if got == want and kept and modes == ("0o600", "0o644") and back and done and not secret_in_log \
+        and log.count("reset;") == 2 and "192.0.2.50" in log and "reset undone" in log and "after a reset" in log:
+    ok("reset/restore: root only (sudo refused), undo copy 0600 and marker 0644, status reset, verify never "
+       "none, a new PIN ends it, restore while none is set; logged without secrets")
+else:
+    bad("reset/restore %s (kept %s modes %s back %s done %s log %r)" % (got, kept, modes, back, done, log))
+del os.environ["SSH_CONNECTION"]
+os.fchown = real_fchown
+
+# The last tour page says where the tour waits in Settings: the tab and the row that hold Settings'
+# Tour button (omarkable-grid), not a row of another name (it said "Settings, Tools, Tour" while the
+# button sits in General's Help row).
+import re  # noqa: E402
+grid = open(os.path.join(HERE, "..", "..", "rootfs", "bin", "omarkable-grid"), encoding="utf-8").read()
+i = grid.find('self.button("Tour"')
+rows_before = re.findall(r'self\.row\(box, "([^"]+)"', grid[:i]) if i >= 0 else []
+gen = grid.split("def build_general", 1)[1].split("\n    def ", 1)[0] if "def build_general" in grid else ""
+a = app()
+a.go("tour")
+a.tour = fui.TOUR_PAGES - 1
+last = " ".join(text(render(a)).split())
+row = rows_before[-1] if rows_before else None
+if row and 'button("Tour"' in gen and ("Settings, General, %s, Tour" % row) in last:
+    ok("the last tour page names Settings, General, %s, Tour (where the button is)" % row)
+else:
+    bad("the last tour page's way back to the tour: row %r, in General: %s, page text %r" % (row, 'button("Tour"' in gen, last[-160:]))
+sys.exit(failed)

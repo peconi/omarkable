@@ -1,0 +1,45 @@
+/* omarkable top bar: a tablet status bar. Items float on white like reMarkable's own status bar:
+   no underline, no boxes around modules, the active workspace in bold with a small dot under it.
+   E-ink: pure black on white, no transitions or animations. */
+* {
+  font-family: "JetBrainsMono Nerd Font", "DejaVu Sans Mono", monospace;
+  font-size: 14px;
+  font-weight: normal;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+  box-shadow: none;
+  text-shadow: none;
+  transition: none;
+  animation: none;
+}
+window#waybar { background: #ffffff; color: #000000; }
+tooltip { background: #ffffff; color: #000000; border: 2px solid #000000; }
+/* waybar names an "image#mark" module #image with the class .mark */
+#custom-mark, #image.mark, #image-mark { padding: 0 10px 0 14px; }
+#workspaces { margin: 0 4px; }
+#workspaces button {
+  padding: 0 14px;
+  margin: 0;
+  color: #000000;
+  background: none;
+  background-color: transparent;
+  font-weight: normal;
+}
+#workspaces button:hover { background: none; background-color: transparent; color: #000000; box-shadow: none; }
+#workspaces button.empty { color: #000000; }
+#workspaces button.focused, #workspaces button.focused:hover {
+  font-weight: 800;
+  color: #000000;
+  background-color: transparent;
+  background-image: radial-gradient(circle closest-side, #000000 0%, #000000 65%, rgba(0, 0, 0, 0) 90%);
+  background-size: 6px 6px;
+  background-repeat: no-repeat;
+  background-position: 50% 100%;
+}
+#workspaces button.urgent { text-decoration: underline; }
+#mode { font-weight: 800; padding: 0 10px; }
+#custom-wordmark, #image.wordmark, #image-wordmark { padding: 0 10px; }
+#custom-weather, #custom-localsend, #network, #custom-light, #battery, #custom-pen { padding: 0 10px; }
+#clock { padding: 0 14px 0 10px; font-weight: 800; }
+#battery.critical:not(.charging) { font-weight: 800; text-decoration: underline; }

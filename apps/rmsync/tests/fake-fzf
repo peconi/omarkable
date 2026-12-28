@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""fake-fzf: answers omarkable-rmsync's TUI from a script. Each run takes the first line of
+$OMK_FAKE_FZF_SCRIPT: "enter" picks the first row, "ctrl-s"/"ctrl-r" sends that key with the
+first row, "esc" exits 130. The rows it was shown are appended to $OMK_FAKE_FZF_SCRIPT.rows, its
+arguments to $OMK_FAKE_FZF_SCRIPT.args."""
+import os
+import sys
+script = os.environ["OMK_FAKE_FZF_SCRIPT"]
+rows = sys.stdin.read().splitlines()
+with open(script + ".args", "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+with open(script + ".rows", "a") as f:
+    f.write("\n".join(rows) + "\n--\n")
+lines = open(script).read().splitlines()
+step, rest = (lines[0] if lines else "esc"), lines[1:]
+open(script, "w").write("\n".join(rest) + ("\n" if rest else ""))
+if step == "esc" or not rows:
+    sys.exit(130)
+print("" if step == "enter" else step)
+print(rows[0])

@@ -1,0 +1,331 @@
+=== boot run 1 2026-12-25 13:12:23
+running
+Startup finished in 311ms (kernel) + 19.420s (userspace) = 19.732s 
+graphical.target reached after 9.146s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.144s
+└─omarkable-storage.service @3.867s +5.271s
+  └─basic.target @3.855s
+    └─dbus-broker.service @3.742s +111ms
+      └─dbus.socket @3.716s +309us
+        └─sysinit.target @3.711s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @3.817s +147ms
+            └─system-systemd\x2dbacklight.slice @3.812s
+              └─system.slice @1.521s
+                └─-.slice @1.520s
+10.265s omarkable-boot-ok.service
+ 5.271s omarkable-storage.service
+ 1.428s dev-mmcblk0p3.device
+  647ms systemd-udev-trigger.service
+  553ms user@0.service
+  521ms iwd.service
+  483ms systemd-tmpfiles-setup.service
+  384ms systemd-logind.service
+  333ms systemd-tmpfiles-setup-dev-early.service
+  308ms systemd-networkd.service
+  271ms omarkable-usb-gadget.service
+  226ms systemd-udevd.service
+  212ms systemd-journald.service
+  165ms sys-kernel-config.mount
+  164ms systemd-resolved.service
+
+=== boot run 1 2026-12-25 13:13:30
+running
+Startup finished in 304ms (kernel) + 19.546s (userspace) = 19.851s 
+graphical.target reached after 9.238s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.235s
+└─omarkable-storage.service @3.881s +5.347s
+  └─basic.target @3.869s
+    └─dbus-broker.service @3.767s +100ms
+      └─dbus.socket @3.749s +252us
+        └─sysinit.target @3.742s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @3.640s +49ms
+            └─system-systemd\x2dbacklight.slice @3.636s
+              └─system.slice @1.382s
+                └─-.slice @1.382s
+10.301s omarkable-boot-ok.service
+ 5.347s omarkable-storage.service
+ 1.598s dev-mmcblk0p3.device
+  689ms systemd-udev-trigger.service
+  671ms systemd-tmpfiles-setup.service
+  553ms iwd.service
+  541ms user@0.service
+  392ms systemd-logind.service
+  382ms omarkable-frontlight.service
+  353ms systemd-tmpfiles-setup-dev-early.service
+  349ms systemd-networkd.service
+  243ms omarkable-usb-gadget.service
+  226ms systemd-rfkill.service
+  209ms systemd-udevd.service
+  195ms omarkable-usbmode.service
+
+=== boot run 1 2026-12-25 13:14:58
+running
+Startup finished in 325ms (kernel) + 19.610s (userspace) = 19.935s 
+graphical.target reached after 9.289s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.287s
+└─omarkable-storage.service @3.989s +5.291s
+  └─basic.target @3.981s
+    └─dbus-broker.service @3.870s +109ms
+      └─dbus.socket @3.850s +306us
+        └─sysinit.target @3.841s
+          └─systemd-update-utmp.service @3.789s +49ms
+            └─systemd-tmpfiles-setup.service @3.151s +610ms
+              └─local-fs.target @3.085s
+                └─var-cache-pacman-pkg.mount @9.268s
+                  └─dev-mapper-omarkable\x2drmhome.device @7.059s
+10.315s omarkable-boot-ok.service
+ 5.291s omarkable-storage.service
+ 1.441s dev-mmcblk0p3.device
+  658ms systemd-udev-trigger.service
+  610ms systemd-tmpfiles-setup.service
+  551ms user@0.service
+  521ms iwd.service
+  398ms systemd-tmpfiles-setup-dev-early.service
+  384ms systemd-logind.service
+  329ms systemd-networkd.service
+  235ms omarkable-usb-gadget.service
+  227ms systemd-udevd.service
+  224ms systemd-rfkill.service
+  207ms systemd-journald.service
+  202ms systemd-journal-flush.service
+
+=== boot run 1 2026-12-25 13:16:11
+running
+Startup finished in 316ms (kernel) + 19.433s (userspace) = 19.750s 
+graphical.target reached after 9.114s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.112s
+└─omarkable-storage.service @3.815s +5.289s
+  └─basic.target @3.800s
+    └─dbus-broker.service @3.655s +142ms
+      └─dbus.socket @3.612s +1ms
+        └─sysinit.target @3.608s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @4.134s +234ms
+            └─system-systemd\x2dbacklight.slice @4.049s
+              └─system.slice @1.440s
+                └─-.slice @1.441s
+10.313s omarkable-boot-ok.service
+ 5.289s omarkable-storage.service
+ 1.510s dev-mmcblk0p3.device
+  670ms systemd-udev-trigger.service
+  620ms iwd.service
+  551ms user@0.service
+  469ms systemd-logind.service
+  399ms systemd-tmpfiles-setup.service
+  370ms systemd-tmpfiles-setup-dev-early.service
+  355ms systemd-journal-flush.service
+  326ms omarkable-usb-gadget.service
+  234ms systemd-backlight@backlight:rm_keyboard_backlight.service
+  217ms systemd-udevd.service
+  199ms systemd-networkd.service
+  187ms systemd-resolved.service
+
+=== boot run 2 2026-12-25 13:17:18
+running
+Startup finished in 310ms (kernel) + 19.621s (userspace) = 19.931s 
+graphical.target reached after 9.294s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.292s
+└─omarkable-storage.service @4.055s +5.230s
+  └─basic.target @4.046s
+    └─dbus-broker.service @3.947s +98ms
+      └─dbus.socket @3.927s +295us
+        └─sysinit.target @3.923s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @3.850s +71ms
+            └─system-systemd\x2dbacklight.slice @3.839s
+              └─system.slice @1.572s
+                └─-.slice @1.572s
+10.319s omarkable-boot-ok.service
+ 5.230s omarkable-storage.service
+ 1.464s dev-mmcblk0p3.device
+  689ms systemd-udev-trigger.service
+  596ms systemd-tmpfiles-setup.service
+  554ms iwd.service
+  542ms user@0.service
+  334ms systemd-networkd.service
+  331ms systemd-tmpfiles-setup-dev-early.service
+  296ms systemd-logind.service
+  263ms systemd-rfkill.service
+  219ms systemd-udevd.service
+  218ms systemd-journald.service
+  213ms omarkable-usb-gadget.service
+  199ms omarkable-usbmode.service
+
+=== switch run 1 2026-12-25 14:11:48
+running
+Startup finished in 316ms (kernel) + 19.288s (userspace) = 19.604s 
+graphical.target reached after 9.001s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @8.999s
+└─omarkable-storage.service @3.653s +5.337s
+  └─basic.target @3.632s
+    └─dbus-broker.service @3.503s +127ms
+      └─dbus.socket @3.479s +252us
+        └─sysinit.target @3.476s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @4.292s +67ms
+            └─system-systemd\x2dbacklight.slice @4.285s
+              └─system.slice @1.384s
+                └─-.slice @1.384s
+10.280s omarkable-boot-ok.service
+ 5.337s omarkable-storage.service
+ 1.460s dev-mmcblk0p3.device
+  705ms systemd-udev-trigger.service
+  628ms iwd.service
+  547ms user@0.service
+  455ms systemd-logind.service
+  395ms systemd-tmpfiles-setup.service
+  372ms systemd-tmpfiles-setup-dev-early.service
+  355ms systemd-rfkill.service
+  308ms omarkable-usb-gadget.service
+  274ms systemd-networkd.service
+  225ms systemd-udevd.service
+  216ms omarkable-usbmode.service
+  212ms systemd-journald.service
+
+=== switch run 1 2026-12-25 14:15:35
+running
+Startup finished in 300ms (kernel) + 19.442s (userspace) = 19.743s 
+graphical.target reached after 9.136s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.134s
+└─omarkable-storage.service @3.662s +5.462s
+  └─basic.target @3.654s
+    └─dbus-broker.service @3.553s +99ms
+      └─dbus.socket @3.533s +251us
+        └─sysinit.target @3.529s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @4.408s +109ms
+            └─system-systemd\x2dbacklight.slice @4.387s
+              └─system.slice @1.404s
+                └─-.slice @1.404s
+10.300s omarkable-boot-ok.service
+ 5.462s omarkable-storage.service
+ 1.458s dev-mmcblk0p3.device
+  674ms iwd.service
+  657ms systemd-logind.service
+  655ms systemd-udev-trigger.service
+  517ms user@0.service
+  473ms systemd-networkd.service
+  440ms systemd-tmpfiles-setup.service
+  386ms systemd-tmpfiles-setup-dev-early.service
+  244ms omarkable-usbmode.service
+  240ms omarkable-usb-gadget.service
+  218ms systemd-udevd.service
+  206ms systemd-rfkill.service
+  188ms systemd-journald.service
+
+=== boot run 1 2026-12-25 14:17:23
+running
+Startup finished in 310ms (kernel) + 19.507s (userspace) = 19.817s 
+graphical.target reached after 9.035s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.033s
+└─omarkable-storage.service @3.818s +5.209s
+  └─basic.target @3.799s
+    └─dbus-broker.service @3.670s +128ms
+      └─dbus.socket @3.644s +304us
+        └─sysinit.target @3.640s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @4.258s +109ms
+            └─system-systemd\x2dbacklight.slice @4.211s
+              └─system.slice @1.397s
+                └─-.slice @1.397s
+10.465s omarkable-boot-ok.service
+ 5.209s omarkable-storage.service
+ 1.557s dev-mmcblk0p3.device
+  686ms systemd-udev-trigger.service
+  595ms iwd.service
+  535ms user@0.service
+  411ms systemd-rfkill.service
+  359ms systemd-tmpfiles-setup-dev-early.service
+  347ms systemd-tmpfiles-setup.service
+  341ms systemd-logind.service
+  281ms omarkable-usb-gadget.service
+  215ms systemd-udevd.service
+  206ms systemd-resolved.service
+  192ms systemd-journald.service
+  191ms systemd-networkd.service
+
+=== switch run 1 2026-12-25 14:21:13
+running
+Startup finished in 311ms (kernel) + 19.147s (userspace) = 19.459s 
+graphical.target reached after 8.843s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @8.842s
+└─omarkable-storage.service @3.735s +5.097s
+  └─basic.target @3.673s
+    └─dbus-broker.service @3.566s +104ms
+      └─dbus.socket @3.546s +254us
+        └─sysinit.target @3.543s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @4.448s +120ms
+            └─system-systemd\x2dbacklight.slice @4.441s
+              └─system.slice @1.426s
+                └─-.slice @1.426s
+10.298s omarkable-boot-ok.service
+ 5.097s omarkable-storage.service
+ 1.518s dev-mmcblk0p3.device
+  788ms systemd-rfkill.service
+  771ms user@0.service
+  767ms iwd.service
+  662ms systemd-udev-trigger.service
+  544ms systemd-logind.service
+  451ms systemd-tmpfiles-setup.service
+  441ms omarkable-usb-gadget.service
+  420ms omarkable-frontlight.service
+  402ms systemd-tmpfiles-setup-dev-early.service
+  276ms systemd-networkd.service
+  228ms systemd-udevd.service
+  214ms systemd-journal-flush.service
+
+=== switch run 1 2026-12-25 14:25:03
+running
+Startup finished in 314ms (kernel) + 19.721s (userspace) = 20.036s 
+graphical.target reached after 9.406s in userspace.
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+omarkable-session.service @9.404s
+└─omarkable-storage.service @4.084s +5.309s
+  └─basic.target @4.075s
+    └─dbus-broker.service @3.974s +99ms
+      └─dbus.socket @3.955s +246us
+        └─sysinit.target @3.952s
+          └─systemd-backlight@backlight:rm_keyboard_backlight.service @3.842s +87ms
+            └─system-systemd\x2dbacklight.slice @3.837s
+              └─system.slice @1.581s
+                └─-.slice @1.581s
+10.299s omarkable-boot-ok.service
+ 5.309s omarkable-storage.service
+ 1.535s dev-mmcblk0p3.device
+  647ms systemd-udev-trigger.service
+  592ms iwd.service
+  501ms systemd-tmpfiles-setup.service
+  499ms user@0.service
+  428ms systemd-logind.service
+  384ms systemd-tmpfiles-setup-dev-early.service
+  366ms systemd-networkd.service
+  260ms omarkable-usb-gadget.service
+  237ms systemd-journald.service
+  230ms systemd-journal-flush.service
+  218ms systemd-rfkill.service
+  216ms systemd-udevd.service
+

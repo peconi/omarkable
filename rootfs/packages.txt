@@ -1,0 +1,57 @@
+# Base session packages installed into the Arch Linux ARM chroot by rootfs/setup-chroot.sh.
+# One package per line; '#' starts a comment. Curated apps live in packages/ (another part).
+# Keep this small: light mode shares 2 GB of RAM with the stock reMarkable app.
+
+# compositor, seat and input
+sway
+swaybg
+seatd
+libinput
+xkeyboard-config
+# auto-sleep (omarkable-display runs swayidle) and Wi-Fi power save in the power profiles (iw)
+swayidle
+iw
+
+# terminal, bar, launcher, on-screen keyboard
+foot
+foot-terminfo
+waybar
+wmenu
+fuzzel
+wvkbd
+# the touch app grid and Settings screen (omarkable-grid): GTK3 on the layer shell from Python
+gtk3
+gtk-layer-shell
+python-gobject
+
+# screenshots and clipboard; wtype sends Omarchy's universal clipboard chords (Super+C/V/X)
+grim
+wl-clipboard
+wtype
+# omarchy-shell (the Omarchy menu, bar toggles) talks to the running Omarchy Shell through socat;
+# without it every menu call answers "omarchy-shell is not responding" (not a dependency of omarchy)
+socat
+# the default-terminal launcher the Omarchy menu opens its install, remove and setup terminals with
+# (not a dependency of omarchy either); setup-chroot.sh points it at foot
+xdg-terminal-exec
+
+# fonts (JetBrains Mono like Omarchy, DejaVu as fallback)
+ttf-jetbrains-mono-nerd
+ttf-dejavu
+# emoji for the Omarchy menu's emoji picker (Trigger > Emoji) and apps; without it most showed as boxes
+noto-fonts-emoji
+fontconfig
+
+# basics for a usable shell
+sudo
+less
+nano
+procps-ng
+psmisc
+
+# full mode (booted from the inactive slot, docs/full-mode.md section 12): SSH over USB, the slot
+# tools, networking and zram swap. Unused in light mode (no service of the root runs there).
+openssh
+mmc-utils
+iproute2
+zram-generator

@@ -1,0 +1,112 @@
+#!/usr/bin/bash
+# omarkable-keyboard: the Type Folio modifier mapping chosen in the first-run wizard.
+#
+#   omarkable-keyboard options        print the xkb_options for the current settings
+#   omarkable-keyboard sway-config    print the sway `input type:keyboard` block (the launcher
+#                                     writes it into /etc/omarkable/session.conf before sway starts)
+#   omarkable-keyboard apply          apply the settings to the running sway (wizard, Settings, and
+#                                     sway's exec_always, so a `swaymsg reload` keeps them)
+#   omarkable-keyboard show           the style, the Super key and the xkb options
+#   omarkable-keyboard describe       one line for people: what the shortcut keys do
+#
+# Settings, read from /var/lib/omarkable/state/session.conf (state/session.conf on the stock side;
+# lines KEY=value, shell syntax, nothing is executed):
+#   OMK_CMD_STYLE=mac|pc            mac: the Cmd key (Left Alt, next to the space bar) is Super, so
+#                                   Cmd+W closes, Cmd+Space opens the apps, Cmd+Return a terminal,
+#                                   Cmd+C / Cmd+V / Cmd+X copy, paste, cut in every app (sway config);
+#                                   pc: Ctrl+C / Ctrl+V as usual, Super is OMK_MOD_KEY
+#   OMK_MOD_KEY=meta|alt|capslock   pc style only: which key is Super ($mod, Mod4)
+#   OMK_XKB_LAYOUT=us  OMK_XKB_VARIANT=  OMK_XKB_OPTIONS=   layout and extra xkb options
+#
+# The model is Omarchy's: every desktop shortcut is Super (Super+W close, Super+Return terminal,
+# Super+Space launcher, Super+C / Super+V / Super+X the universal clipboard). Ctrl stays Ctrl in
+# both styles, so Ctrl+C still interrupts in the terminal.
+#
+# The Type Folio (rM_Keyboard) has no Left Meta: its keys include KEY_RIGHTMETA (126, the
+# reMarkable key, xkb <RWIN> = Super_R, Mod4), LEFTCTRL, LEFTALT, RIGHTALT, CAPSLOCK and arrows.
+#   mac            Left Alt becomes Super (altwin:swap_lalt_lwin; the Folio has no Left Win, so
+#                  no key turns into Alt in exchange); Right Alt stays Alt; the reMarkable key
+#                  stays Super; OMK_MOD_KEY is not used
+#   pc + meta      the reMarkable key is Super (no option needed)
+#   pc + alt       Left Alt becomes Super (altwin:swap_lalt_lwin), the same keys as mac
+#   pc + capslock  Caps Lock becomes another Super (caps:super)
+STATE_CONF=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+
+val() { # KEY [default]: last KEY=value line, quotes stripped, only safe characters kept
+  local v=""
+  if [ -r "$STATE_CONF" ]; then
+    v=$(sed -n "s/^[[:space:]]*$1=//p" "$STATE_CONF" | tail -n 1 | sed -e 's/[[:space:]]*#.*$//' -e "s/^[\"']//" -e "s/[\"']\$//")
+    v=$(printf '%s' "$v" | tr -cd 'A-Za-z0-9_:,.+-')
+  fi
+  printf '%s' "${v:-${2:-}}"
+}
+
+MOD=$(val OMK_MOD_KEY meta)
+STYLE=$(val OMK_CMD_STYLE pc)
+LAYOUT=$(val OMK_XKB_LAYOUT us)
+VARIANT=$(val OMK_XKB_VARIANT)
+EXTRA=$(val OMK_XKB_OPTIONS)
+
+case "$STYLE" in
+  mac|pc) ;;
+  *) echo "omarkable-keyboard: unknown OMK_CMD_STYLE=$STYLE, using pc" >&2; STYLE=pc ;;
+esac
+case "$MOD" in
+  meta|alt) ;;
+  capslock|caps) MOD=capslock ;;
+  *) echo "omarkable-keyboard: unknown OMK_MOD_KEY=$MOD, using meta" >&2; MOD=meta ;;
+esac
+
+options() {
+  local o=()
+  if [ "$STYLE" = mac ]; then
+    o+=(altwin:swap_lalt_lwin)
+  else
+    case "$MOD" in
+      alt) o+=(altwin:swap_lalt_lwin) ;;
+      capslock) o+=(caps:super) ;;
+    esac
+  fi
+  [ -n "$EXTRA" ] && o+=("$EXTRA")
+  local IFS=,
+  printf '%s' "${o[*]}"
+}
+
+super_key() {
+  if [ "$STYLE" = mac ]; then echo "Left Alt (= Cmd key)"; return; fi
+  case "$MOD" in
+    alt) echo "Left Alt" ;;
+    capslock) echo "Caps Lock" ;;
+    *) echo "the reMarkable key" ;;
+  esac
+}
+
+case "${1:-show}" in
+  options) options; echo ;;
+  sway-config)
+    opts=$(options)
+    echo "input type:keyboard {"
+    echo "    xkb_layout $LAYOUT"
+    [ -n "$VARIANT" ] && echo "    xkb_variant $VARIANT"
+    echo "    xkb_options ${opts:-\"\"}"
+    echo "}"
+    ;;
+  apply)
+    opts=$(options)
+    swaymsg -q input type:keyboard xkb_layout "$LAYOUT" &&
+      swaymsg -q input type:keyboard xkb_variant "${VARIANT:-\"\"}" &&
+      swaymsg -q input type:keyboard xkb_options "${opts:-\"\"}"
+    ;;
+  show)
+    echo "command style: $STYLE   Super: $(super_key)   layout: $LAYOUT${VARIANT:+ ($VARIANT)}"
+    echo "xkb_options: $(options)"
+    ;;
+  describe)
+    if [ "$STYLE" = mac ]; then
+      echo "Mac: Left Alt = Cmd key (Cmd+W, Cmd+C, Cmd+V, Cmd+Space)"
+    else
+      echo "PC: Ctrl+C/Ctrl+V as usual, Super is $(super_key)"
+    fi
+    ;;
+  *) sed -n '2,10p' "$0" >&2; exit 2 ;;
+esac

@@ -1,0 +1,2 @@
+#!/bin/sh
+cat "$FAKE_DEVCFG/connectivity" 2>/dev/null

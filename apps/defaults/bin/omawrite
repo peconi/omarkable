@@ -1,0 +1,4 @@
+#!/usr/bin/bash
+# omarkable: Omawrite without a GPU (Qt Quick's software renderer, native Wayland).
+export QT_QUICK_BACKEND=${QT_QUICK_BACKEND:-software} QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland}
+exec /usr/bin/omawrite "$@"

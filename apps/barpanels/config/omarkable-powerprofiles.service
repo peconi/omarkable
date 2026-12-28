@@ -1,0 +1,17 @@
+[Unit]
+# omarkable (apps/barpanels): power-profiles-daemon's D-Bus interface over omarkable's own power
+# profiles (omarkable-display profile), for upstream Omarchy's battery panel. Full mode only.
+Description=omarkable power profiles on D-Bus
+After=dbus.service
+Conflicts=power-profiles-daemon.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.UPower.PowerProfiles
+ExecStart=/usr/local/lib/omarkable/barpanels/omarkable-powerprofiles
+Environment=OMK_USER=omk
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

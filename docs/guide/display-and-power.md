@@ -1,0 +1,118 @@
+# Display and power
+
+How to make the screen calmer or crisper, turn color on, keep the screen from turning, pick a power profile and let the tablet sleep. Everything here is in **Settings > Display & power** (the gear at the top right of the bar), and the two things you change most often are also in the bar: a tap on the speedometer or the palette opens a small panel with the same choices.
+
+Status: in progress. Each setting below was tested on a tablet in full mode by software (injected taps, the panel's own frame counts and images), not yet by a person at the panel. Light mode uses the same settings except where the section "In light mode" says otherwise.
+
+## Refresh level
+
+e-ink keeps a faint trace of what was there before. omarkable draws every change at once in fast black and white, then redraws the changed area properly once you pause. The refresh level decides how soon that clean-up happens.
+
+| Level | What you see |
+| --- | --- |
+| Calm (default) | Clean-ups only after real pauses. Fewest flashes, a little more ghosting while you work. |
+| Balanced | A finished line is cleaned after a short pause, at most one clean-up every 8 seconds while you keep typing. |
+| Crisp | Always clean, flashes more often. |
+
+1. Tap the speedometer glyph in the bar (its needle shows the level: slow for calm, up for balanced, right for crisp). Expected: a panel with Calm, Balanced and Crisp; tap one.
+2. Or open Settings > Display & power > Refresh and tap a level.
+3. **Full refresh now** (in the same panel, the same row in Settings, or Super+Ctrl+R) clears all ghosting with one full-screen flash.
+
+The change works at once; nothing restarts.
+
+## Color
+
+The Paper Pro's panel shows color, but a color redraw takes longer than a black-and-white one (about 2.1 s against 1.6 s until the panel is still). So you tick what may be in color. New installs tick **Apps** only; a tablet updated from an older build keeps what it showed (Bar + wallpaper becomes Status bar, Wallpaper and Apps ticked).
+
+| Tick | What is in color |
+| --- | --- |
+| Status bar | The bar's icons and clock, and the Omarchy menu or a bar panel while it is open. Leave it unticked and the bar's changes (the clock, the battery) redraw faster. |
+| Wallpaper | The wallpaper wherever no window covers it. A key typed in a window over it stays a fast black-and-white update; when a window closes or moves, only the part of the photo it uncovered is redrawn in color, once. |
+| Apps | The windows of the color apps: drawing, photo and PDF apps, the browser and About this tablet, whenever they are on the screen. |
+
+1. Tap the palette glyph in the bar (in the bar's black or white like every other icon). Expected: a panel with three switches, Status bar, Wallpaper and Apps; tap one. It applies at once.
+2. Or tick the same in Settings > Display & power > Color.
+
+**Color apps.** omarkable ships a list of apps that gain from color: Xournal++ and Rnote (drawing), Photos (omaview) and the other image viewers, Zathura and MComix (PDF and comics), Brave, and About this tablet. A plain terminal is not on it (every key would wait for the slower color redraw), nor KOReader (its pages are mostly text, and a cover cannot be colored apart from the page). Radio Atlas's globe is a panel of the bar, in color with the Status bar.
+
+1. Settings > Display & power > Color apps > **Edit**. Expected: every app omarkable knows and every installed app, each with a checkbox; tap one to tick or untick it. **All apps** makes every window a color app; **omarkable's list** forgets your changes.
+2. In a terminal: `omarkable-display color-apps` opens the same list as a terminal UI (arrows, space to tick, `a` for All apps, `r` to reset, `q` to leave); `omarkable-display color-apps list`, `add APP` and `remove APP` do it without the UI (APP is the window's app id, as `swaymsg -t get_tree` shows it).
+
+Your changes are kept apart from omarkable's list, so an app omarkable adds in a later update still comes in color unless you took it off.
+
+Turning color on also switches the theme to its color variant: see [Themes](themes.md). Black-and-white areas always use the faster redraw, even when they are inside a color area.
+
+## Rotation
+
+The screen turns with the tablet, using its motion sensor.
+
+- **Rotation: Auto** (default) follows the tablet. **Locked** keeps the orientation the screen has at the moment you tap it.
+- **Folio keyboard: Keeps landscape** (default): while the Type Folio is attached, the screen stays in the keyboard's landscape orientation whatever the sensor says. Choose **Rotates too** to let it turn anyway.
+
+Touch and the Marker turn with the screen. A turn takes about two seconds and ends with one full-screen refresh. Lying flat on a table, the tablet keeps the orientation it had. While the pen is on the screen or near it, the screen waits and turns after you lift the pen.
+
+## Interface size
+
+Settings > Display & power > **Interface size**: Compact, Medium (default) or Large. It scales everything on the screen at once: the bar, windows, text and the app grid. **Menu text** (Small, Medium or Large) changes only the size of the Omarchy menu's text.
+
+## Status bar
+
+Settings > Display & power > **Status bar**: Transparent (default) or Solid. Transparent lets the wallpaper show through the bar, as Omarchy ships it; Solid puts the theme's background color behind the bar, so a busy picture never runs into the bar's items. The choice applies at once, is kept across theme changes, restarts and updates, and is Omarchy's own bar background setting (`omarchy bar background none` or `opaque`). Tested on a tablet on 2026-12-27: Solid drew a white bar on the paper theme, Transparent brought the wallpaper back, one bar redraw each.
+
+On a Transparent bar the icons, text, workspace marks, clock and logo turn white when the strip of wallpaper behind the bar is mostly dark (Tokyo Night's rocket in space) and stay black over a light one, so you can keep the default and still read the bar. omarkable looks at the picture that is actually shown (its paper or color version) once and remembers the answer next to it, so a theme or wallpaper switch only reads a number; a picture right at the line keeps the color the bar already had. Solid always uses the theme's own text color.
+
+## Power profile
+
+| Profile | What it does |
+| --- | --- |
+| Saver | CPU at most 1.2 GHz, the calm refresh level, Wi-Fi power saving, Bluetooth off, the bar's status checks five times less often and the weather once an hour. |
+| Balanced (default) | The tablet's normal CPU range (up to 1.8 GHz), the balanced refresh level, Wi-Fi power saving, Bluetooth off while nothing is paired or connected, the weather every 30 minutes. |
+| Performance | The CPU never drops below 1.2 GHz, the crisp refresh level, Wi-Fi power saving off, Bluetooth as you left it, the weather every 15 minutes. |
+
+A new install starts at Calm whatever the profile; a level you picked stays across updates. Choose one in Settings > Display & power > Power profile, or in full mode from the battery in the bar (its panel's Power profile row: Power-saver, Balanced, Performance). A profile also sets the refresh level; you can change the level afterwards. The bar's timers follow the profile without a restart. What each profile draws, measured: [hardware notes, section 8.4](../hardware.md#84-profiles).
+
+## Sleep and auto-sleep (full mode)
+
+In full mode the tablet sleeps (suspend to RAM): the screen shows the lock screen picture at once, and about 30 seconds later, once the screen's power supply has switched off, the tablet goes to sleep and uses almost no power.
+
+- **Auto-sleep** (Settings > Display & power): 5, 15, 30 (default), 45 or 60 minutes without a touch, pen or key, or Never.
+- **The power button** puts the tablet to sleep, and wakes it.
+- **Closing the folio cover** puts it to sleep; opening it wakes it.
+- If you set a PIN, the lock screen asks for it after a wake.
+
+Tested so far: sleeping and waking on a timer, with the desktop, Wi-Fi and the USB connection all back afterwards, and waking over Wi-Fi with Wake on LAN. Waking with the power button or the cover is next.
+
+Going to sleep can take 2 to 4 attempts: the screen's power chip often refuses the first, and omarkable tries again by itself, so the tablet may take a few more seconds to sleep.
+
+The tablet does not sleep while a program holds a wake lock (for example while it is being worked on over the USB cable).
+
+### Wake on LAN
+
+To wake a sleeping tablet from another computer over Wi-Fi, turn on Settings > Network > **Wake on LAN** (full mode, off by default). How it works, what it costs and how to send the wake: [Network](network.md#wake-on-lan).
+
+## Graphics acceleration (full mode)
+
+The tablet's graphics chip is switched off in reMarkable's software. omarkable's own kernel can switch it on, and Settings > Display & power > **Graphics acceleration** (Off, On) does that. It is **Off** by default and you do not need it: on this tablet the screen is faster without it. Measured, a typed key reached the screen in about 79 ms with the graphics chip and about 31 ms without it, and typing drew more power with it. The Performance profile leaves it off too.
+
+- The row works only in full mode on omarkable's own kernel; otherwise it is grayed out ("Full mode with omarkable's kernel only").
+- Switching changes the kernel, so it restarts the tablet. A terminal opens, shows the plan and asks you to type `KERNEL root_b`; nothing changes until you do. If the tablet does not start properly on the other kernel, it goes back to the reMarkable software by itself.
+
+The numbers: [hardware notes, section 2.3](../hardware.md#23-can-we-use-the-graphics-hardware).
+
+## Front light
+
+Settings > Display & power > Front light: minus, plus, off and maximum. Super+Ctrl+Up and Down change it from the keyboard.
+
+## In light mode
+
+Light mode runs beside the reMarkable software, which keeps a few jobs for itself:
+
+- **No Auto-sleep row.** The reMarkable software owns sleep, and omarkable keeps the tablet awake while it runs. In its place Settings says: "Light mode keeps the tablet awake; the power key locks. Go to reMarkable to let it sleep." Leave omarkable (Settings > reMarkable) and the reMarkable software sleeps as usual.
+- **No Graphics acceleration row.** reMarkable's kernel has no driver for the graphics chip.
+- **The power profile lasts only while omarkable runs.** A profile changes the reMarkable software's own CPU, Wi-Fi and Bluetooth settings, so omarkable puts them back the way they were when you leave.
+
+These light-mode rules are covered by tests on a computer; on the panel the settings were tested in full mode.
+
+## Battery
+
+How long the battery lasts has not been measured with the cable unplugged yet. The figures in the hardware notes were all taken on the USB cable, and the cable itself keeps the tablet's memory running at full speed, which costs about 0.5 W. Unplugged, the memory slows down whenever the screen is still, so the tablet should last longer than those figures; with sleep (full mode) it should last days rather than hours. Details: [hardware notes, sections 8.2 and 8.3](../hardware.md#82-measured-drain).

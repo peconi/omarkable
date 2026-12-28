@@ -1,0 +1,25 @@
+# omarkable full mode: the tablet is 10.11.99.1 on the USB cable, as on the stock OS
+# (CDC ECM function). The host gets 10.11.99.2 to .6. No router and no DNS are
+# offered, so the computer never routes through the tablet.
+[Match]
+Name=usb1
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+# Configured with or without a cable, as on stock (the boot acknowledgement checks it; the
+# sysctl ignore_routes_with_linkdown keeps the cable-less twin from taking the route).
+ConfigureWithoutCarrier=yes
+Address=10.11.99.1/29
+DHCPServer=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+IgnoreCarrierLoss=yes
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=5
+EmitRouter=no
+EmitDNS=no
+DefaultLeaseTimeSec=60

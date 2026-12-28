@@ -1,0 +1,9 @@
+# Stock reMarkable OS releases full mode may copy its kernel, modules, firmware and display
+# runtime from. full/install-full.sh refuses any other release: a similar version is not
+# the same kernel and display-library ABI. Values are hashes of files on the user's own
+# tablet, never the files themselves.
+#
+# os_version  kernel_release                             fitImage_sha256                                                   libqsgepaper_sha256
+# Read on a Paper Pro (ferrari) on 2026-12-24 (read-only recon); the libqsgepaper hash
+# matches the one chalidm/reMarkable-Android pins for the same release.
+3.29.1.0 6.12.49+git-imx8mm-ferrari-geadc2c7b4701 ae22c791c4f3ca9f9cc6b65c03a4e0585c1b62b956826eeaebe2ec4d3fb94d9d 07aa9327f725288a5df5aebc33ea4b151c27d97d3b850279947ddddf3dd8ddec

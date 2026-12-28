@@ -1,0 +1,32 @@
+#!/bin/sh
+# Checksum shims: md5sum/sha256sum (GNU and BusyBox style) or md5/shasum (BSD style), chosen by the
+# name this file is called by, computed with whatever real tool the test machine has (REAL_* paths).
+me=${0##*/}
+h() {
+  case $1 in
+    md5) if [ -n "${REAL_MD5SUM:-}" ]; then "$REAL_MD5SUM" | cut -d' ' -f1; else "$REAL_MD5" -q; fi ;;
+    sha) if [ -n "${REAL_SHA256SUM:-}" ]; then "$REAL_SHA256SUM" | cut -d' ' -f1; else "$REAL_SHASUM" -a 256 | cut -d' ' -f1; fi ;;
+  esac
+}
+case $me in
+  md5sum | sha256sum)
+    kind=md5; [ "$me" = sha256sum ] && kind=sha
+    if [ $# -eq 0 ]; then printf '%s  -\n' "$(h $kind)"; exit 0; fi
+    rc=0
+    for f in "$@"; do
+      if [ -r "$f" ] && [ -f "$f" ]; then printf '%s  %s\n' "$(h $kind <"$f")" "$f"; else echo "$me: $f: No such file or directory" >&2; rc=1; fi
+    done
+    exit $rc
+    ;;
+  md5)
+    q=no; [ "${1:-}" = -q ] && { q=yes; shift; }
+    if [ $# -eq 0 ]; then h md5; exit 0; fi
+    [ -f "$1" ] || { echo "md5: $1: No such file or directory" >&2; exit 1; }
+    if [ $q = yes ]; then h md5 <"$1"; else printf 'MD5 (%s) = %s\n' "$1" "$(h md5 <"$1")"; fi
+    ;;
+  shasum)
+    [ "${1:-}" = -a ] && shift 2
+    if [ $# -eq 0 ]; then printf '%s  -\n' "$(h sha)"; exit 0; fi
+    printf '%s  %s\n' "$(h sha <"$1")" "$1"
+    ;;
+esac

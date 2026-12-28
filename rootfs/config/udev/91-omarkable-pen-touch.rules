@@ -1,0 +1,12 @@
+# omarkable: palm rejection. The Paper Pro's pen ("Elan marker input") and touch screen ("Elan touch
+# input") are two input devices of one digitizer. libinput mutes a touch device while a tablet tool
+# of the same device group is in proximity (its tablet/touch arbitration), and the stock udev data
+# puts them in no common group, so palm touches reached the apps while writing. Numbered after
+# libinput's own 80-libinput-device-groups.rules, which would otherwise set the group. libinput reads
+# the group when a device appears: it takes effect at the next session start. docs/pen.md.
+ACTION!="add|change", GOTO="omarkable_pen_touch_end"
+SUBSYSTEM!="input", GOTO="omarkable_pen_touch_end"
+KERNEL!="event[0-9]*", GOTO="omarkable_pen_touch_end"
+ATTRS{name}=="Elan marker input", ENV{LIBINPUT_DEVICE_GROUP}="omarkable-elan"
+ATTRS{name}=="Elan touch input", ENV{LIBINPUT_DEVICE_GROUP}="omarkable-elan"
+LABEL="omarkable_pen_touch_end"

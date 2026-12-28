@@ -1,0 +1,51 @@
+# omarkable full mode: what the slot copy must keep (operator, 2026-12-24; light mode's app set, 2026-12-25). prepare refuses when
+# a required entry is missing from the light root or named in slim-packages.txt, and checks the
+# finished slot for every entry the light root had.
+#   NAME        required pacman package
+#   ?NAME       pacman package kept when the light root has it
+#   path P      required path in the slot
+#   path? P     path kept when the light root has it
+# The session: sway with seatd, the panel bridge (copied by prepare), the bar, the terminal, the
+# omarkable helpers and configs (grid, first-run and lock live in /usr/local)
+sway
+seatd
+foot
+waybar
+path /usr/local/share/omarkable
+path /usr/local/bin
+?quickshell
+?omarchy-shell
+swayidle
+iw
+# the TUIs and mail
+neovim
+tmux
+yazi
+lazygit
+btop
+aerc
+# light mode's default apps: Brave (the one browser), Claude Code, Codex and the compiler
+# toolchain, and the 1Password app (in the default set since 2026-12-26; kept when the light root
+# has it, as a root from before then lacks it). The large ones live on the reMarkable's data
+# partition (data-apps.txt); pacman still owns them here.
+brave-bin
+claude-code
+openai-codex
+base-devel
+?1password
+# LocalSend, KOReader and Xournal++ when the apps and pen work lands them
+path? /usr/local/lib/omarkable/localsend
+path? /usr/local/lib/omarkable/koreader
+?xournalpp
+?koreader
+# the bar's battery and Wi-Fi panels (apps/barpanels): UPower, and NetworkManager over iwd
+?upower
+?networkmanager
+# network printing (apps/printing; upstream Omarchy's printing set, about 93 MiB, kept in the slot)
+?avahi
+?nss-mdns
+?cups
+?cups-filters
+?ghostscript
+?cups-pk-helper
+?system-config-printer

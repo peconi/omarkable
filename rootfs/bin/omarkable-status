@@ -1,0 +1,91 @@
+#!/usr/bin/bash
+# omarkable-status: short fields for the bar and front-light control, straight from sysfs and procfs
+# (light mode's root has no logind, UPower or NetworkManager access for the session user).
+#   omarkable-status light | pen | battery | wifi | localsend | storage | update | glyph apps|settings|keyboard
+#   omarkable-status light-up | light-down | light-set PERCENT | light-get
+# The bar fields are a Nerd Font glyph and a number (the pen field is empty while no pen is paired).
+# Omarchy Shell shows them as command modules (config/omarchy/shell.json), waybar as custom modules.
+FL=/sys/class/backlight/rm_frontlight
+G_LIGHT=$(printf '\363\260\203\237')   # U+F00DF nf-md-brightness_6, as UTF-8 bytes (any locale)
+G_PEN=$(printf '\363\260\217\252')     # U+F03EA nf-md-pen
+G_APPS=$(printf '\363\260\200\273')    # U+F003B nf-md-apps
+G_COG=$(printf '\363\260\222\223')     # U+F0493 nf-md-cog
+G_KBD=$(printf '\363\260\214\214')     # U+F030C nf-md-keyboard
+G_CHARGING=$(printf '\363\260\202\204') # U+F0084 nf-md-battery_charging
+G_WIFI_OFF=$(printf '\363\260\244\255') # U+F092D nf-md-wifi_strength_off_outline
+battery_glyph() { # percent: nf-md-battery_10 .. battery (U+F007A..U+F0082, U+F0079)
+  case $(( $1 / 10 )) in
+    0) printf '\363\260\201\272' ;; 1) printf '\363\260\201\272' ;; 2) printf '\363\260\201\273' ;;
+    3) printf '\363\260\201\274' ;; 4) printf '\363\260\201\275' ;; 5) printf '\363\260\201\276' ;;
+    6) printf '\363\260\201\277' ;; 7) printf '\363\260\202\200' ;; 8) printf '\363\260\202\201' ;;
+    9) printf '\363\260\202\202' ;; *) printf '\363\260\201\271' ;;
+  esac
+}
+wifi_glyph() { # level 0..3: nf-md-wifi_strength_1..4
+  case $1 in
+    0) printf '\363\260\244\237' ;; 1) printf '\363\260\244\242' ;;
+    2) printf '\363\260\244\245' ;; *) printf '\363\260\244\250' ;;
+  esac
+}
+bar_signal() { pkill -RTMIN+9 -x waybar 2>/dev/null || true; }
+light() {
+  b=$(cat "$FL/actual_brightness" 2>/dev/null) m=$(cat "$FL/max_brightness" 2>/dev/null)
+  if [ -n "$b" ] && [ -n "$m" ] && [ "$m" -gt 0 ]; then
+    if [ "$b" -eq 0 ]; then echo "$G_LIGHT off"; else echo "$G_LIGHT $(( b * 100 / m ))%"; fi
+  else echo ""; fi
+}
+step_light() { # +1 or -1: ten steps over the range; needs write access (group frontlight, gid 500)
+  b=$(cat "$FL/actual_brightness") m=$(cat "$FL/max_brightness")
+  n=$(( b + $1 * m / 10 )); [ "$n" -lt 0 ] && n=0; [ "$n" -gt "$m" ] && n=$m
+  echo "$n" > "$FL/brightness" && bar_signal
+}
+set_light() { # percent 0..100
+  m=$(cat "$FL/max_brightness"); n=$(( $1 * m / 100 )); [ "$n" -gt "$m" ] && n=$m
+  echo "$n" > "$FL/brightness" && bar_signal
+}
+case "${1:-}" in
+  light) light ;;
+  light-get) b=$(cat "$FL/actual_brightness") m=$(cat "$FL/max_brightness"); echo $(( b * 100 / m )) ;;
+  light-set) case "${2:-}" in ''|*[!0-9]*) echo "light-set needs 0..100" >&2; exit 2 ;; esac; set_light "$2" ;;
+  light-up) step_light 1 ;;
+  light-down) step_light -1 ;;
+  battery)
+    d=/sys/class/power_supply/max1726x_battery
+    c=$(cat "$d/capacity" 2>/dev/null) st=$(cat "$d/status" 2>/dev/null)
+    if [ -z "$c" ]; then echo ""
+    elif [ "$st" = Charging ]; then echo "$G_CHARGING ${c}%"
+    else echo "$(battery_glyph "$c") ${c}%"; fi ;;
+  wifi)
+    # Link quality from /proc/net/wireless (0..70 on this chip): four glyph levels, or off.
+    # Neither kernel offers /proc/net/wireless on 3.29.1.0: the signal in dBm then comes from iw
+    # (nl80211, readable without root; light mode, where NetworkManager runs on the stock side), else
+    # from iwd (iwctl, full mode).
+    q=$(awk -F'[ :.]+' '$2 ~ /^wlan/ { print $4; exit }' "${OMK_PROC_WIRELESS:-/proc/net/wireless}" 2>/dev/null)
+    up=$(cat "${OMK_SYS_NET:-/sys/class/net}/wlan0/operstate" 2>/dev/null)
+    if [ "$up" = up ] && [ -z "$q" ]; then
+      dbm=""
+      command -v iw >/dev/null 2>&1 && dbm=$(iw dev wlan0 link 2>/dev/null | awk '$1 == "signal:" { print $2; exit }')
+      if [ -z "$dbm" ] && command -v iwctl >/dev/null 2>&1; then
+        dbm=$(iwctl station wlan0 show 2>/dev/null | awk '$1 == "AverageRSSI" || $1 == "RSSI" { v = $2 } END { print v }')
+      fi
+      case $dbm in
+        -[0-9]*) if [ "$dbm" -ge -55 ]; then q=70; elif [ "$dbm" -ge -67 ]; then q=50; elif [ "$dbm" -ge -75 ]; then q=30; else q=10; fi ;;
+      esac
+    fi
+    if [ "$up" != up ] || [ -z "$q" ]; then echo "$G_WIFI_OFF"
+    else echo "$(wifi_glyph $(( q * 4 / 71 )))"; fi ;;
+  localsend) command -v omarkable-localsend >/dev/null 2>&1 && omarkable-localsend status 2>/dev/null || echo "" ;;
+  # A small notice while an omarkable update waits (and the daily check when it is on): omarkable-update bar.
+  update) command -v omarkable-update >/dev/null 2>&1 && omarkable-update bar 2>/dev/null || echo "" ;;
+  storage)
+    # Full mode only: a warning when the system slot has under 300 MB free or the home is a temporary
+    # one (omarkable-storage, docs/storage.md); empty otherwise, so the bar shows nothing.
+    if [ -x /usr/bin/omarkable-storage ]; then /usr/bin/omarkable-storage bar 2>/dev/null || echo ""; else echo ""; fi ;;
+  glyph)
+    case "${2:-}" in apps) echo "$G_APPS" ;; settings) echo "$G_COG" ;; keyboard) echo "$G_KBD" ;; *) echo "" ;; esac ;;
+  pen)
+    d=/sys/class/power_supply/elants-marker-battery
+    p=$(cat "$d/present" 2>/dev/null) c=$(cat "$d/capacity" 2>/dev/null)
+    if [ "$p" = 1 ] && [ -n "$c" ]; then echo "$G_PEN ${c}%"; else echo ""; fi ;;
+  *) echo "usage: omarkable-status light|pen|battery|wifi|localsend|storage|update|glyph NAME|light-up|light-down|light-set PERCENT|light-get" >&2; exit 2 ;;
+esac

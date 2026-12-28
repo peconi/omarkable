@@ -1,0 +1,187 @@
+#!/usr/bin/python3
+"""omarkable-powerprofiles: power-profiles-daemon's D-Bus interface over omarkable's power profiles.
+
+Upstream Omarchy's battery panel (omarchy.power) and Quickshell's PowerProfiles service read the
+active power profile from power-profiles-daemon on the system bus. omarkable has no such daemon:
+its profiles (saver, balanced, performance) are omarkable-display's, applied by the session's
+display daemon (CPU limits, Wi-Fi power save, Bluetooth, refresh level and bar timers) and kept as
+OMK_POWER_PROFILE in state/session.conf. This service answers as power-profiles-daemon does, on
+both of its names (org.freedesktop.UPower.PowerProfiles and the older net.hadess.PowerProfiles):
+
+  ActiveProfile         power-saver | balanced | performance, read from session.conf and announced
+                        (PropertiesChanged) whenever the file changes, so a profile picked in
+                        Settings shows in an open battery panel at once
+  Profiles              the three, each with Driver "omarkable"
+  setting ActiveProfile runs `omarkable-display profile saver|balanced|performance` as the session
+                        user (OMK_USER, default omk), so every way in ends in the same place
+  HoldProfile           accepted and recorded, without effect (omarkable has no holds)
+
+The panel itself switches through powerprofilesctl (rootfs/shims/powerprofilesctl), which calls
+omarkable-display directly. Installed by apps/barpanels/install.sh as a system service (full mode).
+
+  omarkable-powerprofiles            run the service (systemd: omarkable-powerprofiles.service)
+  omarkable-powerprofiles --get      print the active profile and exit (tests, checks)
+"""
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+CONF = os.environ.get("OMK_STATE_CONF", "/var/lib/omarkable/state/session.conf")
+USER = os.environ.get("OMK_USER", "omk")
+NAMES = (("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
+         ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"))
+TO_PPD = {"saver": "power-saver", "balanced": "balanced", "performance": "performance"}
+TO_OURS = {v: k for k, v in TO_PPD.items()}
+ORDER = ("power-saver", "balanced", "performance")
+VERSION = "omarkable"
+
+
+def read_profile(path=None):
+    """power-profiles-daemon's name for the last OMK_POWER_PROFILE line of session.conf (balanced
+    when the file or the line is missing, or the value is not one of ours)."""
+    val = None
+    try:
+        with open(path or CONF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*OMK_POWER_PROFILE=[\"']?([a-z]*)", line)
+                if m:
+                    val = m.group(1)
+    except OSError:
+        pass
+    return TO_PPD.get(val, "balanced")
+
+
+def profiles():
+    """The Profiles property as plain data: power-profiles-daemon lists every profile it offers."""
+    return [{"Profile": p, "Driver": VERSION, "PlatformDriver": VERSION, "CpuDriver": VERSION} for p in ORDER]
+
+
+def set_command(ppd_name, user=None):
+    """The command that applies a profile set over D-Bus: omarkable-display in the session user's
+    runtime directory (the display daemon's socket is there). None for an unknown name."""
+    ours = TO_OURS.get(ppd_name)
+    if not ours:
+        return None
+    user = user or USER
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+    return ["runuser", "-u", user, "--", "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+            "omarkable-display", "profile", ours]
+
+
+XML = """<node>
+  <interface name="%s">
+    <property name="ActiveProfile" type="s" access="readwrite"/>
+    <property name="PerformanceInhibited" type="s" access="read"/>
+    <property name="PerformanceDegraded" type="s" access="read"/>
+    <property name="Profiles" type="aa{sv}" access="read"/>
+    <property name="Actions" type="as" access="read"/>
+    <property name="ActiveProfileHolds" type="aa{sv}" access="read"/>
+    <property name="Version" type="s" access="read"/>
+    <method name="HoldProfile">
+      <arg name="profile" type="s" direction="in"/>
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="application_id" type="s" direction="in"/>
+      <arg name="cookie" type="u" direction="out"/>
+    </method>
+    <method name="ReleaseProfile">
+      <arg name="cookie" type="u" direction="in"/>
+    </method>
+    <signal name="ProfileReleased">
+      <arg name="cookie" type="u"/>
+    </signal>
+  </interface>
+</node>"""
+
+
+def serve():
+    import gi  # noqa: F401
+    from gi.repository import Gio, GLib
+
+    state = {"active": read_profile(), "cookie": 0, "conns": []}
+
+    def variant(name):
+        if name == "ActiveProfile":
+            return GLib.Variant("s", state["active"])
+        if name in ("PerformanceInhibited", "PerformanceDegraded"):
+            return GLib.Variant("s", "")
+        if name == "Profiles":
+            return GLib.Variant("aa{sv}", [{k: GLib.Variant("s", v) for k, v in p.items()} for p in profiles()])
+        if name == "Actions":
+            return GLib.Variant("as", [])
+        if name == "ActiveProfileHolds":
+            return GLib.Variant("aa{sv}", [])
+        if name == "Version":
+            return GLib.Variant("s", VERSION)
+        return None
+
+    def announce():
+        for conn in state["conns"]:
+            for bus_name, path in NAMES:
+                conn.emit_signal(None, path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                 GLib.Variant("(sa{sv}as)", (bus_name, {"ActiveProfile": variant("ActiveProfile")}, [])))
+
+    def reread(*_args):
+        now = read_profile()
+        if now != state["active"]:
+            state["active"] = now
+            announce()
+        return True  # keep the fallback poll
+
+    def on_call(_conn, _sender, _path, _iface, method, params, inv):
+        if method == "HoldProfile":
+            state["cookie"] += 1
+            inv.return_value(GLib.Variant("(u)", (state["cookie"],)))
+        elif method == "ReleaseProfile":
+            inv.return_value(None)
+        else:
+            inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def on_get(_conn, _sender, _path, _iface, name):
+        return variant(name)
+
+    def on_set(_conn, _sender, _path, _iface, name, value):
+        if name != "ActiveProfile":
+            return False
+        cmd = set_command(value.unpack())
+        if not cmd:
+            return False
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+
+    def on_bus(conn, _name):
+        state["conns"].append(conn)
+        for bus_name, path in NAMES:
+            info = Gio.DBusNodeInfo.new_for_xml(XML % bus_name).interfaces[0]
+            conn.register_object(path, info, on_call, on_get, on_set)
+
+    # Settings, the shim and the root helper all end in session.conf; watch its folder (the root
+    # helper replaces the file), with a slow poll behind it in case an event is missed.
+    mon = Gio.File.new_for_path(os.path.dirname(CONF)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+    mon.connect("changed", lambda _m, f, other, _ev: reread() if os.path.basename(CONF) in
+                (f.get_basename(), other.get_basename() if other else "") else None)
+    GLib.timeout_add_seconds(30, reread)
+
+    owned = [Gio.bus_own_name(Gio.BusType.SYSTEM, NAMES[0][0], Gio.BusNameOwnerFlags.NONE, on_bus, None,
+                              lambda *_: sys.exit("omarkable-powerprofiles: cannot own %s" % NAMES[0][0]))]
+    owned.append(Gio.bus_own_name(Gio.BusType.SYSTEM, NAMES[1][0], Gio.BusNameOwnerFlags.NONE, None, None, None))
+    GLib.MainLoop().run()
+
+
+def main(argv):
+    if argv[1:] == ["--get"]:
+        print(read_profile())
+        return 0
+    if argv[1:]:
+        print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)
+        return 2
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

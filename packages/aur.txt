@@ -1,0 +1,24 @@
+# omarkable AUR packages: "name tier" per line, tier is default or optional; '#' starts a comment.
+# Each PKGBUILD was read on 2026-12-24 and lists aarch64 in arch=() unless noted (https://aur.archlinux.org/packages/NAME).
+# None is installed by default since [omarchy] was approved; these are fallbacks and extras.
+# Built on the tablet with makepkg (base-devel is in default.txt). The -bin packages only repackage the
+# vendor's own aarch64 build, pinned by sha256 (and GPG where the vendor signs), so a build takes seconds.
+# Parse with: sed 's/#.*//' aur.txt | awk 'NF {print $1, $2}'
+
+1password-cli     optional   # fallback only: the default op comes from [omarchy] (omarchy-repo.txt); 2.44.0; vendor zip op_linux_arm64, sha256 + 1Password's GPG key 3FEF9748469ADBE15DA7CA80AC2D62742012EA22
+koreader-bin      optional   # 2026.07.1; vendor koreader_*_arm64.deb; e-ink-native reader UI (SDL2)
+brave-bin         optional   # 1.101.68; vendor brave-browser-*-linux-arm64.zip; only if the operator picks Brave
+openai-codex-bin  optional   # 0.180.0; vendor codex-package-aarch64-unknown-linux-musl.tar.gz (Rust, small RAM)
+claude-code       optional   # 2.1.358; vendor linux-arm64 binary; alternative to the native installer in vendor.md
+nordvpn-bin       optional   # 6.2.1; Omarchy's NordVPN installer uses this package; needs TUN in the kernel
+netbird-bin       optional   # 0.86.0; WireGuard mesh, alternative to Tailscale; needs TUN in the kernel
+pandoc-bin        optional   # 3.15; Markdown export for Omawrite and zk notes (not in ALARM)
+nb                optional   # 7.25.6; arch=any (bash); notes CLI with git sync, alternative to zk
+
+# --- Not usable on aarch64 as of 2026-12-24 (do not add) ---
+# 1password        arch=('x86_64') only; install the desktop app from the vendor tarball (vendor.md)
+# omawrite         arch=('x86_64'), stuck at 0.5.0 with a qmake build upstream replaced by CMake; see vendor.md
+# meli             arch=(x86_64), flagged out of date; not in ALARM either
+# typora           aarch64 exists, but proprietary and paid Electron, replaced by Omawrite upstream
+# mullvad-vpn-bin  aarch64 exists, but an Electron GUI; use Mullvad through Tailscale exit nodes or plain WireGuard
+# ladybird, surf, tofi, mdcat   arch lists lack aarch64

@@ -1,0 +1,46 @@
+#!/bin/sh
+# frontlight restore|save: the front light level across restarts in full mode
+# (omarkable-frontlight.service: restore at start, save at shutdown).
+# The panel's front light driver starts at a level of its own (20 of 2047, under 1 %), and the
+# reMarkable software keeps the user's level in its encrypted home, which full mode does not open.
+# So full mode keeps its own: saved at every shutdown and reboot to state/frontlight, restored at
+# every start. With nothing saved yet: OMK_FRONTLIGHT_DEFAULT percent from state/session.conf (40).
+# systemd-backlight@backlight:rm_frontlight is masked so the two never race (it also raises low
+# levels on restore, and "Off" chosen in Settings must stay off).
+set -u
+DEV=${OMK_FRONTLIGHT_DEV:-/sys/class/backlight/rm_frontlight}
+STATE=${OMK_STATE_DIR:-/var/lib/omarkable/state}
+F=$STATE/frontlight
+
+wait_dev() {   # the driver may bind after this unit starts (udev coldplug): up to 10 s
+  i=0
+  while [ ! -w "$DEV/brightness" ] && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+  [ -w "$DEV/brightness" ] || { echo "frontlight: $DEV not there; nothing to do" >&2; return 1; }
+}
+
+case "${1:-}" in
+  restore)
+    wait_dev || exit 0
+    max=$(cat "$DEV/max_brightness")
+    v=$(sed -n '1{s/[^0-9]//g;p;}' "$F" 2>/dev/null)
+    if [ -n "$v" ]; then
+      src="saved"
+    else
+      pct=$(sed -n 's/^[[:space:]]*OMK_FRONTLIGHT_DEFAULT=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$STATE/session.conf" 2>/dev/null | tail -n 1)
+      pct=${pct:-40}
+      [ "$pct" -le 100 ] || pct=100
+      v=$((max * pct / 100))
+      src="default $pct %"
+    fi
+    [ "$v" -le "$max" ] || v=$max
+    echo "$v" > "$DEV/brightness" || exit 1
+    echo "frontlight: restored $v of $max ($src)"
+    ;;
+  save)
+    wait_dev || exit 0
+    v=$(cat "$DEV/brightness") || exit 1
+    mkdir -p "$STATE" && echo "$v" > "$F.new" && mv -f "$F.new" "$F" || exit 1
+    echo "frontlight: saved $v of $(cat "$DEV/max_brightness")"
+    ;;
+  *) echo "usage: $0 restore|save" >&2; exit 2 ;;
+esac

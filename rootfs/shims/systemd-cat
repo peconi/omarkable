@@ -1,0 +1,26 @@
+#!/usr/bin/bash
+# omarkable shim for systemd-cat, first on PATH (/usr/local/bin). Upstream Omarchy starts programs
+# through `systemd-cat -t TAG -- CMD`; in light mode the root has no journald (systemd is not PID 1
+# there) and the real systemd-cat exits without running CMD when it cannot reach the journal. With a
+# journal socket (full mode) the real one runs; without, CMD runs with its output appended to the
+# session user's log directory (state/logs/user/TAG.log, else $XDG_RUNTIME_DIR/TAG.log).
+if [ -S /run/systemd/journal/stdout ] && [ -x /usr/bin/systemd-cat ]; then
+  exec /usr/bin/systemd-cat "$@"
+fi
+tag=systemd-cat
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--identifier) tag=$2; shift 2 ;;
+    --identifier=*) tag=${1#*=}; shift ;;
+    -p|--priority|--stderr-priority) shift 2 ;;
+    --priority=*|--stderr-priority=*|--level-prefix=*) shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+tag=$(printf '%s' "$tag" | tr -c 'A-Za-z0-9_.-' '_')
+dir=/var/lib/omarkable/state/logs/user
+{ [ -d "$dir" ] && [ -w "$dir" ]; } || dir=${XDG_RUNTIME_DIR:-/tmp}
+[ $# -gt 0 ] || exec cat >> "$dir/$tag.log"
+exec "$@" >> "$dir/$tag.log" 2>&1

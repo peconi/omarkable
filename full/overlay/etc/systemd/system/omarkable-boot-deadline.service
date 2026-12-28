@@ -1,0 +1,11 @@
+# A start that never becomes good reboots, so the slot's error counter climbs and U-Boot
+# falls back to the stock reMarkable OS. Create /run/omarkable/hold-deadline (over SSH) before
+# the 10 minutes are up to keep an unacknowledged start running for debugging.
+[Unit]
+Description=omarkable: reboot an unacknowledged start
+ConditionPathExists=!/run/omarkable/boot-ok
+ConditionPathExists=!/run/omarkable/hold-deadline
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl reboot

@@ -1,0 +1,20 @@
+# Everforest, after Omarchy's everforest theme (its colors.toml is read on the tablet).
+name = "Everforest"
+folder = "everforest-ink"
+upstream = "everforest"
+order = 60
+accent = "green"
+
+# Backgrounds: Omarchy's own stills for this theme, in upstream's order, read from the installed
+# omarchy-themes-backgrounds package on the tablet and made into a paper and a color version there
+# (docs/rootfs.md, "Backgrounds"); none of them is kept in this repository.
+omarchy_backgrounds = true
+
+# The color versions of those stills, graded for the panel: upstream's pictures are cyan-gray fog
+# over gray-green treetops (hue about 180, chroma about 0.1), and the panel has no cyan state, so
+# it drew them with its violet-leaning blue and the owner saw purple (2026-12-27). Turning the hues
+# 60 degrees toward yellow puts the fog on green and the treetops on Everforest's own green (hue
+# about 85); the paper versions are untouched. docs/rootfs.md, "Backgrounds".
+[background_recipe]
+color_hue = -60
+color_saturation = 1.9

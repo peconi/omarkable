@@ -1,0 +1,3 @@
+# omarkable full mode: the session's power menu may restart omarkable or restart into the
+# reMarkable software, and nothing else, without a password (the menu asks the user first).
+omk ALL=(root) NOPASSWD: /usr/bin/omarkable-reboot --yes, /usr/bin/omarkable-reboot-to-remarkable --yes, /usr/bin/omarkable-reboot-to-remarkable --warning

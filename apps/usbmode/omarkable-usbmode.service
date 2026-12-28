@@ -1,0 +1,13 @@
+# Installed by apps/usbmode/install.sh (full mode). A start always comes up in Network mode (the
+# USB gadget unit's job); this only mounts the drive image at ~/Drive when there is one.
+[Unit]
+Description=omarkable: USB drive image at ~/Drive (Settings > USB)
+# After the home is on the data partition: ~/Drive lives in /home/omk, which omarkable-storage binds.
+After=omarkable-usb-gadget.service local-fs.target omarkable-storage.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarkable-usbmode boot
+
+[Install]
+WantedBy=multi-user.target

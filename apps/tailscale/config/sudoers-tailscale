@@ -1,0 +1,4 @@
+# omarkable (apps/tailscale): the session user turns Tailscale on from the bar or with 'tailscale up' without a
+# password: the tailscale wrapper enables and starts upstream's tailscaled.service the first time, the step of
+# upstream's Install > Service > Tailscale. Only this exact command. install.sh writes the session user's name.
+omk ALL=(root) NOPASSWD: /usr/bin/systemctl enable --now tailscaled.service

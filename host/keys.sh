@@ -1,0 +1,220 @@
+# shellcheck shell=bash
+# The tablet key, made visible, and the owner's own SSH keys. Sourced by install-omarchy.sh after
+# host/ssh.sh (it needs omk_ssh_key, OMK_KEY, OMK_TABLET_OS).
+#
+# - The installer's key (~/.ssh/omarkable_ed25519 unless --key) is how the owner gets root on the
+#   tablet, for example to reset a forgotten PIN (`omarkable pin reset`). Every install records its
+#   name and fingerprint on the tablet (state/install.env: the lock screen's Forgot PIN? lines read
+#   the name) and in ~/.config/omarkable/tablet.env, and ends by naming it.
+# - Own keys: the public keys found in ~/.ssh (id_ed25519, id_ecdsa, their -sk FIDO forms,
+#   id_mldsa44_ed25519, id_rsa when 3072 bits or more) and those ssh-agent offers (ssh-add -L) are
+#   listed with type, size and comment, and each is added to root's authorized_keys on the tablet only
+#   when the owner answers y (default no). --yes never adds one. Never a private key, never unasked.
+
+# omk_key_fingerprint PUBFILE: SHA256:... of a public key file (empty when ssh-keygen cannot read it).
+omk_key_fingerprint() {
+  ssh-keygen -lf "$1" 2>/dev/null </dev/null | awk 'NR == 1 { print $2 }'
+}
+
+# omk_key_hint: the key as the owner finds it again: ~/.ssh/NAME under the home folder, else the file
+# name alone (the tablet never gets a full path from this computer).
+omk_key_hint() {
+  case $OMK_KEY in
+    "$HOME"/*) omk_tilde "$OMK_KEY" ;;
+    *) basename "$OMK_KEY" ;;
+  esac
+}
+
+# The record on the tablet: state/install.env (mode 0644, the lock screen reads it as the session
+# user). Values come on stdin, already reduced to a safe character set.
+# shellcheck disable=SC2016
+OMK_INSTALL_RECORD_SCRIPT='umask 022
+if grep -q "^ID=omarkable" /etc/os-release 2>/dev/null; then d=/var/lib/omarkable/state; else d=/home/root/omarkable/state; fi
+IFS= read -r hint || exit 3
+IFS= read -r fp || fp=
+mkdir -p "$d" || exit 1
+f=$d/install.env
+{ [ -f "$f" ] && grep -v "^OMK_SSH_KEY_" "$f"
+  printf "OMK_SSH_KEY_HINT=%s\n" "$hint"
+  printf "OMK_SSH_KEY_FINGERPRINT=%s\n" "$fp"; } >"$f.omk" && chmod 644 "$f.omk" && mv -f "$f.omk" "$f" || exit 1
+echo omk-record-ok'
+
+omk_record_key_on_tablet_now() {
+  local hint fp
+  hint=$(omk_key_hint | tr -cd 'A-Za-z0-9._~/@+-')
+  fp=$(omk_key_fingerprint "$OMK_KEY.pub" | tr -cd 'A-Za-z0-9:+/=')
+  printf '%s\n%s\n' "$hint" "$fp" | omk_ssh_key -T "$OMK_INSTALL_RECORD_SCRIPT" >"$OMK_TMP/record.out" 2>"$OMK_TMP/record.err" &&
+    grep -q '^omk-record-ok' "$OMK_TMP/record.out"
+}
+
+omk_record_key_on_tablet() {
+  if omk_do "record the tablet key's name and fingerprint on the tablet (state/install.env)" omk_record_key_on_tablet_now; then
+    [ "$OMK_DRY_RUN" = 1 ] || omk_ok "recorded the tablet key's name on the tablet (the lock screen's Forgot PIN? help shows it)"
+  else
+    omk_warn "could not record the key's name on the tablet; its Forgot PIN? help names $(omk_tilde "$HOME/.ssh/omarkable_ed25519")"
+  fi
+}
+
+# omk_pubkey_ok LINE: a public key line of a type the tablet can use (no options, no private key).
+omk_pubkey_ok() {
+  case $1 in
+    *PRIVATE*) return 1 ;;
+    "ssh-ed25519 AAAA"* | "ecdsa-sha2-nistp"*" AAAA"* | "sk-ssh-ed25519@openssh.com AAAA"* | \
+      "sk-ecdsa-sha2-nistp256@openssh.com AAAA"* | "ssh-mldsa44-ed25519 AAAA"* | "ssh-rsa AAAA"*) return 0 ;;
+  esac
+  return 1
+}
+
+# omk_own_keys_find: the candidate public keys, one "SOURCE<TAB>LINE" per line in $OMK_TMP/own-keys,
+# deduplicated by key, without the installer's own key and RSA keys under 3072 bits.
+omk_own_keys_find() {
+  local f line blob bits seen="" mine="" out=$OMK_TMP/own-keys n=0
+  : >"$out"
+  [ -f "$OMK_KEY.pub" ] && mine=$(awk 'NR == 1 { print $2 }' "$OMK_KEY.pub")
+  {
+    for f in id_ed25519 id_ecdsa id_ed25519_sk id_ecdsa_sk id_mldsa44_ed25519 id_rsa; do
+      [ -f "$HOME/.ssh/$f.pub" ] || continue
+      IFS= read -r line <"$HOME/.ssh/$f.pub" || [ -n "$line" ] || continue
+      # shellcheck disable=SC2088
+      printf '~/.ssh/%s.pub\t%s\n' "$f" "$line"
+    done
+    if [ -n "${SSH_AUTH_SOCK:-}" ] && omk_have ssh-add; then
+      ssh-add -L 2>/dev/null </dev/null | while IFS= read -r line; do printf 'ssh-agent\t%s\n' "$line"; done
+    fi
+  } >"$OMK_TMP/own-keys.all"
+  while IFS="$(printf '\t')" read -r f line; do
+    omk_pubkey_ok "$line" || continue
+    blob=$(printf '%s\n' "$line" | awk '{ print $2 }')
+    [ -n "$blob" ] && [ "$blob" != "$mine" ] || continue
+    case " $seen " in *" $blob "*) continue ;; esac
+    seen="$seen $blob"
+    printf '%s\n' "$line" >"$OMK_TMP/own-key.pub"
+    if [ "${line%% *}" = ssh-rsa ]; then
+      bits=$(ssh-keygen -lf "$OMK_TMP/own-key.pub" 2>/dev/null </dev/null | awk 'NR == 1 { print $1 }')
+      case $bits in '' | *[!0-9]*) bits=0 ;; esac
+      if [ "$bits" -lt 3072 ]; then
+        omk_verbose "skipping $f: RSA with $bits bits (3072 or more needed)"
+        continue
+      fi
+    fi
+    printf '%s\t%s\n' "$f" "$line" >>"$out"
+    n=$((n + 1))
+  done <"$OMK_TMP/own-keys.all"
+  rm -f "$OMK_TMP/own-keys.all" "$OMK_TMP/own-key.pub"
+  [ "$n" -gt 0 ]
+}
+
+# omk_describe_key LINE: "TYPE BITS-bit COMMENT (SHA256:...)" for the question.
+omk_describe_key() {
+  local l
+  printf '%s\n' "$1" >"$OMK_TMP/describe.pub"
+  l=$(ssh-keygen -lf "$OMK_TMP/describe.pub" 2>/dev/null </dev/null | head -n 1)
+  rm -f "$OMK_TMP/describe.pub"
+  if [ -n "$l" ]; then
+    # 256 SHA256:abc comment words (ED25519)
+    printf '%s\n' "$l" | awk '{ t = $NF; gsub(/[()]/, "", t); c = ""; for (i = 3; i < NF; i++) c = c (c == "" ? "" : " ") $i
+      if (c == "" || c == "no comment") c = "(no comment)"; printf "%s %s-bit %s (%s)\n", t, $1, c, $2 }'
+  else
+    printf '%s\n' "$1" | awk '{ c = ""; for (i = 3; i <= NF; i++) c = c (c == "" ? "" : " ") $i; printf "%s %s\n", $1, c }'
+  fi
+}
+
+# omk_add_pubkey LINE: append one public key to root's authorized_keys on the running system.
+omk_add_pubkey_now() {
+  printf '%s\n' "$1" | omk_ssh_key -T "$(cat "$OMK_REPO/host/remote/key-install.sh")" >"$OMK_TMP/addkey.out" 2>"$OMK_TMP/addkey.err" &&
+    grep -qE '^omk-key-(added|present)' "$OMK_TMP/addkey.out"
+}
+
+omk_add_pubkey() {
+  local what
+  what=$(omk_describe_key "$1")
+  if omk_do "add your key $what to root's logins on the tablet" omk_add_pubkey_now "$1"; then
+    if [ "$OMK_DRY_RUN" != 1 ]; then
+      if grep -q '^omk-key-present' "$OMK_TMP/addkey.out"; then omk_ok "already on the tablet: $what"
+      else omk_ok "added to the tablet: $what"; fi
+    fi
+    return 0
+  fi
+  omk_warn "could not add $what: $(tail -n 1 "$OMK_TMP/addkey.err" 2>/dev/null)"
+  return 1
+}
+
+# omk_offer_own_keys: list the owner's own public keys and add each one only on a y.
+omk_offer_own_keys() {
+  local f line what added=0
+  omk_own_keys_find || { omk_verbose "no own public keys found in ~/.ssh or ssh-agent"; return 0; }
+  omk_say ""
+  omk_say "Your own SSH keys can log in as root on the tablet too (besides $(omk_key_hint)):"
+  while IFS="$(printf '\t')" read -r f line; do
+    omk_say "  $f: $(omk_describe_key "$line")"
+  done <"$OMK_TMP/own-keys"
+  if [ "$OMK_YES" = 1 ]; then
+    omk_info "--yes never adds your own keys; add them later with ./install-omarchy.sh --add-key"
+    return 0
+  fi
+  if [ "$OMK_DRY_RUN" = 1 ]; then
+    omk_info "[dry-run] would ask about each one (default no)"
+    return 0
+  fi
+  exec 3<&0
+  while IFS="$(printf '\t')" read -r f line; do
+    what=$(omk_describe_key "$line")
+    omk_ask "Add $f ($what) to the tablet? [y/N]" <&3 || { omk_info "no answer: not added"; break; }
+    case $(omk_lower "$OMK_ANSWER") in
+      y | yes) omk_add_pubkey "$line" && added=$((added + 1)) ;;
+      *) omk_info "not added: $f" ;;
+    esac
+  done <"$OMK_TMP/own-keys"
+  exec 3<&-
+  [ "$added" = 0 ] || [ "$OMK_TABLET_OS" = full ] ||
+    omk_info "full mode, when you install it, takes these keys along (they are root's logins on the reMarkable side)"
+}
+
+# omk_keys_step: after the install was confirmed: the record on the tablet, then the own keys.
+omk_keys_step() {
+  [ "$OMK_KEY_READY" = 1 ] || return 0
+  omk_record_key_on_tablet
+  omk_offer_own_keys
+}
+
+# omk_print_key_note: the last lines of every install.
+omk_print_key_note() {
+  omk_say "Your tablet key: $(omk_tilde "$OMK_KEY") (keep it; it is how you get root on the tablet, e.g. to reset a forgotten PIN)"
+  omk_say "  Forgot the PIN: ssh -i $(omk_tilde "$OMK_KEY") root@$OMK_USB_HOST omarkable pin reset"
+}
+
+# --add-key [FILE]: add FILE (a public key) or offer the keys found, on the system the tablet runs.
+omk_main_addkey() {
+  local line
+  # shellcheck disable=SC2034
+  OMK_STEP_TOTAL=3
+  omk_step "Checking this computer"
+  omk_check_host_tools
+  omk_step "Connecting to the tablet"
+  omk_ssh_setup
+  omk_wait_for_tablet
+  omk_ensure_ssh_key
+  omk_step "Adding keys ($OMK_TABLET_OS side: root's authorized_keys there)"
+  if [ "$OMK_KEY_READY" != 1 ]; then
+    omk_info "[dry-run] skipped: no key login yet"
+    return 0
+  fi
+  if [ -n "$OMK_ADD_KEY_FILE" ]; then
+    case $OMK_ADD_KEY_FILE in
+      *.pub) ;;
+      *) [ -f "$OMK_ADD_KEY_FILE.pub" ] && omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE looks like a private key; give its public half: $OMK_ADD_KEY_FILE.pub" ;;
+    esac
+    [ -f "$OMK_ADD_KEY_FILE" ] || omk_die "$OMK_E_USAGE" "no such file: $OMK_ADD_KEY_FILE"
+    if grep -q 'PRIVATE KEY' "$OMK_ADD_KEY_FILE"; then
+      omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE is a private key; it never leaves this computer. Give its .pub file."
+    fi
+    IFS= read -r line <"$OMK_ADD_KEY_FILE" || [ -n "$line" ] || omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE is empty"
+    omk_pubkey_ok "$line" || omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE is not an ed25519, ecdsa, FIDO, mldsa44-ed25519 or RSA public key"
+    omk_add_pubkey "$line" || omk_die "$OMK_E_AUTH" "adding the key failed."
+  else
+    omk_record_key_on_tablet
+    omk_own_keys_find || { omk_say "No public keys found in ~/.ssh or ssh-agent. Give one: ./install-omarchy.sh --add-key FILE.pub"; return 0; }
+    omk_offer_own_keys
+  fi
+  omk_print_key_note
+}

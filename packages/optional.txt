@@ -1,0 +1,68 @@
+# omarkable optional apps: pacman package names, one per line, '#' starts a comment.
+# Source: Arch Linux ARM aarch64 [core] and [extra], checked 2026-12-24 (see default.txt header).
+# Offered by the installer or `pacman -S --needed`; none of these is needed by the default session.
+# Rationale, RAM and disk per app: docs/packages.md.
+
+# --- Mail, calendar, contacts, feeds ---
+neomutt                 # the alternative mail TUI (most stars, oldest config model)
+himalaya                # mail CLI for scripts and agents (not a TUI)
+notmuch                 # search index; aerc can read it as a backend
+isync                   # mbsync: offline Maildir sync for aerc or neomutt
+msmtp                   # SMTP relay for a Maildir setup
+khal                    # calendar TUI
+vdirsyncer              # CalDAV/CardDAV sync for khal and khard
+khard                   # contacts
+calcurse                # calendar and todo TUI, no sync needed
+newsboat                # RSS reader; reading suits e-ink
+
+# --- Network, remote, VPN ---
+mosh                    # local echo prediction hides latency on a slow panel and a flaky link
+openvpn                 # needs TUN in the kernel
+networkmanager-openvpn  # Omarchy's OpenVPN route (nmcli import), full mode with NetworkManager only
+iwd
+bluez                   # Bluetooth keyboard or mouse (the IW611 chip has Bluetooth)
+bluez-utils
+bind                    # dig
+whois
+
+# --- AI agents beyond Claude Code ---
+opencode
+gemini-cli
+nodejs
+npm
+uv                      # Python tools for agents (Omarchy base)
+
+# --- Writing and reading extras ---
+hunspell-en_us
+aspell-en
+glow                    # Markdown in the terminal
+poppler                 # PDF previews in yazi
+xournalpp               # pen notes and PDF annotation (GTK3, cairo; works without a GPU)
+
+# --- Sync and files ---
+syncthing               # keep ~/notes in sync; about 50 MB resident while running
+rclone
+git-delta
+ncdu
+plocate
+
+# --- Browsers and desktop plumbing ---
+chromium                # Chromium-family browser from the official repo, if Brave is not wanted
+noto-fonts              # wider script coverage for the web
+noto-fonts-emoji
+gnome-keyring           # Secret Service for the 1Password app (in the default set, apps/defaults/default.txt)
+xorg-xwayland           # only for X11-only apps; none in the default set needs it
+earlyoom                # if rootfs does not run systemd-oomd
+
+# --- Considered and skipped (kept here so nobody re-researches them) ---
+# hyprland, quickshell, waybar, walker   compositor and shell are rootfs's; Hyprland needs GLES 3.0
+# wiremix, cmus, mpv, ffmpeg              no speaker or jack (no CONFIG_SOUND): sound goes only to Bluetooth headphones
+#                                         in full mode (apps/audio: upstream's PipeWire set with pamixer); wiremix is retired upstream
+# libreoffice-fresh, obsidian             heavy GUIs: 489 MB, 323 MB (Electron) on disk and hundreds of MB of RAM
+# localsend (Flutter GUI)                 skipped; the official LocalSend CLI is a default app (apps/localsend)
+# docker, podman                          RAM and disk on a 2 GB tablet; use a remote host
+# zellij                                  86 MB and animated panes; tmux does the job
+# foliate                                 WebKitGTK and animated page turns; Papers (default, Omarchy's) and KOReader cover PDF and EPUB
+# helix, emacs-nox                        neovim is Omarchy's editor
+# firefox, qutebrowser, epiphany, falkon  a second web engine; Brave is the one browser (operator, 2026-12-26)
+# netsurf, dillo, lynx, links             no JavaScript, so no sign-ins; w3m covers text browsing

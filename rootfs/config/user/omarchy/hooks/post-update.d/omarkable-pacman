@@ -1,0 +1,13 @@
+# omarkable (rootfs/config/user/omarchy/hooks/post-update.d/omarkable-pacman): run by `omarchy update`
+# (upstream's omarchy-hook post-update) after its migrations. An Omarchy migration may rewrite
+# /etc/pacman.conf from upstream's template, which drops omarkable's lines: pacman's download sandbox off
+# (reMarkable's kernel has no Landlock) and, in full mode, the slot guard. Only then does this run
+# omarkable-pacman repair, which puts exactly those lines back into [options] and changes nothing else
+# (never the template, the mirrors or the channel; the update's sudo authorization is still valid here).
+conf=${OMK_PACMAN_CONF:-/etc/pacman.conf}
+full=${OMK_FULL_MARK:-/usr/lib/omarkable/full/boot-ok}
+command -v omarkable-pacman >/dev/null 2>&1 || exit 0
+[ -f "$conf" ] || exit 0
+if grep -q '^DisableSandboxFilesystem' "$conf" && { [ ! -x "$full" ] || grep -q '^NoExtract' "$conf"; }; then exit 0; fi
+echo "omarkable: /etc/pacman.conf lost omarkable's lines (an Omarchy migration rewrote it); putting them back."
+sudo -n omarkable-pacman repair || echo "omarkable: could not fix /etc/pacman.conf; run: sudo omarkable-pacman repair"

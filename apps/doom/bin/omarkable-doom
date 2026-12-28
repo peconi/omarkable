@@ -1,0 +1,49 @@
+#!/usr/bin/bash
+# omarkable-doom: DOOM on e-ink (apps/doom). Starts Chocolate Doom on the shareware episode full
+# screen, with the panel bridge on its fast refresh policy while the game runs (every change drawn
+# at once in the panel's fastest mode, no cleanup passes in between) and the policy you had, plus one
+# full refresh, after it.
+#
+#   omarkable-doom [chocolate-doom options]    for example -warp 1 1 or -skill 2
+#
+# The first start copies omarkable's e-ink defaults into Chocolate Doom's own folder
+# (~/.local/share/chocolate-doom: sound muted, A and D step sideways beside the arrows, no mouse, the
+# software renderer scaled up crisply, no ENDOOM screen); changes you make there are kept.
+set -u
+case ${1:-} in -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+WAD=${OMK_DOOM_WAD:-/usr/local/share/games/doom/doom1.wad}
+SHARE=${OMK_DOOM_SHARE:-/usr/local/share/omarkable/doom}
+CFG=${XDG_DATA_HOME:-$HOME/.local/share}/chocolate-doom
+DOOM=${OMK_DOOM_PROGRAM:-chocolate-doom}
+REFRESH=${OMK_DOOM_REFRESH:-omarkable-refresh}
+
+command -v "$DOOM" >/dev/null || { echo "omarkable-doom: $DOOM is not installed (apps/doom/install.sh)" >&2; exit 1; }
+[ -f "$WAD" ] || { echo "omarkable-doom: no $WAD (apps/doom/install.sh downloads it)" >&2; exit 1; }
+
+mkdir -p "$CFG"
+for f in default.cfg chocolate-doom.cfg; do
+  [ -e "$CFG/$f" ] || cp "$SHARE/$f" "$CFG/$f" 2>/dev/null || true
+done
+
+# The refresh policy as found (omarkable-refresh remembers the last one it set for Settings).
+mode_file=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarkable-refresh.mode
+had_mode=0 before=auto
+if [ -f "$mode_file" ]; then
+  had_mode=1
+  before=$(cat "$mode_file" 2>/dev/null)
+  case $before in auto|fast|quality) ;; *) before=auto ;; esac
+fi
+restore() {
+  trap - EXIT INT TERM HUP
+  "$REFRESH" "$before" >/dev/null 2>&1
+  [ "$had_mode" = 1 ] || rm -f "$mode_file"
+  "$REFRESH" full >/dev/null 2>&1
+}
+trap restore EXIT
+trap 'exit 130' INT TERM HUP
+"$REFRESH" fast >/dev/null 2>&1
+
+# Wayland directly (sway), the window's app id for the session's rules and the app grid.
+export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-wayland}
+export SDL_APP_ID=org.omarkable.doom SDL_VIDEO_WAYLAND_WMCLASS=org.omarkable.doom
+"$DOOM" -iwad "$WAD" "$@"

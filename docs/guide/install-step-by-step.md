@@ -1,0 +1,174 @@
+# Installing omarkable, step by step
+
+This guide takes you from a reMarkable Paper Pro with its own software to the omarkable desktop in full mode, one step at a time. It says what each question means, what to type, how long each part takes and what to do when something goes wrong. Every step below was run on a Paper Pro on 2026-12-26 (reMarkable OS 3.29.1.0, a Mac over the USB-C cable), except the password question (that computer's key was already trusted, so it was never asked); the times are from that run. The reference for every option and exit code is [Installing omarkable](../install.md).
+
+> [!WARNING]
+> omarkable comes "as is", with no warranty. Read the [Disclaimer](../disclaimer.md) and [Recovery](../recovery.md) first. Turning on Developer Mode erases the tablet once: sync your notebooks to the reMarkable cloud or export them before step 2.
+
+## What you need
+
+- A reMarkable Paper Pro (11.8 inch, color) with the Type Folio keyboard, on reMarkable OS 3.29.1.0.
+- A Mac or a Linux computer with `git`, `ssh`, `curl` and `tar` (a Mac has them).
+- A USB-C cable that carries data, and the tablet's charger (keep the tablet charging during the install).
+- Wi-Fi on the tablet with internet access, and internet on the computer.
+- About 20 minutes with the base image (a 1.8 GB download once), or about 30 minutes when the tablet builds the system itself (an 800 MB download once).
+
+## Overview
+
+| Step | What happens | Time on the test tablet |
+| --- | --- | --- |
+| 1 | Back up your notebooks | yours |
+| 2 | Turn on Developer Mode (erases the tablet once) | a few minutes |
+| 3 | Get the code on your computer | under a minute |
+| 4 | Run the installer, answer its questions | 15 minutes from the base image, 29 on the tablet (2026-12-28) |
+| 5 | First start: PIN, keyboard, writing hand, time zone | 2 minutes |
+| 6 | Done: the desktop | |
+
+## Step 1: back up your notebooks
+
+Sync your notebooks to the reMarkable cloud or export them to your computer. The next step erases the tablet. omarkable itself never touches your reMarkable notebooks: an uninstall and a fresh install on 2026-12-26 left every notebook file byte for byte as it was.
+
+## Step 2: turn on Developer Mode
+
+1. On the tablet: Settings > General > Paper tablet > Software > Advanced > Developer mode.
+2. Confirm. The tablet erases itself and starts again. Set it up again (Wi-Fi, your reMarkable account) and let your notebooks come back from the cloud.
+3. Join Wi-Fi on the tablet (Settings > Wi-Fi). The installer checks that the tablet reaches the internet; full mode takes over this Wi-Fi network by itself.
+4. Find the tablet's root password: Settings > General > Help > About > Copyrights and licenses, in the General Information section. You type it once in step 4.
+
+## Step 3: get the code
+
+Open a Terminal on your computer and run:
+
+```
+git clone https://github.com/peconi/omarkable.git
+cd omarkable
+```
+
+## Step 4: run the installer
+
+1. Connect the tablet to the computer with the USB-C cable, and wake it (press the power button once).
+2. Run:
+
+   ```
+   ./install-omarchy-full.sh
+   ```
+
+   To see what it would do first, without changing anything: `./install-omarchy-full.sh --dry-run`.
+
+The installer prints numbered steps, `[1/14]` to `[14/14]`. Lines that start with `ok:` are checks that passed. It asks you five things; nothing else needs an answer.
+
+| Question | What it means | Type |
+| --- | --- | --- |
+| `Type the tablet's root password (hidden) and press Enter:` (the first time only) | Just before, the installer created its own SSH key on your computer, `~/.ssh/omarkable_ed25519` (`ok: created ~/.ssh/omarkable_ed25519`); the password adds that key to the tablet, so it is never needed again. The letters do not show while you type, and the password is not stored. If the tablet already trusts a key of yours, run the installer with `--key FILE` and this question does not come. | the password from step 2 |
+| `Install light mode now? [y/N]` | Full mode is built from light mode's system, so light mode comes first (4 GB in the tablet's home; the reMarkable software is not changed). | `y` |
+| `Type OFF to switch them off, or KEEP to leave them on:` | reMarkable's automatic updates write into the slot full mode uses and would erase omarkable. `OFF` is recommended; the uninstaller puts the old setting back. | `OFF` |
+| `Build it now? [y/N]` | Builds full mode's system on the tablet. Nothing on the slots changes yet. | `y` |
+| `Type FULL (in capitals) and press Enter to continue:` | The plan for the spare system slot is shown above it. From here the installer backs up the spare slot, writes omarkable to it and restarts the tablet into it. | `FULL` |
+
+What each part does and how long it took (the download depends on your connection):
+
+| Installer step | What you see | Time |
+| --- | --- | --- |
+| `[1/14]` to `[4/14]` checks | `ok:` lines: the computer's tools, the version, omarkable's kernel (downloaded once, 18 MB), the tablet (model, Developer Mode, OS version, free space, battery, Wi-Fi) | under 10 s |
+| `[5/14]` light mode | the Arch Linux ARM download (800 MB, once), the copy to the tablet (about a minute), then the tablet installs packages and apps; it ends with `ok: light mode is installed` | about 15 minutes after the download |
+| `[6/14]` automatic updates | the OFF/KEEP question | |
+| `[7/14]` and `[8/14]` | the files and the kernel copied, then `Build it now?` and the build: `stage size: ... (budget 3051 MiB)`, `image: ... MiB used of 4096 MiB` | about 8 minutes |
+| `[9/14]` the plan | what the slot write will do, then the FULL question | |
+| `[10/14]` writing the slot | the backup of the spare slot (about 8 minutes), the write and its read-back check (about 3 minutes) | about 11 minutes |
+| `[11/14]` your files | full mode's home and its large apps go to the tablet's 48 GB data partition | about 2 minutes |
+| `[12/14]` the way back | the Type Folio chord back to omarkable from the reMarkable software | seconds |
+| `[13/14]` and `[14/14]` | the tablet restarts; `ok: full mode answers at 10.11.99.1`, `ok: boot acknowledged`, `ok: full mode runs omarkable's kernel` | under 30 s |
+
+It ends with:
+
+```
+omarkable full mode is running on root_b.
+```
+
+The steps and times above are those of the on-tablet method (`--method tablet`). Since 2026-12-28 the installer first asks `Choose 1 or 2 [1]:` with both methods and their estimated times; Enter takes the base image (1), which needs no light mode (no `Install light mode now?` question), copies the image to the tablet (about 3 minutes) and adds the tablet's own pieces (about 6), then asks `Keep an exact copy of root_b first? [y/N]` (Enter: no, the uninstaller rebuilds root_b from the reMarkable slot) and FULL as above. Timed on the test tablet after a full uninstall on 2026-12-28: 15 minutes from the base image (16 with its download), 29 minutes on the tablet, from the first `ok:` to that line.
+
+The installer's output does not show your Wi-Fi network's name or the tablet's address on it (step `[4/14]` says `Wi-Fi: connected (name and address hidden; --verbose shows them)`), so you can share it. With `--verbose` they are shown: remove them before you share that output.
+
+## Step 5: the first start
+
+The tablet shows the first-run questions on its screen. Tap with a finger or the pen; the Type Folio works too. Back goes one screen back, and everything can be changed later in Settings.
+
+1. **Welcome.** Tap Get started.
+
+   ![The welcome screen](../img/install/01-welcome.png)
+
+2. **Choose a PIN.** Tap six digits. The PIN locks the desktop when the tablet wakes or starts. Use a passphrase instead, or No PIN for now, with the links at the bottom left.
+
+   ![Choose a PIN](../img/install/02-choose-pin.png)
+
+3. **Enter the PIN again.** The same six digits.
+
+   ![Enter the PIN again](../img/install/03-pin-again.png)
+
+4. **Keyboard shortcuts.** PC style (Ctrl+C, Ctrl+V) or Mac style (Left Alt = Cmd key). It is preselected from your reMarkable's keyboard setting; tap the one you want.
+
+   ![Keyboard shortcuts](../img/install/04-shortcuts.png)
+
+5. **Super key**, the key you hold for desktop shortcuts (Super+Return opens a terminal). The reMarkable key is recommended.
+
+   ![Super key](../img/install/05-super-key.png)
+
+6. **Keyboard layout**, the letters printed on your keyboard, preselected from your reMarkable. Tap another one if needed, then Next.
+
+   ![Keyboard layout](../img/install/06-layout.png)
+
+7. **Writing hand.** Right-handed or Left-handed: number pads and menus sit on the side of your writing hand.
+
+   ![Writing hand](../img/install/07-hand.png)
+
+8. **Time zone**, preselected from the reMarkable. Tap your zone, or Search for any city, then Next.
+
+   ![Time zone](../img/install/08-time-zone.png)
+
+9. **All set.** A summary of your answers. Show me around opens a short tour; Done goes straight to the desktop.
+
+   ![All set](../img/install/09-all-set.png)
+
+## Step 6: the desktop
+
+![The desktop after the first start](../img/install/10-desktop.png)
+
+The bar at the top: the Omarchy menu, the app grid, the on-screen keyboard and workspaces 1 to 5 on the left; weather, the clock and the status items on the right (LocalSend, color, Bluetooth, sound, Wi-Fi, front light, battery, refresh level). The gear on the far right, right after the refresh level, opens Themes, the wallpaper, Wake on LAN, Power and System Settings. Next: [Getting started](getting-started.md).
+
+After a restart or a wake the PIN screen comes first:
+
+![The PIN lock](../img/install/11-lock.png)
+
+What you have now:
+
+- omarkable starts by itself at every start of the tablet (about 25 seconds to the desktop).
+- The reMarkable software is still on the other slot. To go there: Go to reMarkable in the power menu (Omarchy menu > System) or in Settings; the tablet restarts into it. To come back from the reMarkable software: hold Ctrl + Alt + the reMarkable key on the Type Folio, twice within 5 seconds.
+- Wi-Fi is the network the reMarkable software used. Interface size Medium, auto-sleep after 30 minutes, color in the bar and the wallpaper: change them in Settings > Display & power.
+
+## If something goes wrong
+
+Nothing in the steps above can leave the tablet without a working system: the reMarkable software stays on its own slot the whole time. Read the message the installer printed: it says what to do, and the exit code at the end points to a row of the table in [Installing omarkable](../install.md#exit-codes).
+
+| You see | Do this |
+| --- | --- |
+| `waiting up to 180 seconds for the tablet` and then exit code 4 | Check the cable (one that carries data), wake the tablet, check that Developer Mode is on. |
+| The password is refused three times (exit code 5) | Read it again in the tablet's settings (step 2); it changes when Developer Mode is turned on again. |
+| `the tablet's SSH identity is not the one this computer pinned` (exit code 5) | After a reset or an OS update: `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts`, then run the installer again. |
+| `untested reMarkable OS` (exit code 7) | omarkable supports only the tested release. Wait for an omarkable update. |
+| The Wi-Fi check fails (exit code 16) | Join Wi-Fi on the tablet, press Enter to check again. |
+| `the light-mode installer on the tablet reported a failure` (exit code 12) | Read the lines above it; the full log is on the tablet in `/home/root/omarkable/state/logs/install.log`. Fix what it names (usually the tablet's internet) and run the installer again: what is done is skipped. |
+| The cable came out, the computer slept, or you pressed Ctrl-C | Run the same command again. Every step checks what is already done. |
+| `warning: the launcher was not installed` | Full mode works; only the Type Folio chord back from the reMarkable software is missing. From the reMarkable software: `ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 sh /home/root/omarkable/payload/full/install-full.sh launcher install --persist`, then the same with `--execute --plan-id ID --confirm "STARTUP root_a"` ([The stock launcher](../stock-launcher.md)). |
+| Exit code 17, `full mode did not start` | The tablet went back to the reMarkable software by itself. Nothing is lost: [Recovery](../recovery.md), section 3. |
+| The screen stays dark after the restart | Wait 10 minutes: a start that does not finish falls back to the reMarkable software by itself ([Recovery](../recovery.md), section 4). |
+
+## Removing omarkable
+
+From the omarkable folder on your computer, with the tablet on the cable:
+
+```
+./uninstall-omarchy.sh --all --dry-run   # shows what it would do
+./uninstall-omarchy.sh --all
+```
+
+It asks you to type `reMarkable` (if full mode runs, to restart into the reMarkable software), `RESTORE root_b` (puts the reMarkable release the slot held before back, checked by sha256), then whether to delete full mode's files on the data partition (`REMOVE DATA`, or Enter to keep them), then `REMOVE` for light mode. On the test tablet it took under 5 minutes; the reMarkable software then ran on both slots with its automatic-update setting as before, and every notebook was untouched. Developer Mode stays on. Details: [Recovery](../recovery.md), section 2.

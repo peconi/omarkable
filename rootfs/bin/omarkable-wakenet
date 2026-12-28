@@ -1,0 +1,238 @@
+#!/usr/bin/python3
+"""omarkable-wakenet: Wake-on-WLAN around one sleep (full mode). Runs as root, started by
+omarkable-settings-root (`sudo -n omarkable-settings-root wakenet arm|disarm|status`), which the
+display daemon calls right before and right after each suspend when Wake from the network is on.
+
+  omarkable-wakenet arm      the Wi-Fi phy wakes the tablet on a magic packet (iw phy PHY wowlan
+                             enable magic-packet), and the SDIO host that carries the Wi-Fi card is
+                             a wakeup source (its power/wakeup set to enabled)
+  omarkable-wakenet disarm   both back to what they were before arm, and which interrupt woke the
+                             tablet (/sys/power/pm_wakeup_irq, named from /proc/interrupts)
+  omarkable-wakenet status   the Wi-Fi interface, phy, link, WoWLAN triggers and the host's wakeup
+
+Each prints one JSON object. Exit status: 0 done, 1 a step failed (the reason on stderr; a later
+disarm still puts back what arm changed), 2 usage, 3 no Wi-Fi interface. It never prints the MAC.
+
+Why it is needed (docs/hardware.md, section 7, Wake-on-WLAN):
+- Without a WoWLAN configuration, cfg80211 disconnects every Wi-Fi interface at each suspend
+  (net/wireless/sysfs.c, wiphy_suspend: cfg80211_leave_all), so nothing on the network can reach a
+  sleeping tablet. Any WoWLAN trigger keeps the association through the suspend.
+- reMarkable's IW61x driver then sets the firmware's host sleep with its own filter: a TCP frame
+  (IPv4 or IPv6) wakes the host, and the firmware answers ARP for the tablet meanwhile, so an SSH
+  attempt wakes it. The driver does not turn cfg80211's magic packet into a firmware filter;
+  omarkable-kernel's patch for that is on its branch wip/wowlan.
+- The card keeps power in suspend (keep-power-in-suspend in the device tree); its interrupt wakes
+  the SoC only while the SDIO host's power/wakeup is enabled.
+
+arm writes what it found to the state file before it changes anything, and disarm undoes only its
+own changes: a WoWLAN configuration that was already there stays as it was found.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+SYS = os.environ.get("OMK_SYSFS", "/sys")
+PROC = os.environ.get("OMK_PROC", "/proc")
+IW = os.environ.get("OMK_IW", "iw")
+STATE = os.environ.get("OMK_WAKENET_STATE", "/run/omarkable/wakenet.json")
+TRIGGER = "magic-packet"        # iw's word; `iw phy PHY wowlan show` says "magic packet"
+
+
+def die(msg, code=1):
+    print("omarkable-wakenet: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+def iw(*args):
+    try:
+        p = subprocess.run([IW] + list(args), capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+    return p.returncode, p.stdout, p.stderr.strip()
+
+
+def sdio_host(dev):
+    """The platform device of the MMC host that carries the card: the nearest ancestor of the
+    interface's device that has an mmc_host directory and a power/wakeup file."""
+    p = os.path.realpath(dev)
+    for _ in range(8):
+        if os.path.isdir(os.path.join(p, "mmc_host")) and os.path.exists(os.path.join(p, "power", "wakeup")):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    return None
+
+
+def wifi():
+    """(interface, phy, host directory or None) of the first Wi-Fi interface, or None."""
+    net = os.path.join(SYS, "class", "net")
+    try:
+        names = sorted(os.listdir(net))
+    except OSError:
+        return None
+    for n in names:
+        phy = read(os.path.join(net, n, "phy80211", "name"))
+        if phy:
+            dev = os.path.join(net, n, "device")
+            return n, phy, sdio_host(dev) if os.path.exists(dev) else None
+    return None
+
+
+def triggers(phy):
+    """The WoWLAN triggers set on phy, as `iw phy PHY wowlan show` names them (empty: disabled)."""
+    rc, out, _err = iw("phy", phy, "wowlan", "show")
+    if rc != 0:
+        return None
+    return [ln.split("wake up on", 1)[1].strip() for ln in out.splitlines() if "wake up on" in ln]
+
+
+def connected(iface):
+    rc, out, _err = iw("dev", iface, "link")
+    return rc == 0 and out.lstrip().startswith("Connected")
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def report(iface, phy, host, **extra):
+    out = {"iface": iface, "phy": phy, "connected": connected(iface), "triggers": triggers(phy),
+           "host": os.path.basename(host) if host else None,
+           "host_wakeup": read(os.path.join(host, "power", "wakeup")) if host else None}
+    out.update(extra)
+    print(json.dumps(out))
+
+
+def arm():
+    w = wifi()
+    if not w:
+        die("no Wi-Fi interface (Wi-Fi off, or its driver not loaded)", 3)
+    iface, phy, host = w
+    hw = os.path.join(host, "power", "wakeup") if host else None
+    st = load_state()
+    if not st or not isinstance(st.get("before"), dict):
+        # Record before changing anything. A state file left by an arm whose disarm never ran keeps
+        # its values: they are the ones from before omarkable touched anything.
+        st = {"before": {"triggers": triggers(phy), "host_wakeup": read(hw) if hw else None}}
+    st.update({"iface": iface, "phy": phy, "host": host, "armed_at": int(time.time())})
+    save_state(st)
+    problems = []
+    # A WoWLAN configuration someone else set (an agent, a test, the user with iw) already keeps the
+    # association; it is not ours to replace, and disarm leaves it too.
+    ours = not st["before"].get("triggers")
+    if ours:
+        rc, _out, err = iw("phy", phy, "wowlan", "enable", TRIGGER)
+        if rc != 0:
+            problems.append("iw phy %s wowlan enable %s: %s" % (phy, TRIGGER, err or "exit %d" % rc))
+    if hw:
+        if read(hw) != "enabled":
+            try:
+                write(hw, "enabled")
+            except OSError as e:
+                problems.append("%s: %s" % (hw, e))
+        if read(hw) != "enabled":
+            problems.append("the SDIO host's power/wakeup is not enabled")
+    else:
+        problems.append("no SDIO host wakeup switch found for %s" % iface)
+    if ours and TRIGGER.replace("-", " ") not in (triggers(phy) or []):
+        problems.append("the magic packet trigger did not stick")
+    if problems:
+        die("; ".join(problems), 1)
+    report(iface, phy, host, armed=True, kept_existing=not ours)
+
+
+def irq_name(irq):
+    """The device name /proc/interrupts gives an interrupt number ("" when unknown)."""
+    try:
+        with open(os.path.join(PROC, "interrupts")) as f:
+            for line in f:
+                head, _, rest = line.partition(":")
+                if head.strip() == irq:
+                    return rest.split()[-1] if rest.split() else ""
+    except OSError:
+        pass
+    return ""
+
+
+def disarm():
+    st = load_state()
+    irq = read(os.path.join(SYS, "power", "pm_wakeup_irq"), "") or ""
+    name = irq_name(irq) if irq else ""
+    if not st:
+        print(json.dumps({"armed": False, "note": "not armed", "wakeup_irq": irq, "woke_by": name}))
+        return
+    before = st.get("before") or {}
+    phy, host = st.get("phy"), st.get("host")
+    problems = []
+    if phy and not before.get("triggers"):
+        rc, _out, err = iw("phy", phy, "wowlan", "disable")
+        if rc != 0:
+            problems.append("iw phy %s wowlan disable: %s" % (phy, err or "exit %d" % rc))
+    hw = os.path.join(host, "power", "wakeup") if host else None
+    if hw and before.get("host_wakeup") == "disabled" and read(hw) == "enabled":
+        try:
+            write(hw, "disabled")
+        except OSError as e:
+            problems.append("%s: %s" % (hw, e))
+    if problems:
+        die("; ".join(problems), 1)  # the state file stays, so the next disarm tries again
+    try:
+        os.unlink(STATE)
+    except OSError:
+        pass
+    host_name = os.path.basename(host) if host else ""
+    print(json.dumps({"armed": False, "triggers": triggers(phy) if phy else None,
+                      "host_wakeup": read(hw) if hw else None, "wakeup_irq": irq, "woke_by": name,
+                      "woke_by_wifi": bool(host_name) and name == host_name}))
+
+
+def status():
+    w = wifi()
+    if not w:
+        die("no Wi-Fi interface (Wi-Fi off, or its driver not loaded)", 3)
+    iface, phy, host = w
+    report(iface, phy, host, armed=load_state() is not None)
+
+
+def main():
+    a = sys.argv[1:]
+    cmds = {"arm": arm, "disarm": disarm, "status": status}
+    if len(a) != 1 or a[0] not in cmds:
+        print(__doc__, file=sys.stderr)
+        return 2
+    cmds[a[0]]()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
