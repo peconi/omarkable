@@ -7,7 +7,7 @@
 # that must get the same lines), with the method detected (rsync tried first), the audit (tools/image/audit.sh: a clean tree passes, each kind of per-device or
 # personal data fails it, the leak scanner's pattern format), and the installer side (host/image.sh:
 # mirror fallback on a missing index, a bad signature or a corrupt download, the pick by channel and
-# reMarkable OS). Runs on macOS and Linux, bash 3.2 or newer; needs ssh-keygen and curl (file:// URLs).
+# reMarkable OS, GitHub as the last-resort source against a fake github.com that redirects). Runs on macOS and Linux, bash 3.2 or newer; needs ssh-keygen and curl (file:// URLs).
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
 W=$(mktemp -d "${TMPDIR:-/tmp}/omk-image-test.XXXXXX") || exit 1
@@ -426,6 +426,92 @@ if [ $rc = 0 ] && grep -q "^file=$f$" "$W/h4" && cmp -s "$f" "$H/m2/omarkable-ba
 else bad "installer download fallback (rc=$rc)" "$W/h4"; fi
 OMK_IMAGE_MIRRORS="file://$H/m2" OMK_DEV_OS=3.31.0.0 hostrun 'omk_image_probe || echo "why=$OMK_IMAGE_WHY"' >"$W/h5" 2>&1
 if grep -q 'no stable image for reMarkable OS 3.31.0.0' "$W/h5"; then ok "installer: no image for an untested reMarkable OS"; else bad "installer untested OS" "$W/h5"; fi
+# ---- 4b. GitHub as the last-resort source: `github OWNER/REPO TAG` in the mirrors file becomes
+# URL/OWNER/REPO/releases/download/TAG, tried after every mirror, with the same signature and sha256
+# checks. A fake github.com (python3) answers a release download with a redirect to the asset, as
+# GitHub does, and logs every request.
+G=$W/gh; GA=$G/assets/testowner/omarkable
+mkdir -p "$GA/v1.0" "$GA/v9.bad" "$GA/v9.corrupt"
+cp "$H/m2/index.txt" "$H/m2/index.txt.sig" "$H/m2/omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz" "$GA/v1.0/"
+cp "$H/m3/index.txt" "$H/m3/index.txt.sig" "$H/m2/omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz" "$GA/v9.bad/"   # a stranger's signature
+cp "$H/m2/index.txt" "$H/m2/index.txt.sig" "$GA/v9.corrupt/"; echo corrupt >"$GA/v9.corrupt/omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz"
+cat >"$W/ghfake.py" <<'PY'
+import http.server, os, sys
+root, portfile, logfile = sys.argv[1:4]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        with open(logfile, 'a') as f:
+            f.write('GET %s\n' % self.path)
+        p = self.path.split('?')[0].strip('/').split('/')
+        if len(p) == 6 and p[2:4] == ['releases', 'download'] and '..' not in p:
+            self.send_response(302)
+            self.send_header('Location', '/assets/%s/%s/%s/%s' % (p[0], p[1], p[4], p[5]))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        f = os.path.join(root, *p)
+        if p[0] != 'assets' or '..' in p or not os.path.isfile(f):
+            self.send_response(404); self.send_header('Content-Length', '0'); self.end_headers(); return
+        data = open(f, 'rb').read()
+        start = 0
+        r = self.headers.get('Range', '')
+        if r.startswith('bytes=') and r[6:].endswith('-') and r[6:-1].isdigit():
+            start = int(r[6:-1])
+        self.send_response(206 if start else 200)
+        self.send_header('Content-Length', str(len(data) - start))
+        self.end_headers()
+        self.wfile.write(data[start:])
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+with open(portfile + '.tmp', 'w') as f:
+    f.write(str(s.server_address[1]))
+os.rename(portfile + '.tmp', portfile)
+s.serve_forever()
+PY
+python3 "$W/ghfake.py" "$G" "$W/ghport" "$W/gh.log" >"$W/ghfake.err" 2>&1 &
+GHPID=$!
+trap 'kill "$GHPID" 2>/dev/null; wait "$GHPID" 2>/dev/null; rm -rf "$W"' EXIT
+i=0; while [ ! -s "$W/ghport" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+GHURL=http://127.0.0.1:$(cat "$W/ghport" 2>/dev/null)
+GHREL=$GHURL/testowner/omarkable/releases/download
+gf=omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz cf=$H/cache/omarkable/images/omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz
+ghrun() {   # CONF-LINES... -- shell code: hostrun with that mirrors file, the fake GitHub and an empty cache
+  local c=$W/gh.conf; : >"$c"
+  while [ "$1" != -- ]; do printf '%s\n' "$1" >>"$c"; shift; done; shift
+  rm -f "$H/cache/omarkable/images/"*
+  OMK_IMAGE_CONF=$c OMK_IMAGE_GITHUB_URL=$GHURL hostrun "unset OMK_IMAGE_MIRRORS; $1"
+}
+ghrun "github testowner/omarkable v9.corrupt" -- 'omk_image_probe && echo "base=$OMK_IMAGE_BASE" && omk_image_download && echo downloaded' >"$W/g1" 2>&1; rc=$?
+if [ $rc != 0 ] && grep -q "^base=$GHREL/v9.corrupt$" "$W/g1" && ! grep -q '^downloaded' "$W/g1" && [ ! -e "$cf" ] && grep -q 'does not match the signed index' "$W/g1"; then
+  ok "installer, GitHub source: an asset that does not match the signed index is refused (the same sha256 and size check)"
+else bad "installer, GitHub source with a corrupt asset (rc=$rc)" "$W/g1"; fi
+ghrun "github testowner/omarkable v9.bad" -- 'omk_image_probe || echo "why=$OMK_IMAGE_WHY"' >"$W/g2" 2>&1
+if grep -q "^why=$GHREL/v9.bad: the index signature does not verify" "$W/g2"; then
+  ok "installer, GitHub source: an index signed by a stranger is refused (the same signature check)"
+else bad "installer, GitHub source with a stranger's signature" "$W/g2"; fi
+: >"$W/gh.log"
+ghrun "github testowner/omarkable v1.0" "mirror file://$H/m1" "mirror file://$H/m3" "channel stable" -- 'omk_image_config; echo "list=$OMK_IMAGE_MIRRORS"; omk_image_probe && echo "base=$OMK_IMAGE_BASE" && omk_image_download && echo "file=$OMK_IMAGE_FILE"' >"$W/g3" 2>&1; rc=$?
+gl=$(sed -n 's/^list=//p' "$W/g3"); set -f; set -- $gl; set +f
+if [ $rc = 0 ] && [ "$*" = "file://$H/m1 file://$H/m3 $GHREL/v1.0" ] && grep -q "^base=$GHREL/v1.0$" "$W/g3" && grep -q "^file=$cf$" "$W/g3" \
+   && cmp -s "$cf" "$GA/v1.0/$gf" && grep -q "^GET /testowner/omarkable/releases/download/v1.0/index.txt$" "$W/gh.log" \
+   && grep -q "^GET /testowner/omarkable/releases/download/v1.0/index.txt.sig$" "$W/gh.log" && grep -q "^GET /assets/testowner/omarkable/v1.0/$gf$" "$W/gh.log"; then
+  ok "installer: GitHub comes after every mirror (whatever the line order); when the mirrors fail, the release's signed index and asset are used through GitHub's redirect"
+else bad "installer, GitHub as the last resort (rc=$rc, list '$*')" "$W/g3"; fi
+ghrun "github testowner v1.0" "github testowner/omarkable/x v1.0" "github testowner/omarkable ../v1.0" "github testowner/omarkable v1/0" "github testowner/omarkable" -- 'omk_image_probe || echo "why=$OMK_IMAGE_WHY"' >"$W/g4" 2>&1
+g4=$(for l in "github testowner v1.0" "github testowner/omarkable/x v1.0" "github testowner/omarkable ../v1.0" "github testowner/omarkable v1/0" "github testowner/omarkable" "github .x/omarkable v1.0" "github testowner/omarkable v1.0 extra"; do
+  ghrun "$l" -- 'omk_image_config; echo "[$OMK_IMAGE_MIRRORS]"'; done 2>&1 | tr -d ' ' | sort -u)
+if grep -q '^why=no image mirrors are configured' "$W/g4" && [ "$g4" = "[]" ]; then ok "installer: a malformed github line (no OWNER/REPO, a path in the tag, no tag, extra words) gives no source"
+else bad "installer, malformed github lines gave '$g4'" "$W/g4"; fi
+ghrun "github testowner/omarkable v1.0" -- 'OMK_IMAGE_MIRRORS=""; omk_image_probe || echo "why=$OMK_IMAGE_WHY"' >"$W/g5" 2>&1
+if grep -q '^why=no image mirrors are configured' "$W/g5"; then ok "installer: OMK_IMAGE_MIRRORS=\"\" still means no source at all (GitHub included: the on-tablet method)"
+else bad "installer, OMK_IMAGE_MIRRORS empty with a github line" "$W/g5"; fi
+rl=$(hostrun 'unset OMK_IMAGE_MIRRORS OMK_IMAGE_CONF OMK_IMAGE_GITHUB_URL; omk_image_config; echo "$OMK_IMAGE_MIRRORS"' 2>&1); set -f; set -- $rl; set +f
+rlast=; for w in "$@"; do rlast=$w; done
+if [ $# -ge 3 ] && [ "$rlast" = "https://github.com/peconi/omarkable/releases/download/$(sed -n 's/^github peconi\/omarkable //p' "$REPO/host/image-mirrors.conf")" ] \
+   && case $rlast in https://github.com/peconi/omarkable/releases/download/v[0-9]*) true ;; *) false ;; esac; then
+  ok "host/image-mirrors.conf: the public repository's release (https://github.com/peconi/omarkable/releases/download/TAG) is the last source, after the mirrors"
+else bad "host/image-mirrors.conf GitHub source: '$rl'"; fi
 if grep -q '^omarkable-images namespaces="omarkable-image" ssh-ed25519 AAAA' "$REPO/host/image-signers" && ! grep -q 'PRIVATE' "$REPO/host/image-signers"; then
   ok "host/image-signers pins one public key for the omarkable-image namespace (no private key)"
 else bad "host/image-signers"; fi
@@ -476,6 +562,18 @@ if [ $rc = 1 ] && grep -q 'fetched 3 of 4 package bases' "$W/so2" && grep -q $'^
 else bad "sources.sh fetch (rc=$rc)" "$W/so2"; fi
 OMK_SOURCES_CODELOAD=file://$F/nowhere bash "$REPO/tools/image/sources.sh" fetch "$S/mf.txt" "$S/out" --only bash,omawrite >"$W/so3" 2>&1
 if grep -q 'fetched 0 of 0 package bases' "$W/so3"; then ok "sources.sh fetch: a rerun skips what it already has"; else bad "sources.sh fetch rerun" "$W/so3"; fi
+# the written offer of a sources folder (its SOURCES.txt): requests go to the public repository's issues,
+# named in one place (omarkable has no mail address), as in the release notes' offer
+bash "$REPO/tools/image/sources.sh" offer v9.9.9-abc1234 --date 2026-12-28 >"$W/so4" 2>&1; rc=$?
+bash "$REPO/tools/image/sources.sh" offer v9.9.9-abc1234 --date 28.12.2026 >"$W/so5" 2>&1; rc5=$?
+if [ $rc = 0 ] && [ "$(head -n 1 "$W/so4")" = 'Written offer' ] \
+  && tr '\n' ' ' < "$W/so4" | tr -s ' ' | grep -q 'three years from 2026-12-28, .* To ask, open an issue at https://github.com/peconi/omarkable/issues with the image version (v9.9.9-abc1234) and the package names\. ' \
+  && ! grep -q '@' "$W/so4" && ! awk 'length > 98 || (NR > 1 && !/^  [^ ]/) || / $/' "$W/so4" | grep -q . \
+  && [ "$(grep -c 'github\.com/peconi/omarkable/issues' "$REPO/tools/image/sources.sh")" = 1 ] \
+  && ! grep -rqI 'hello@omarkable' "$REPO/tools/image" "$REPO/docs/images.md" "$REPO/docs/publishing.md" \
+  && [ $rc5 = 2 ] && grep -q 'YYYY-MM-DD' "$W/so5"; then
+  ok "sources.sh offer: the written offer sends requests to the GitHub issues (one place in sources.sh, no mail address), 98 columns; a bad --date is refused"
+else bad "sources.sh offer (rc=$rc, bad date rc=$rc5)" "$W/so4"; fi
 # owners.py on archives made with explicit owners
 python3 - "$S" <<'PYEOF'
 import gzip, io, sys, tarfile

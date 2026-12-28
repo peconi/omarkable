@@ -1,8 +1,14 @@
 <p align="center">
-  <img src="branding/dist/mark.svg" width="128" alt="The omarkable mark: a folded sheet of paper with a winking terminal face">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/dist/mark-white.svg">
+    <img src="branding/dist/mark.svg" width="128" alt="The omarkable mark: a folded sheet of paper with a winking terminal face">
+  </picture>
 </p>
 <p align="center">
-  <img src="branding/dist/wordmark.svg" width="320" alt="omarkable">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/dist/wordmark-white.svg">
+    <img src="branding/dist/wordmark.svg" width="320" alt="omarkable">
+  </picture>
 </p>
 
 <p align="center"><strong>Omarchy on Paper Pro</strong></p>

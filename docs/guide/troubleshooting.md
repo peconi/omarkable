@@ -95,11 +95,22 @@ Tap **Forgot PIN?** at the bottom of the lock screen (or press Tab): it shows th
    Expected: `The PIN is reset. The lock screen on the tablet now asks for a new PIN; setting it unlocks.`
 3. On the tablet the lock screen changes to **Set a new PIN** within a few seconds, without restarting anything. Enter the new PIN twice: that unlocks the tablet.
 
+If you said yes to `ssh omarkable` during the install (or installed with `--ssh-alias`), the command is shorter and the lock screen shows it: `ssh omarkable omarkable pin reset` (light mode: `ssh omarkable omarkable/bin/omarkable pin reset`).
+
+### "REMOTE HOST IDENTIFICATION HAS CHANGED"
+
+The `ssh -i ... root@10.11.99.1` command can stop with `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` and `Host key verification failed.` when you used SSH on the reMarkable software before: your `~/.ssh/known_hosts` remembers the reMarkable software's identity for `10.11.99.1`, and full mode answers at the same address with its own identity (so does the reMarkable software after a factory reset or turning Developer Mode on again). Nobody is attacking you; the tablet just has two systems behind one address. Fix it one of these ways:
+
+1. Use the alias the installer offers, which checks the identity the installer pinned in `~/.ssh/omarkable_known_hosts` and never looks at `~/.ssh/known_hosts`. With the tablet running the mode you use, on the computer you installed from: `./install-omarchy.sh --add-key --ssh-alias` (it adds the alias for that mode and tells the tablet; nothing is reinstalled; answer the key questions with Enter to skip them). Then `ssh omarkable omarkable pin reset`. A new install asks `Add it to ~/.ssh/config ...? [Y/n]`; Enter adds it.
+2. Or name the pinned identity on the command line, without changing any file: `ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1 omarkable pin reset` (full mode; light mode runs on the reMarkable side, so leave out `-o HostKeyAlias=omarkable-full`).
+
+Do not delete the line with `ssh-keygen -R 10.11.99.1` in `~/.ssh/known_hosts` to get past it: the next mode switch brings the message back, and you would accept an identity you never checked.
+
 The Forgot PIN? lines list every address the tablet has right now (the cable's `10.11.99.1`, Wi-Fi, `omarkable.local`); use any of them in the command (on Wi-Fi: full mode, once the tablet's identity is pinned).
 
 Changed your mind before setting a new one: `omarkable pin restore` brings the old PIN back. `omarkable pin status` says which state the tablet is in.
 
-Full mode refuses root passwords: only the keys in root's `authorized_keys` get in. If your installer key is gone, a key you added with `./install-omarchy.sh --add-key` works the same way; with no key left, light mode still gives the reMarkable software back on a restart, and full mode can be left from the reMarkable side ([recovery.md](../recovery.md)).
+Full mode refuses root passwords: only the keys in root's `authorized_keys` get in. If your installer key is gone, a key you added with `./install-omarchy.sh --add-key` works the same way (`--add-key FILE` offers to make the Forgot PIN? lines name it); with no key left, light mode still gives the reMarkable software back on a restart, and full mode can be left from the reMarkable side ([recovery.md](../recovery.md)).
 
 In light mode a restart also gets you back to the reMarkable software, with nothing lost.
 

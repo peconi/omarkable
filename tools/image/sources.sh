@@ -22,6 +22,11 @@
 #        every one was found, 1 when something is missing (the report names it). --allsource also runs
 #        `makepkg --allsource` in each packaging tree that has no complete source package (an Arch
 #        host, not as root), which downloads the upstream sources the PKGBUILD names.
+#   tools/image/sources.sh offer VERSION [--date YYYY-MM-DD]
+#        prints the written offer of image VERSION's sources folder (the section of its SOURCES.txt;
+#        --date is the day the offer starts, today in UTC by default). Requests go to OFFER_CONTACT
+#        below, the public repository's issues, as in the release notes' offer: the one place that
+#        names the contact (omarkable has no mail address).
 # Runs on Linux and macOS (bash 3.2 or newer; tar, curl).
 set -u -o pipefail
 export LC_ALL=C
@@ -32,6 +37,7 @@ ARCH_GIT=${OMK_SOURCES_ARCH_GIT:-https://gitlab.archlinux.org/archlinux/packagin
 ALARM_GIT=${OMK_SOURCES_ALARM_GIT:-https://github.com/archlinuxarm/PKGBUILDs}
 OMARCHY_GIT=${OMK_SOURCES_OMARCHY_GIT:-https://github.com/omacom/omarchy-pkgs}
 CODELOAD=${OMK_SOURCES_CODELOAD:-https://codeload.github.com}
+OFFER_CONTACT=https://github.com/peconi/omarkable/issues
 
 # desc FILE SECTION: the lines of one %SECTION% of a pacman desc file
 desc() { awk -v s="%$2%" '$0 == s { on = 1; next } /^%.*%$/ { on = 0 } on && NF { print }' "$1"; }
@@ -147,6 +153,13 @@ fetch() {
   [ "$missing" = 0 ]
 }
 
+# offer VERSION DAY: the written offer, its text indented by two spaces and wrapped at 98 columns
+offer() {
+  echo 'Written offer'
+  printf '%s\n' "For at least three years from $2, and for as long as this image is offered, anyone who received this image may ask for the complete corresponding source code of any program in it that is under the GPL or LGPL, including the upstream source tarballs the packaging trees in this folder name. To ask, open an issue at $OFFER_CONTACT with the image version ($1) and the package names. We send it by download at no charge, or on a physical medium for no more than the cost of the medium and postage." \
+    | awk '{ l = ""; for (i = 1; i <= NF; i++) { if (l != "" && length(l) + 1 + length($i) > 96) { print "  " l; l = $i } else l = (l == "" ? $i : l " " $i) } if (l != "") print "  " l }'
+}
+
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
   manifest)
@@ -163,5 +176,11 @@ case $cmd in
     done
     case $DEST in /*) ;; *) DEST=$(pwd)/$DEST ;; esac
     fetch "$man" "$only" "$allsrc" ;;
+  offer)
+    [ $# -ge 1 ] || die "offer VERSION [--date YYYY-MM-DD]" 2
+    ver=$1 day=$(date -u +%Y-%m-%d); shift
+    [ "${1:-}" = --date ] && day=${2:-}
+    case $day in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) die "offer: --date wants YYYY-MM-DD, not '$day'" 2 ;; esac
+    offer "$ver" "$day" ;;
   *) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; [ -z "$cmd" ] || [ "$cmd" = -h ] || [ "$cmd" = --help ] || exit 2 ;;
 esac

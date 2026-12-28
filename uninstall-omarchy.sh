@@ -410,6 +410,7 @@ omk_main() {
     fi
   fi
   if [ "$OMK_DRY_RUN" = 1 ]; then
+    omk_ssh_alias_remove "$OMK_MODE"
     omk_say ""
     omk_say "Dry run finished. Nothing was changed."
     exit "$OMK_E_OK"
@@ -418,6 +419,8 @@ omk_main() {
   if [ "$OMK_MODE" = all ]; then
     omk_do "remove $(omk_tilde "$(omk_host_state_file)")" rm -f "$(omk_host_state_file)" || true
   fi
+  # The `ssh omarkable` block in ~/.ssh/config goes with the mode it reaches (host/ssh.sh).
+  omk_ssh_alias_remove "$OMK_MODE"
   omk_say ""
   case $OMK_MODE in
     light) omk_say "omarkable light mode is removed. The reMarkable software was not changed." ;;

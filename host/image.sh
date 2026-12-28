@@ -69,15 +69,34 @@ omk_idx_verify() {
 
 # ---- the installer side (needs host/common.sh and host/ssh.sh)
 
-# Pull configuration: the mirrors (base URLs that hold index.txt), the channel and the signers file.
-# Defaults come from host/image-mirrors.conf; OMK_IMAGE_MIRRORS (space separated), OMK_IMAGE_CHANNEL
-# and OMK_IMAGE_SIGNERS override them (forks and tests).
+# omk_image_github CONF: the last-resort source from a `github OWNER/REPO TAG` line, the GitHub release
+# that carries the same signed index and image: https://github.com/OWNER/REPO/releases/download/TAG
+# (OMK_IMAGE_GITHUB_URL replaces https://github.com for tests). Nothing for a malformed line.
+omk_image_github() {
+  local line repo tag rest
+  line=$(sed -n 's/^github[[:space:]]\{1,\}//p' "$1" 2>/dev/null | head -n 1)
+  read -r repo tag rest <<EOF
+$line
+EOF
+  [ -z "$rest" ] || return 0
+  case $repo in */*/* | .* | */.* | */ | /* | *[!A-Za-z0-9._/-]*) return 0 ;; */*) ;; *) return 0 ;; esac
+  case $tag in '' | .* | *[!A-Za-z0-9._-]*) return 0 ;; esac
+  printf '%s/%s/releases/download/%s\n' "${OMK_IMAGE_GITHUB_URL:-https://github.com}" "$repo" "$tag"
+}
+
+# Pull configuration: the sources (base URLs that hold index.txt), the channel and the signers file.
+# Defaults come from host/image-mirrors.conf (OMK_IMAGE_CONF for tests): every `mirror` line in order,
+# then the `github` release last. OMK_IMAGE_MIRRORS (space separated) replaces that whole list (an
+# empty value: no source, the on-tablet install); OMK_IMAGE_CHANNEL and OMK_IMAGE_SIGNERS override the
+# rest (forks and tests).
 omk_image_config() {
-  local conf=$OMK_REPO/host/image-mirrors.conf
+  local conf=${OMK_IMAGE_CONF:-$OMK_REPO/host/image-mirrors.conf} gh
   OMK_IMAGE_CHANNEL=${OMK_IMAGE_CHANNEL:-$(sed -n 's/^channel[[:space:]]\{1,\}//p' "$conf" 2>/dev/null | head -n 1)}
   OMK_IMAGE_CHANNEL=${OMK_IMAGE_CHANNEL:-stable}
   if [ -z "${OMK_IMAGE_MIRRORS+x}" ]; then
     OMK_IMAGE_MIRRORS=$(sed -n 's/^mirror[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$conf" 2>/dev/null | tr '\n' ' ')
+    gh=$(omk_image_github "$conf")
+    [ -z "$gh" ] || OMK_IMAGE_MIRRORS=$OMK_IMAGE_MIRRORS$gh
   fi
   OMK_IMAGE_SIGNERS=${OMK_IMAGE_SIGNERS:-$OMK_REPO/host/image-signers}
 }

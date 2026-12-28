@@ -45,6 +45,37 @@ commit that `--execute` pushes. The kernel repository is published the same way:
 `tools/publish-public.sh --repo <kernel checkout> --version v6.12.49-omkN` (it has no version script, so
 the version is given).
 
+## A release that ships a base image
+
+Base images go to the two mirrors with `tools/image/publish.sh` (docs/images.md). A release that ships a
+new image also carries a copy on its GitHub release: the installer's last-resort source when neither mirror
+answers (`github peconi/omarkable TAG` in `host/image-mirrors.conf`). `publish-public.sh` does not do this
+step. A release without a new image leaves the `github` line as it is.
+
+1. Before publishing, set the `github` line's tag to the release that will carry the image, and gate.
+2. Right after `tools/image/publish.sh` has put the image on the mirrors (so the mirrors' signed index
+   names it as the newest on its channel), and once the GitHub release exists, attach the image, its
+   `.sha256` and that `index.txt` and `index.txt.sig` (GitHub takes up to 2 GiB per file):
+
+   ```
+   V=v1.0.764-04ce08b TAG=v1.0 M=$(sed -n 's/^mirror[[:space:]]*//p' host/image-mirrors.conf | head -n 1)
+   F=omarkable-base-$V-aarch64.tar.gz
+   for f in index.txt index.txt.sig "$F.sha256" "$F"; do curl -fL -o "$f" "$M/$f" || break; done
+   gh release upload "$TAG" -R peconi/omarkable index.txt index.txt.sig "$F.sha256" "$F"
+   ```
+
+3. Check the GitHub copy as a stranger would: in an empty folder, `curl -fL` the four files from
+   `https://github.com/peconi/omarkable/releases/download/$TAG/`, then, with a fresh clone of the public
+   repository, `ssh-keygen -Y verify -f <clone>/host/image-signers -I omarkable-images -n omarkable-image
+   -s index.txt.sig < index.txt` (Good signature) and `shasum -a 256 -c "$F.sha256"` (OK, and the same
+   sha256 as the index line).
+4. Add a "Base image" section to the release notes, keeping the existing text
+   (`gh release view TAG --json body -q .body > notes.md`, edit, `gh release edit TAG --notes-file notes.md`):
+   the GitHub asset and both mirror URLs, the sha256, that the installer downloads it by default, and the
+   source offer (the mirrors' `sources/VERSION/` folder and a written offer), so the GitHub copy carries its
+   own source offer. The v1.0 release's section is the model. The offer's contact is the public repository's
+   issues, as in the folder's `SOURCES.txt` (`tools/image/sources.sh offer VERSION` prints that section).
+
 ## Version numbers (NBASE)
 
 `tools/version.sh` counts commits for N in `v1.0.N`, and the public history has far fewer commits than the

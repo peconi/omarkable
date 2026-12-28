@@ -1201,7 +1201,12 @@ Options:
                        software. stock is reMarkable's own kernel, byte for byte
   -n, --dry-run        show what would happen; change nothing here or on the tablet
                        (read-only checks of the tablet still run when key login works)
-  -y, --yes            answer yes to confirmations (never to the typed ones: FULL, OFF/KEEP)
+  -y, --yes            answer yes to confirmations (never to the typed ones: FULL, OFF/KEEP); leaves
+                       ~/.ssh/config alone unless --ssh-alias is given too
+  --ssh-alias          add "ssh omarkable" (a marked Host block at the top of ~/.ssh/config: the cable's
+                       address, root, the tablet key and its pinned identity) without asking; without it
+                       an install asks (default yes). With --add-key: for the system the tablet
+                       runs now, without a reinstall. The uninstaller removes the block
   --host HOST          the tablet's address (default 10.11.99.1, the USB-C cable)
   --key FILE           SSH key to use (default ~/.ssh/omarkable_ed25519, created if missing). Keep it:
                        it is how you get root on the tablet, e.g. to reset a forgotten PIN

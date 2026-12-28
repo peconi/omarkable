@@ -102,6 +102,7 @@ No font is used or needed at runtime. Every letter in `wordmark.svg` is a stroke
 | `mark.svg` | viewBox 1200 | the square mark, black; app icon source |
 | `wordmark.svg` | viewBox 508.63 x 107.91 | the horizontal wordmark with its pen underline, black |
 | `mark-accent.svg`, `wordmark-accent.svg` | same | accent variants (lock screen only) |
+| `mark-white.svg`, `wordmark-white.svg` | same | white variants for dark pages: the README shows them on GitHub's dark theme (a `<picture>` source for `prefers-color-scheme: dark`, the black files as the fallback); only the ink colour differs from the black files |
 | `mark-bar.png`, `mark-bar@2x.png` | 32 x 32, 64 x 64 | top bar, left, before workspaces 1 to 5. 30 px of artwork plus 1 px padding (2 px at 2x), so the grid lands on whole pixels |
 | `wordmark-bar.png`, `wordmark-bar@2x.png` | 161 x 32, 322 x 64 | top bar, center. 30 px of ink (letters and pen stroke; 60 px at 2x) with 1 px clear above and below, letters centred left to right |
 | `mark-bar-accent*.png`, `wordmark-bar-accent*.png` | same | accent bar variants; not used by the default bar, which stays black |

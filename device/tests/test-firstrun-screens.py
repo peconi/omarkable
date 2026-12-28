@@ -462,6 +462,51 @@ ok("no install record: the help names ~/.ssh/omarkable_ed25519") \
     if fui.hint_lines(98, [], usb=True)[1] == "ssh -i ~/.ssh/omarkable_ed25519 root@<one of known IPs> omarkable pin reset" \
     else bad("default key hint %r" % (fui.hint_lines(98, [], usb=True),))
 
+# The `ssh omarkable` alias (v1.0.1): a plain `ssh root@10.11.99.1` fails with "REMOTE HOST IDENTIFICATION
+# HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable software's key for that address.
+# When the record says the installing computer has the alias for this mode, the second line is
+# `ssh omarkable CMD` (with only Wi-Fi up: `ssh -o HostName=<IP> omarkable CMD`); for the other mode, a
+# bad alias name or with the owner's own key recorded (`--add-key FILE`), the long form, naming that key.
+al_bad = []
+rec_full = {"OMK_SSH_KEY_HINT": "~/.ssh/omarkable_ed25519", "OMK_SSH_ALIAS": "omarkable", "OMK_SSH_ALIAS_MODE": "full"}
+rec_light = dict(rec_full, OMK_SSH_ALIAS_MODE="light")
+rec_owner = dict(rec_full, OMK_SSH_OWNER_KEY_HINT="~/.ssh/id_ed25519")
+for want, args in (
+        ("ssh omarkable omarkable pin reset", dict(full=True, usb=True, rec=rec_full)),
+        ("ssh omarkable omarkable pin reset", dict(full=True, usb=False, rec=rec_full)),
+        ("ssh -o HostName=<one of known IPs> omarkable omarkable pin reset",
+         dict(addrs=["192.0.2.7"], full=True, usb=False, rec=rec_full)),
+        ("ssh omarkable omarkable/bin/omarkable pin reset", dict(full=False, usb=True, rec=rec_light)),
+        ("ssh -i ~/.ssh/omarkable_ed25519 root@<one of known IPs> omarkable/bin/omarkable pin reset",
+         dict(full=False, usb=True, rec=rec_full)),
+        ("ssh -i ~/.ssh/omarkable_ed25519 root@<one of known IPs> omarkable pin reset",
+         dict(full=True, usb=True, rec=dict(rec_full, OMK_SSH_ALIAS="bad;rm"))),
+        ("ssh -i ~/.ssh/id_ed25519 root@<one of known IPs> omarkable pin reset", dict(full=True, usb=True, rec=rec_owner)),
+        ("ssh -i ~/.ssh/id_ed25519 root@<one of known IPs> omarkable pin reset",
+         dict(full=True, usb=True, rec={"OMK_SSH_KEY_HINT": "~/.ssh/omarkable_ed25519", "OMK_SSH_OWNER_KEY_HINT": "~/.ssh/id_ed25519"}))):
+    try:
+        got = fui.hint_lines(98, **args)[1]
+    except TypeError as e:
+        got = "TypeError: %s" % e
+    if got != want:
+        al_bad.append("%r: %r" % (want, got))
+with open(os.path.join(state, "install.env"), "w") as f:
+    f.write("OMK_SSH_KEY_HINT=~/.ssh/omarkable_ed25519\nOMK_SSH_KEY_FINGERPRINT=SHA256:abc\n"
+            "OMK_SSH_ALIAS=omarkable\nOMK_SSH_ALIAS_MODE=full\nOMK_SSH_OWNER_KEY_FINGERPRINT=SHA256:def\n")
+fui.FULL_MODE = True
+got = fui.hint_lines(98, [], usb=True)[1]
+if got != "ssh omarkable omarkable pin reset":
+    al_bad.append("from install.env: %r" % got)
+with open(os.path.join(state, "install.env"), "a") as f:
+    f.write("OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_work\n")
+got = fui.hint_lines(98, [], usb=True)[1]
+if got != "ssh -i ~/.ssh/id_work root@<one of known IPs> omarkable pin reset":
+    al_bad.append("owner's key from install.env: %r" % got)
+os.unlink(os.path.join(state, "install.env"))
+ok("Forgot PIN?: `ssh omarkable ...` when the record names the alias for this mode (HostName=<IP> on Wi-Fi), "
+   "the long form for the other mode or a bad alias, the owner's recorded key named over both") \
+    if not al_bad else bad("ssh alias lines: %s" % al_bad)
+
 
 # `omarkable pin reset` (root over SSH): the lock screen asks for a new PIN on the tablet at once,
 # without a session restart, and that new PIN is the unlock; no Back, no way past it without one.

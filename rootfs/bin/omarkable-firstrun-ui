@@ -52,25 +52,51 @@ BRANDING = os.path.join(SHARE, "branding")  # branding/dist/ as installed, with 
 # button shows how, in two lines that take the button's place until a tap or a key hides them: the
 # addresses the tablet has now (the cable's 10.11.99.1 only while it is up, Wi-Fi, the mDNS name), then
 # the command; the key's name comes from the install record the installer writes (state/install.env,
-# OMK_SSH_KEY_HINT, never a full path). Light mode also says that a restart brings back the reMarkable
-# software when there is room.
+# OMK_SSH_KEY_HINT, never a full path), or the owner's own key when `install-omarchy.sh --add-key FILE`
+# recorded one (OMK_SSH_OWNER_KEY_HINT). When the record says the installing computer has the
+# `ssh omarkable` alias for this mode (OMK_SSH_ALIAS, OMK_SSH_ALIAS_MODE) and no owner's key is named,
+# the command is `ssh omarkable ...`: the alias checks the identity the installer pinned, so an old
+# ~/.ssh/known_hosts entry for 10.11.99.1 cannot stop it. Light mode also says that a restart brings
+# back the reMarkable software when there is room.
 FULL_MODE = os.path.exists("/usr/lib/omarkable/full/boot-ok")
 USB_ADDR = "10.11.99.1"
 DEFAULT_KEY_HINT = "~/.ssh/omarkable_ed25519"
 RESET_MARK = os.path.join(STATE, "pin.reset")  # written by omarkable-firstrun-root reset (mode 0644)
 
 
-def key_hint():
-    """The installer's key as the owner knows it (~/.ssh/NAME), from state/install.env."""
+def install_record():
+    """state/install.env's OMK_SSH_* values (only values made of the safe characters)."""
+    rec = {}
     try:
         with open(os.path.join(STATE, "install.env")) as f:
             for ln in f:
-                m = re.match(r"\s*OMK_SSH_KEY_HINT=[\"']?([A-Za-z0-9._~/@+-]{1,80})[\"']?\s*$", ln)
+                m = re.match(r"\s*(OMK_SSH_[A-Z_]{1,40})=[\"']?([A-Za-z0-9._~/@+:=-]{1,80})[\"']?\s*$", ln)
                 if m:
-                    return m.group(1)
+                    rec[m.group(1)] = m.group(2)
     except OSError:
         pass
+    return rec
+
+
+def key_hint(rec=None):
+    """The key the owner gets root with, as the owner knows it (~/.ssh/NAME): the owner's own key when
+    one was recorded, else the installer's, from state/install.env."""
+    rec = install_record() if rec is None else rec
+    for name in ("OMK_SSH_OWNER_KEY_HINT", "OMK_SSH_KEY_HINT"):
+        if re.fullmatch(r"[A-Za-z0-9._~/@+-]{1,80}", rec.get(name, "")):
+            return rec[name]
     return DEFAULT_KEY_HINT
+
+
+def ssh_alias(rec=None, full=None):
+    """The installing computer's ssh alias for this mode (`ssh omarkable`), or None: only when the
+    record says the alias reaches this mode and names no owner's key."""
+    rec = install_record() if rec is None else rec
+    full = FULL_MODE if full is None else full
+    alias = rec.get("OMK_SSH_ALIAS", "")
+    if rec.get("OMK_SSH_OWNER_KEY_HINT") or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", alias):
+        return None
+    return alias if rec.get("OMK_SSH_ALIAS_MODE") == ("full" if full else "light") else None
 
 
 def wifi_addresses():
@@ -110,11 +136,15 @@ def usb_up():
                for f in (ln.split() for ln in p.stdout.splitlines()))
 
 
-def hint_lines(width, addrs=None, key=None, full=None, usb=None):
+def hint_lines(width, addrs=None, key=None, full=None, usb=None, rec=None):
     """The two lines behind Forgot PIN?, each within width: the addresses root's SSH answers on now
-    (usb: the cable's address is up; addrs: wifi_addresses()), then the command for one of them."""
+    (usb: the cable's address is up; addrs: wifi_addresses()), then the command for one of them
+    (`ssh omarkable ...` when the record names the alias, `ssh -o HostName=<IP> omarkable ...` with only
+    Wi-Fi up; else `ssh -i KEY root@<IP> ...`)."""
     full = FULL_MODE if full is None else full
-    key = key or key_hint()
+    rec = install_record() if rec is None else rec
+    alias = None if key else ssh_alias(rec, full)
+    key = key or key_hint(rec)
     usb = usb_up() if usb is None else usb
     cmd = "omarkable pin reset" if full else "omarkable/bin/omarkable pin reset"
     head = "SSH as root to this tablet. Known addresses: "
@@ -127,10 +157,19 @@ def hint_lines(width, addrs=None, key=None, full=None, usb=None):
         "SSH as root to this tablet: no address yet (plug in the USB cable or join Wi-Fi)"
     if not full and len(line1 + ". A restart brings back the reMarkable software.") <= width:
         line1 += ". A restart brings back the reMarkable software."
-    for ph in ("<one of known IPs>", "<IP>"):
-        line2 = "ssh -i %s root@%s %s" % (key, ph, cmd)
-        if len(line2) <= width:
-            break
+    line2 = ""
+    if alias and (usb or not addrs):
+        line2 = "ssh %s %s" % (alias, cmd)
+    elif alias:
+        for ph in ("<one of known IPs>", "<IP>"):
+            line2 = "ssh -o HostName=%s %s %s" % (ph, alias, cmd)
+            if len(line2) <= width:
+                break
+    if not line2 or len(line2) > width:
+        for ph in ("<one of known IPs>", "<IP>"):
+            line2 = "ssh -i %s root@%s %s" % (key, ph, cmd)
+            if len(line2) <= width:
+                break
     return line1[:width], line2[:width]
 
 # Omarchy's model: every desktop shortcut is Super (omarkable-keyboard). Mac style makes the Cmd key

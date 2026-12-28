@@ -148,6 +148,10 @@ if [ -n "$vs" ] && g cat-file blob "$vs" | grep -q NBASE; then
   rm -f "$idx"
   okl "NBASE=$NBASE_NEW: the public N is $PUBN (development N $devn, public main's N $pubn)"
 fi
+if [ -n "$PUB" ] && [ "$PTREE" = "$(g rev-parse "$PUB^{tree}")" ]; then
+  say "nothing to publish: the public $BRANCH ($(g rev-parse --short=7 "$PUB")) already holds this tree"
+  exit 0
+fi
 if [ -z "$VERSION" ] && [ -n "$PUBN" ]; then
   train=$(g cat-file blob "$(blob_of "$SRC" TRAIN || echo none)" 2>/dev/null | tr -d ' \t\r\n')
   [ -n "$train" ] && VERSION=v$train.$PUBN

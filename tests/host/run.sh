@@ -935,7 +935,7 @@ FULL
   EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off" inst "" --full --dry-run --wait 0
   expect_rc 0
   has "kernel: omarkable's vtest-omk1"
-  file_lacks "$LOG/curl.log" "releases/download"
+  file_lacks "$LOG/curl.log" "omarkable-kernel/releases/download"
   finish_case
 
   # reMarkable's own kernel stays a choice
@@ -950,7 +950,7 @@ FULL
   has "full mode runs reMarkable's kernel 6.12.49+git-imx8mm-ferrari-geadc2c7b4701"
   file_has "$LOG/device-scripts.log" "install-full prepare execute=1 plan-id= confirm= auto-update= kernel=stock"
   file_has "$LOG/device-scripts.log" "install-full install execute=1 plan-id=fake-install confirm=ERASE root_b auto-update=off kernel=stock"
-  file_lacks "$LOG/curl.log" "releases/download"
+  file_lacks "$LOG/curl.log" "omarkable-kernel/releases/download"
   absent "$C/dev/home/root/omarkable/full/kernel"
   finish_case
 
@@ -1384,8 +1384,131 @@ y
   expect_rc 0
   count "$C/dev/home/root/.ssh/authorized_keys" "ecdsa-sha2-nistp256 AAAAE2VjZOWNECDSA own@ecdsa" 1
   file_lacks "$C/dev/home/root/.ssh/authorized_keys" "OWN-PRIVATE-MATERIAL"
+  # --add-key FILE offers to name the key in the lock screen's Forgot PIN? help (--yes: yes); the
+  # install record's own lines stay, and a later record of the installer's key keeps the owner's
+  has "Name ~/.ssh/id_ecdsa in the lock screen's Forgot PIN? help as your key? [Y/n] yes (--yes)"
+  has "the lock screen's Forgot PIN? help names ~/.ssh/id_ecdsa"
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_ecdsa"
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_FINGERPRINT=SHA256:FAKEFP"
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_KEY_HINT=~/.ssh/omarkable_ed25519"
+  inst "" --add-key --wait 0
+  expect_rc 0
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_ecdsa"
+  count "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_KEY_HINT=" 1
+  # n keeps the earlier record; Enter records the new key
+  inst "n
+" --add-key "$C/home/.ssh/id_ed25519.pub" --wait 0
+  expect_rc 0
+  has "not recorded"
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_ecdsa"
+  inst "
+" --add-key "$C/home/.ssh/id_ed25519.pub" --wait 0
+  expect_rc 0
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_ed25519"
+  count "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=" 1
   inst "" --add-key --light
   expect_rc 2
+  finish_case
+}
+
+# The `ssh omarkable` alias (host/ssh.sh): a plain `ssh root@10.11.99.1` fails with "REMOTE HOST
+# IDENTIFICATION HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable software's key for
+# that address. An install offers a marked Host block at the top of ~/.ssh/config (asked, Enter = yes, no
+# answer = no; --yes only with --ssh-alias): the cable's address, root, the tablet key, the pinned
+# identity (full mode's alias in full mode), strict checking. The record on the tablet says so, a rerun
+# changes nothing, the rest of the file keeps its meaning (ssh -G), an owner's own Host omarkable is left
+# alone, and the uninstaller of that mode takes the block away, leaving the file as it was.
+t_ssh_alias() {
+  local cfg cfg0 env real_ssh
+  new_case sshalias
+  cfg=$C/home/.ssh/config
+  cfg0=$C/ssh-config.before
+  env=$C/dev/home/root/omarkable/state/install.env
+  mkdir -p "$C/home/.ssh"
+  printf '%s\n' 'IdentityFile ~/.ssh/id_work' '' 'Host work' '  HostName 192.0.2.10' >"$cfg"
+  cp "$cfg" "$cfg0"
+  inst "$PW
+" --light --yes --wait 0
+  expect_rc 0
+  has "--yes leaves ~/.ssh/config alone"
+  cmp -s "$cfg0" "$cfg" || bad "--yes changed ~/.ssh/config"
+  file_lacks "$env" "OMK_SSH_ALIAS"
+  has "Forgot the PIN: ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 omarkable pin reset"
+  # no answer: not added
+  inst "y
+" --light --wait 0
+  expect_rc 0
+  has "no answer: not added"
+  cmp -s "$cfg0" "$cfg" || bad "no answer changed ~/.ssh/config"
+  # Enter: added, first in the file, recorded on the tablet
+  inst "y
+
+" --light --wait 0
+  expect_rc 0
+  has "Add it to ~/.ssh/config (a marked Host block; the uninstaller removes it)? [Y/n]"
+  has "\"ssh omarkable\" reaches the tablet's light mode over the cable (~/.ssh/config)"
+  has "Forgot the PIN: ssh omarkable omarkable pin reset"
+  head -n 1 "$cfg" | grep -q '^# >>> omarkable ssh alias (light mode)' || bad "the block is not the first line of ~/.ssh/config"
+  for l in "Host omarkable" "  HostName 10.11.99.1" "  User root" "  IdentityFile ~/.ssh/omarkable_ed25519" "  IdentitiesOnly yes" \
+    "  UserKnownHostsFile ~/.ssh/omarkable_known_hosts" "  HostKeyAlias 10.11.99.1" "  StrictHostKeyChecking yes" "Host *"; do
+    count "$cfg" "$l" 1
+  done
+  sed -n '/^# <<< omarkable ssh alias$/,$p' "$cfg" | sed 1d | cmp -s - "$cfg0" || bad "the rest of ~/.ssh/config changed"
+  [ "$(stat -c %a "$cfg" 2>/dev/null || stat -f %Lp "$cfg")" = 600 ] || bad "the ssh config is not mode 600"
+  file_has "$env" "OMK_SSH_ALIAS=omarkable"
+  file_has "$env" "OMK_SSH_ALIAS_MODE=light"
+  file_has "$env" "OMK_SSH_KEY_HINT=~/.ssh/omarkable_ed25519"
+  real_ssh=$(real ssh)
+  if [ -n "$real_ssh" ]; then
+    HOME=$C/home "$real_ssh" -G -F "$cfg" omarkable >"$C/ssh-G.omk" 2>&1 </dev/null || bad "ssh -G omarkable failed"
+    for l in "hostname 10.11.99.1" "user root" "hostkeyalias 10.11.99.1" "stricthostkeychecking true" "identitiesonly yes"; do
+      file_has "$C/ssh-G.omk" "$l"
+    done
+    # ssh expands ~ to the account's own home, not $HOME
+    grep -q '^userknownhostsfile [^ ]*/\.ssh/omarkable_known_hosts$' "$C/ssh-G.omk" || bad "ssh -G: not only ~/.ssh/omarkable_known_hosts"
+    grep -m 1 '^identityfile ' "$C/ssh-G.omk" | grep -q "omarkable_ed25519" || bad "ssh -G: the tablet key is not the first identity"
+    HOME=$C/home "$real_ssh" -G -F "$cfg" work >"$C/ssh-G.work" 2>&1 </dev/null || bad "ssh -G work failed"
+    file_has "$C/ssh-G.work" "hostname 192.0.2.10"
+    file_has "$C/ssh-G.work" "identityfile ~/.ssh/id_work"
+    file_lacks "$C/ssh-G.work" "hostkeyalias"
+    file_lacks "$C/ssh-G.work" "omarkable_ed25519"
+  fi
+  # a rerun changes nothing; --yes keeps an existing block
+  cp "$cfg" "$C/ssh-config.once"
+  inst "" --light --yes --wait 0
+  expect_rc 0
+  cmp -s "$C/ssh-config.once" "$cfg" || bad "a rerun changed ~/.ssh/config"
+  count "$cfg" "# >>> omarkable ssh alias" 1
+  file_has "$env" "OMK_SSH_ALIAS_MODE=light"
+  # a dry run of the uninstaller only says it; uninstalling light mode takes the block away
+  uninst "" --light --dry-run --wait 0
+  has "[dry-run] would remove the Host omarkable block from ~/.ssh/config"
+  cmp -s "$C/ssh-config.once" "$cfg" || bad "a dry run changed ~/.ssh/config"
+  uninst "REMOVE
+" --light --wait 0
+  expect_rc 0
+  has "removed \"ssh omarkable\" from ~/.ssh/config"
+  cmp -s "$cfg0" "$cfg" || bad "the ssh config is not as it was after the uninstall"
+  # --add-key --ssh-alias: the alias for the system the tablet runs now, without a reinstall, and the
+  # record says so; the owner's own Host omarkable is left alone
+  rm -f "$cfg"
+  inst "" --add-key --ssh-alias --wait 0
+  expect_rc 0
+  count "$cfg" "Host omarkable" 1
+  count "$cfg" "# >>> omarkable ssh alias (light mode)" 1
+  file_has "$env" "OMK_SSH_ALIAS_MODE=light"
+  printf '%s\n' 'Host omarkable' '  HostName 192.0.2.99' >"$cfg"
+  inst "" --light --ssh-alias --yes --wait 0
+  expect_rc 0
+  has "has its own Host omarkable; left as it is"
+  file_lacks "$cfg" "# >>> omarkable ssh alias"
+  file_lacks "$env" "OMK_SSH_ALIAS"
+  # full mode's block checks full mode's pinned identity
+  (HOME=$C/home OMK_KEY=$C/home/.ssh/omarkable_ed25519 && . "$C/repo/host/common.sh" && . "$C/repo/host/ssh.sh" &&
+    omk_ssh_alias_block full) >"$C/block.full" 2>&1
+  file_has "$C/block.full" "# >>> omarkable ssh alias (full mode)"
+  file_has "$C/block.full" "  HostKeyAlias omarkable-full"
+  file_has "$C/block.full" "  IdentityFile ~/.ssh/omarkable_ed25519"
   finish_case
 }
 
@@ -1395,7 +1518,7 @@ UPSTREAM=$WORK/upstream
 mkdir -p "$UPSTREAM"
 awk 'BEGIN { srand(7); for (i = 0; i < 30000; i++) printf "%08x\n", int(rand() * 4294967295) }' >"$UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz"
 
-CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full t_uninstall t_cli t_keys"
+CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full t_uninstall t_cli t_keys t_ssh_alias"
 for FLAVOR in bsd gnu; do
   for pair in $BASHES; do
     BASHV=bash${pair%%=*}

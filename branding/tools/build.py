@@ -40,6 +40,7 @@ RSVG = os.environ.get("RSVG", "rsvg-convert")
 
 INK = "#000000"
 ACCENT = "#678549"  # a mid green from the official Omarchy OMA logo palette, dark enough for e-ink
+ON_DARK = "#ffffff"  # the ink of the white variants (mark-white.svg, wordmark-white.svg) for dark pages
 
 # ---------------------------------------------------------------- mark (Omarchy grid, 1200 units)
 C = 80  # one grid cell
@@ -661,6 +662,18 @@ def write(path, text):
     return path
 
 
+def white(svg):
+    """The same document with its ink white: for dark pages (the README's GitHub dark theme).
+
+    Only the ink colour changes, so the size, viewBox and every shape stay those of the black file;
+    the sheet's inside stays transparent, so the white frame reads as paper on a dark page.
+    """
+    out = svg.replace(f'"{INK}"', f'"{ON_DARK}"')
+    if INK in out or out.count(ON_DARK) != svg.count(INK) or re.sub(r'"#[0-9a-f]{6}"', "", out) != re.sub(r'"#[0-9a-f]{6}"', "", svg):
+        fail("the white variant changed more than the ink colour")
+    return out
+
+
 def png(svg_path, out, **kw):
     args = [RSVG]
     for k, v in kw.items():
@@ -708,6 +721,9 @@ def build_style(key, tmp):
     write(os.path.join(out, "mark-accent.svg"), mark_svg(accent=True))
     write(os.path.join(out, "wordmark.svg"), wordmark_doc(body, margin=st["margin"])[0])
     write(os.path.join(out, "wordmark-accent.svg"), wordmark_doc(body, accent=True, margin=st["margin"])[0])
+    # White variants for dark pages (the README's <picture> source for GitHub's dark theme); not in styles.json.
+    write(os.path.join(out, "mark-white.svg"), white(mark_svg()))
+    write(os.path.join(out, "wordmark-white.svg"), white(wordmark_doc(body, margin=st["margin"])[0]))
 
     # Bar exports. Mark: 30 px of artwork (1 grid cell = 2 px) plus 1 px padding = 32 px square.
     for scale, suffix in ((1, ""), (2, "@2x")):

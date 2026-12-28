@@ -76,6 +76,9 @@ eq "the public version equals the development version" "$(cd "$T/c1" && bash too
 git -C "$T/c1" fetch -q "$D" main 2>/dev/null; eq "the public tree is the development tree plus NBASE" "$(git -C "$T/c1" diff --name-only FETCH_HEAD HEAD)" "NBASE"
 eq "the source is recorded" "$(git -C "$D" config publish.public.lastSource)" "$(git -C "$D" rev-parse main)"
 rc=$(run --initial); eq "--initial once the public main exists: exit 2" "$rc" 2
+rc=$(run --execute); eq "an unchanged source: exit 0" "$rc" 0
+has "an unchanged source has nothing to publish" "nothing to publish" "$T/out"
+eq "an unchanged source pushes nothing" "$(pub_count)" 1
 
 # 4 a second publish: one commit on top, the changelog from the development subjects
 commit d.txt four "fourth change"

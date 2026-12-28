@@ -396,3 +396,148 @@ omk_ensure_ssh_key() {
   omk_ok "key login works now; the password will not be asked again"
   OMK_KEY_READY=1
 }
+
+# The `ssh omarkable` alias: a marked Host block at the top of ~/.ssh/config that the installer offers
+# (asked, default yes; --yes adds it only with --ssh-alias) and the uninstaller removes. It reaches the
+# tablet over the cable with the tablet key and checks the identity the installer pinned in
+# ~/.ssh/omarkable_known_hosts (full mode's under OMK_FULL_ALIAS, the reMarkable software's under
+# 10.11.99.1), never the entry ~/.ssh/known_hosts may hold for 10.11.99.1 from an earlier SSH login to
+# the reMarkable software: the same address with another host key, which stops a plain
+# `ssh root@10.11.99.1` with "REMOTE HOST IDENTIFICATION HAS CHANGED". The block comes first because
+# ssh takes the first value it finds for an option; its closing `Host *` hands the lines below it back
+# to every host, so the rest of the file means what it meant before.
+OMK_SSH_ALIAS=omarkable
+OMK_SSH_ALIAS_BEGIN='# >>> omarkable ssh alias'
+OMK_SSH_ALIAS_END='# <<< omarkable ssh alias'
+OMK_SSH_ALIAS_WANT=0
+
+omk_ssh_config_file() { printf '%s/.ssh/config' "$HOME"; }
+
+# omk_ssh_config_path PATH: PATH as ssh_config takes it (~/ under the home folder, quoted with spaces).
+omk_ssh_config_path() {
+  local p=$1
+  # shellcheck disable=SC2088
+  case $p in "$HOME"/*) p="~/${p#"$HOME"/}" ;; esac
+  case $p in *' '*) printf '"%s"' "$p" ;; *) printf '%s' "$p" ;; esac
+}
+
+# omk_ssh_alias_block light|full: the block for that mode's system.
+omk_ssh_alias_block() {
+  local name=$OMK_USB_HOST
+  [ "$1" = full ] && name=$OMK_FULL_ALIAS
+  printf '%s (%s mode): added by install-omarchy.sh, removed by uninstall-omarchy.sh\n' "$OMK_SSH_ALIAS_BEGIN" "$1"
+  printf 'Host %s\n' "$OMK_SSH_ALIAS"
+  printf '  HostName %s\n  User root\n' "$OMK_USB_HOST"
+  printf '  IdentityFile %s\n  IdentitiesOnly yes\n' "$(omk_ssh_config_path "$OMK_KEY")"
+  printf '  UserKnownHostsFile %s\n' "$(omk_ssh_config_path "$HOME/.ssh/omarkable_known_hosts")"
+  printf '  HostKeyAlias %s\n  StrictHostKeyChecking yes\n' "$name"
+  printf '# (the next line gives the lines below back to every host)\nHost *\n%s\n' "$OMK_SSH_ALIAS_END"
+}
+
+# omk_ssh_alias_strip FILE: FILE without the block.
+omk_ssh_alias_strip() {
+  # A begin line without its end line keeps everything (nothing of the owner's is ever lost).
+  awk -v b="$OMK_SSH_ALIAS_BEGIN" -v e="$OMK_SSH_ALIAS_END" '
+    !skip && index($0, b) == 1 { skip = 1; held = $0 "\n"; next }
+    skip && $0 == e { skip = 0; held = ""; next }
+    skip { held = held $0 "\n"; next }
+    { print }
+    END { if (skip) printf "%s", held }' "$1"
+}
+
+# omk_ssh_alias_mode: light or full for the block in ~/.ssh/config; empty without one.
+omk_ssh_alias_mode() {
+  local f
+  f=$(omk_ssh_config_file)
+  [ -f "$f" ] || return 0
+  awk -v b="$OMK_SSH_ALIAS_BEGIN" 'index($0, b) == 1 { if ($0 ~ /\(full mode\)/) print "full"; else print "light"; exit }' "$f"
+}
+
+# omk_ssh_alias_foreign: ~/.ssh/config names a host omarkable outside the block (the owner's own).
+omk_ssh_alias_foreign() {
+  local f
+  f=$(omk_ssh_config_file)
+  [ -f "$f" ] || return 1
+  omk_ssh_alias_strip "$f" | awk -v a="$OMK_SSH_ALIAS" '
+    tolower($1) == "host" { for (i = 2; i <= NF; i++) if ($i == a) f = 1 } END { exit !f }'
+}
+
+omk_ssh_alias_write_now() {
+  local f new
+  f=$(omk_ssh_config_file)
+  [ ! -L "$f" ] || return 3
+  [ -d "${f%/*}" ] || mkdir -m 700 "${f%/*}" || return 1
+  new=$f.omk.$$
+  { omk_ssh_alias_block "$1"; if [ -f "$f" ]; then omk_ssh_alias_strip "$f"; fi; } >"$new" || { rm -f "$new"; return 1; }
+  if [ -f "$f" ] && [ "$(cat "$new")" = "$(cat "$f")" ]; then
+    rm -f "$new"
+    return 0
+  fi
+  chmod 600 "$new" && mv -f "$new" "$f"
+}
+
+omk_ssh_alias_remove_now() {
+  local f new
+  f=$(omk_ssh_config_file)
+  [ -n "$(omk_ssh_alias_mode)" ] || return 0
+  [ ! -L "$f" ] || return 3
+  new=$f.omk.$$
+  omk_ssh_alias_strip "$f" >"$new" || { rm -f "$new"; return 1; }
+  if [ -s "$new" ]; then chmod 600 "$new" && mv -f "$new" "$f"; else rm -f "$new" "$f"; fi
+}
+
+# omk_ssh_alias_offer light|full: add or update the block. An existing block follows the mode just
+# installed without a question (the owner said yes once); a new one is asked (Enter = yes, no answer
+# = no), and --yes adds it only with --ssh-alias. Only for the cable's address.
+omk_ssh_alias_offer() {
+  local mode=$1 cur f rc
+  f=$(omk_tilde "$(omk_ssh_config_file)")
+  [ "$OMK_HOST" = "$OMK_USB_HOST" ] || { omk_verbose "no ssh alias: the tablet is not at $OMK_USB_HOST"; return 0; }
+  if omk_ssh_alias_foreign; then
+    omk_info "$f has its own Host $OMK_SSH_ALIAS; left as it is (docs/guide/troubleshooting.md, \"I forgot my PIN\")"
+    return 0
+  fi
+  cur=$(omk_ssh_alias_mode)
+  if [ -z "$cur" ] && [ "$OMK_SSH_ALIAS_WANT" != 1 ]; then
+    if [ "$OMK_YES" = 1 ]; then
+      omk_info "--yes leaves $f alone; --ssh-alias adds \"ssh $OMK_SSH_ALIAS\" (a marked Host block) too"
+      return 0
+    fi
+    if [ "$OMK_DRY_RUN" = 1 ]; then
+      omk_info "[dry-run] would ask whether to add \"ssh $OMK_SSH_ALIAS\" to $f (default yes)"
+      return 0
+    fi
+    omk_say ""
+    omk_say "\"ssh $OMK_SSH_ALIAS\" can reach the tablet over the cable with its key and pinned identity (for example"
+    omk_say "\"ssh $OMK_SSH_ALIAS omarkable pin reset\"), whatever ~/.ssh/known_hosts holds for $OMK_USB_HOST."
+    omk_ask "Add it to $f (a marked Host block; the uninstaller removes it)? [Y/n]" || { omk_info "no answer: not added"; return 0; }
+    case $(omk_lower "$OMK_ANSWER") in
+      '' | y | yes) ;;
+      *) omk_info "not added; ./install-omarchy.sh --ssh-alias adds it later"; return 0 ;;
+    esac
+  fi
+  rc=0
+  omk_do "add the Host $OMK_SSH_ALIAS block ($mode mode) to $f" omk_ssh_alias_write_now "$mode" || rc=$?
+  case $rc in
+    0) [ "$OMK_DRY_RUN" = 1 ] || omk_ok "\"ssh $OMK_SSH_ALIAS\" reaches the tablet's $mode mode over the cable ($f)" ;;
+    3) omk_warn "$f is a symbolic link; not changed. Add this block to the file it points to yourself:"
+      omk_ssh_alias_block "$mode" | while IFS= read -r line; do omk_say "    $line"; done ;;
+    *) omk_warn "could not write $f; \"ssh $OMK_SSH_ALIAS\" was not added" ;;
+  esac
+}
+
+# omk_ssh_alias_remove MODE: the uninstaller takes the block away when it removed the mode the block
+# reaches (light or full) or everything (all).
+omk_ssh_alias_remove() {
+  local cur f rc=0
+  cur=$(omk_ssh_alias_mode)
+  [ -n "$cur" ] || return 0
+  [ "$1" = all ] || [ "$1" = "$cur" ] || return 0
+  f=$(omk_tilde "$(omk_ssh_config_file)")
+  omk_do "remove the Host $OMK_SSH_ALIAS block from $f" omk_ssh_alias_remove_now || rc=$?
+  case $rc in
+    0) [ "$OMK_DRY_RUN" = 1 ] || omk_ok "removed \"ssh $OMK_SSH_ALIAS\" from $f" ;;
+    3) omk_warn "$f is a symbolic link; remove the block between the '# >>> omarkable ssh alias' lines yourself" ;;
+    *) omk_warn "could not change $f; remove the block between the '# >>> omarkable ssh alias' lines yourself" ;;
+  esac
+}
