@@ -149,7 +149,25 @@ The branch's `omarkable-usbmode` and Settings installed by hand (the rest of the
 | Shrink 16 to 8 GB with `--yes` | done in 1 s, the file's sha256 the same; the drive left at 8 GB. VERIFIED |
 | `drive-remove` without `--yes` | named the drive and its 1 file, exit 3, nothing deleted. VERIFIED |
 
-Not run on the tablet in this pass: the Settings rows and Open folder on the panel, and a computer seeing the exFAT drive (another lane held the tablet).
+Not run on the tablet in this pass: the Settings rows and Open folder on the panel, and a computer seeing the exFAT drive (another lane held the tablet). Both ran on 2026-12-29 (section 6.2).
+
+### 6.2 On the panel and a Mac (2026-12-29, full mode, v1.0.814-5f95911, omarkable's kernel 6.12.49-omarkable-3.29.1.0)
+
+The tablet started with no drive (`omarkable-usbmode status`: drive none). Taps went through the real touch digitizer (`device/tests/omk-touchtap.py`), Settings was opened with `omarkable-grid usb` and read with `grim`; the computer was a MacBook on the USB-C cable.
+
+| Check | Result |
+| --- | --- |
+| Settings > USB, no drive yet | Drive size offers 1, 4, 8 and 16 GB with 8 GB selected: "Up to 32 GB fits, keeping 2 GB of your tablet free". VERIFIED |
+| Tap Drive | made the 8192 MB exFAT drive on the data partition (`drive.img`, 8,589,934,592 bytes) and switched to Drive; `status`: "back to network in: 113 s"; the page showed Keep and the return time. VERIFIED |
+| The Mac sees the drive | `diskutil list external physical` listed `PAPERPRO`, 8.6 GB, 3 s after the tap (USB product "Paper Pro Drive"), and macOS mounted it at `/Volumes/PAPERPRO` as exFAT. macOS did not ask "Allow accessory to connect" this time: this Mac had allowed the accessory on 2026-12-25 (section 5); a Mac that never saw it asks first. VERIFIED |
+| Files both ways | a 55-byte file written on the Mac, the drive ejected on the Mac, then `omarkable-usbmode network`: the file in `~/Drive` (exFAT, rw, uid 1000) with the same sha256, and the cable's network back (ping 10.11.99.1). macOS also wrote `.Spotlight-V100`, `.fseventsd` and an AppleDouble `._` file, so the row read "8 GB, 97 files (96 hidden)". VERIFIED |
+| Network mode row | Change size, Remove drive, Open folder. VERIFIED |
+| Tap Open folder | Folio opened on `~/Drive` (sway window `folio` titled `Drive`, its process's folder `/home/omk/Drive`) and showed the Mac's file and its text. VERIFIED |
+| `drive-remove` | without `--yes` named the drive and its 97 files, exit 3; with `--yes` deleted it; `status`: drive none, `~/Drive` gone. VERIFIED |
+
+Found, then fixed: an open Settings page did not follow a mode change made elsewhere. After `omarkable-usbmode network` from a terminal the page still showed Drive selected with Keep and "Back to Network at 01:23:13" until it was opened again: the page reads `status --json` only when it is built, and nothing told it about a change (the same when the 120 s return fired with the page open).
+
+The fix: every `omarkable-usbmode` command that can change what the page shows (`network`, `drive`, `files`, `keep`, `drive-resize`, `drive-move`, `drive-remove` and the timer's `auto-return` when it returns) runs `omarkable-grid usbmode` as it ends, as the session user at `/run/user/<uid>` (through `runuser` from root). The resident grid redraws only an open Settings page on USB, which reads the status again; a hidden grid or another page or tab redraws nothing, a tap on the page itself still draws once (the message is skipped while that tap's helper runs, and its own redraw follows), and without a resident grid nothing opens. A status read and a timer with nothing to return tell nothing. Tests: `apps/usbmode/tests/test-usbmode.sh` section 19 (the grid told once after each change, with the final mode and gadget state, through `runuser` as the session user) and `device/tests/test-display.py` `SettingsUsbRefresh`, both seen red on the old code (9 and 4 failures). On the tablet (2026-12-29 02:02, v1.0.821-33636df deployed with `device/omk-sync.sh`, on the cable): with Settings > USB open on Network, `omarkable-usbmode drive` in a terminal as omk made the 8 GB drive and the open page then showed Drive selected, Keep and "Back to Network at 02:04:34" (`grim`, 7 s later); `omarkable-usbmode network` brought it back to Network with Change size, Remove drive and Open folder ("8 GB, 93 files (93 hidden)": the Mac on the cable had written its metadata); `drive-remove --yes` brought back the size choices. VERIFIED. The automatic return takes the same path (`auto-return` runs `network`'s code, then tells the grid; host test section 19); it was not watched on the tablet.
 
 ## Sources
 

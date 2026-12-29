@@ -23,6 +23,9 @@
   omarkable-grid palm auto|on omarkable-display's palm rejection changed outside Settings (the
                               reMarkable key, the command line): an open Settings page on General
                               redraws its Palm rejection row; nothing opens, nothing without a resident grid
+  omarkable-grid usbmode      omarkable-usbmode changed the USB mode, Keep or the drive (a terminal,
+                              the automatic return to Network): an open Settings page on USB reads the
+                              status again and redraws; nothing opens, nothing without a resident grid
   omarkable-grid --daemon     stay resident and hidden: the calls above then only show or hide it
 
 Opened by the Apps and Settings buttons and the status items of the bar, Super+Space (apps) and
@@ -58,6 +61,8 @@ def cli_page(args):
     page = args[0] if args else "apps"
     if page == "palm":  # omarkable-display telling an open Settings page (only a resident grid takes it)
         return "palm " + args[1] if len(args) == 2 and args[1] in ("auto", "on") else None
+    if page == "usbmode":  # omarkable-usbmode telling an open Settings > USB page (only a resident grid takes it)
+        return "usbmode" if len(args) == 1 else None
     if page == "settings" and len(args) > 1:
         page = {"display": "power", "network": "wifi", "settings": "?"}.get(args[1], args[1])
     if page in ("apps", "settings", "wifi", "power", "bluetooth", "usb", "general", "update", "goodbye", "sleep", "wake"):
@@ -118,6 +123,8 @@ else:
         sys.exit(0)
     if MODE.startswith("palm "):
         sys.exit(0)  # no resident grid: no Settings page on screen to bring up to date
+    if MODE == "usbmode":
+        sys.exit(0)  # the same for omarkable-usbmode's call: no Settings > USB page on screen
     if MODE in ("goodbye", "sleep", "wake"):
         sys.exit(1)  # nothing on screen to draw it with: the caller goes on without it
     toggle()
@@ -324,6 +331,14 @@ def palm_refresh(visible, mode, tab, shown, new):
     changed palm rejection): redraw only an open Settings page on General whose Palm rejection row
     shows another choice; never a closed grid, another page or tab, or a change Settings made itself."""
     return bool(visible) and mode == "settings" and tab == "general" and shown in ("auto", "on") and new != shown
+
+
+def usb_refresh(visible, mode, tab, busy):
+    """`omarkable-grid usbmode` (omarkable-usbmode, after a terminal or the automatic return changed
+    the USB mode, Keep or the drive): redraw only an open Settings page on USB, which reads the status
+    again; never a closed grid, another page or tab, or while a tap on that page still runs the helper
+    (busy: that tap's own redraw follows when it is done)."""
+    return bool(visible) and mode == "settings" and tab == "usb" and not busy
 
 
 def wake_lan_row(full, state, conf):
@@ -857,6 +872,10 @@ class Grid:
             if palm_refresh(self.visible, self.mode, getattr(self, "settings_tab", "general"),
                             getattr(self, "shown_palm", None), msg.split()[-1]):
                 self.conf = read_conf()
+                self.show("settings")
+            return True
+        if msg == "usbmode":  # the USB mode, Keep or the drive changed (a terminal, the automatic return)
+            if usb_refresh(self.visible, self.mode, getattr(self, "settings_tab", "general"), getattr(self, "usb_busy", 0)):
                 self.show("settings")
             return True
         if msg not in ("apps", "settings") + tuple(dict(PAGE_TABS)):  # wifi, power, update...: a tab's page
@@ -2115,13 +2134,13 @@ class Grid:
         """A new drive of mb MB with the same files, checked, then the old one deleted (the helper)."""
         self.usb_changing, self.usb_pending, self.usb_removing = False, None, False
         self.say("USB: changing the drive to %s (copying and checking your files)..." % usb_size_label(mb))
-        run_bg(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "drive-resize", str(mb), "--yes"],
-               done=self.usb_after("done"), timeout=3600)
+        self.usb_run(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "drive-resize", str(mb), "--yes"],
+                     self.usb_after("done"), timeout=3600)
 
     def usb_remove(self):
         self.usb_changing, self.usb_pending, self.usb_removing = False, None, False
         self.say("USB: removing the drive...")
-        run_bg(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "drive-remove", "--yes"], done=self.usb_after("removed"))
+        self.usb_run(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "drive-remove", "--yes"], self.usb_after("removed"))
 
     def usb_open(self, path):
         spawn(usb_open_argv(path, shutil.which))
@@ -2143,14 +2162,26 @@ class Grid:
             self.say("USB: " + ((err.strip().splitlines() or ["done"])[-1].replace("omarkable-usbmode: ", "")))
             if self.mode == "settings":
                 GLib.timeout_add(200, lambda: (self.show("settings"), False)[1])
-        run_bg(argv, done=done, timeout=900)  # the way back may move an older drive to the data partition
+        self.usb_run(argv, done, timeout=900)  # the way back may move an older drive to the data partition
 
     def usb_keep(self):
         def done(rc, _o, err):
             self.say("USB: " + ((err.strip().splitlines() or ["kept"])[-1].replace("omarkable-usbmode: ", "")))
             if self.mode == "settings":
                 GLib.timeout_add(200, lambda: (self.show("settings"), False)[1])
-        run_bg(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "keep"], done=done)
+        self.usb_run(["sudo", "-n", "/usr/local/bin/omarkable-usbmode", "keep"], done)
+
+    def usb_run(self, argv, done, timeout=60):
+        """omarkable-usbmode for a tap on this page. The helper tells the grid after every change
+        (`omarkable-grid usbmode`, which redraws an open USB page for a terminal's change or the
+        automatic return); while a tap's run is busy that message is skipped, so the page redraws once,
+        from done."""
+        self.usb_busy = getattr(self, "usb_busy", 0) + 1
+
+        def finish(rc, out, err):
+            self.usb_busy -= 1
+            done(rc, out, err)
+        run_bg(argv, done=finish, timeout=timeout)
 
     def light_read(self):
         try:

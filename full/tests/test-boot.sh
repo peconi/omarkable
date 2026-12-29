@@ -410,7 +410,7 @@ launch=$(sed -n '/^XDG_SESSION_TYPE=wayland /,/\/usr\/bin\/sway >>/p' "$session"
 echo "with the user bus: $r1 | without: $r2 (waits $waits) | launch: $launch" > "$work/o13"
 if [ -n "$blk" ] && [ "$r1" = "bus=[DBUS_SESSION_BUS_ADDRESS=unix:path=RUNDIR/bus] dbus=[]" ] &&
    case $r2 in "bus=[] dbus=[/usr/bin/dbus-run-session --]"|"bus=[] dbus=[]") true ;; *) false ;; esac &&
-   [ "$waits" = 30 ] && printf '%s\n' "$launch" | grep -q 'OMARCHY_PATH=/usr/share/omarchy \$bus' &&
+   [ "$waits" = 150 ] && printf '%s\n' "$launch" | grep -q 'OMARCHY_PATH=/usr/share/omarchy \$bus' &&
    printf '%s\n' "$launch" | grep -q '\$dbus /usr/bin/sway'; then
   ok "session script: sway on the user bus (DBUS_SESSION_BUS_ADDRESS=unix:path=\$RUNDIR/bus); dbus-run-session only when no user bus came within 15 s"
 else bad "session script: the session bus" "$work/o13"; fi
@@ -492,7 +492,7 @@ OMK_UID=1000 PANEL_PID=101 SWAY_PID=102 SEATD_PID=103 WARM_PID=104
 $fn_s
 $fn_t
 teardown" > "$FAKE/out" 2>&1
-grep -E '^(kill|loginctl)' "$FAKE/calls" | tr '\n' '|' > "$work/o14b.seq"
+grep -E '^(kill -(TERM|KILL)|loginctl)' "$FAKE/calls" | tr '\n' '|' > "$work/o14b.seq"
 { cat "$work/o14b.seq"; echo; cat "$FAKE/out"; } > "$work/o14b"
 exp='kill -TERM 101|kill -TERM 102|kill -TERM 103|kill -TERM 104|loginctl terminate-session 7|kill -KILL 101|kill -KILL 102|kill -KILL 103|loginctl kill-session --signal=KILL 7|'
 if [ -n "$fn_s" ] && [ "$(cat "$work/o14b.seq")" = "$exp" ]; then
@@ -527,7 +527,7 @@ else bad "session: leftover desktop sessions" "$work/o14c"; fi
 #      session restart left failed user units. The teardown stops them while sway still runs (before
 #      any kill) and clears their failed state; every start (before sway) and ExecStopPost clear it too.
 fresh 18; fake_sessions; mkdir -p "$FAKE/sys/power"
-fn_p=$(sed -n '/^PORTAL_UNITS=/p; /^stop_portals() {/,/^}/p' "$session")
+fn_p=$(sed -n '/^PORTAL_UNITS=/p; /^portal_manager_up() {/,/^}/p; /^stop_portals() {/,/^}/p; /^wait_gone() {/,/^}/p' "$session")
 PATH="$fl:$bin:$PATH" sh -c "kill() { echo \"kill \$*\" >> \"\$FAKE/calls\"; }
 log() { :; }
 rm() { :; }
@@ -536,7 +536,7 @@ $fn_p
 $fn_s
 $fn_t
 teardown" > "$FAKE/out" 2>&1
-grep -E '^(kill|systemctl)' "$FAKE/calls" | sed -n '1,3p' | tr '\n' '|' > "$work/o14d.seq"
+grep -E '^(kill -(TERM|KILL)|systemctl --user)' "$FAKE/calls" | sed -n '1,3p' | tr '\n' '|' > "$work/o14d.seq"
 pu='xdg-desktop-portal-gtk.service xdg-desktop-portal-hyprland.service xdg-desktop-portal.service'
 exp="systemctl --user -M omk@.host stop $pu|systemctl --user -M omk@.host reset-failed $pu|kill -TERM 101|"
 s_sp=$(grep -n -x 'stop_portals' "$session" | sed -n '1s/:.*//p'); s_sp=${s_sp:-0}
@@ -546,6 +546,86 @@ if [ "$(cat "$work/o14d.seq")" = "$exp" ] && [ "$s_sp" -gt 0 ] && [ "$s_sp" -lt 
    && ! grep -q 'xdg-desktop-portal' "$sd"/*.service; then
   ok "session: the user manager's portals stopped and their failed state cleared before sway goes, at every start and by ExecStopPost (upstream's units untouched)"
 else bad "session: the portals at the session's end" "$work/o14d"; fi
+
+# 14e. The teardown waits for the desktop to go, not a fixed 2 s: the whole stop is on every restart's
+#      critical path (the home is unmounted only after this unit stops; 4.3 to 5.3 s of the restart on
+#      v1.0.814, tablet 2026-12-29). Gone at once: no wait at all. Never gone: at most 2 s, then KILL.
+fresh 19; printf '%s\n' "2 1000 omk - 1163 manager - no -" > "$FAKE/sessions"; echo manager > "$FAKE/type.2"
+mkdir -p "$FAKE/sys/power"
+PATH="$fl:$bin:$PATH" sh -c "kill() { case \$1 in -0) return 1 ;; esac; echo \"kill \$*\" >> \"\$FAKE/calls\"; }
+log() { :; }
+rm() { :; }
+OMK_USER=omk OMK_UID=1000 PANEL_PID=101 SWAY_PID=102 SEATD_PID=103 WARM_PID=104
+stop_portals() { :; }
+$fn_s
+$(sed -n '/^wait_gone() {/,/^}/p' "$session")
+$fn_t
+teardown" > "$FAKE/out" 2>&1
+w1=$(tr '\n' ' ' < "$FAKE/sleeps"); k1=$(grep -c '^kill -KILL' "$FAKE/calls")
+fresh 20; fake_sessions; mkdir -p "$FAKE/sys/power"
+PATH="$fl:$bin:$PATH" sh -c "kill() { echo \"kill \$*\" >> \"\$FAKE/calls\"; }
+log() { :; }
+rm() { :; }
+OMK_USER=omk OMK_UID=1000 PANEL_PID=101 SWAY_PID=102 SEATD_PID=103 WARM_PID=104
+stop_portals() { :; }
+$fn_s
+$(sed -n '/^wait_gone() {/,/^}/p' "$session")
+$fn_t
+teardown" > "$FAKE/out2" 2>&1
+w2=$(awk '{ t += $1 } END { printf "%.1f", t }' "$FAKE/sleeps"); k2=$(grep -c '^kill -KILL' "$FAKE/calls")
+echo "gone at once: sleeps [$w1] KILLs $k1 | never gone: slept $w2 s, KILLs $k2" > "$work/o14e"
+if [ -z "$w1" ] && [ "$k1" = 3 ] && [ "$w2" = 2.0 ] && [ "$k2" = 3 ]; then
+  ok "session teardown: waits for the desktop to go (none when it is gone at once, at most 2 s), no fixed 2 s"
+else bad "session teardown: the wait after TERM" "$work/o14e"; fi
+
+# 14f. The portals: no `systemctl --user -M` while the system shuts down (systemd refuses its transient
+#      unit, and each refused call cost 0.3 to 0.9 s of the restart) or while the user manager is not
+#      running (at boot it starts after omarkable-storage: the call waited about 5 s for it, a fresh
+#      manager has no failed units); a running manager outside a shutdown gets both calls as before.
+sf=$work/sf; mkdir -p "$sf"
+cat > "$sf/systemctl" <<'EOF'
+#!/bin/sh
+case "$1" in
+  is-system-running) cat "$FAKE/sysstate"; exit 0 ;;
+  is-active) [ -f "$FAKE/manager-up" ] ;;
+  *) echo "systemctl $*" >> "$FAKE/calls" ;;
+esac
+EOF
+chmod +x "$sf/systemctl"
+fn_p=$(sed -n '/^PORTAL_UNITS=/p; /^portal_manager_up() {/,/^}/p; /^stop_portals() {/,/^}/p' "$session")
+r14f=
+for c in "stopping up" "running down" "running up" "starting down"; do
+  fresh 21; echo "${c% *}" > "$FAKE/sysstate"; [ "${c#* }" = up ] && : > "$FAKE/manager-up"
+  PATH="$sf:$fl:$bin:$PATH" sh -c "OMK_USER=omk OMK_UID=1000
+$fn_p
+stop_portals" > /dev/null 2>&1
+  r14f="$r14f${c}=$(grep -c -- '--user -M omk@.host' "$FAKE/calls") "
+done
+echo "$r14f" > "$work/o14f"
+if [ "$r14f" = "stopping up=0 running down=0 running up=2 starting down=0 " ]; then
+  ok "session: the portals left alone while the system shuts down or the user manager is not up; stopped and cleared otherwise"
+else bad "session: the portal calls at boot and shutdown" "$work/o14f"; fi
+
+# 14g. The TERM trap runs at once: a stop that arrives while the main loop sleeps used to wait for that
+#      sleep to end (a shell runs a trap only after its foreground child returns), up to 2 s per restart (the fake 2 s sleep lasts 30 s here, so a deferred trap cannot pass under load).
+loop=$(sed -n '/^while :; do$/,/^done$/p' "$session")
+sl=$work/sl; mkdir -p "$sl"
+printf '#!/bin/sh\n[ "$1" = 2 ] && { echo $$ >> "%s/pids"; exec /bin/sleep 30; }\nexec /bin/sleep "$@"\n' "$sl" > "$sl/sleep"; chmod +x "$sl/sleep"
+/bin/sleep 30 & la=$!; /bin/sleep 30 & lb=$!; /bin/sleep 30 & lc=$!
+PATH="$sl:$PATH" bash -c "trap 'echo trapped; exit 143' TERM
+die() { echo died; exit 1; }; log() { :; }
+PANEL_PID=$la SWAY_PID=$lb SEATD_PID=$lc
+$loop" > "$work/o14g" 2>&1 &
+lp=$!
+/bin/sleep 0.5; kill -TERM "$lp" 2>/dev/null
+i=0; while [ "$i" -lt 25 ] && kill -0 "$lp" 2>/dev/null; do /bin/sleep 0.1; i=$((i + 1)); done
+if kill -0 "$lp" 2>/dev/null; then g14="still running 2.5 s after TERM"; kill -KILL "$lp" 2>/dev/null; else g14="ended after $i polls"; fi
+wait "$lp" 2>/dev/null
+kill "$la" "$lb" "$lc" $(cat "$sl/pids" 2>/dev/null) 2>/dev/null
+echo "$g14 | loop lines $(printf '%s\n' "$loop" | wc -l)" >> "$work/o14g"
+if [ -n "$loop" ] && grep -q '^trapped' "$work/o14g" && [ "$g14" != "still running 2.5 s after TERM" ]; then
+  ok "session: a stop during the main loop's 2 s sleep runs the teardown at once"
+else bad "session: the TERM trap during the main loop" "$work/o14g"; fi
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

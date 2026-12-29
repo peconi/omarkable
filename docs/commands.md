@@ -118,6 +118,9 @@ omarkable-grid: the touch launcher and Settings screen of the omarkable session.
   omarkable-grid palm auto|on omarkable-display's palm rejection changed outside Settings (the
                               reMarkable key, the command line): an open Settings page on General
                               redraws its Palm rejection row; nothing opens, nothing without a resident grid
+  omarkable-grid usbmode      omarkable-usbmode changed the USB mode, Keep or the drive (a terminal,
+                              the automatic return to Network): an open Settings page on USB reads the
+                              status again and redraws; nothing opens, nothing without a resident grid
   omarkable-grid --daemon     stay resident and hidden: the calls above then only show or hide it
 
 Opened by the Apps and Settings buttons and the status items of the bar, Super+Space (apps) and
@@ -732,8 +735,10 @@ files need omarkable's kernel v6.12.49-omk3 or later, which has that function bu
 
 Drive and reMarkable files drop the USB network, so each switch arms a timer first (a systemd
 timer, 120 s): unless Keep is tapped in Settings (or `keep` runs), the tablet goes back to Network
-by itself. A switch whose timer cannot be armed is refused. Runs as root; the session user gets
-here through sudo (/etc/sudoers.d/50-omarkable-usbmode). docs/usb.md has the design and tests.
+by itself. A switch whose timer cannot be armed is refused. After every change (these commands or
+the timer) an open Settings > USB page is told to read the status again (`omarkable-grid usbmode`,
+as the session user). Runs as root; the session user gets here through sudo
+(/etc/sudoers.d/50-omarkable-usbmode). docs/usb.md has the design and tests.
 ```
 
 <a id="omarkable-tailscale"></a>

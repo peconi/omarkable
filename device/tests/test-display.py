@@ -3241,6 +3241,52 @@ class SettingsPalmRefresh(unittest.TestCase):
         self.assertLess(top.index('if MODE.startswith("palm "):'), top.index("    toggle()"))
 
 
+class SettingsUsbRefresh(unittest.TestCase):
+    """Settings > USB follows a change made outside it (a terminal's omarkable-usbmode, the automatic
+    return after 120 s; docs/usb.md 6.2): omarkable-usbmode runs `omarkable-grid usbmode` when it is
+    done, and the resident grid redraws only an open USB tab, never while a tap there still runs the
+    helper (that tap's own redraw follows when it is done)."""
+
+    def test_only_an_open_usb_tab_redraws(self):
+        f = grid_ns("usb_refresh")["usb_refresh"]
+        self.assertTrue(f(True, "settings", "usb", 0))
+        self.assertFalse(f(False, "settings", "usb", 0))      # the grid is hidden
+        self.assertFalse(f(True, "apps", "usb", 0))           # the app grid is up
+        self.assertFalse(f(True, "settings", "general", 0))   # another tab
+        self.assertFalse(f(True, "settings", "usb", 1))       # a tap on the page still runs the helper
+
+    def test_the_command_line_takes_usbmode_alone(self):
+        cli = grid_ns("cli_page")["cli_page"]
+        self.assertEqual(cli(["usbmode"]), "usbmode")
+        self.assertIsNone(cli(["usbmode", "drive"]))
+
+    def test_a_tap_is_busy_until_its_own_done(self):
+        calls = []
+        ns = {"run_bg": lambda argv, done=None, **kw: calls.append((argv, done, kw))}
+        exec("def usb_run(self" + grid_method(grid_source(), "usb_run"), ns)
+
+        class Fake:
+            pass
+        g, seen = Fake(), []
+        ns["usb_run"](g, ["sudo", "-n", "x"], lambda rc, o, e: seen.append((rc, g.usb_busy)), timeout=900)
+        self.assertEqual((g.usb_busy, calls[0][0], calls[0][2]), (1, ["sudo", "-n", "x"], {"timeout": 900}))
+        calls[0][1](0, "", "")
+        self.assertEqual((seen, g.usb_busy), ([(0, 0)], 0))
+
+    def test_the_grid_wiring(self):
+        src = grid_source()
+        cmd = grid_method(src, "command")
+        self.assertIn('msg == "usbmode"', cmd)
+        self.assertIn("usb_refresh(self.visible, self.mode", cmd)
+        for m in ("usb_set", "usb_keep", "usb_resize", "usb_remove"):  # every tap that runs the helper
+            body = grid_method(src, m)
+            self.assertIn("self.usb_run(", body, m)
+            self.assertNotIn("run_bg(", body, m)
+        # without a resident grid the call opens nothing (never the toggle that starts a grid)
+        top = src.split("\nimport json", 1)[0]
+        self.assertLess(top.index('MODE == "usbmode"'), top.index("    toggle()"))
+
+
 class PalmRejection(unittest.TestCase):
     """The Type Folio's reMarkable key, tapped alone, switches palm rejection between Auto and On with
     a notification (the operator, 2026-12-26: "maybe that toggle should be good for turning on/off palm

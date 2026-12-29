@@ -168,7 +168,16 @@ end_leftover_desktop() {
 # ExecStopPost clear a failed state a killed run left; D-Bus starts them again when an app asks.
 # Upstream's units stay as they are.
 PORTAL_UNITS="xdg-desktop-portal-gtk.service xdg-desktop-portal-hyprland.service xdg-desktop-portal.service"
+# Nothing to stop or clear while the system shuts down (the user manager stops them itself, and the
+# transient unit `systemctl -M` needs is refused then: each call cost 0.3 to 0.9 s of the restart) or
+# while the user manager is not running (at boot it starts after omarkable-storage: the call waited
+# about 5 s for it, and a fresh manager has no failed units) (tablet, 2026-12-29).
+portal_manager_up() {
+  [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] && return 1
+  systemctl is-active --quiet "user@$OMK_UID.service" 2>/dev/null
+}
 stop_portals() {
+  portal_manager_up || return 0
   # shellcheck disable=SC2086
   timeout 10 systemctl --user -M "$OMK_USER@.host" stop $PORTAL_UNITS 2>/dev/null
   # shellcheck disable=SC2086
@@ -177,6 +186,21 @@ stop_portals() {
 }
 if [ "${1:-}" = --end-desktop-sessions ]; then end_leftover_desktop; stop_portals; exit 0; fi
 
+# Up to 2 s for the desktop to go after the TERM (sway, the bridge's engine shutdown, the session's
+# apps), checked every 0.2 s. A fixed 2 s here was on every restart's critical path: the home is
+# unmounted only after this unit stops (tablet, 2026-12-29).
+wait_gone() {
+  n=0
+  while [ "$n" -lt 10 ]; do
+    alive=
+    for p in "$@"; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ -z "$alive" ] && [ -z "$(desktop_sessions)" ] && return 0
+    sleep 0.2
+    n=$((n + 1))
+  done
+  return 0
+}
+
 SEATD_PID=; SWAY_PID=; PANEL_PID=
 teardown() {
   trap - EXIT INT TERM HUP
@@ -184,7 +208,8 @@ teardown() {
   stop_portals
   for p in $PANEL_PID $SWAY_PID $SEATD_PID $WARM_PID; do kill -TERM "$p" 2>/dev/null; done
   end_desktop_sessions TERM
-  sleep 2
+  # shellcheck disable=SC2086
+  wait_gone $PANEL_PID $SWAY_PID $SEATD_PID
   for p in $PANEL_PID $SWAY_PID $SEATD_PID; do kill -KILL "$p" 2>/dev/null; done
   end_desktop_sessions KILL
   # The bridge's own wake lock: a bridge killed above, or one that died, cannot drop it, and a lock left
@@ -276,7 +301,7 @@ log "renderer $renderer"
 # environment (WAYLAND_DISPLAY, SWAYSOCK, ...) to the user manager before the shell starts.
 bus=; dbus=
 i=0
-while [ "$i" -lt 30 ] && [ ! -S "$RUNDIR/bus" ]; do sleep 0.5; i=$((i + 1)); done
+while [ "$i" -lt 150 ] && [ ! -S "$RUNDIR/bus" ]; do sleep 0.1; i=$((i + 1)); done
 if [ -S "$RUNDIR/bus" ]; then
   bus="DBUS_SESSION_BUS_ADDRESS=unix:path=$RUNDIR/bus"
   log "session bus: the user bus $RUNDIR/bus"
@@ -360,5 +385,7 @@ while :; do
     exit 1
   fi
   kill -0 "$SEATD_PID" 2>/dev/null || die "seatd exited"
-  sleep 2
+  # In the background: a shell runs the TERM trap only after a foreground child returns, so a stop
+  # waited for this sleep, up to 2 s of every restart.
+  sleep 2 & wait $!
 done

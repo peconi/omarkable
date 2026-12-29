@@ -433,6 +433,51 @@ if grep -q ") Sync the reMarkable library now" "$T/out"; then bad "tui: no sync 
 
 # --help and -h answer before the sudo step: the usage on stdout, exit 0, sudo never run (the
 # command reference renders it on a computer, where sudo is a stand-in that fails).
+# 19. An open Settings > USB page is told after every change (docs/usb.md 6.2): the session's resident
+# grid gets `omarkable-grid usbmode` once the change is done, as the session user at its runtime
+# folder (through runuser from root); a status read and a timer with nothing to return tell nothing.
+GL=$T/grid.log
+cat > "$T/bin/omarkable-grid" <<'EOF'
+#!/bin/sh
+echo "grid $* xdg=$XDG_RUNTIME_DIR mode=$(sed -n 's/^MODE=//p' "$FT/run/state") gadget=$([ -d "$FT/cfs/omarkable-drive" ] && echo up || echo down)" >> "$FT/grid.log"
+EOF
+printf '#!/bin/sh\necho "runuser $*" >> "$FT/grid.log"\n' > "$T/bin/runuser"
+chmod +x "$T/bin/omarkable-grid" "$T/bin/runuser"
+me=$(id -un); myuid=$(id -u)
+grun() { : > "$GL"; OMK_USER=$me run "$@"; }
+told() { grep -c '^grid usbmode ' "$GL" 2>/dev/null | tr -d ' '; }
+grun network
+grun drive
+eq "grid told: drive exits 0" "$(rc)" 0
+eq "grid told: drive, once" "$(told)" 1
+has "grid told: drive, after the switch" "$GL" "grid usbmode xdg=/run/user/$myuid mode=drive gadget=up"
+grun keep
+eq "grid told: keep, once" "$(told)" 1
+has "grid told: keep" "$GL" "grid usbmode xdg=/run/user/$myuid mode=drive gadget=up"
+grun network
+eq "grid told: network, once" "$(told)" 1
+has "grid told: network, after the gadget went" "$GL" "grid usbmode xdg=/run/user/$myuid mode=network gadget=down"
+grun drive
+grun auto-return
+eq "grid told: auto-return exits 0" "$(rc)" 0
+eq "grid told: auto-return, once" "$(told)" 1
+has "grid told: auto-return, back on Network" "$GL" "grid usbmode xdg=/run/user/$myuid mode=network gadget=down"
+grun auto-return
+eq "grid not told: auto-return with nothing to return" "$(told)" 0
+grun status --json
+eq "grid not told: status" "$(told)" 0
+ouid=$(id -u daemon 2>/dev/null)
+if [ -n "$ouid" ] && [ "$ouid" != "$myuid" ]; then
+  grun drive; : > "$GL"; OMK_USER=daemon run network
+  has "grid told as the session user (runuser) at its runtime folder" "$GL" \
+    "runuser -u daemon -- env XDG_RUNTIME_DIR=/run/user/$ouid $T/bin/omarkable-grid usbmode"
+else
+  ok "grid told through runuser: no other user here to check it with"
+fi
+rm -f "$T/bin/omarkable-grid" "$T/bin/runuser"
+: > "$GL"; OMK_USER=$me run network
+eq "no grid installed: network still exits 0" "$(rc)" 0
+
 mkdir -p "$T/helpbin"
 printf '#!/bin/sh\necho "sudo $*" >> "%s/sudo.log"\nexit 1\n' "$T" > "$T/helpbin/sudo"
 chmod +x "$T/helpbin/sudo"
