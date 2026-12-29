@@ -414,8 +414,10 @@ Start time (VERIFIED, full mode, 2026-12-25; the restart figures were measured o
 | Kernel start to the complete bar on the panel | 24.71 s (median of 3) | the bridge's panel image polled from the computer, tablet clock synchronized |
 | Restart command to the usable desktop | 32.94 s (median of 3), of which the shutdown is 3.98 s and SPL, ATF, OP-TEE, U-Boot and kernel loading about 4.2 s (ESTIMATE) | the same runs; power-on to desktop is about 28.9 s (ESTIMATE, a cold start was not timed) |
 | Restart command to the boot acknowledgement | 20 to 29 s | every armed full-mode start (section 4.9) |
+| Restart command to the lock screen (a PIN set) | 24.79 s (median of 3: 24.88, 24.79, 24.63), was 28.50 s with v1.0.5's code; issued from the lock screen 27.06 s (1 run; was 30.8 and 31.3 s) | 2026-12-29, build v1.0.830-f224ed9 (the code of v1.0.6), on the USB cable: `systemctl reboot` over SSH from the unlocked desktop, timed on the computer's clock (SYNC lines) until the lock screen is in sway's frame (grim on the tablet, CLOCK_BOOTTIME); restart to kernel start 8.01 s, kernel start to the lock screen 16.78 s |
+| Opening the home (`omarkable-storage`, unit start to done) | 3.02 s (median of 3), was 6.09 s | the same runs; [storage.md](storage.md) section 3.1 |
 
-The later figures include the home unlock (5.3 s), which the first start did not have. Scripts and the full benchmark set: `tools/bench/perf/` and `docs/benchmarks.md` (being merged as of this writing).
+The later figures include the home unlock (5.3 s; 3.0 s since v1.0.6), which the first start did not have. Scripts and the full benchmark set: `tools/bench/perf/` and `docs/benchmarks.md` (being merged as of this writing).
 
 ### 5.5 Fuses (read only)
 

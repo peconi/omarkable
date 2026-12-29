@@ -3615,13 +3615,25 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertTrue(os.access(self.SHIM, os.X_OK))
 
     # --- the lock
-    def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None):
+    def fake_status(self, lbin, kind="pin", shell_up=True):
+        """The lock's status fakes: the UI (records a status call), the root helper (kind=...), sudo -n,
+        and pgrep for Omarchy Shell's process (running, or not yet at the session's start)."""
+        L = self.log
+        self.fake("omarkable-firstrun-ui", '#!/bin/sh\necho "ui $*" >> "%s"\n[ "$1" = status ] && echo pin\n' % L, where=lbin)
+        self.fake("omarkable-firstrun-root", '#!/bin/sh\n[ "$1" = status ] && printf "kind=%s\\nwait=0\\n"\n'
+                  % kind, where=lbin)
+        self.fake("sudo", '#!/bin/sh\necho "sudo $*" >> "%s"\n[ "$1" = -n ] && shift\n'
+                          'while case $1 in *=*) true ;; *) false ;; esac; do export "$1"; shift; done\nexec "$@"\n' % L)
+        self.fake("pgrep", '#!/bin/sh\necho "pgrep $*" >> "%s"\nexit %d\n' % (L, 0 if shell_up else 1))
+
+    def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None, kind="pin", shell_up=True,
+                 foot=None, background=False):
         lbin = os.path.join(self.tmp, "lockbin")
         os.makedirs(lbin, exist_ok=True)
         import shutil
         shutil.copy(self.LOCK, os.path.join(lbin, "omarkable-lock"))
         os.chmod(os.path.join(lbin, "omarkable-lock"), 0o755)
-        self.fake("omarkable-firstrun-ui", "#!/bin/sh\n[ \"$1\" = status ] && echo pin\n", where=lbin)
+        self.fake_status(lbin, kind, shell_up)
         state = os.path.join(self.tmp, "state")
         os.makedirs(state, exist_ok=True)
         open(os.path.join(state, "firstrun.done"), "w").close()
@@ -3640,7 +3652,9 @@ class LockScreenOnTop(unittest.TestCase):
         # get_tree: nothing by default; with tree, that JSON (the lock's window and what else is up)
         tree_ans = "cat '%s'" % self.write_tree(tree) if tree is not None else ":"
         self.fake("swaymsg", '#!/bin/sh\necho "swaymsg $*" >> "%s"\n'
-                             'case "$*" in *get_seats*) %s ;; *get_tree*) %s ;; esac\n' % (L, ans, tree_ans))
+                             'case "$*" in *get_version*) [ -e "%s" ] && exit 1 ;; esac\n'
+                             'case "$*" in *get_seats*) %s ;; *get_tree*) %s ;; esac\n'
+                  % (L, os.path.join(self.tmp, "sway-gone"), ans, tree_ans))
         self.fake("wtype", '#!/bin/sh\necho "wtype $*" >> "%s"\n' % L)
         # like upstream's: -q drops the reply (so isDnd answers only without it)
         self.fake("omarchy-shell", '#!/bin/sh\necho "omarchy-shell $*" >> "%s"\n'
@@ -3654,12 +3668,17 @@ class LockScreenOnTop(unittest.TestCase):
                           '  [ "$(grep -c "shell hideAll" "%s")" -ge 3 ] && grep -q "isDnd" "%s" && [ "$(grep -c get_seats "%s")" -ge 3 ] && break\n'
                           '  sleep 0.1; i=$((i + 1)); done\n'
                           'echo ok > "$OMK_UI_RESULT_FILE"\n' % (guard, L, L, L, L))
+        if foot is not None:
+            self.fake("foot", foot)
         mark = os.path.join(self.home, ".local", "state", "omarkable", "lock-dnd")
         if stale_mark:
             os.makedirs(os.path.dirname(mark), exist_ok=True)
             open(mark, "w").close()
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.run_dir,
                "OMK_STATE_DIR": state, "OMK_SHARE": self.tmp, "OMK_LOCK_WATCH_SECS": "0.2"}
+        if background:
+            return subprocess.Popen(["sh", os.path.join(lbin, "omarkable-lock")], env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True), guard, mark
         r = subprocess.run(["sh", os.path.join(lbin, "omarkable-lock")], env=env, capture_output=True, text=True,
                            timeout=60)
         return r, guard, mark
@@ -3698,6 +3717,84 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(any("get_tree" in c for c in self.calls()))
         self.assertNotIn(self.REASSERT, self.calls())
+
+    # --- the lock screen's start and stop (tablet, 2026-12-29)
+    def test_lock_asks_the_root_helper_for_the_pin_kind_not_the_ui(self):
+        # The UI's Python only for the window: the status straight from the root helper (sudo -n).
+        r, guard, mark = self.run_lock()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertTrue(any(c.startswith("sudo -n ") and c.endswith("omarkable-firstrun-root status") for c in calls),
+                        calls)
+        self.assertNotIn("ui status", calls)
+        self.assertTrue(any(c.startswith("foot ") for c in calls), calls)
+
+    def test_lock_without_a_pin_shows_nothing(self):
+        r, guard, mark = self.run_lock(kind="none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(c.startswith("foot ") for c in self.calls()), self.calls())
+        self.assertFalse(os.path.exists(guard))
+
+    def test_lock_without_omarchy_shell_skips_its_hideall(self):
+        # No quickshell yet (the session's start): nothing of the shell to close, no qs ipc fallback.
+        r, guard, mark = self.run_lock(shell_up=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertNotIn("omarchy-shell -q shell hideAll", calls)
+        self.assertIn("pkill -x fuzzel", calls)
+
+    # the lock window: ends on TERM, and cannot open once sway is gone
+    def blocking_foot(self):
+        return ('#!/bin/sh\n[ -e "%s" ] && exit 1\ntrap "exit 0" TERM\nwhile :; do sleep 0.1; done\n'
+                % os.path.join(self.tmp, "sway-gone"))
+
+    def term_lock(self, sway_gone, sway_goes_after=None):
+        import signal, time
+        p, guard, mark = self.run_lock(foot=self.blocking_foot(), background=True)
+        try:
+            for _ in range(100):
+                if any(c.startswith("swaymsg -q mode omarkable-locked") for c in self.calls()):
+                    break
+                time.sleep(0.05)
+            time.sleep(0.3)
+            if sway_gone:
+                open(os.path.join(self.tmp, "sway-gone"), "w").close()
+            os.killpg(p.pid, signal.SIGTERM)   # the whole session gets the TERM, as logind sends it
+            t0 = time.monotonic()
+            if sway_goes_after is not None:
+                time.sleep(sway_goes_after)
+                open(os.path.join(self.tmp, "sway-gone"), "w").close()
+            try:
+                rc = p.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                rc = None
+            return rc, time.monotonic() - t0, guard
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+
+    def test_lock_ends_on_term_once_sway_is_gone(self):
+        # A restart from the lock screen: the lock ignored the TERM and logind waited until it was
+        # killed (2.5 s). With sway gone there is nothing to guard: it ends at once, guard left (no PIN).
+        rc, took, guard = self.term_lock(sway_gone=True)
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 2.0)
+        self.assertTrue(os.path.exists(guard))
+
+    def test_lock_ends_soon_when_sway_goes_just_after_the_term(self):
+        # sway still answered when the TERM came (the session's stop TERMs everything at once): the
+        # lock ends once its window has closed and sway is gone, not at logind's KILL.
+        rc, took, guard = self.term_lock(sway_gone=False, sway_goes_after=0.3)
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 3.0)
+        self.assertTrue(os.path.exists(guard))
+
+    def test_lock_stays_on_term_while_sway_answers(self):
+        rc, took, guard = self.term_lock(sway_gone=False)
+        self.assertIsNone(rc)
 
     def test_lock_closes_overlays_and_marks_itself_while_up(self):
         r, guard, mark = self.run_lock()
@@ -3756,7 +3853,7 @@ class LockScreenOnTop(unittest.TestCase):
         import shutil
         shutil.copy(self.LOCK, os.path.join(lbin, "omarkable-lock"))
         os.chmod(os.path.join(lbin, "omarkable-lock"), 0o755)
-        self.fake("omarkable-firstrun-ui", "#!/bin/sh\n[ \"$1\" = status ] && echo pin\n", where=lbin)
+        self.fake_status(lbin)
         state = os.path.join(self.tmp, "state")
         os.makedirs(state, exist_ok=True)
         open(os.path.join(state, "firstrun.done"), "w").close()

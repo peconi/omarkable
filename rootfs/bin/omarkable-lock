@@ -36,7 +36,17 @@ watch_every=${OMK_LOCK_WATCH_SECS:-2}
 cd "${HOME:-/}" 2>/dev/null || cd /
 
 [ -e "$state/firstrun.done" ] || exit 0
-kind=$("$ui" status 2>/dev/null) || kind=error
+# The PIN's kind from the root helper itself, as `omarkable-firstrun-ui status` prints it, without
+# starting the UI's Python for it: that cost about 1.5 s of the lock screen at every start (the UI's
+# status took 3.5 s while the session's programs start, tablet 2026-12-29). No answer: locked.
+helper=$bin/omarkable-firstrun-root
+if [ "$(id -u)" = 0 ]; then kind=$("$helper" status 2>/dev/null)
+else
+  kind=$(sudo -n ${OMK_STATE_DIR:+"OMK_STATE_DIR=$OMK_STATE_DIR"} \
+    ${OMK_FIRSTRUN_SYSTEM:+"OMK_FIRSTRUN_SYSTEM=$OMK_FIRSTRUN_SYSTEM"} "$helper" status 2>/dev/null)
+fi
+kind=$(printf '%s\n' "$kind" | sed -n 's/^kind=//p' | sed -n 1p)
+[ -n "$kind" ] || kind=error
 [ "$kind" = none ] && exit 0
 
 exec 9>"$run/omarkable-lock.lock"
@@ -46,8 +56,11 @@ if ! flock -n 9; then
 fi
 
 # Close what is open over the screen.
+# Omarchy Shell only while it runs: without it nothing of it is open, and upstream's omarchy-shell then
+# falls back to `qs ipc`, about 0.6 s per call while the session starts (twice before the lock screen
+# showed, tablet 2026-12-29).
 cover_off() {
-  omarchy-shell -q shell hideAll >/dev/null 2>&1 9>&-
+  pgrep -u "$(id -u)" -x 'quickshell|qs' >/dev/null 2>&1 && omarchy-shell -q shell hideAll >/dev/null 2>&1 9>&-
   pkill -x fuzzel 2>/dev/null; pkill -x wmenu 2>/dev/null
   return 0
 }
@@ -57,8 +70,8 @@ seat_focus() {
 }
 watcher=""
 pin_ok=0
-# Fail closed: only the right PIN unlocks. A TERM, INT or HUP does not end the lock (the loop shows the
-# window again); whatever ends this process otherwise (a crash, SIGKILL) leaves the guard file and sway's
+# Fail closed: only the right PIN unlocks. While sway runs, a TERM, INT or HUP does not end the lock (the
+# loop shows the window again); whatever ends this process otherwise (a crash, SIGKILL) leaves the guard file and sway's
 # locked mode in place, and the watcher below, or omarkable-display when the lock window closes with
 # the guard naming a dead lock, starts the lock again at once.
 unlocked() {
@@ -72,7 +85,14 @@ unlocked() {
   fi
 }
 trap 'unlocked' EXIT
-trap ':' INT TERM HUP
+# A TERM, INT or HUP ends the lock only once sway no longer answers: the desktop is going (the session's
+# stop, a restart), nothing is left to guard, and a lock that stayed held logind's end of the session
+# until it was killed, about 2.5 s of every restart from the lock screen (tablet, 2026-12-29). sway
+# often still answers when the TERM comes (the whole session gets it at once): the loop checks again
+# each time the window has closed.
+termed=0
+gone() { termed=1; swaymsg -t get_version >/dev/null 2>&1 || exit 0; }
+trap 'gone' INT TERM HUP
 
 echo "$$" > "$guard"
 # Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
@@ -138,6 +158,7 @@ while :; do
   OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
     -T "omarkable locked" -- "$ui" lock 9>&-
   [ -s "$result" ] && { pin_ok=1; break; }
+  [ "$termed" = 1 ] && ! swaymsg -t get_version >/dev/null 2>&1 && exit 0
   # The window closed or crashed without the PIN: show it again.
   tries=$((tries + 1))
   if [ "$tries" -gt 5 ]; then sleep 5; else sleep 1; fi

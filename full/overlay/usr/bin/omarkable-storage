@@ -102,9 +102,31 @@ state_get() { sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tr -d '"' | sed -n 
 UNLOCK_SUPP=
 cleanup_ns() {
   local m=$STOCK_MNT x
-  if [ -n "${UNLOCK_SUPP:-}" ]; then kill "$UNLOCK_SUPP" 2>/dev/null; sleep 1; kill -9 "$UNLOCK_SUPP" 2>/dev/null; fi
+  # Up to 1 s for the supplicant to go after the TERM (checked every 0.05 s), then KILL. A fixed
+  # `sleep 1` here was on every start's path: the home waits for this cleanup (tablet, 2026-12-29).
+  if [ -n "${UNLOCK_SUPP:-}" ]; then
+    kill "$UNLOCK_SUPP" 2>/dev/null
+    x=0; while [ "$x" -lt 20 ] && kill -0 "$UNLOCK_SUPP" 2>/dev/null; do sleep 0.05; x=$((x + 1)); done
+    kill -9 "$UNLOCK_SUPP" 2>/dev/null
+  fi
   sync
   for x in "$m/data" "$m/tmp" "$m/run" "$m/dev" "$m/sys" "$m/proc" "$m"; do is_mnt "$x" && { umount "$x" || log "unlock: could not unmount $x"; }; done
+  return 0
+}
+# The supplicant is ready once it holds the TEE's supplicant device (teepriv0) open: from then on the
+# kernel queues OP-TEE's requests for it, so homekey never meets a TEE without its supplicant. Checked
+# every 0.05 s, at most 2 s (the fixed wait this replaces, which cost 2 s of every start; the open
+# takes well under 0.5 s, tablet 2026-12-29), then a short settle for the supplicant to reach its loop.
+supplicant_ready() {   # stock root
+  local n=0 fd
+  while [ "$n" -lt 40 ]; do
+    for fd in "$R/proc/$UNLOCK_SUPP/fd/"*; do
+      [ "$fd" -ef "$1/dev/teepriv0" ] && { sleep 0.2; return 0; }
+    done
+    kill -0 "$UNLOCK_SUPP" 2>/dev/null || return 1
+    sleep 0.05; n=$((n + 1))
+  done
+  log "unlock: tee-supplicant did not open $1/dev/teepriv0 within 2 s; going on as before"
   return 0
 }
 unlock_ns() {   # stock_dev
@@ -121,7 +143,7 @@ unlock_ns() {   # stock_dev
   mount -t ext4 -o rw,sync,data=journal,journal_checksum /dev/mmcblk0p1 "$m/data" || { log "unlock: cannot mount /data (mmcblk0p1)"; return 1; }
   chroot "$m" /usr/sbin/tee-supplicant >> "$LOG" 2>&1 &
   UNLOCK_SUPP=$!
-  sleep 2
+  supplicant_ready "$m"
   kill -0 "$UNLOCK_SUPP" 2>/dev/null || { log "unlock: tee-supplicant did not stay up"; UNLOCK_SUPP=; return 1; }
   local size; size=$(cat "$R/sys/class/block/mmcblk0p5/size")
   # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
@@ -135,11 +157,15 @@ unlock_ns() {   # stock_dev
 
 # Kill anything still running from the reMarkable root of an unlock (a stuck supplicant would keep
 # /data mounted in its namespace).
+# One `ls` reads every process's root: a readlink per process cost about 1 s of every start (tablet,
+# 2026-12-29).
 reap_unlock() {
-  local p
-  for p in /proc/[0-9]*; do
-    [ "$(readlink "$p/root" 2>/dev/null)" = "$STOCK_MNT" ] && kill -9 "${p#/proc/}" 2>/dev/null
-  done
+  local line p
+  while IFS= read -r line; do
+    case $line in
+      *" -> $STOCK_MNT") p=${line% -> *}; p=${p%/root}; p=${p##*/}; kill -9 "$p" 2>/dev/null ;;
+    esac
+  done < <(ls -ln "$R"/proc/[0-9]*/root 2>/dev/null)
   return 0
 }
 

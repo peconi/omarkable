@@ -47,6 +47,16 @@ Read-only probe on the tablet in full mode (2026-12-25, before anything was writ
 | After the login | token flags unchanged (no `user PIN count low`) |
 | Afterwards | `homekey` revoked in the keyring, no supplicant left, p1 mounted nowhere |
 
+### 3.1 Time at start (VERIFIED, 2026-12-29)
+
+The unit used to take about 6.1 s at every start (unit start to done, 6.09 s; `systemd-analyze blame` read 5.3 s on 2026-12-25), half of it fixed waits. Since v1.0.6 it takes 3.0 s (3.13, 3.02, 3.02 s in the measured runs; 3.0 s in all 7 starts with the change, and the unlock succeeded every time):
+
+- The unlock goes on as soon as `tee-supplicant` holds `/dev/teepriv0` open (checked every 0.05 s, at most the old 2 s, then 0.2 s to settle) instead of a fixed 2 s: 2.01 s to 0.22 s in a trace.
+- The cleanup waits for the supplicant's exit (at most the old 1 s) instead of a fixed `sleep 1`: 1.01 s to about 0.05 s.
+- The check for a stray process of the unlock reads every process's root with one `ls -ln` instead of one `readlink` per process: 0.98 s to about 0.03 s.
+
+Method: full mode on the USB cable with a PIN set, one `systemctl reboot` per run from the unlocked desktop (build v1.0.830-f224ed9, the code of private main dea4f33), the unit's times from systemd's own timestamps on the tablet's CLOCK_BOOTTIME; the traces ran the script under `set -x` with `$EPOCHREALTIME` (a copy, removed after the run). On its own this did not bring the lock screen sooner (the session's start is CPU-bound at that point); together with the lock screen's earlier start the restart command to the lock screen went from 28.50 s to 24.79 s, median of 3 ([hardware.md](hardware.md) section 5.4). Still in the 3.0 s: `homekey` and `dmsetup` 0.66 s and the app binds 0.74 s (one `mountpoint` check per entry); the unit itself starts about 4.5 s after the kernel (after `basic.target`).
+
 ## 4. When it cannot be opened (DESIGN, tested offline)
 
 The start never hangs and never stops the desktop:

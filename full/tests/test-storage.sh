@@ -350,6 +350,61 @@ st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
 check "unlock: a failing step inside the namespace returns 1 and its cleanup runs without errors" \
   '[ $rc = 1 ] && ! grep -q "unbound variable" "$T/out" "$T/var/log/omarkable/storage.log" 2>/dev/null' "$T/out"
 
+# The unlock's waits (tablet, 2026-12-29: a fixed 2 s for the supplicant and a fixed 1 s after its TERM
+# were 3 s of every start). Fakes of their own: chroot runs a fake supplicant (it opens the fake
+# teepriv0 at once, or never with supp-never-ready) and homekey; sleep records what it waits.
+ub=$work/bin-unlock; mkdir -p "$ub"
+cat > "$ub/chroot" <<'EOF'
+#!/bin/sh
+root=$1; shift
+echo "chroot $*" >> "$FAKE/calls"
+case $1 in
+  */tee-supplicant)
+    if [ ! -f "$FAKE/supp-never-ready" ]; then
+      mkdir -p "$root/dev" "$OMK_STORAGE_ROOT/proc/$$/fd"; : > "$root/dev/teepriv0"
+      ln -sf "$root/dev/teepriv0" "$OMK_STORAGE_ROOT/proc/$$/fd/3"
+    fi
+    trap 'echo "supplicant TERM" >> "$FAKE/calls"; exit 0' TERM
+    while :; do /bin/sleep 0.05; done ;;
+  */homekey) echo "homekey $2" >> "$FAKE/calls" ;;
+esac
+EOF
+cat > "$ub/keyctl" <<'EOF'
+#!/bin/sh
+shift 2; exec "$@"
+EOF
+cat > "$ub/sleep" <<'EOF'
+#!/bin/sh
+echo "$1" >> "$FAKE/sleeps"; exec /bin/sleep "$1"
+EOF
+chmod +x "$ub/chroot" "$ub/keyctl" "$ub/sleep"
+unlock_tablet() {   # name
+  tablet "$1"; : > "$FAKE/sleeps"
+  mkdir -p "$T/run/omarkable/storage-stock/usr/sbin"
+  for x in homekey tee-supplicant; do printf '#!/bin/sh\n' > "$T/run/omarkable/storage-stock/usr/sbin/$x"; chmod +x "$T/run/omarkable/storage-stock/usr/sbin/$x"; done
+}
+slept() { awk '{ s += $1 } END { printf "%.2f", s }' "$FAKE/sleeps"; }
+unlock_tablet unlock-ready
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
+check "unlock: homekey runs once the supplicant holds teepriv0 and the cleanup waits only for its exit, not a fixed 2 s + 1 s" \
+  '[ $rc = 0 ] && called "homekey load" && called "supplicant TERM" && [ -e "$T/dev/mapper/omarkable-rmhome" ] && [ "$(slept | tr -d .)" -lt 100 ]' "$FAKE/sleeps"
+unlock_tablet unlock-never; : > "$FAKE/supp-never-ready"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
+check "unlock: a supplicant that never opens teepriv0 still gets the old 2 s, then homekey runs as before (logged)" \
+  '[ $rc = 0 ] && called "homekey load" && [ "$(slept | tr -d .)" -ge 200 ] && grep -q "did not open" "$T/var/log/omarkable/storage.log"' "$FAKE/sleeps"
+
+# A process left in the reMarkable root after the unlock is killed, and only such a process (its root
+# read from one listing of every process's root, not one readlink per process: 1 s of every start).
+tablet reap; set_data; populate_data
+( /bin/sleep 30 > /dev/null 2>&1 & echo $! > "$FAKE/straggler" ); ( /bin/sleep 30 > /dev/null 2>&1 & echo $! > "$FAKE/other" )
+straggler=$(cat "$FAKE/straggler"); other=$(cat "$FAKE/other")
+mkdir -p "$T/proc/$straggler" "$T/proc/$other"
+ln -s "$T/run/omarkable/storage-stock" "$T/proc/$straggler/root"; ln -s / "$T/proc/$other/root"
+st boot > /dev/null 2>&1; /bin/sleep 0.2
+check "boot: a process still running in the reMarkable root of the unlock is killed, no other" \
+  '! kill -0 "$straggler" 2>/dev/null && kill -0 "$other" 2>/dev/null'
+kill "$straggler" "$other" 2>/dev/null
+
 # ---------------------------------------------------------------- the bar (low-space guard)
 tablet bar; echo 120000 > "$FAKE/df-free"
 check "bar: under 300 MB free in the slot it warns with the number, short enough for the bar" '[ "$(st bar | sed "s/^[^ ]* //")" = "117 MB" ]'
