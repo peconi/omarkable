@@ -172,6 +172,29 @@ Image method, second timing (v1.0.746-910e320 installing image v1.0.736-29b56bd 
 
 The installer's estimate for this image was about 16 minutes (12 minutes on the tablet plus the download at 10 MB/s and the copy at 9 MB/s); `omk_image_minutes` now counts 11 (10.5 measured), which gives 15.
 
+Image method, third timing, from the public v1.0.3 after the clean wipe's real run (v1.0.801-59b9b5c installing image v1.0.764-04ce08b of 1409 MB from the public mirror, 2026-12-28 22:45 to 23:21 EST; [recovery.md](recovery.md) section 13.5). The first attempt stopped at the new `~/.ssh/config` question (the script answering for the tester had no rule for it) after the download and the copy; the rerun found the image on the computer and on the tablet:
+
+| Phase | Seconds |
+|---|---:|
+| Download from the mirror and its check (cold cache, about 2.6 MB/s) | 538 |
+| Image to the tablet and its sha256 there (9.3 MB/s) | 152 |
+| Rerun: checks, method question, OFF | 4 |
+| Rerun: omarkable files and kernel, the image already on the tablet (checked) | 38 |
+| prepare --from-image (the `~/.ssh/config` and owner-key questions included) | 311 |
+| plan, backup question, FULL | 8 |
+| install: `dd` write, read-back sha256, tree check | 154 |
+| storage: home and data apps to the data partition | 88 |
+| launcher on root_a | 10 |
+| switch, restart, full mode answers (18 s after the restart), boot ack | 57 |
+| start acknowledged (rerun) | 671 (11.2 min) |
+| after it: `omarkable update` to v1.0.801 (the public channel) | 31 |
+| after it: Omarchy's update | 94 |
+| after it: `omarkable-left-out` | 95 |
+| installer exit 0 (rerun) | 890 (14.8 min) |
+| first start: the wizard by keyboard (PIN twice, layout, hand, time zone; Mac style preselected) | 89 |
+
+One run from a cold cache, composed from the two measured attempts: the download and the copy (690 s) plus the rerun from the prepare on (848 s), about 1538 s (25.6 min).
+
 On-tablet method (v1.0.697-d34a852):
 
 | Phase | Seconds |
@@ -187,3 +210,9 @@ On-tablet method (v1.0.697-d34a852):
 | switch, restart, full mode answers (19 s after the restart), boot ack | 57 |
 
 What the image method still spends, and the next savings: the copy to the tablet (197 s; a stream into the unpack, hashed with the stock openssl instead of BusyBox sha256sum, would take about 70 s at the cable's 30 MB/s), the unpack plus `mke2fs -d` (about 5 min; the direct slot image of docs/images.md section 2 removes both), and the data apps written twice (out of the stage, then to the data partition).
+
+## 9. The download's speed in the installer's output (2026-12-28)
+
+The image download now reports itself: its ok line carries the size, the time and the rate (`ok: downloaded and checked omarkable-base-...tar.gz (1409 MB in 36 s, 39.1 MB/s; sha256 and size from the signed index)`), timed around the curl alone (the sha256 check after it is not counted; a resumed download counts only the bytes it fetched). A download of 100 MB or more that ran under 10 MB/s (`OMK_IMAGE_SLOW_MBPS`) adds one line: `warning: the download ran at 2.6 MB/s, much slower than usual; check your network`. The download itself is unchanged: one connection, the same sha256 and size checks against the signed index, the same mirror fallback.
+
+Why: a timed reinstall on 2026-12-28 (22:42 to 22:51 EST, a MacBook on 10 Gbit/s Ethernet, IPv4) took 538 s for the 1409 MB image (2.6 MB/s), and the old ok line gave no hint of it. The same file from the same mirror an hour later took 36.4 s on one connection (38.7 MB/s, sha256 matching the signed index), and 100 MB ranges ran at 44 to 47 MB/s from either mirror and GitHub. The slow run was a passing network problem on the computer's side, not the mirror or the installer: with the speed in the output, the next one is visible at once instead of hiding inside the method's total.

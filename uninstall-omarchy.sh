@@ -73,8 +73,8 @@ Exit codes:
   2  wrong command-line option         15  uninstall failed or was partial (rerun to finish)
   3  a tool is missing here            17  the tablet did not come back after a restart
   4  tablet not reachable              18  --light while the tablet runs full mode
-  5  SSH login or key problem         130  interrupted (Ctrl-C)
-  6  not a reMarkable Paper Pro
+  5  SSH login or key problem          19  the SSH key file is not on this computer
+  6  not a reMarkable Paper Pro       130  interrupted (Ctrl-C)
 EOF
 }
 

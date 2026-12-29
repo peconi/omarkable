@@ -8,9 +8,18 @@
 #   tools/dev/devstate.sh restore [SET] [--host H] [--only PARTS] [--force-adapter] [--dry-run] [--yes]
 #   tools/dev/devstate.sh list
 #
-#   PARTS          comma separated: bluetooth, wifi, rmsync, files, settings.
-#                  save takes bluetooth,wifi,rmsync,files by default (settings only with --only);
-#                  restore puts back bluetooth,wifi,rmsync by default (files and settings only with --only)
+#   PARTS          comma separated: bluetooth, wifi, rmsync, files, settings, keys.
+#                  save takes bluetooth,wifi,rmsync,files,keys by default (settings only with --only);
+#                  restore puts back bluetooth,wifi,rmsync,keys by default (files and settings only
+#                  with --only)
+#   keys           the owner's own SSH public keys, from this computer: save records each one's name
+#                  and fingerprint (never a key body), restore adds each through the installer
+#                  (install-omarchy.sh --add-key FILE), so it logs in as root on the tablet; the first
+#                  is the key the lock screen's Forgot PIN? help names. The list: $OMK_DEVSTATE_KEYS
+#                  (comma separated .pub files, ~/ allowed), default ~/.ssh/id_ed25519.pub and
+#                  ~/.ssh/id_rsa.pub, those present; never all of ~/.ssh. A set saved before this
+#                  part gets this computer's list. $OMK_DEVSTATE_KEY: the installer's --key (default:
+#                  the one key the ssh config gives the host, else the installer's own default)
 #   --host H       ssh destination of the tablet in full mode (default $OMK_DEVSTATE_HOST, else
 #                  $OMK_SYNC_HOST, else root@10.11.99.1); an alias such as omk-full
 #   --name NAME    the set's name (default the UTC time, 2026-12-28T191500); never overwritten
@@ -30,11 +39,13 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 TABLET=$HERE/devstate-tablet.sh
+REPO=$(cd "$HERE/../.." && pwd -P)
+INSTALLER=${OMK_DEVSTATE_INSTALLER:-$REPO/install-omarchy.sh}
 STORE=${OMK_DEVSTATE_DIR:-$HOME/.config/omarkable/devstate}
-ALL_PARTS="bluetooth wifi rmsync files settings"
+ALL_PARTS="bluetooth wifi rmsync files settings keys"
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10"
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 log() { printf 'devstate: %s\n' "$*"; }
 die() { rc=$1; shift; printf 'devstate: %s\n' "$*" >&2; exit "$rc"; }
 
@@ -128,14 +139,89 @@ index_part() { # SETDIR PART: names and counts of a saved part, never a secret
       tar -xOzf "$f" var/lib/omarkable/state/session.conf 2>/dev/null |
         grep -E '^OMK_(SCALE|REFRESH_LEVEL|COLOR_BAR|COLOR_WALLPAPER|COLOR_APPS|BAR_BACKGROUND|POWER_PROFILE|ROTATION|CMD_STYLE|MOD_KEY|XKB_LAYOUT|HANDEDNESS)=[A-Za-z0-9._-]*$' |
         sed 's/^/settings key /' || : ;;
+    keys) awk -F'\t' '$1 == "key" { print "keys key " $5 " " $4 " " $3 " " $2 }' "$s/keys.list" ;;
   esac
+}
+
+# --- keys: the owner's own SSH public keys (never all of ~/.ssh), added the installer's way ---
+keys_lib() { # omk_pubkey_ok and omk_key_fingerprint: the installer's own checks
+  command -v omk_pubkey_ok >/dev/null 2>&1 && return 0
+  # shellcheck source=host/keys.sh disable=SC1091
+  . "$REPO/host/keys.sh" || die 1 "cannot read $REPO/host/keys.sh"
+}
+# shellcheck disable=SC2088
+key_file() { case $1 in "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+# shellcheck disable=SC2088
+key_name() { case $1 in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
+# The list into $KEYS, one "FINGERPRINT<tab>BITS<tab>TYPE<tab>NAME" line per key present on this
+# computer. Refuses (exit 2) a pattern, a file that is not .pub, a private key, an unknown key type.
+keys_check() {
+  local list=${OMK_DEVSTATE_KEYS:-} e f line fp bits type ifs=$IFS
+  # shellcheck disable=SC2088
+  [ -n "$list" ] || list="~/.ssh/id_ed25519.pub,~/.ssh/id_rsa.pub"
+  keys_lib
+  KEYS=""
+  set -f; IFS=,; set -- $list; IFS=$ifs; set +f
+  for e in "$@"; do
+    [ -n "$e" ] || continue
+    case $e in *[*?[]*) die 2 "keys: $e: one file per entry, never a pattern" ;; esac
+    case $e in *.pub) ;; *) die 2 "keys: $e is not a .pub file (a private key never leaves this computer)" ;; esac
+    f=$(key_file "$e")
+    if [ ! -f "$f" ]; then [ -z "${OMK_DEVSTATE_KEYS:-}" ] || log "keys: $e: no such file"; continue; fi
+    if grep -q 'PRIVATE KEY' "$f"; then die 2 "keys: $e holds a private key; it never leaves this computer"; fi
+    line=""; IFS= read -r line <"$f" || [ -n "$line" ] || die 2 "keys: $e is empty"
+    omk_pubkey_ok "$line" || die 2 "keys: $e is not an ed25519, ecdsa, FIDO, mldsa44-ed25519 or RSA public key"
+    fp=$(omk_key_fingerprint "$f"); [ -n "$fp" ] || die 2 "keys: ssh-keygen cannot read $e"
+    bits=$(ssh-keygen -lf "$f" 2>/dev/null </dev/null | awk 'NR == 1 { print $1 }')
+    type=$(ssh-keygen -lf "$f" 2>/dev/null </dev/null | awk 'NR == 1 { t = $NF; gsub(/[()]/, "", t); print t }')
+    KEYS="$KEYS$fp	$bits	$type	$(key_name "$f")
+"
+  done
+}
+# plan|apply: each key of $KEYS, checked against its file here (a key that changed since the save is
+# not added), then added by install-omarchy.sh --add-key FILE; the first answers yes to the Forgot PIN?
+# naming (--yes), the others no. Returns 1 when any key was not added.
+keys_run() {
+  local act=$1 fp bits type name f now first=1 bad=0 what addr="${HOST#*@}" h key out rc
+  keys_lib
+  if [ "$act" = apply ]; then
+    h=$(ssh -G "$addr" 2>/dev/null </dev/null | awk '$1 == "hostname" { print $2; exit }')
+    key=${OMK_DEVSTATE_KEY:-}
+    if [ -z "$key" ]; then
+      key=$(ssh -G "$addr" 2>/dev/null </dev/null | awk '$1 == "identityfile" && $2 !~ /\/id_[a-z0-9_]+$/ { print $2 }')
+      [ "$(printf '%s\n' "$key" | grep -c .)" = 1 ] || key=""
+      key=$(key_file "$key")
+    fi
+    [ -z "$h" ] || addr=$h
+  fi
+  while IFS="$(printf '\t')" read -r fp bits type name; do
+    [ -n "$fp" ] || continue
+    what="$name ($type $bits $fp)"
+    f=$(key_file "$name")
+    now=""; [ -f "$f" ] && now=$(omk_key_fingerprint "$f")
+    if [ -z "$now" ]; then log "keys: $name is not on this computer; not added"; bad=$((bad + 1)); first=0; continue; fi
+    if [ "$now" != "$fp" ]; then log "keys: $name changed since the save ($fp, now $now); not added"; bad=$((bad + 1)); first=0; continue; fi
+    if [ "$act" = plan ]; then
+      if [ "$first" = 1 ]; then log "keys: would add $what, named in the lock screen's Forgot PIN? help"; else log "keys: would add $what"; fi
+    else
+      if [ "$first" = 1 ]; then out=$("$INSTALLER" --add-key "$f" --host "$addr" ${key:+--key "$key"} --yes </dev/null 2>&1); rc=$?
+      else out=$(printf 'n\n' | "$INSTALLER" --add-key "$f" --host "$addr" ${key:+--key "$key"} 2>&1); rc=$?; fi
+      printf '%s\n' "$out" | grep -E '^ *(ok|warning|error):' | sed 's/^ */  /' || :
+      if [ "$rc" = 0 ]; then log "keys: added $what"; else log "keys: adding $name failed (install-omarchy.sh exit $rc)"; bad=$((bad + 1)); fi
+    fi
+    first=0
+  done <<EOF
+$KEYS
+EOF
+  [ "$bad" = 0 ]
 }
 
 do_save() {
   local parts p rc dest tmp n=0
-  parts=$(parts_of "$ONLY" "bluetooth,wifi,rmsync,files") || exit 2
+  parts=$(parts_of "$ONLY" "bluetooth,wifi,rmsync,files,keys") || exit 2
   [ -n "$NAME" ] || NAME=$(date -u +%Y-%m-%dT%H%M%S)
   case $NAME in *[!A-Za-z0-9._-]* | .* | '') die 2 "bad --name $NAME (letters, digits, . _ -)" ;; esac
+  KEYS=""; case " $parts " in *" keys "*) keys_check ;; esac
   store_check
   if [ -n "$FROM" ]; then
     [ -d "$FROM" ] || die 2 "--from-root: no folder $FROM"
@@ -150,6 +236,12 @@ do_save() {
   rm -rf "$tmp" && (umask 077 && mkdir "$tmp") || die 1 "cannot write $tmp"
   umask 077
   for p in $parts; do
+    if [ "$p" = keys ]; then
+      if [ -z "$KEYS" ]; then log "keys: none of the listed keys is on this computer"; continue; fi
+      printf '%s' "$KEYS" | awk 'NF { print "key\t" $0 }' >"$tmp/keys.list" || { rm -rf "$tmp"; die 1 "keys: saving failed"; }
+      index_part "$tmp" keys >>"$tmp/index"
+      n=$((n + 1)); log "keys: saved ($(grep -c '^key' "$tmp/keys.list") fingerprint(s), never a key body)"; continue
+    fi
     remote save "$p" </dev/null >"$tmp/$p.tgz"
     rc=$?
     if [ "$rc" = 5 ]; then rm -f "$tmp/$p.tgz"; log "$p: nothing on the tablet"; continue; fi
@@ -162,7 +254,7 @@ do_save() {
     echo "omarkable-devstate-set"   # first line: tools/check-no-keys.sh finds a set by it
     echo "saved $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     if [ -n "$FROM" ]; then echo "host from-root"; else echo "host $HOST"; fi
-    echo "parts$(for p in $parts; do [ -f "$tmp/$p.tgz" ] && printf ' %s' "$p"; done)"
+    echo "parts$(for p in $parts; do { [ -f "$tmp/$p.tgz" ] || [ -f "$tmp/$p.list" ]; } && printf ' %s' "$p"; done)"
   } >"$tmp/manifest"
   touch "$tmp/index"
   chmod 600 "$tmp"/* && chmod 700 "$tmp" && mv "$tmp" "$dest" || die 1 "cannot finish $dest"
@@ -185,6 +277,10 @@ summary() { # SETDIR: one set for people, names only
   if [ -f "$s/files.tgz" ]; then
     printf '  files: %s\n' "$(sed -n 's/^files \([^ ]*\) \([0-9]*\)$/\1 \2/p' "$s/index" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
   fi
+  if [ -f "$s/keys.list" ]; then
+    printf '  keys: %s key(s): %s\n' "$(grep -c '^key' "$s/keys.list")" \
+      "$(awk -F'\t' '$1 == "key" { n++; printf "%s%s (%s%s)", (n > 1 ? ", " : ""), $5, $4, (n == 1 ? ", named in Forgot PIN?" : " " $3) }' "$s/keys.list")"
+  fi
   if [ -f "$s/settings.tgz" ]; then
     printf '  settings: theme %s; %s\n' "$(sed -n 's/^settings theme //p' "$s/index")" \
       "$(sed -n 's/^settings key OMK_//p' "$s/index" | tr '\n' ' ' | sed 's/ $//')"
@@ -203,7 +299,7 @@ do_list() {
 
 do_restore() {
   local parts p s have to="" sa ta n
-  parts=$(parts_of "$ONLY" "bluetooth,wifi,rmsync") || exit 2
+  parts=$(parts_of "$ONLY" "bluetooth,wifi,rmsync,keys") || exit 2
   [ -n "$FROM" ] && die 2 "--from-root is for save"
   if [ -z "$SET" ]; then
     for s in "$STORE"/*; do [ -f "$s/manifest" ] && SET=${s##*/}; done
@@ -213,8 +309,17 @@ do_restore() {
   s=$STORE/$SET
   [ -f "$s/manifest" ] || die 1 "no set named $SET in $STORE (tools/dev/devstate.sh list)"
   have=""
+  KEYS=""
   for p in $parts; do
-    if [ -f "$s/$p.tgz" ]; then have="$have $p"; else log "$p: not in this set"; fi
+    if [ -f "$s/$p.tgz" ]; then have="$have $p"
+    elif [ "$p" = keys ] && [ -f "$s/keys.list" ]; then
+      have="$have keys"; KEYS=$(awk -F'\t' '$1 == "key" { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$s/keys.list")
+    elif [ "$p" = keys ]; then
+      # the owner's rule: his own keys go onto the tablet with every restore
+      keys_check
+      if [ -n "$KEYS" ]; then have="$have keys"; log "keys: not in this set; this computer's list instead"
+      else log "keys: not in this set, and none of the listed keys is on this computer"; fi
+    else log "$p: not in this set"; fi
   done
   [ -n "$have" ] || die 1 "none of the asked parts is in $SET"
   tablet_info
@@ -240,6 +345,7 @@ do_restore() {
       done ;;
   esac
   for p in $have; do
+    if [ "$p" = keys ]; then keys_run plan || :; continue; fi
     if [ "$p" = bluetooth ]; then remote plan "$p" $to <"$s/$p.tgz"; else remote plan "$p" <"$s/$p.tgz"; fi ||
       die 1 "$p: the dry run failed on the tablet"
   done
@@ -252,8 +358,9 @@ do_restore() {
   fi
   n=0
   # Wi-Fi last: whatever happens to the network, the other parts are in place first.
-  for p in bluetooth rmsync files settings wifi; do
+  for p in keys bluetooth rmsync files settings wifi; do
     case " $have " in *" $p "*) ;; *) continue ;; esac
+    if [ "$p" = keys ]; then keys_run apply || { log "keys: FAILED"; n=$((n + 1)); }; continue; fi
     if [ "$p" = bluetooth ]; then remote apply "$p" $to <"$s/$p.tgz"; else remote apply "$p" <"$s/$p.tgz"; fi ||
       { log "$p: FAILED"; n=$((n + 1)); }
   done

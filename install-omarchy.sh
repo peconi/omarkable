@@ -96,6 +96,7 @@ Exit codes:
   7  untested reMarkable OS        16  the tablet has no internet connection
   8  not enough free space         17  full mode did not start (see docs/recovery.md)
                                    18  the tablet runs the other system for this command
+                                   19  the SSH key file is not on this computer
                                   130  interrupted (Ctrl-C)
 EOF
 }

@@ -54,7 +54,11 @@ save() {
       [ -d "$R/$IWD" ] && (cd "$R/" && find "$IWD" -maxdepth 1 -type f \( -name '*.psk' -o -name '*.open' -o -name '*.8021x' \) | LC_ALL=C sort) > "$t/list" ;;
     rmsync) [ -d "$R/$RMS" ] && echo "$RMS" > "$t/list" ;;
     files)
-      for d in "$H/Documents" "$H/Drive" "$H/.config/koreader"; do [ -d "$R/$d" ] && echo "$d"; done > "$t/list" ;;
+      for d in "$H/Documents" "$H/.config/koreader"; do [ -d "$R/$d" ] && echo "$d"; done > "$t/list"
+      # the Drive without what a Mac writes onto a drive it mounts: its files and empty folders one by one
+      if [ -d "$R/$H/Drive" ]; then
+        (cd "$R/" && find "$H/Drive" -mindepth 1 "${MAC_META[@]}" -prune -o \( -type f -o -type d -empty \) -print | LC_ALL=C sort) >> "$t/list"
+      fi ;;
     settings)
       for d in "$CONF" "$TH/current.json" "$TH/backgrounds.json"; do [ -f "$R/$d" ] && echo "$d"; done > "$t/list" ;;
     *) rm -rf "$t"; die "unknown part $part" ;;
@@ -154,6 +158,10 @@ rmsync() { # plan|apply
   return 0
 }
 
+# What a Mac writes onto a drive it mounts (Spotlight's index, FSEvents, its trash, Finder's folder
+# settings, AppleDouble files): never saved from the Drive, never restored into it, and a Drive that
+# holds only that counts as empty.
+MAC_META=( \( -name .Spotlight-V100 -o -name .fseventsd -o -name .Trashes -o -name .TemporaryItems -o -name .DS_Store -o -name '._*' \) )
 # The Drive is exFAT, which keeps no owners and no modes: onto it only the content and the times
 # (GNU cp --preserve=timestamps; a cp without it keeps all it can with -p and fails on the owners).
 drive_copy() { # SRC DST
@@ -164,17 +172,36 @@ drive_copy() { # SRC DST
 }
 # SRC DST: every file under SRC is under DST, byte for byte
 all_same() { local f; while IFS= read -r f; do same "$f" "$2/${f#"$1/"}" || return 1; done < <(find "$1" -type f); return 0; }
+# A fresh install has no drive yet (omarkable-usbmode status: "drive: none"): the Drive's files would go
+# into a plain folder that the drive, once made, mounts over and hides. Without the tool (an older
+# build) the folder is used as before.
+no_drive() { command -v omarkable-usbmode >/dev/null 2>&1 && omarkable-usbmode status 2>/dev/null | grep -q '^drive: none'; }
+DRIVE_HINT="make it first (omarkable-usbmode drive, or Settings > USB > Drive, once), then restore --only files again"
 # Each folder reports its own result and a failed one skips none of the others; the part fails at the end.
 files() { # plan|apply
   local act=$1 d new chg same_ f rel bad=""
   for d in Documents Drive .config/koreader; do
     [ -d "$T/$H/$d" ] || continue
+    if [ "$d" = Drive ]; then
+      find "$T/$H/$d" -mindepth 1 "${MAC_META[@]}" -prune -exec rm -rf {} + 2>/dev/null
+      if [ -z "$(find "$T/$H/$d" -type f | head -n 1)" ]; then
+        log "files: $d: only macOS metadata in this set; nothing to restore there"; continue
+      fi
+    fi
     new=0 chg=0 same_=0
     while IFS= read -r f; do
       rel=${f#"$T/$H/$d/"}
       if [ ! -e "$R/$H/$d/$rel" ]; then new=$((new + 1)); elif same "$f" "$R/$H/$d/$rel"; then same_=$((same_ + 1)); else chg=$((chg + 1)); fi
     done < <(find "$T/$H/$d" -type f)
     log "files: $d: $new new, $chg changed, $same_ already there"
+    if [ "$d" = Drive ] && no_drive; then
+      if [ "$act" = apply ]; then
+        log "files: $d: FAILED: this tablet has no drive yet; $DRIVE_HINT"; bad="$bad $d"
+      else
+        log "files: $d: no drive on this tablet yet; $DRIVE_HINT"
+      fi
+      continue
+    fi
     [ "$act" = apply ] || continue
     if ! mkdir -p "$R/$H/$d" 2>"$T/err"; then
       log "files: $d: FAILED: cannot make the folder: $(head -n 1 "$T/err")"; bad="$bad $d"; continue

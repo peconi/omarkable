@@ -5,6 +5,11 @@ n=${0##*/}
 echo "$n $*" >>"${FAKE_LOG:?}"
 case $n in
   systemctl | chown | omarkable-theme | omarkable-display) exit 0 ;;
+  omarkable-usbmode)
+    # status as omarkable-usbmode prints it: FAKE_NO_DRIVE=1 is a fresh install that has no drive yet
+    if [ "${FAKE_NO_DRIVE:-0}" = 1 ]; then printf '%s\n' 'mode: network' 'drive: none'
+    else printf '%s\n' 'mode: network' 'drive: 8192 MB, exFAT, on the data partition, mounted at /home/omk/Drive'; fi
+    exit 0 ;;
   bluetoothctl)
     for f in "$OMK_DEVSTATE_ROOT"/var/lib/bluetooth/*/*/info; do
       [ -f "$f" ] && echo "Device $(basename "$(dirname "$f")") $(sed -n 's/^Name=//p' "$f")"

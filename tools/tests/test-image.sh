@@ -426,6 +426,26 @@ if [ $rc = 0 ] && grep -q "^file=$f$" "$W/h4" && cmp -s "$f" "$H/m2/omarkable-ba
 else bad "installer download fallback (rc=$rc)" "$W/h4"; fi
 OMK_IMAGE_MIRRORS="file://$H/m2" OMK_DEV_OS=3.31.0.0 hostrun 'omk_image_probe || echo "why=$OMK_IMAGE_WHY"' >"$W/h5" 2>&1
 if grep -q 'no stable image for reMarkable OS 3.31.0.0' "$W/h5"; then ok "installer: no image for an untested reMarkable OS"; else bad "installer untested OS" "$W/h5"; fi
+# ---- 4a. the download's speed (docs/install-speed.md section 9): omk_image_speed BYTES SECONDS gives the
+# size, time and rate for the ok line; omk_image_speed_warn prints one warning when a download big enough
+# to judge (100 MB or more) ran under 10 MB/s. The mirrors deliver 30 to 45 MB/s on a home link; one
+# install on 2026-12-28 took 538 s for the 1409 MB image (2.6 MB/s), a network blip nobody saw.
+sp() { hostrun "omk_image_speed $1 $2; echo \"speed=\$OMK_IMAGE_SPEED\"; omk_image_speed_warn"; }
+s1=$(sp 1409106729 538 2>&1) s2=$(sp 1409106729 36 2>&1) s3=$(sp 5000000 2 2>&1) s4=$(sp 1409106729 0 2>&1) s5=$(sp 1000000000 100 2>&1)
+if [ "$s1" = "speed=1409 MB in 538 s, 2.6 MB/s
+  warning: the download ran at 2.6 MB/s, much slower than usual; check your network" ] &&
+  [ "$s2" = "speed=1409 MB in 36 s, 39.1 MB/s" ] && [ "$s3" = "speed=5 MB in 2 s, 2.5 MB/s" ] &&
+  [ "$s4" = "speed=1409 MB in 0 s, 1409.1 MB/s" ] && [ "$s5" = "speed=1000 MB in 100 s, 10.0 MB/s" ]; then
+  ok "omk_image_speed: size, time and MB/s; a warning only under 10 MB/s and only for 100 MB or more; 0 s counts as 1"
+else bad "omk_image_speed: [$s1] [$s2] [$s3] [$s4] [$s5]"; fi
+# the download times itself with omk_image_clock (a fake clock here: 7 s per curl) and puts it in its ok line
+rm -f "$f" "$H/clk"
+OMK_IMAGE_MIRRORS="file://$H/m2" hostrun 'omk_image_clock() { local c; c=$(cat "$HOME/clk" 2>/dev/null || echo 100); echo $((c + 7)) >"$HOME/clk"; echo "$c"; }
+  omk_image_probe && omk_image_download' >"$W/h6" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "ok: downloaded and checked omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz (0 MB in 7 s, 0.0 MB/s; sha256 and size from the signed index)$" "$W/h6" &&
+  ! grep -q 'warning' "$W/h6" && cmp -s "$f" "$H/m2/omarkable-base-v1.0.612-bbbbbbb-aarch64.tar.gz"; then
+  ok "installer: the image download's ok line carries its size, time and MB/s"
+else bad "installer download speed line (rc=$rc)" "$W/h6"; fi
 # ---- 4b. GitHub as the last-resort source: `github OWNER/REPO TAG` in the mirrors file becomes
 # URL/OWNER/REPO/releases/download/TAG, tried after every mirror, with the same signature and sha256
 # checks. A fake github.com (python3) answers a release download with a redirect to the asset, as

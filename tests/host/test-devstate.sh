@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2088  # the keys list holds a literal ~/ that the tool expands
 # test-devstate.sh: tools/dev/devstate.sh (the developer's saved tablet state: Bluetooth pairings,
 # Wi-Fi networks, the reMarkable cloud pairing, files, settings) against a fake full-mode tablet, a
 # folder on this computer reached through tests/host/fakes/devstate-tablet/ssh. Checks: save into a private
@@ -88,10 +89,25 @@ EOC
 BIN=$W/bin TBIN=$W/tbin
 mkdir -p "$BIN" "$TBIN"
 ln -sf "$HERE/fakes/devstate-tablet/ssh" "$BIN/ssh"
-for t in systemctl chown bluetoothctl setpriv omarkable-rmsync omarkable-theme omarkable-display; do
+for t in systemctl chown bluetoothctl setpriv omarkable-rmsync omarkable-theme omarkable-display omarkable-usbmode; do
   ln -sf "$HERE/fakes/devstate-tablet/tablet-cmd" "$TBIN/$t"
 done
 ln -sf "$HERE/fakes/devstate-tablet/cp" "$TBIN/cp"
+FAKE_INSTALLER=$HERE/fakes/devstate-tablet/install-omarchy
+unset OMK_DEVSTATE_KEYS OMK_DEVSTATE_KEY OMK_DEVSTATE_INSTALLER
+
+# The owner keys part: keys generated here (never the developer's), a personal pair (ED25519, RSA 2048)
+# beside an automation key and another personal-looking key that are not on the list.
+K=$W/keys; mkdir -p "$K"
+for k in "ed25519 id_ed25519" "rsa id_rsa" "ed25519 deploy_ed25519" "ecdsa id_ecdsa"; do
+  set -- $k
+  if [ "$1" = rsa ]; then ssh-keygen -q -t rsa -b 2048 -N '' -C "devstate-test-$2" -f "$K/$2" </dev/null
+  else ssh-keygen -q -t "$1" -N '' -C "devstate-test-$2" -f "$K/$2" </dev/null; fi
+done
+fp() { ssh-keygen -lf "$1" | awk '{ print $2 }'; }
+blob() { awk '{ print $2 }' "$1"; }
+FPE=$(fp "$K/id_ed25519.pub") FPR=$(fp "$K/id_rsa.pub") FPD=$(fp "$K/deploy_ed25519.pub")
+mk_khome() { rm -rf "$1"; mkdir -p "$1/.ssh"; cp "$K"/* "$1/.ssh/"; chmod 700 "$1/.ssh"; }
 
 # every bash here with its own major version: macOS's 3.2 and a newer one where installed
 BASHES="" SEEN=""
@@ -107,7 +123,11 @@ for B in $BASHES; do
   S=$W/store-$V TAB=$W/tablet-$V LOG=$W/log-$V OUT=$W/out-$V
   # D ARGS...: the tool with the fakes, the store at $S, home in the work folder
   D() { env PATH="$BIN:$PATH" HOME="$W/home" OMK_DEVSTATE_DIR="$S" FAKE_LOG="$LOG" FAKE_TABLET_ROOT="$TAB" \
-    FAKE_TABLET_BIN="$TBIN" FAKE_TOKEN="$TK" $B "$TOOL" "$@"; }
+    FAKE_TABLET_BIN="$TBIN" FAKE_TOKEN="$TK" OMK_DEVSTATE_INSTALLER="$FAKE_INSTALLER" $B "$TOOL" "$@"; }
+  # DK ARGS...: the same with a home holding the generated keys and a store of its own
+  KH=$W/khome-$V KS=$W/kstore-$V
+  DK() { env PATH="$BIN:$PATH" HOME="$KH" OMK_DEVSTATE_DIR="$KS" FAKE_LOG="$LOG" FAKE_TABLET_ROOT="$TAB" \
+    FAKE_TABLET_BIN="$TBIN" FAKE_TOKEN="$TK" OMK_DEVSTATE_INSTALLER="$FAKE_INSTALLER" $B "$TOOL" "$@"; }
   secrets_absent() { local f; for f in "$@"; do lacks "$f" "$LK"; lacks "$f" "$PP"; lacks "$f" "$TK"; done; }
 
   CASE="bash $V: usage"
@@ -259,6 +279,20 @@ for B in $BASHES; do
   has "$TAB/home/omk/.config/koreader/settings.reader.lua" "return {}"
   secrets_absent "$OUT"
 
+  # a fresh install has no drive yet: the Drive's files would land in a plain folder that the drive,
+  # once made, mounts over (first real run, 2026-12-28); that folder is refused, the others copied
+  mk_tablet "$TAB" "$A1"; : >"$LOG"
+  FAKE_NO_DRIVE=1 D restore first --host fake-full --only files --yes >"$OUT" 2>&1; rc=$?
+  [ "$rc" != 0 ] && ok || bad "no drive on the tablet: exit 0"
+  has "$OUT" "files: Drive: FAILED: this tablet has no drive yet"
+  has "$OUT" "omarkable-usbmode drive"
+  [ ! -e "$TAB/home/omk/Drive/notes.txt" ] && ok || bad "the Drive's files went into a plain folder"
+  has "$TAB/home/omk/Documents/book.epub" "a book"
+  has "$TAB/home/omk/.config/koreader/settings.reader.lua" "return {}"
+  mk_tablet "$TAB" "$A1"; : >"$LOG"
+  FAKE_NO_DRIVE=1 D restore first --host fake-full --only files --dry-run >"$OUT" 2>&1
+  has "$OUT" "files: Drive: no drive on this tablet yet"
+
   CASE="bash $V: another adapter"
   mk_tablet "$TAB" "$A2"; : >"$LOG"
   D restore first --host fake-full --yes >"$OUT" 2>&1; is "$CASE: refused: exit" "$?" 4
@@ -294,6 +328,107 @@ for B in $BASHES; do
   has "$S/fromroot/manifest" "host from-root"
   has "$S/fromroot/index" "bluetooth device $A1 $D1 Test Mouse"
   secrets_absent "$OUT"
+
+  CASE="bash $V: keys save"
+  mk_tablet "$TAB" "$A1"; fill_tablet "$TAB" "$A1"; mk_khome "$KH"; : >"$LOG"
+  DK save --host fake-full --name k1 --only keys >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$KS/k1/manifest" "parts keys"
+  is "$CASE: keys.list 0600" "$(mode_of "$KS/k1/keys.list")" -rw-------
+  has "$KS/k1/index" "keys key ~/.ssh/id_ed25519.pub ED25519 256 $FPE"
+  has "$KS/k1/index" "keys key ~/.ssh/id_rsa.pub RSA 2048 $FPR"
+  before "$KS/k1/index" "id_ed25519.pub" "id_rsa.pub"
+  # never all of ~/.ssh: an automation key and another key sitting beside them stay out
+  lacks "$KS/k1/index" "deploy_ed25519"; lacks "$KS/k1/index" "id_ecdsa"; lacks "$KS/k1/keys.list" "$FPD"
+  # fingerprints only: no key body, no comment, nothing of a private key, in the set or the output
+  for f in "$KS/k1/keys.list" "$KS/k1/index" "$OUT"; do
+    lacks "$f" "$(blob "$K/id_ed25519.pub")"; lacks "$f" "$(blob "$K/id_rsa.pub")"; lacks "$f" "devstate-test-"; lacks "$f" "PRIVATE"
+  done
+  lacks "$LOG" "installer"
+  DK list >"$OUT" 2>&1
+  has "$OUT" "keys: 2 key(s): ~/.ssh/id_ed25519.pub (ED25519, named in Forgot PIN?), ~/.ssh/id_rsa.pub (RSA 2048)"
+  # in the default parts
+  DK save --host fake-full --name k2 >"$OUT" 2>&1; is "$CASE: default save: exit" "$?" 0
+  has "$KS/k2/manifest" "parts bluetooth wifi rmsync files keys"
+
+  CASE="bash $V: keys list"
+  OMK_DEVSTATE_KEYS="~/.ssh/deploy_ed25519.pub" DK save --host fake-full --name k3 --only keys >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$KS/k3/index" "keys key ~/.ssh/deploy_ed25519.pub ED25519 256 $FPD"; lacks "$KS/k3/index" "id_ed25519.pub"
+  OMK_DEVSTATE_KEYS="~/.ssh/id_ed25519" DK save --host fake-full --name k4 --only keys >"$OUT" 2>&1; is "$CASE: a private key file: exit" "$?" 2
+  has "$OUT" "not a .pub file"; [ ! -e "$KS/k4" ] && ok || bad "a refused save left a set"
+  OMK_DEVSTATE_KEYS="~/.ssh/*.pub" DK save --host fake-full --name k4 --only keys >"$OUT" 2>&1; is "$CASE: a pattern: exit" "$?" 2
+  has "$OUT" "never a pattern"
+  cp "$KH/.ssh/id_ecdsa" "$KH/.ssh/inside.pub"
+  OMK_DEVSTATE_KEYS="~/.ssh/inside.pub" DK save --host fake-full --name k4 --only keys >"$OUT" 2>&1; is "$CASE: a private key in a .pub: exit" "$?" 2
+  has "$OUT" "private key"; lacks "$OUT" "PRIVATE KEY-----"
+  OMK_DEVSTATE_KEYS="~/.ssh/missing.pub" DK save --host fake-full --name k4 --only keys >"$OUT" 2>&1; is "$CASE: none there: exit" "$?" 1
+  has "$OUT" "keys: none of the listed keys is on this computer"
+  rm -f "$KH/.ssh/id_rsa.pub"
+  DK save --host fake-full --name k5 --only keys >"$OUT" 2>&1; is "$CASE: no id_rsa.pub: exit" "$?" 0
+  has "$KS/k5/index" "id_ed25519.pub"; lacks "$KS/k5/index" "id_rsa.pub"
+
+  CASE="bash $V: keys restore"
+  mk_tablet "$TAB" "$A1"; mk_khome "$KH"; : >"$LOG"
+  DK restore k1 --host fake-full --dry-run >"$OUT" 2>&1; is "$CASE: dry run: exit" "$?" 0
+  has "$OUT" "keys: would add ~/.ssh/id_ed25519.pub (ED25519 256 $FPE), named in the lock screen's Forgot PIN? help"
+  has "$OUT" "keys: would add ~/.ssh/id_rsa.pub (RSA 2048 $FPR)"
+  lacks "$LOG" "installer"
+  DK restore k1 --host root@fake-full --yes >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
+  has "$LOG" "installer --add-key $KH/.ssh/id_ed25519.pub --host fake-full --yes"
+  has "$LOG" "installer --add-key $KH/.ssh/id_rsa.pub --host fake-full"
+  has "$LOG" "installer answer n"
+  before "$LOG" "--add-key $KH/.ssh/id_ed25519.pub" "--add-key $KH/.ssh/id_rsa.pub"
+  has "$TAB/root/.ssh/authorized_keys" "$(blob "$K/id_ed25519.pub")"; has "$TAB/root/.ssh/authorized_keys" "$(blob "$K/id_rsa.pub")"
+  lacks "$TAB/root/.ssh/authorized_keys" "$(blob "$K/deploy_ed25519.pub")"; lacks "$TAB/root/.ssh/authorized_keys" "$(blob "$K/id_ecdsa.pub")"
+  has "$TAB/var/lib/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=~/.ssh/id_ed25519"
+  has "$OUT" "devstate: keys: added ~/.ssh/id_rsa.pub (RSA 2048 $FPR)"
+  has "$OUT" "devstate: restored: keys"
+  # a key that changed since the save is not added; the others are, and the run fails
+  cp "$K/deploy_ed25519.pub" "$KH/.ssh/id_rsa.pub"; mk_tablet "$TAB" "$A1"; : >"$LOG"
+  DK restore k1 --host fake-full --yes >"$OUT" 2>&1; is "$CASE: a changed key: exit" "$?" 1
+  has "$OUT" "keys: ~/.ssh/id_rsa.pub changed since the save"
+  lacks "$LOG" "--add-key $KH/.ssh/id_rsa.pub"; has "$LOG" "--add-key $KH/.ssh/id_ed25519.pub"
+  lacks "$TAB/root/.ssh/authorized_keys" "$(blob "$K/deploy_ed25519.pub")"
+  # the installer failing on one key fails the part, the next key still goes
+  mk_khome "$KH"; mk_tablet "$TAB" "$A1"; : >"$LOG"
+  FAKE_INSTALLER_FAIL=id_ed25519.pub DK restore k1 --host fake-full --yes >"$OUT" 2>&1; is "$CASE: installer failed: exit" "$?" 1
+  has "$OUT" "keys: adding ~/.ssh/id_ed25519.pub failed"; has "$LOG" "--add-key $KH/.ssh/id_rsa.pub"
+  # a set saved before this part: this computer's list goes on (the owner's rule: his keys on every restore)
+  mk_tablet "$TAB" "$A1"; fill_tablet "$TAB" "$A1"; : >"$LOG"
+  DK save --host fake-full --name nokeys --only wifi >"$OUT" 2>&1
+  DK restore nokeys --host fake-full --yes >"$OUT" 2>&1; is "$CASE: an older set: exit" "$?" 0
+  has "$OUT" "keys: not in this set; this computer's list"
+  has "$LOG" "--add-key $KH/.ssh/id_ed25519.pub"; has "$LOG" "--add-key $KH/.ssh/id_rsa.pub"
+  # --only without keys leaves them alone
+  : >"$LOG"; DK restore k2 --host fake-full --only wifi --yes >"$OUT" 2>&1
+  lacks "$LOG" "installer"
+
+  CASE="bash $V: Drive metadata"
+  # what a Mac writes onto a drive it mounts: never saved, never restored, and a Drive with only that is empty
+  mk_tablet "$TAB" "$A1"; fill_tablet "$TAB" "$A1"
+  mkdir -p "$TAB/home/omk/Drive/.Spotlight-V100/Store-V2" "$TAB/home/omk/Drive/.fseventsd" "$TAB/home/omk/Drive/.Trashes" "$TAB/home/omk/Drive/sub"
+  for f in .Spotlight-V100/Store-V2/store.db .fseventsd/fseventsd-uuid .Trashes/x .DS_Store ._notes.txt sub/.DS_Store sub/._a sub/a.txt; do
+    printf 'x\n' >"$TAB/home/omk/Drive/$f"
+  done
+  D save --host fake-full --name meta --only files >"$OUT" 2>&1; is "$CASE: save: exit" "$?" 0
+  tar -tzf "$S/meta/files.tgz" >"$W/meta.list"
+  has "$W/meta.list" "home/omk/Drive/notes.txt"; has "$W/meta.list" "home/omk/Drive/sub/a.txt"
+  for f in .Spotlight-V100 .fseventsd .Trashes .DS_Store ._notes.txt sub/._a; do lacks "$W/meta.list" "home/omk/Drive/$f"; done
+  has "$S/meta/index" "files Drive 2"
+  rm -rf "$TAB/home/omk/Drive/notes.txt" "$TAB/home/omk/Drive/sub"
+  D save --host fake-full --name metaonly --only files >"$OUT" 2>&1; is "$CASE: save, only metadata: exit" "$?" 0
+  tar -tzf "$S/metaonly/files.tgz" >"$W/meta.list"; lacks "$W/meta.list" "home/omk/Drive"
+  has "$S/metaonly/index" "files Drive 0"
+  # an older set that holds only metadata in its Drive: nothing to restore there, even without a drive
+  mkdir -p "$W/old/home/omk/Drive/.Spotlight-V100" "$W/old/home/omk/Documents"
+  printf 'x\n' >"$W/old/home/omk/Drive/.Spotlight-V100/store.db"; printf 'x\n' >"$W/old/home/omk/Drive/.DS_Store"
+  printf 'doc\n' >"$W/old/home/omk/Documents/old.txt"
+  cp -R "$S/metaonly" "$S/oldmeta"; (cd "$W/old" && COPYFILE_DISABLE=1 tar -czf "$S/oldmeta/files.tgz" home)
+  mk_tablet "$TAB" "$A1"
+  FAKE_NO_DRIVE=1 D restore oldmeta --host fake-full --only files --yes >"$OUT" 2>&1; is "$CASE: restore: exit" "$?" 0
+  has "$OUT" "files: Drive: only macOS metadata in this set; nothing to restore there"
+  lacks "$OUT" "FAILED"
+  [ ! -e "$TAB/home/omk/Drive/.Spotlight-V100" ] && [ ! -e "$TAB/home/omk/Drive/.DS_Store" ] && ok || bad "metadata restored into the Drive"
+  has "$TAB/home/omk/Documents/old.txt" "doc"
 done
 
 printf 'test-devstate: %s passed, %s failed\n' "$PASS" "$FAIL"

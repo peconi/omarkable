@@ -141,10 +141,38 @@ omk_image_file_ok() {
   [ "$(omk_sha256_stdin <"$1")" = "$(omk_idx_field "$OMK_IMAGE_LINE" sha256)" ]
 }
 
+# omk_image_clock: seconds since the epoch (the download's timer; the tests replace it).
+omk_image_clock() { date +%s; }
+
+# omk_image_speed BYTES SECONDS: the download's size, time and rate for its ok line in OMK_IMAGE_SPEED
+# ("1409 MB in 36 s, 39.1 MB/s"; MB are 10^6 bytes as everywhere in the installer, 0 s counts as 1).
+# OMK_IMAGE_SPEED_SLOW=1 when a download big enough to judge (100 MB or more) ran under
+# OMK_IMAGE_SLOW_MBPS (default 10): the mirrors deliver 30 to 45 MB/s on a home link, so that rate
+# means the network was busy or failing (docs/install-speed.md section 9).
+OMK_IMAGE_SPEED='' OMK_IMAGE_RATE='' OMK_IMAGE_SPEED_SLOW=0
+omk_image_speed() {
+  local b=${1:-0} s=${2:-0} r10 slow=${OMK_IMAGE_SLOW_MBPS:-10}
+  case $b in '' | *[!0-9]*) b=0 ;; esac
+  case $s in '' | *[!0-9]*) s=0 ;; esac
+  case $slow in '' | *[!0-9]*) slow=10 ;; esac
+  r10=$(((b * 10 + (s > 0 ? s : 1) * 500000) / ((s > 0 ? s : 1) * 1000000)))
+  OMK_IMAGE_RATE="$((r10 / 10)).$((r10 % 10))"
+  OMK_IMAGE_SPEED="$(((b + 500000) / 1000000)) MB in $s s, $OMK_IMAGE_RATE MB/s"
+  OMK_IMAGE_SPEED_SLOW=0
+  if [ "$b" -ge 100000000 ] && [ "$r10" -lt $((slow * 10)) ]; then OMK_IMAGE_SPEED_SLOW=1; fi
+}
+
+# omk_image_speed_warn: one plain warning after a slow download (omk_image_speed set it).
+omk_image_speed_warn() {
+  [ "$OMK_IMAGE_SPEED_SLOW" = 1 ] || return 0
+  omk_warn "the download ran at $OMK_IMAGE_RATE MB/s, much slower than usual; check your network"
+}
+
 # omk_image_download: the chosen image into ~/.cache/omarkable/images (resumable), checked; on a
 # failure the next mirror serves the same file (every mirror holds the same files, docs/images.md).
+# The ok line carries the download's size, time and rate, and a slow download adds one warning.
 omk_image_download() {
-  local f m
+  local f m b0 t0 t1
   f=$(omk_idx_field "$OMK_IMAGE_LINE" file)
   omk_cache_setup
   OMK_IMAGE_FILE=$OMK_CACHE/images/$f
@@ -154,9 +182,16 @@ omk_image_download() {
   for m in $OMK_IMAGE_BASE $OMK_IMAGE_MIRRORS; do
     m=${m%/}
     omk_info "downloading $f from $m"
+    b0=0; [ -f "$OMK_IMAGE_FILE.part" ] && b0=$(wc -c <"$OMK_IMAGE_FILE.part" | tr -d ' ')
+    t0=$(omk_image_clock)
     if curl -q -fL --connect-timeout 20 --retry 3 --retry-delay 5 -C - -o "$OMK_IMAGE_FILE.part" "$m/$f" 2>"$OMK_TMP/image-dl.err" || true; then :; fi
+    t1=$(omk_image_clock)
     if omk_image_file_ok "$OMK_IMAGE_FILE.part"; then
-      mv -f "$OMK_IMAGE_FILE.part" "$OMK_IMAGE_FILE" && { omk_ok "downloaded and checked $f (sha256 and size from the signed index)"; return 0; }
+      omk_image_speed $(($(omk_idx_field "$OMK_IMAGE_LINE" size) - b0)) $((t1 - t0))
+      mv -f "$OMK_IMAGE_FILE.part" "$OMK_IMAGE_FILE" && {
+        omk_ok "downloaded and checked $f ($OMK_IMAGE_SPEED; sha256 and size from the signed index)"
+        omk_image_speed_warn; return 0
+      }
     fi
     omk_warn "$m: $f is incomplete or does not match the signed index; trying the next mirror"
     rm -f "$OMK_IMAGE_FILE.part"

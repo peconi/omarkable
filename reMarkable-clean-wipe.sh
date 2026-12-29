@@ -94,8 +94,8 @@ Exit codes:
   2  wrong command-line option          13  you did not type the phrase (nothing changed)
   3  a tool is missing here             15  omarkable could not be removed, or a step failed
   4  tablet not reachable               17  the tablet did not come back on the new slot
-  5  SSH login or key problem           130 interrupted (Ctrl-C)
-  6  not a reMarkable Paper Pro
+  5  SSH login or key problem           19  the SSH key file is not on this computer
+  6  not a reMarkable Paper Pro         130 interrupted (Ctrl-C)
   7  nothing to install: reMarkable's update service offers no newer release, or the --image file
      is not the release asked for (or older than 3.22); nothing was changed
  10  the --image file failed reMarkable's checks (nothing was sent to the tablet)

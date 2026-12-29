@@ -113,7 +113,10 @@ service_host() {
 }
 has_route() { awk 'NR > 1 && $2 == "00000000" { f = 1 } END { exit f ? 0 : 1 }' "$ROUTE" 2>/dev/null; }
 # The updater's own check-now: swupdate-ipc hawkbitcfg -t (--trigger: enable and check for update).
-ipc_trigger_ok() { swupdate-ipc hawkbitcfg -h 2>&1 | grep -q -- '--trigger'; }
+# Read from swupdate-ipc's own help (-h lists every command with its options): on reMarkable
+# 3.29.1.0 `swupdate-ipc hawkbitcfg -h` prints nothing, so asking the command itself refused the plan
+# on every tablet (first real run, 2026-12-28).
+ipc_trigger_ok() { swupdate-ipc -h 2>&1 | grep -q -- '--trigger'; }
 
 notebook_count() { find "$XDATA/xochitl" -maxdepth 1 -name '*.metadata' 2>/dev/null | wc -l | tr -d ' '; }
 

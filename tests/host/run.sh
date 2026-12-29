@@ -128,7 +128,7 @@ EOS
   chmod 755 "$C/devfull/usr/bin/omarkable-reboot-to-remarkable"
   # The repo copy: the real installer plus stand-ins for the other parts' payload.
   mkdir -p "$C/repo/device" "$C/repo/rootfs" "$C/repo/bridge/dist" "$C/repo/bridge/device"
-  cp -R "$REPO/install-omarchy.sh" "$REPO/install-omarchy-light.sh" "$REPO/install-omarchy-full.sh" "$REPO/uninstall-omarchy.sh" "$REPO/host" "$C/repo/"
+  cp -R "$REPO/install-omarchy.sh" "$REPO/install-omarchy-light.sh" "$REPO/install-omarchy-full.sh" "$REPO/uninstall-omarchy.sh" "$REPO/reMarkable-clean-wipe.sh" "$REPO/host" "$C/repo/"
   cat >"$C/repo/device/install-light.sh" <<'EOS'
 #!/bin/sh
 echo "fake install-light: OMK_YES=${OMK_YES:-} OMK_DRY_RUN=${OMK_DRY_RUN:-}"
@@ -638,7 +638,7 @@ t_download() {
   finish_case
 }
 
-t_full() {
+t_full_a() {
   new_case full-not-ready
   preseed_key
   inst "" --full --yes --wait 0
@@ -851,6 +851,54 @@ FULL
   expect_rc 5
   has "neither the reMarkable OS's nor full mode's"
   file_lacks "$C/home/.ssh/omarkable_known_hosts" "AAAAC3NzaMITMKEY"
+  finish_case
+}
+
+# Full mode, second part (split so each part runs well under the gate time on a loaded Mac).
+t_full_b() {
+  # Full mode runs, and this computer's key has another name than the default: the default key file
+  # is missing. Full mode answers with its own pinned identity, so that is a missing key (exit 19),
+  # not a changed identity; --key FILE gets through. A key that is missing while the device answers
+  # with an identity nobody pinned is still a changed identity (exit 5).
+  new_case full-missing-default-key
+  preseed_key
+  with_full
+  light_installed
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off" inst "" --full --yes --wait 0
+  expect_rc 0
+  [ "$(cat "$C/devcfg/os")" = full ] || bad "the setup did not end in full mode"
+  mv "$C/home/.ssh/omarkable_ed25519" "$C/home/.ssh/work_ed25519"
+  mv "$C/home/.ssh/omarkable_ed25519.pub" "$C/home/.ssh/work_ed25519.pub"
+  for s in install-omarchy.sh uninstall-omarchy.sh reMarkable-clean-wipe.sh; do
+    case $s in
+      install-omarchy.sh) a=--full ;;
+      uninstall-omarchy.sh) a=--all ;;
+      *) a=--verbose ;;
+    esac
+    INST_SCRIPT=$s inst "" "$a" --dry-run --wait 0
+    expect_rc 19
+    has "the key ~/.ssh/omarkable_ed25519 is not on this computer."
+    has "--key FILE"
+    lacks "not the one this computer pinned"
+  done
+  if [ -e "$C/home/.ssh/omarkable_ed25519" ]; then bad "a run made a new default key while full mode runs"; fi
+  uninst "" --all --dry-run --wait 0 --key "$C/home/.ssh/work_ed25519"
+  expect_rc 0
+  has "runs omarkable full mode"
+  uninst "" --all --dry-run --wait 0 --key "$C/home/.ssh/nope_ed25519"
+  expect_rc 19
+  has "the key ~/.ssh/nope_ed25519 is not on this computer."
+  has "Check the --key value"
+  echo "ssh-ed25519 AAAAC3NzaMITMKEY" >"$C/devcfg/full_hostkey"
+  uninst "" --all --dry-run --wait 0
+  expect_rc 5
+  has "not the one this computer pinned"
+  lacks "is not on this computer"
+  for s in install-omarchy.sh uninstall-omarchy.sh reMarkable-clean-wipe.sh; do
+    INST_SCRIPT=$s inst "" --help
+    expect_rc 0
+    has "19  the SSH key file is not on this computer"
+  done
   finish_case
 
   new_case full-prepare-fails
@@ -1518,7 +1566,7 @@ UPSTREAM=$WORK/upstream
 mkdir -p "$UPSTREAM"
 awk 'BEGIN { srand(7); for (i = 0; i < 30000; i++) printf "%08x\n", int(rand() * 4294967295) }' >"$UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz"
 
-CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full t_uninstall t_cli t_keys t_ssh_alias"
+CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_uninstall t_cli t_keys t_ssh_alias"
 for FLAVOR in bsd gnu; do
   for pair in $BASHES; do
     BASHV=bash${pair%%=*}

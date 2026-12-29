@@ -185,13 +185,22 @@ cat >"$DEVBIN/swupdate-ipc" <<'EOS'
 # reMarkable's updater over its IPC socket, played. hawkbitcfg -t (check now) asks the fake update
 # service: state/offer names the release it offers (none: nothing happens, as when the tablet is up
 # to date); state/offer_fail makes the download fail; state/ipc_old is an updater without -t.
+# The help is played as reMarkable 3.29.1.0's swupdate-ipc prints it (read on the tablet 2026-12-28):
+# the commands and their options come from `swupdate-ipc -h`; `hawkbitcfg -h` prints nothing.
 S=$OMK_RMR_ROOT/state L=$OMK_RMR_ROOT/sys/devices/platform/lpgpr
 echo "swupdate-ipc $*" >>"$S/ipc.log"
 case "$*" in
+  "-h" | "")
+    printf '%s\n' 'swupdate-ipc COMMAND [OPTIONS]' '	 aes <key> <ivt>' \
+      '	 setversion <minversion> <maxversion> <current>' \
+      '	 sendtohawkbit <action id> <status> <finished> <execution> <detail 1> <detail 2> ..' '	 hawkbitcfg ' \
+      '		-p, --polling-time      : Set polling time (0=from server) to ask the backend server' \
+      '		-e, --enable            : Enable polling of backend server' \
+      '		-d, --disable           : Disable polling of backend server'
+    [ -e "$S/ipc_old" ] || printf '%s\n' '		-t, --trigger           : Enable and check for update'
+    printf '%s\n' '	 gethawkbit' '	 getupdateinfo' '	 sysrestart [OPTION]'
+    exit 0 ;;
   "hawkbitcfg -h")
-    printf '%s\n' 'hawkbitcfg options:' '	-p, --polling-time      : Set polling time (seconds)' \
-      '	-e, --enable            : Enable polling' '	-d, --disable           : Disable polling'
-    [ -e "$S/ipc_old" ] || printf '%s\n' '	-t, --trigger           : Enable and check for update'
     exit 0 ;;
   "hawkbitcfg -t")
     [ -e "$S/ipc_old" ] && { echo "unknown option -t" >&2; exit 1; }
@@ -474,6 +483,8 @@ case_no_offer() {
   has "nothing offered: names the file option" "--image FILE" "$C/out"
   eq "nothing offered: asked once" "$(triggers)" 1
   has "nothing offered: the updater's polling is off again" "hawkbitcfg -d" "$D/state/ipc.log"
+  has "nothing offered: check-now read from swupdate-ipc's own help" "swupdate-ipc -h" "$D/state/ipc.log"
+  hasnt "nothing offered: never hawkbitcfg -h (it prints nothing on 3.29.1.0)" "hawkbitcfg -h" "$D/state/ipc.log"
   eq "nothing offered: no restart" "$(calls reboots)" 0
   tablet_snapshot >"$C/after"
   # (the wake lock is taken and released again: the kernel's lists, not the tablet's files)

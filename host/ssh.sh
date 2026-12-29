@@ -16,7 +16,8 @@ OMK_SSH_OS=(-o StrictHostKeyChecking=accept-new)
 
 # omk_ssh_setup: decide key, known_hosts file and the base options every ssh call uses.
 omk_ssh_setup() {
-  [ -n "$OMK_KEY" ] || OMK_KEY=$HOME/.ssh/omarkable_ed25519
+  OMK_KEY_DEFAULT=0
+  [ -n "$OMK_KEY" ] || { OMK_KEY=$HOME/.ssh/omarkable_ed25519; OMK_KEY_DEFAULT=1; }
   OMK_KNOWN_HOSTS=$HOME/.ssh/omarkable_known_hosts
   OMK_KH_USE=$OMK_KNOWN_HOSTS
   if [ "$OMK_DRY_RUN" = 1 ]; then
@@ -183,6 +184,33 @@ omk_die_hostkey() {
     "  ssh-keygen -R $OMK_HOST -f ~/.ssh/omarkable_known_hosts"
 }
 
+# omk_full_answers_keyless: with no key file, one probe that checks only the host key against full
+# mode's pin (it never logs in): true when full mode answers with its own pinned identity.
+omk_full_answers_keyless() {
+  ssh -o "HostKeyAlias=$OMK_FULL_ALIAS" -o StrictHostKeyChecking=yes "${OMK_SSH_BASE[@]}" \
+    -o BatchMode=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+    -o ConnectTimeout=5 -T "root@$OMK_HOST" 'echo omk-alive' </dev/null >"$OMK_TMP/keyless.out" 2>"$OMK_TMP/keyless.err"
+  grep -q '^omk-alive' "$OMK_TMP/keyless.out" && return 0
+  omk_ssh_classify "$OMK_TMP/keyless.err"
+  [ "$OMK_SSH_STATE" = denied ]
+}
+
+# omk_die_nokey: full mode answers with its pinned identity, but the key file is not here (exit 19).
+omk_die_nokey() {
+  local name hint
+  name=$(omk_tilde "$OMK_KEY")
+  if [ "$OMK_KEY_DEFAULT" = 1 ]; then
+    hint="If your key has another name, name it with --key FILE (for example --key ~/.ssh/id_ed25519)."
+  else
+    hint="Check the --key value: --key FILE names the private key file (not the .pub one)."
+  fi
+  omk_die "$OMK_E_NOKEY" "the key $name is not on this computer." \
+    "The tablet runs omarkable full mode (it answers with full mode's pinned SSH identity), and full mode takes only a key login." \
+    "$hint" \
+    "No key left: go back to the reMarkable OS (Reboot into reMarkable in omarkable's power menu) and run this again;" \
+    "there it makes a new key with the tablet's password (docs/recovery.md, \"SSH identity\")."
+}
+
 omk_die_devmode() {
   omk_die "$OMK_E_UNREACHABLE" "the tablet answers, but it refuses SSH logins: Developer Mode is off." \
     "Turn it on: on the tablet, Settings > General > Paper tablet > Software > Advanced > Developer mode." \
@@ -226,10 +254,14 @@ omk_wait_for_tablet() {
       ok | denied) break ;;
       hostkey)
         # Full mode answers with its own key; that is not a changed identity when it is pinned.
-        if omk_known_host_present "$OMK_FULL_ALIAS" && [ -f "$OMK_KEY" ] && omk_alive full; then
-          OMK_TABLET_OS=full
-          OMK_SSH_STATE=ok
-          break
+        # Without the key file, check full mode's pin alone first: a missing key is not a changed identity.
+        if omk_known_host_present "$OMK_FULL_ALIAS"; then
+          if [ -f "$OMK_KEY" ] && omk_alive full; then
+            OMK_TABLET_OS=full
+            OMK_SSH_STATE=ok
+            break
+          fi
+          if [ ! -f "$OMK_KEY" ] && omk_full_answers_keyless; then omk_die_nokey; fi
         fi
         omk_die_hostkey
         ;;

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Fake install-omarchy.sh for tests/host/test-devstate.sh: logs its arguments and the answer it reads,
+# then does to the fake tablet (FAKE_TABLET_ROOT) what `--add-key FILE` does: the key line into root's
+# authorized_keys, and its name into install.env on --yes or a y answer. FAKE_INSTALLER_FAIL=NAME
+# makes it fail for the key file NAME.
+echo "installer $*" >>"${FAKE_LOG:?}"
+f="" yes=0
+while [ $# -gt 0 ]; do
+  case $1 in --add-key) f=$2; shift ;; --yes) yes=1 ;; esac
+  shift
+done
+[ -f "$f" ] || { echo "  error: no such file: $f" >&2; exit 2; }
+case " ${FAKE_INSTALLER_FAIL:-} " in *" ${f##*/} "*) echo "  error: adding the key failed." >&2; exit 4 ;; esac
+ans=""
+if [ "$yes" = 0 ]; then IFS= read -r ans || ans=""; echo "installer answer ${ans:-none}" >>"$FAKE_LOG"; fi
+d=${FAKE_TABLET_ROOT:?}/root/.ssh
+mkdir -p "$d" && cat "$f" >>"$d/authorized_keys" || exit 1
+echo "  ok: added to the tablet: $(ssh-keygen -lf "$f" | awk '{ print $1 "-bit", $2 }')"
+case $yes$ans in 1* | 0y | 0yes)
+  s=$FAKE_TABLET_ROOT/var/lib/omarkable/state; mkdir -p "$s"
+  { grep -v '^OMK_SSH_OWNER_KEY_' "$s/install.env" 2>/dev/null
+    n=${f##*/}; echo "OMK_SSH_OWNER_KEY_HINT=~/.ssh/${n%.pub}"; } >"$s/install.env.new" && mv "$s/install.env.new" "$s/install.env"
+  echo "  ok: the lock screen's Forgot PIN? help names ~/.ssh/${n%.pub}" ;;
+esac
+exit 0

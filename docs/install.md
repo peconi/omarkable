@@ -122,6 +122,7 @@ ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHosts
 | 16 | The tablet has no internet connection. | Join Wi-Fi on the tablet and rerun. |
 | 17 | Full mode did not start (the tablet went back to the reMarkable OS, or does not answer after the restart), or did not acknowledge its start. | [recovery.md](recovery.md) sections 3 and 4. |
 | 18 | The tablet runs the other system for this command (light mode or `--light` while full mode runs). | Go back to the reMarkable OS first (Reboot into reMarkable), or use `--full`/`--all`. |
+| 19 | The SSH key file is not on this computer while the tablet runs full mode (full mode takes only a key login); the message names the file. | Name your key with `--key FILE`. No key left: go back to the reMarkable OS (Reboot into reMarkable) and rerun; there it makes a new key with the tablet's password. |
 | 130 | Interrupted (Ctrl-C). | Rerun to finish. |
 
 ## Safety and privacy
@@ -166,7 +167,7 @@ Checked 2026-12-27 against the OpenSSH release notes and on a tablet in full mod
 
 `--all` from full mode took 3.4 minutes on the test tablet on 2026-12-28 with a backup of the spare slot to write back (203 s: the restart 31, the restore 89, the light removal 23), and 3.1 minutes without one (186 s: root_b rebuilt as a copy of the running reMarkable slot in 108 s).
 
-What each mode does, what stays, and every failure state: [recovery.md](recovery.md), section 2. `--full` and `--all` end with a question about full mode's own files in `/home/omarkable` on the data partition: type `REMOVE DATA` to delete them, Enter keeps them (the default; `OMK_CONFIRM_REMOVE_DATA` without a terminal, never `--yes`). Options: `--dry-run`, `--host`, `--key`, `--wait`, `--verbose`; `--yes` answers none of its typed questions (`OMK_CONFIRM_REMARKABLE`, `OMK_CONFIRM_RESTORE`, `OMK_CONFIRM_REMOVE` supply them without a terminal). Exit codes as above (13 declined, 15 partial, 17 no answer after a restart, 18 `--light` while full mode runs).
+What each mode does, what stays, and every failure state: [recovery.md](recovery.md), section 2. `--full` and `--all` end with a question about full mode's own files in `/home/omarkable` on the data partition: type `REMOVE DATA` to delete them, Enter keeps them (the default; `OMK_CONFIRM_REMOVE_DATA` without a terminal, never `--yes`). Options: `--dry-run`, `--host`, `--key`, `--wait`, `--verbose`; `--yes` answers none of its typed questions (`OMK_CONFIRM_REMARKABLE`, `OMK_CONFIRM_RESTORE`, `OMK_CONFIRM_REMOVE` supply them without a terminal). Exit codes as above (13 declined, 15 partial, 17 no answer after a restart, 18 `--light` while full mode runs, 19 the key file is not on this computer).
 
 - A plain reMarkable again, with reMarkable's own software freshly installed on one or both slots (omarkable taken off first): `./reMarkable-clean-wipe.sh --dry-run`, then `./reMarkable-clean-wipe.sh` (the release reMarkable's own update service offers the tablet, fetched by the tablet itself) or `./reMarkable-clean-wipe.sh --image FILE [--both]` with a file from reMarkable ([recovery.md](recovery.md), section 13, with its exit codes).
 - Leaving light mode without removing it: restart the tablet.
