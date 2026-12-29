@@ -707,7 +707,10 @@ else:
 order = []
 frr.SYSTEM = True
 frr.SUDOERS_DST = os.path.join(rstate, "20-omarkable-firstrun")
-real_unlink, real_run = os.unlink, frr.subprocess.run
+# the helper imports subprocess where it runs a command (status loads none of it), so the stub goes on
+# the shared module, which those imports return
+import subprocess  # noqa: E402
+real_unlink, real_run = os.unlink, subprocess.run
 
 
 def fake_unlink(path, *a, **k):
@@ -725,7 +728,7 @@ def fake_run(argv, **k):
     return Done()
 
 
-os.unlink, frr.subprocess.run = fake_unlink, fake_run
+os.unlink, subprocess.run = fake_unlink, fake_run
 try:
     helper("pin", "kind=pin\nsecret=112233\n")  # installs the rule (visudo stubbed)
     installed = os.path.exists(frr.SUDOERS_DST)
@@ -738,7 +741,7 @@ try:
     r2 = helper("pin", "kind=none\nold=445566\n")
     kept = os.path.exists(HASHF)
 finally:
-    os.unlink, frr.subprocess.run, os.fchown = real_unlink, real_run, real_fchown
+    os.unlink, subprocess.run, os.fchown = real_unlink, real_run, real_fchown
 if installed and r1[1].startswith("result=ok") and o1 == ["sudoers", "chpasswd -e omk:!"] and \
         r2[1].startswith("result=failed") and kept:
     ok("removal: the PIN sudoers rule goes before the password is locked; when it cannot go, the PIN stays")

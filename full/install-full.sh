@@ -666,6 +666,18 @@ do_stage_copy() {
 }
 
 stage_mounts() { awk -v r="$OMK_STAGE_ROOT" 'index($5, r "/") == 1 || $5 == r { print $5 }' /proc/self/mountinfo | sort -r; }
+# stage_mount gives the chroot a plain copy of this system's resolv.conf (pacman needs names); the
+# slot itself always resolves through systemd-resolved's stub (do_system_config_base). Put the link
+# back at every unmount: a step that runs after the system config (do_keyring, on an install from a
+# base image) otherwise shipped the copy, and every network but the install's own then failed for
+# programs that read the file (rmapi off the owner's home Wi-Fi, 2026-12-29).
+stage_resolv_link() { # ROOT
+  [ -d "$1/etc" ] && [ "$1" != / ] || return 0
+  [ -L "$1/etc/resolv.conf" ] && return 0
+  # a new link under a temp name, then a rename over the copy: never a moment without the file
+  ln -sfn ../run/systemd/resolve/stub-resolv.conf "$1/etc/.resolv.conf.omk" &&
+    mv -f "$1/etc/.resolv.conf.omk" "$1/etc/resolv.conf"
+}
 stage_umount() {
   if [ -d "$OMK_STAGE_ROOT/etc/pacman.d/gnupg" ] && [ -n "$(stage_mounts)" ]; then
     chroot "$OMK_STAGE_ROOT" /usr/bin/gpgconf --homedir /etc/pacman.d/gnupg --kill all >/dev/null 2>&1 || true
@@ -675,6 +687,7 @@ stage_umount() {
   done
   for m in $(stage_mounts) $(stage_mounts); do umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true; done
   [ -z "$(stage_mounts)" ] || { echo "could not unmount everything under $OMK_STAGE_ROOT" >&2; return 1; }
+  stage_resolv_link "$OMK_STAGE_ROOT"
 }
 stage_mount() {
   stage_guard || return 1

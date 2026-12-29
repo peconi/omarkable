@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fake omarkable for tests/host/test-devstate-all.sh: `omarkable pin status` as the real one words it.
+echo "omarkable $*" >>"${FAKE_LOG:?}"
+[ "$1 $2" = "pin status" ] || exit 2
+k=$("${OMK_DEVSTATE_FIRSTRUN:?}" status | sed -n 's/^kind=//p')
+case $k in
+  pin | passphrase) echo "a $k is set; the lock screen asks for it" ;;
+  reset) echo "the PIN was reset: the lock screen asks for a new one (undo: omarkable pin restore)" ;;
+  *) echo "no PIN is set: there is no lock screen (Settings > General > PIN sets one)" ;;
+esac

@@ -27,7 +27,8 @@
 #   5. the changed files, then what the running session needs and, with --restart auto, does it:
 #      session  restart the desktop (full: omarkable-session.service; light: the host does it)
 #      reload   regenerate /etc/omarkable/session.conf, swaymsg reload
-#      shell    restart the bar (omarkable-bar restart, through sway so it stays in the session)
+#      shell    restart the bar (omarkable-bar restart, through sway so it stays in the session); also
+#               for a changed font (share/fonts/): Qt reads fontconfig once, at the shell's start
 #      grid     end the resident app grid (session-init starts a fresh one)
 #      helpers  only the resident helpers below (a change to omarkable-gestures or omarkable-display alone)
 #      none
@@ -104,7 +105,7 @@ need_for() { # MODE CHANGED-FILE
   # light mode's bridge runs from the reMarkable side (omk-light-refresh.sh puts the new one there)
   elif [ "$1" = light ] && grep -Eq '^share/stock/omarkable-panel$' "$2"; then echo session
   elif grep -Eq '^share/(config/(sway|firstrun)/|libexec/|branding/|bin/omarkable-(keyboard|brand|session-init|firstrun|lock|osk))' "$2"; then echo reload
-  elif grep -Eq '^share/(config/(omarchy|waybar)/|shims/|bin/omarkable-(bar|shell-profile|status|weather))' "$2"; then echo shell
+  elif grep -Eq '^share/(config/(omarchy|waybar)/|shims/|fonts/|bin/omarkable-(bar|shell-profile|status|weather))' "$2"; then echo shell
   elif grep -Eq '^share/bin/omarkable-grid' "$2"; then echo grid
   elif grep -Eq '^share/bin/omarkable-(gestures|display)$' "$2"; then echo helpers
   else echo none; fi
@@ -389,6 +390,13 @@ fi
   else
     # the share is already swapped: the new installers, from the installed share (as --apps runs them)
     rerun_apps "$CHANGED" "$S"
+  fi
+  # --- 3b. Folio's TEMPORARY touch patch (omacom/folio#660), both modes: installs the pinned rebuild
+  # over exactly the upstream build it was made from, or drops it once folio is newer or fixed
+  # (rootfs/bin/omarkable-folio-patch; its own pacman -U, a download only when it applies). Never
+  # fails the update: an offline device or a refused build only logs.
+  if [ -f "$S/bin/omarkable-folio-patch" ]; then
+    bash "$S/bin/omarkable-folio-patch" apply || log "warning: omarkable-folio-patch apply: exit $? (/var/log/omarkable-folio-patch.log)"
   fi
   # --- 4. full mode: overlay, slot library, units ---
   if [ "$MODE" = full ] && [ -d "$SRC/full/overlay" ]; then

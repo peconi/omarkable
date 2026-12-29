@@ -293,6 +293,12 @@ if [ "${OMK_APPS_NVIM_PREWARM:-1}" = 1 ] && [ -n "$nv_ver" ] && [ -d "/home/$U/.
   fi
 fi
 
+# --- 5b. Folio's TEMPORARY touch patch (omacom/folio#660): the pinned rebuild over the upstream build
+# just installed (rootfs/bin/omarkable-folio-patch; it refuses any other build). Online installs only. ---
+if [ "$DRY" != 1 ] && [ "${OMK_APP_CONFIGS_ONLY:-0}" != 1 ] && [ -f /usr/local/share/omarkable/bin/omarkable-folio-patch ]; then
+  bash "/usr/local/share/omarkable/bin/omarkable-folio-patch" apply || log "warning: omarkable-folio-patch apply: exit $?"
+fi
+
 # --- 6. record what is installed ---
 if [ "$DRY" != 1 ]; then
   for n in "${ALARM[@]}" "${OMARCHY[@]}"; do pacman -Q "$n" 2>/dev/null || echo "$n MISSING"; done > "$LIST.omk-new"

@@ -145,6 +145,11 @@ def display_scale():
 MATRIX = {0: (1, 0, 0, 0, 1, 0), 90: (0, 1, 0, -1, 0, 1), 180: (-1, 0, 1, 0, -1, 1), 270: (0, -1, 1, 1, 0, 0)}
 PEN_APPS = ("xournalpp", "koreader")
 OWN_LONGPRESS = PEN_APPS + ("brave", "chromium", "chrome")
+# Files (Folio) joins OWN_LONGPRESS only while the installed Folio opens its own menu on a finger
+# hold: omacom/folio#660, in omarkable's temporary rebuild or in upstream's build once it carries the
+# fix. omarkable-folio-patch writes touch_menu=yes here then; without it (upstream's 0.8.7 opens no
+# menu on a hold) the daemon's right-click is the only hold menu.
+FOLIO_PATCH_STATE = "/var/lib/omarkable/folio-patch/state"
 COMMANDS = {
     ("edge", "top"): ["omarkable-bar", "menu", "root"],
     ("edge", "bottom"): ["omarkable-grid", "apps"],
@@ -391,7 +396,18 @@ def allowed(action, app, mode, locked):
         return False
     if action[0] == "longpress" and by == "touch" and any(p in app for p in OWN_LONGPRESS):
         return False
+    if action[0] == "longpress" and by == "touch" and "folio" in app and folio_touch_menu():
+        return False
     return True
+
+
+def folio_touch_menu(path=None):
+    """Whether the installed Folio opens its own menu on a finger hold (FOLIO_PATCH_STATE)."""
+    try:
+        with open(path or FOLIO_PATCH_STATE) as f:
+            return any(line.strip() == "touch_menu=yes" for line in f)
+    except OSError:
+        return False
 
 
 def grid_up(path=None):

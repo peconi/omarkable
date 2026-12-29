@@ -57,17 +57,17 @@ The bar floats at the top of the white page. Like Omarchy's own bar, a tap on an
 | 1 to 5 | workspaces; the bold number with a dot is the one you are on | switch workspace |
 | Clock | the time, in the middle | see the month's calendar |
 | Weather | the weather icon | see the forecast |
-| Send glyph | LocalSend: ready, off, or a request waiting (`?`) | answer a request (Accept, Decline), turn receiving on or off, open LocalSend |
+| Send glyph | LocalSend: ready, a request waiting (`?`), or dimmed while receiving is off | answer a request (Accept, Decline), turn receiving on or off, open LocalSend |
 | Speedometer | the refresh level (slow, medium or full needle) | pick Calm, Balanced or Crisp, or a full refresh now |
 | Palette | color, in the bar's black or white like the other icons | tick what is in color: Status bar, Wallpaper, Apps |
 | Bluetooth | full mode only: whether Bluetooth is on and what is connected ([Bluetooth](bluetooth.md)) | switch it on or off, search, connect, disconnect and forget devices |
 | Wi-Fi | signal strength | full mode: the Wi-Fi panel (the network you are on, Wi-Fi on or off, the networks in range, joining one with its password); light mode: open Settings > Network |
-| Front light | its level in percent | set it with a slider or one of four steps |
-| Battery | the charge in percent | full mode: charge, time left, the battery history and the power profile (Power-saver, Balanced, Performance, as Omarchy names them); light mode: open Settings |
+| Front light | a sun: solid when the light is off, half filled while it is on below full, hollow at full; its level in percent only with Show % in status bar on (off by default) | set it with a slider or one of four steps; Show % in status bar |
+| Battery | the charge as a fill in tenths, with a lightning bolt beside it while a charger is in; the percent too while Show % in status bar is on (on by default), and always under 5 % | full mode: charge, time left, the battery history, the power profile (Power-saver, Balanced, Performance, as Omarchy names them) and Show % in status bar; light mode: open Settings |
 | Pen | the Marker's charge, only while a pen is connected or charging in its holder | see its charge and where it charges |
 | Gear | | open Settings |
 
-The battery, clock and weather panels are Omarchy's own, unchanged; the Wi-Fi, front light, refresh, color, LocalSend and pen panels are omarkable's, built the same way (the Wi-Fi panel is Omarchy's own network panel on full mode's Wi-Fi service, iwd). On the tablet in full mode the battery, calendar, weather, LocalSend, front light, refresh and color panels each opened with a finger tap and with a pen tap, and their choices took effect. The Wi-Fi panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi. Light mode has no battery or Wi-Fi panel (the reMarkable OS owns both there), so those items open Settings.
+The battery, clock and weather panels are Omarchy's own, unchanged; the Wi-Fi, front light, refresh, color, LocalSend and pen panels are omarkable's, built the same way (the Wi-Fi panel is Omarchy's own network panel on full mode's Wi-Fi service, iwd). On the tablet in full mode the battery, calendar, weather, LocalSend, front light, refresh and color panels each opened with a finger tap and with a pen tap, and their choices took effect. The Wi-Fi panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi. Light mode has no battery or Wi-Fi panel (the reMarkable OS owns both there), so those items open Settings. **Show % in status bar**, the last row of the front light and battery panels, puts the percent beside the icon or takes it away to leave the bar more room; the choice stays across restarts and updates (`omarkable-display bar-light-pct` and `bar-battery-pct` on, off or toggle do the same from a terminal).
 
 The bar changes at most once a minute (the clock), so the e-ink screen stays calm. With Status bar ticked, an open panel is drawn in color too.
 

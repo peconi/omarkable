@@ -31,6 +31,18 @@ def tok(kind):
 
 
 text = conf.read_text() if conf.exists() else ""
+# OMK_FAKE_NETFAIL=N: the first N authenticated runs fail the way rmapi does when the network does
+# not answer (the owner's error of 2026-12-29, off his home network)
+fails = int(os.environ.get("OMK_FAKE_NETFAIL", "0"))
+if fails and "devicetoken: e" in text:
+    counter = cloud / "netfail.count"
+    n = int(counter.read_text()) if counter.exists() else 0
+    if n < fails:
+        counter.write_text(str(n + 1))
+        print("ERROR: 2026/12/29 10:12:13 auth.go:53: failed to create user token from device token "
+              "Post \"https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new\": dial tcp: "
+              "lookup webapp-prod.cloud.remarkable.engineering: i/o timeout", file=sys.stderr)
+        sys.exit(1)
 if "devicetoken: e" not in text:
     if ni:
         print("missing token, not asking, aborting", file=sys.stderr)

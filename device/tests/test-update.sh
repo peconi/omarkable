@@ -52,6 +52,8 @@ git -C "$O" config uploadpack.allowFilter true
 git -C "$O" config uploadpack.allowAnySHA1InWant true
 pushall() { g push -q "$O" "$@" 2>/dev/null; }
 ver() { (cd "$SRC" && bash tools/version.sh); }
+# The short display users see: v1.0.870-f1c823b[-dirty] -> 1.0.870 (the build number, no hash).
+short() { local v=${1%%-*}; echo "${v#v}"; }
 V1=$(ver)
 
 # --- the fake tablet root and the applier ---
@@ -113,7 +115,7 @@ has "status shows the default channel main" "$out" "channel:     main"
 has "status shows no check yet" "$out" "last check:  never"
 out=$(U check 2>&1); rc=$?
 eq "check exits 0 when an update waits" "$rc" 0
-has "check names both versions and the channel" "$out" "update available: $V1 -> $V2 (channel main)"
+has "check names both versions by number and the channel" "$out" "update available: $(short "$V1") -> $(short "$V2") (channel main)"
 infile "check records the result" "LAST_CHECK_RESULT=available" "$UPD/state.env"
 infile "check records the available version" "AVAILABLE=$V2" "$UPD/state.env"
 infile "the changelog lists the new commit" "Tools: a new tool" "$UPD/changelog.txt"
@@ -133,8 +135,9 @@ has "without --yes and no answer nothing is updated" "$out" "Not updated."
 eq "without --yes the version stays" "$(cat "$S/VERSION")" "$V1"
 out=$(U update --yes 2>&1 </dev/null); rc=$?
 eq "update --yes exits 0" "$rc" 0
-has "update shows the installed version" "$out" "Installed: $V1"
-has "update shows the new version and where it comes from" "$out" "New:       $V2 (channel main)"
+has "update shows the installed version by number" "$out" "Installed: omarkable $(short "$V1")"
+has "update shows the new version and where it comes from" "$out" "New:       omarkable $(short "$V2") (channel main)"
+has "update keeps the whole versions on a Details line" "$out" "Details:   $V1 -> $V2"
 has "update shows the changelog" "$out" "Tools: a new tool"
 has "update says the new tree passed its checks" "$out" "Checked: layout, every script parses"
 eq "update installs the new VERSION" "$(cat "$S/VERSION")" "$V2"
@@ -212,7 +215,7 @@ eq "a branch is accepted as the channel" "$rc" 0
 has "the channel is a branch" "$out" "(branch)"
 eq "the channel is recorded" "$(U channel)" "wip/x"
 out=$(U check 2>&1)
-has "the check follows the channel" "$out" "$WX (channel wip/x)"
+has "the check follows the channel" "$out" "$(short "$WX") (channel wip/x)"
 g tag v1.0-test "main~1" && g push -q "$O" v1.0-test 2>/dev/null
 out=$(U channel v1.0-test 2>&1); rc=$?
 eq "a tag is accepted as the channel" "$rc" 0
@@ -287,6 +290,9 @@ eq "the refused dirty payload changed nothing" "$(cat "$S/VERSION")" "$V4"
 out=$(U update --from "$W/dirty.tar.gz" --yes --allow-dirty 2>&1 </dev/null); rc=$?
 eq "--allow-dirty applies it" "$rc" 0
 has "the dirty version is installed" "$(cat "$S/VERSION")" "-dirty"
+out=$(printf 'Close\n' | U tui 2>&1)
+has "TUI: a -dirty build shows its number" "$out" "Installed    omarkable $(short "$(cat "$S/VERSION")")"
+has "TUI: the Details line keeps -dirty" "$out" "Details      $(cat "$S/VERSION")"
 g checkout -q -- rootfs/config/omk-pushed
 mkdir -p "$W/pdir" && tar -xzf "$W/p4.tar.gz" -C "$W/pdir"
 out=$(U update --from "$W/pdir" --yes 2>&1 </dev/null); rc=$?
@@ -446,7 +452,11 @@ has "the TUI offers a channel switch" "$out" "Switch channel"
 has "the TUI offers the rollback" "$out" "Roll back to"
 has "the TUI offers the automatic check (on by default: it offers Off)" "$out" "Automatic check: turn off"
 has "the TUI's check found the update" "$out" "update available:"
-has "after the check the TUI offers the update" "$out" "Update now to $VT"
+has "after the check the TUI offers the update by number" "$out" "Update now to $(short "$VT")"
+has "the TUI names the installed build by number" "$out" "Installed    omarkable "
+hasnt "the TUI's Installed line has no hash" "$out" "Installed    v"
+has "the TUI's Details line keeps the whole installed version" "$out" "Details      $(sed -n 's/^INSTALLED=//p' "$UPD/state.env" | head -n 1)"
+has "the TUI names the rollback by number" "$out" "Roll back to $(short "$(sed -n 's/^VERSION=//p' "$UPD/rollback/meta.env")")"
 out=$(printf 'Update now\n\nClose\n' | U tui 2>&1)
 eq "Update now in the TUI installs it" "$(cat "$S/VERSION")" "$VT"
 U auto-check on >/dev/null
@@ -637,10 +647,10 @@ has "./install-omarchy.sh --update finds the tablet the same way" "$out" "Route:
 
 echo "--- wiring: menu, Settings, bar, sudo, the builder"
 M=$REPO/rootfs/config/omarchy/extensions/omarchy-menu.jsonc
-row=$(grep '"update.omk-omarkable"' "$M")
+row=$(grep '"label":"omarkable","aliases":\["omarkable"' "$M")
 has "the Omarchy menu's Update submenu has an omarkable row" "$row" '"label":"omarkable"'
 has "the omarkable row opens the TUI" "$row" '"action":"omarkable-update tui"'
-grep -q 'update.omk-omarkable' "$REPO/device/tests/gen-omarchy-menu.py" && ok "the menu generator makes the same row" || bad "the menu generator makes the same row"
+grep -q '"action": "omarkable-update tui"' "$REPO/device/tests/gen-omarchy-menu.py" && ok "the menu generator makes the same row" || bad "the menu generator makes the same row"
 UPO=""
 for c in "$REPO/upstream/omarchy" "$(cd "$(git -C "$REPO" rev-parse --git-common-dir 2>/dev/null)/.." 2>/dev/null && pwd)/upstream/omarchy"; do
   [ -f "$c/default/omarchy/omarchy-menu.jsonc" ] && { UPO=$c; break; }
@@ -658,7 +668,7 @@ for ln in open(ext, encoding="utf-8"):
 assert "update.omk-packages" not in rows, "the Packages row is still there"
 assert rows.get("update.omarchy", {}).get("when") != "false", "upstream's Omarchy row is hidden"
 assert "update.omarchy" not in rows, "upstream's Omarchy row should run as it ships"
-assert rows["update.omk-omarkable"]["label"] == "omarkable"
+assert [i for i, e in rows.items() if e.get("action") == "omarkable-update tui"] == ["update.channel"], "the omarkable row is not in the slot right after Omarchy"
 g = open(gen, encoding="utf-8").read()
 assert "update.omk-packages" not in g, "the generator still makes Packages"
 assert '("update.omarchy", "update.channel"' not in g, "the generator still hides upstream's Omarchy row"
@@ -783,6 +793,9 @@ for M in full light; do
   eq "$M mode: a display daemon change alone restarts the resident helpers" "$(nd share/bin/omarkable-display)" helpers
   eq "$M mode: a sway change beside the gesture helper still reloads" "$(nd share/config/sway/config share/bin/omarkable-gestures)" reload
   eq "$M mode: a grid change beside the gesture helper restarts the grid" "$(nd share/bin/omarkable-grid share/bin/omarkable-gestures)" grid
+  # Qt reads fontconfig once at start, so a new icon font (the menu's omarkable mark) reaches the menu
+  # only when the shell restarts.
+  eq "$M mode: a changed icon font restarts the bar" "$(nd share/fonts/omarkable.ttf)" shell
 done
 mkdir -p "$W/rfake"
 printf '#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n' > "$W/rfake/id"
@@ -1352,22 +1365,50 @@ g merge -q --no-ff wip/ahead -m "Merge ahead: brings the branch" && pushall main
 VN=$(ver)
 out=$(U check 2>&1); rc=$?
 eq "check: main past the branch build is an update again (exit 0)" "$rc" 0
-has "check: names both versions" "$out" "update available: $VA -> $VN (channel main)"
+has "check: names both versions" "$out" "update available: $(short "$VA") -> $(short "$VN") (channel main)"
 # `omarkable update check` is the check too (users type it; the tablet's own command and the updater).
 out=$(U update check 2>&1); rc=$?
 eq "omarkable-update update check is the check (exit 0: an update waits)" "$rc" 0
-has "update check prints the check's answer" "$out" "update available: $VA -> $VN (channel main)"
+has "update check prints the check's answer" "$out" "update available: $(short "$VA") -> $(short "$VN") (channel main)"
 out=$(OMK_UPDATE_TEST_ROOT="$T" OMK_UPDATE_URL="file://$O" bash "$REPO/rootfs/bin/omarkable" update check 2>&1); rc=$?
 eq "omarkable update check runs the check (exit 0)" "$rc" 0
 hasnt "omarkable update check is no unknown option" "$out" "unknown option"
-has "omarkable update check answers" "$out" "update available: $VA -> $VN"
+has "omarkable update check answers" "$out" "update available: $(short "$VA") -> $(short "$VN")"
 infile "omarkable update check as the session user uses the check's own sudo rule (no PIN)" 'exec sudo /usr/local/bin/omarkable-update check' "$REPO/rootfs/bin/omarkable"
 # 4. The version arithmetic: train first, then the commit count.
-for c in "v1.0.553-5fc768e v1.0.552-f42ca10 0" "v1.0.552-f42ca10 v1.0.553-5fc768e 1" "v1.1.2-aaaaaaa v1.0.900-bbbbbbb 0" "v1.0.10-aaaaaaa v1.0.9-bbbbbbb 0" "v1.0.9-aaaaaaa v1.0.9-bbbbbbb 1"; do
+for c in "v1.0.870-aaaaaaa v1.0.855-f1c823b 0" "v1.0.855-f1c823b v1.0.870-aaaaaaa 1" "v1.0.1000-aaaaaaa v1.0.999-bbbbbbb 0" "v1.0.553-5fc768e v1.0.552-f42ca10 0" "v1.0.552-f42ca10 v1.0.553-5fc768e 1" "v1.1.2-aaaaaaa v1.0.900-bbbbbbb 0" "v1.0.10-aaaaaaa v1.0.9-bbbbbbb 0" "v1.0.9-aaaaaaa v1.0.9-bbbbbbb 1"; do
   set -- $c
   rc=$(bash -c 'eval "$(sed -n "/^ver_num()/,/^}/p; /^ver_higher()/,/^}/p" "$0")"; ver_higher "$1" "$2"; echo $?' "$UPD_BIN" "$1" "$2")
   eq "ver_higher $1 $2" "$rc" "$3"
 done
 
+
+echo "--- release tags are build numbers (v1.0.<build>): an older build updates to one, every screen shows the number"
+for c in "v1.0.870-f1c823b 1.0.870" "v1.0.613-0abcdef-dirty 1.0.613" "unknown unknown" "v1.1.2.5-aaaaaaa 1.1.2.5" "v1.0.870 v1.0.870"; do
+  set -- $c
+  eq "ver_short $1" "$(bash -c 'eval "$(sed -n "/^ver_short()/,/^}/p" "$0")"; ver_short "$1"' "$UPD_BIN" "$1")" "$2"
+done
+g checkout -q main 2>/dev/null
+VOLD=$(ver)
+install_root "$VOLD"
+echo r > "$SRC/rootfs/config/omk-release" && g add -A && g commit -q -m "Release: a change" && pushall main
+VR=$(ver); RTAG=v$(cd "$SRC" && bash tools/version.sh --id)
+g tag "$RTAG" main && g push -q "$O" "$RTAG" 2>/dev/null
+out=$(U update --channel "$RTAG" --yes 2>&1 </dev/null); rc=$?
+eq "an older build updates to a release tag named by its build number (exit 0)" "$rc" 0
+eq "the release tag's build is installed" "$(cat "$S/VERSION")" "$VR"
+has "the update names the release by number" "$out" "Updated to omarkable $(short "$VR")."
+out=$(printf 'Close\n' | U tui 2>&1)
+has "TUI: Installed is omarkable 1.0.<build>" "$out" "Installed    omarkable $(short "$VR")"
+has "TUI: the Details line keeps the whole version" "$out" "Details      $VR"
+has "TUI: the rollback is named by number" "$out" "Roll back to $(short "$VOLD")"
+eq "TUI: the Rollback line is the number alone" "$(printf '%s\n' "$out" | grep '^  Rollback ' | head -n 1)" "  Rollback     omarkable $(short "$VOLD")"
+out=$(printf 'n\n' | U update --rollback 2>&1); rc=$?
+has "the rollback asks by number alone" "$out" "Roll back to omarkable $(short "$VOLD") now?"
+eq "a declined rollback changes nothing" "$(cat "$S/VERSION")" "$VR"
+out=$(U update --rollback --yes 2>&1 </dev/null); rc=$?
+eq "the rollback from a release tag works (exit 0)" "$rc" 0
+eq "the rollback brings the older build back" "$(cat "$S/VERSION")" "$VOLD"
+has "the rollback names the build by number" "$out" "Now at omarkable $(short "$VOLD")."
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

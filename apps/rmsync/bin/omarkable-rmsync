@@ -76,11 +76,13 @@ import dataclasses
 import fcntl
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import urllib.error
@@ -144,6 +146,22 @@ CONCURRENT = os.environ.get("OMK_RMSYNC_CONCURRENT", "4")
 TIMEOUT = int(os.environ.get("OMK_RMSYNC_TIMEOUT", "600"))
 COLD_TIMEOUT = int(os.environ.get("OMK_RMSYNC_COLD_TIMEOUT", "3600"))
 PAIR_REGISTER_LIMIT = 180   # seconds for rmapi to turn the one-time code into a device token
+# An rmapi run that failed before any request reached the cloud (its name lookup or connection timed
+# out or was refused) runs again after these pauses, in seconds: off the home network on 2026-12-29
+# one lookup timed out while the tablet had internet, and the run simply ended there.
+def _net_retry(text: str) -> list[float]:
+    """OMK_RMSYNC_NET_RETRY's pauses; a value that is not a list of numbers gives the default, not a
+    traceback at start."""
+    try:
+        return [float(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        return [5.0, 15.0, 30.0]
+
+
+NET_RETRY = _net_retry(os.environ.get("OMK_RMSYNC_NET_RETRY", "5,15,30"))
+# rmapi's errors from before a request was sent, so a rerun can never do anything twice
+NET_ERROR_RE = re.compile(r"dial tcp|lookup \S+|no such host|server misbehaving|network is unreachable|"
+                          r"no route to host|connection refused|TLS handshake timeout", re.I)
 CODE_URL = "https://my.remarkable.com/device/desktop/connect"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
@@ -242,7 +260,37 @@ def rmapi_setup(args: list[str], ask: bool = False) -> tuple[list[str], dict]:
 
 def rmapi(args: list[str], *, cwd: Path | None = None, stdin: str | None = None,
           timeout: int | None = None, ask: bool = False) -> subprocess.CompletedProcess:
-    """Run rmapi once; see rmapi_setup and rmapi_limit."""
+    """Run rmapi; see rmapi_setup and rmapi_limit. A run that failed before reaching the cloud
+    (NET_ERROR_RE) runs again after each NET_RETRY pause; when it keeps failing, the error says in
+    plain words what was tried and what does not work (net_diagnose)."""
+    tries = 1 + (len(NET_RETRY) if not ask else 0)
+    started = time.monotonic()
+    for n in range(1, tries + 1):
+        p = _rmapi_once(args, cwd=cwd, stdin=stdin, timeout=timeout, ask=ask)
+        if p.returncode == 0:
+            return p
+        err = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        last = err[-1] if err else f"exit status {p.returncode}"
+        if "missing token" in p.stderr:
+            raise Fail("not paired yet: run omarkable-rmsync pair")
+        m = NET_ERROR_RE.search(last)
+        if not m:
+            raise Fail(f"rmapi {args[0]} failed: {last}")
+        if n < tries:
+            pause = NET_RETRY[n - 1]
+            warn(f"reMarkable's cloud did not answer ({net_detail(last)}); trying again in {pause:.0f} s "
+                 f"({n + 1} of {tries})")
+            warm_dns()                  # runs during the pause, so the pause said is the wait
+            time.sleep(pause)
+            continue
+        raise Fail(f"cannot reach reMarkable's cloud (tried {tries} times in {time.monotonic() - started:.0f} s): "
+                   f"{net_diagnose()} Then check the tablet's connection and try again (ctrl-s). "
+                   f"Details: {net_detail(last)}")
+    raise Fail("unreachable")
+
+
+def _rmapi_once(args: list[str], *, cwd: Path | None, stdin: str | None, timeout: int | None,
+                ask: bool) -> subprocess.CompletedProcess:
     cmd, env = rmapi_setup(args, ask)
     limit = rmapi_limit(timeout)
     cold = not tree_cache().exists()
@@ -257,13 +305,100 @@ def rmapi(args: list[str], *, cwd: Path | None = None, stdin: str | None = None,
     finally:
         os.umask(old)
     p.stdout, p.stderr = redact(p.stdout), redact(p.stderr)
-    if p.returncode != 0:
-        err = (p.stderr.strip() or p.stdout.strip()).splitlines()
-        last = err[-1] if err else f"exit status {p.returncode}"
-        if "missing token" in p.stderr:
-            raise Fail("not paired yet: run omarkable-rmsync pair")
-        raise Fail(f"rmapi {args[0]} failed: {last}")
     return p
+
+
+def net_detail(line: str) -> str:
+    """rmapi's error without its log prefix (ERROR: date time file.go:NN:) and request line."""
+    line = re.sub(r"^\S*ERROR:?\s+(\S+\s+\S+\s+)?\S+\.go:\d+:?\s*", "", line.strip())
+    m = NET_ERROR_RE.search(line)
+    return line[m.start():] if m else line
+
+
+# ---------------------------------------------------------------------------------------------
+# the network: what to say when the cloud does not answer
+
+def cloud_urls() -> list[str]:
+    host = current_host()
+    return [host] if host else [AUTH_HOST, SYNC_HOST]
+
+
+def default_route() -> bool:
+    """A default route that is up, IPv4 (online) or IPv6."""
+    if online():
+        return True
+    try:
+        for line in Path("/proc/net/ipv6_route").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 10 and f[0] == "0" * 32 and f[1] == "00" and f[9] != "lo" and int(f[8], 16) & 1:
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _resolve(host: str, port: int, family: int, limit: float = 10.0) -> list[tuple]:
+    """getaddrinfo for one family in a thread, so a name server that never answers costs at most
+    `limit` seconds. Returns the addresses, [] when the name did not resolve in time."""
+    import threading
+    out: list = []
+
+    def run():
+        with contextlib.suppress(OSError, UnicodeError):
+            out.extend(socket.getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM))
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(limit)
+    return [a for a in out if a[0] == family] if not t.is_alive() else []
+
+
+def warm_dns() -> None:
+    """Ask the system's resolver for the cloud's names (both families) before rmapi runs again:
+    the answer then waits in systemd-resolved's cache, so rmapi's own short lookup finds it. The
+    lookups run in the background during the retry pause and are never waited for, so a name
+    server that does not answer adds nothing to the pause the user was told."""
+    import threading
+    for url in cloud_urls():
+        u = urllib.parse.urlsplit(url)
+        if u.hostname:
+            for fam in (socket.AF_INET, socket.AF_INET6):
+                threading.Thread(target=_resolve, args=(u.hostname, u.port or 443, fam),
+                                 daemon=True).start()
+
+
+def _connects(addr: tuple, limit: float = 5.0) -> bool:
+    with contextlib.suppress(OSError):
+        with socket.socket(addr[0], socket.SOCK_STREAM) as s:
+            s.settimeout(limit)
+            s.connect(addr[4])
+            return True
+    return False
+
+
+def net_diagnose(urls: list[str] | None = None) -> str:
+    """One or two plain sentences on what does not work between the tablet and the cloud: no
+    network, no name (DNS), no connection, or only IPv6 broken. Never sends a request."""
+    if not default_route():
+        return "This tablet has no network connection (no route to the internet): connect to Wi-Fi or a hotspot."
+    notes = []
+    for url in urls or cloud_urls():
+        u = urllib.parse.urlsplit(url)
+        host, port = u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
+        v4, v6 = _resolve(host, port, socket.AF_INET), _resolve(host, port, socket.AF_INET6)
+        if not v4 and not v6:
+            return (f"The network's name server (DNS) did not answer for {host}: the network may need a "
+                    f"sign-in page first (open the browser), or its DNS is down.")
+        ok4 = any(_connects(a) for a in v4[:2])
+        ok6 = any(_connects(a) for a in v6[:2])
+        if not ok4 and not ok6:
+            addr = (v4 or v6)[0][4][0]
+            return (f"{host} ({addr}) did not accept a connection: the network blocks it, or needs a "
+                    f"sign-in page first (open the browser).")
+        if v6 and not ok6 and "IPv6" not in " ".join(notes):
+            notes.append("IPv6 does not work on this network (IPv4 does; omarkable uses IPv4 then).")
+        if not v4 and ok6:
+            notes.append(f"{host} has only an IPv6 address on this network.")
+    return " ".join(notes + ["The cloud answers now, so the network was down for a moment."])
 
 
 def paired() -> bool:
@@ -802,6 +937,104 @@ def root_index(entries: list[IdxEntry]) -> tuple[bytes, str]:
     return text.encode(), sha256(text.encode())
 
 
+def _seconds_env(name: str, default: float) -> float:
+    """A time limit from the environment; a value that is not a positive number gives the default."""
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+CONNECT_TIMEOUT = _seconds_env("OMK_RMSYNC_CONNECT_TIMEOUT", 10.0)
+# The name lookup of an in-place write's connection: getaddrinfo has no time limit of its own (a name
+# server that takes the query and never answers holds it as long as the C library waits).
+RESOLVE_TIMEOUT = _seconds_env("OMK_RMSYNC_RESOLVE_TIMEOUT", 20.0)
+_GOOD_ADDR: dict[str, tuple] = {}   # host -> the address that last connected
+
+
+def _dial(family: int, addr: tuple, limit: float) -> socket.socket:
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        s.settimeout(limit)
+        s.connect(addr)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def _lookup(host: str, port: int, limit: float) -> list[tuple]:
+    """getaddrinfo (both families) in a thread with a time limit: a name server that never answers
+    costs `limit` seconds and a timeout error (an OSError, so urllib reports it like any failed
+    connection), not a hung write. Its own errors (gaierror) come through unchanged."""
+    import threading
+    box: dict = {}
+
+    def run():
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as e:  # noqa: BLE001 - handed to the caller's thread below
+            box["err"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(limit)
+    if t.is_alive():
+        raise socket.timeout(f"the name server did not answer for {host} in {limit:.0f} s")
+    if "err" in box:
+        raise box["err"]
+    return box["infos"]
+
+
+def connect_any(address: tuple, timeout=None, source_address=None) -> socket.socket:
+    """socket.create_connection for the cloud's requests, made for networks where one address
+    family is broken (a phone hotspot whose IPv6 swallows packets): every address gets at most
+    CONNECT_TIMEOUT seconds instead of the whole request timeout, IPv4 and IPv6 take turns with
+    IPv4 first, and the address that connected goes first next time. TLS is unchanged: the socket
+    is wrapped and checked by http.client as before."""
+    host, port = address
+    limit = timeout if isinstance(timeout, (int, float)) else None
+    infos = _lookup(host, port, min(RESOLVE_TIMEOUT, limit) if limit else RESOLVE_TIMEOUT)
+    v4 = [i for i in infos if i[0] == socket.AF_INET]
+    other = [i for i in infos if i[0] != socket.AF_INET]
+    order = [x for pair in zip(v4 + [None] * len(other), other + [None] * len(v4)) for x in pair if x]
+    good = _GOOD_ADDR.get(host)
+    order.sort(key=lambda i: i[4] != good)
+    err: OSError | None = None
+    for family, _, _, _, sa in order:
+        try:
+            s = _dial(family, sa, min(CONNECT_TIMEOUT, limit) if limit else CONNECT_TIMEOUT)
+        except OSError as e:
+            err = e
+            continue
+        s.settimeout(limit)
+        _GOOD_ADDR[host] = sa
+        return s
+    raise err or OSError(f"no address for {host}")
+
+
+class _Conn(http.client.HTTPConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = connect_any
+
+
+class _TLSConn(http.client.HTTPSConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = connect_any
+
+
+class _HTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):  # noqa: D102
+        return self.do_open(_Conn, req)
+
+
+class _HTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):  # noqa: D102
+        return self.do_open(_TLSConn, req, context=self._context)
+
+
 class Cloud:
     """The parts of sync 1.5 an in-place write needs: the root pointer, blobs, the root swap."""
 
@@ -811,7 +1044,7 @@ class Cloud:
         self.auth = host or AUTH_HOST
         self.token = ""
         self.requests = 0
-        self.opener = urllib.request.build_opener(_NoRedirect)
+        self.opener = urllib.request.build_opener(_NoRedirect, _HTTP, _HTTPS)
 
     def _http(self, method: str, url: str, data: bytes | None = None, headers: dict | None = None,
               token: str = "") -> tuple[int, bytes]:
@@ -840,7 +1073,10 @@ class Cloud:
                 if attempt < 3:
                     time.sleep(2 ** attempt * 2)
                     continue
-                raise Fail(f"cannot reach {urllib.parse.urlsplit(url).netloc}: {getattr(e, 'reason', e)}")
+                base = urllib.parse.urlunsplit(urllib.parse.urlsplit(url)[:2] + ("", "", ""))
+                raise Fail(f"cannot reach reMarkable's cloud ({urllib.parse.urlsplit(url).hostname}, tried 4 times): "
+                           f"{net_diagnose([base])} Then check the tablet's connection and try again. "
+                           f"Details: {getattr(e, 'reason', e)}")
         raise Fail("unreachable")
 
     def user_token(self, renew: bool = False) -> str:
@@ -1857,6 +2093,10 @@ def cmd_new(a) -> int:
 # in-place write commands ----------------------------------------------------------------------
 
 def _resolve_doc(doc: str) -> dict:
+    """A document named by its id needs no listing: the write itself reads the document from the
+    cloud's root and refuses an id that is not there. A path needs rmapi's listing."""
+    if UUID_RE.match(doc):
+        return {"id": doc}
     return resolve(doc, build_tree(cloud_nodes()))
 
 
@@ -2431,6 +2671,10 @@ def tui_loop(a, fzf: str) -> int:
                 cmd_sync(argparse.Namespace(force=True, dry_run=False))
                 input("Enter to go back. ")
             elif key == "ctrl-e" and sel:
+                kind = st.get("docs", {}).get(sel[2], {}).get("type")
+                if kind and kind != "notebook":
+                    raise Fail(f"ctrl-e writes on notebooks only, and this is a {kind.upper() if len(kind) <= 4 else kind} "
+                               "(Enter opens it)")
                 ans = input("page to write on (a number; Enter for the last page; n for a new page): ").strip().lower()
                 if ans and ans != "n" and not ans.isdigit():
                     raise Fail("a page number, Enter or n")

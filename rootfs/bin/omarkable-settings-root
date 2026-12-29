@@ -31,6 +31,8 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                touch off)
         OMK_BAR_BACKGROUND     transparent | solid (Status bar: the wallpaper shows through, or the
                                theme's background color behind the bar)
+        OMK_BAR_BATTERY_PCT    on | off (the battery's percent in the status bar; always under 5 %)
+        OMK_BAR_LIGHT_PCT      on | off (the front light's percent in the status bar)
   omarkable-settings-root profile NAME         apply a power profile's system part: CPU governor and
                                                limits, Wi-Fi power save, Bluetooth off when unused
                                                (JSON report on stdout)
@@ -105,7 +107,8 @@ def allowed():
             "OMK_POWER_PROFILE": list(PROFILES), "OMK_AUTOSLEEP": ["5", "15", "30", "45", "60", "off", "10"],
             "OMK_SCALE": ["1.5", "1.75", "2"], "OMK_MENU_TEXT": ["small", "medium", "large"],
             "OMK_WAKE_NET": ["off", "on"], "OMK_PALM": ["auto", "on"],
-            "OMK_BAR_BACKGROUND": ["transparent", "solid"]}
+            "OMK_BAR_BACKGROUND": ["transparent", "solid"],
+            "OMK_BAR_BATTERY_PCT": ["on", "off"], "OMK_BAR_LIGHT_PCT": ["on", "off"]}
 
 
 # Settings whose value is a list rather than a choice: the whole value must match.
@@ -806,24 +809,84 @@ def cmd_sensor(args):
 OWN_LOCKS = {"omarkable", "omarkable-panel"}
 
 
-def epd_pmic_wait(limit_s=45):
+PMIC_BUDGET_S = 180  # the whole suspend: the panel's power-down timer may run three times (30 s each)
+PMIC_TRIES = 6
+
+
+def pmic_timer():
+    """The G2194's power-down timer in sysfs (milliseconds left), or None without one."""
+    import glob
+    return next(iter(glob.glob("/sys/bus/i2c/devices/*/vpdd_timeout_ms")), None)
+
+
+PMIC_FIRE_SLACK_S = 2.5  # the kernel fires a 30 s timer up to one wheel step (2.048 s at HZ 250) late
+
+
+def pmic_wakeup_source(timer):
+    """active_time_ms of the G2194's own wakeup source (named after its device, 1-0048), or None.
+    The driver relaxes it in the power-down timer's callback, so it reads 0 once the timer really
+    fired; vpdd_timeout_ms reads 0 already at the timer's expiry, while the driver still refuses."""
+    import glob
+    if not timer:
+        return None
+    name = os.path.basename(os.path.dirname(timer))
+    for w in sorted(glob.glob("/sys/class/wakeup/wakeup*")):
+        if read(os.path.join(w, "name")) == name:
+            return os.path.join(w, "active_time_ms")
+    return None
+
+
+def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None, seen=None):
     """Wait until the e-paper power IC has powered down. After every panel update reMarkable's
     engine keeps its rails up for the power-down delay (vpdd_length, 30 s), and the G2194 driver
     refuses to suspend until then ("Can't suspend, vpdd timer running", -EAGAIN). vpdd_timeout_ms
     reads the remaining time, the full delay while the panel updates, 0 once it is off.
-    Returns the seconds waited."""
-    import glob
-    f = next(iter(glob.glob("/sys/bus/i2c/devices/*/vpdd_timeout_ms")), None)
-    t0 = time.time()
-    while f and time.time() - t0 < limit_s:
+    The timer can start again on its own right as it runs out (on the tablet once, about 35 s after
+    the sleep request), so this follows it rather than giving up at a fixed time, and polls every
+    50 ms in its last second: a suspend written the moment it reads 0 can land before a re-arm.
+    rearms: a list that gets the seconds (since origin, the suspend's start; the call's start without
+    it) of each re-arm seen; was_off: the timer really read 0 at the end of the wait before (then a
+    refused suspend), so a running timer now is a re-arm too; seen: a dict that gets off=True when
+    this wait ended on the timer reading 0 (the caller's next was_off).
+    A 0 is not yet the end: the kernel runs the timer's callback up to one timer-wheel step after its
+    expiry (2.048 s for a 30 s timer at HZ 250) and the driver refuses until then (on the tablet every
+    sleep was refused once right at the 0 and went in 1.4 s later), so after the 0 this also waits,
+    at most PMIC_FIRE_SLACK_S, until the PMIC's wakeup source is released (the callback ran).
+    Never sleeps past limit_s. Returns the seconds waited, or None when limit_s ran out with the timer
+    still running."""
+    f = pmic_timer()
+    ws = pmic_wakeup_source(f)
+    t0 = time.monotonic()
+    base = t0 if origin is None else origin
+    prev = 0 if was_off else None
+    zero_at = None
+    while f:
         try:
             left = int(read(f, "0") or 0)
         except ValueError:
             break
         if left <= 0:
+            now = time.monotonic()
+            zero_at = now if zero_at is None else zero_at
+            try:
+                firing = ws is not None and int(read(ws, "0") or 0) > 0
+            except ValueError:
+                firing = False
+            if firing and now - zero_at < PMIC_FIRE_SLACK_S and now - t0 < limit_s:
+                time.sleep(min(0.02, max(0.0, limit_s - (now - t0))))
+                continue
+            if seen is not None:
+                seen["off"] = True
             break
-        time.sleep(min(2.0, left / 1000.0 + 0.2))
-    return round(time.time() - t0, 1)
+        zero_at = None
+        now = time.monotonic() - t0
+        if prev is not None and left > prev + 500 and rearms is not None:
+            rearms.append(round(time.monotonic() - base, 1))
+        prev = left
+        if now >= limit_s:
+            return None
+        time.sleep(min(0.05 if left <= 1000 else min(2.0, left / 1000.0 - 0.9), limit_s - now))
+    return round(time.monotonic() - t0, 1)
 
 
 def write_once(path, value):
@@ -858,24 +921,36 @@ def cmd_suspend(args):
         die("wake lock held, not suspending: %s" % " ".join(sorted(locks)), 4)
     if "mem" not in read("/sys/power/state").split():
         die("the kernel offers no suspend to RAM", 3)
-    waited = epd_pmic_wait()
-    subprocess.run(["sync"], timeout=30)
-    t0 = time.time()
-    tries, ok = 0, False
-    while tries < 4 and not ok:
-        tries += 1
+    subprocess.run(["sync"], timeout=30)  # before the wait: nothing between the timer's 0 and the write
+    start = time.monotonic()
+    tries, ok, waits, rearms, t0, off = 0, False, [], [], time.time(), False
+    while tries < PMIC_TRIES and not ok:
+        # Never write while the panel's power IC is still on: it refuses at once. After a refusal
+        # (the timer started again during the suspend) wait for its whole run again, not a fixed time.
+        seen = {}
+        waited = epd_pmic_wait(max(0.0, PMIC_BUDGET_S - (time.monotonic() - start)), rearms, was_off=off,
+                               origin=start, seen=seen)
+        off = seen.get("off", False)
+        waits.append(waited)
+        if waited is None:
+            break
         if set(read("/sys/power/wake_lock").split()) - OWN_LOCKS:
             die("a wake lock appeared, not suspending", 4)
+        tries += 1
         if wake_after:
             write("/sys/class/rtc/rtc0/wakealarm", "0")
             write("/sys/class/rtc/rtc0/wakealarm", "+%d" % wake_after)
+        t0 = time.time()
         ok = write_once("/sys/power/state", "mem")  # returns after the wake
         if not ok:
-            time.sleep(3)  # a device refused (the panel PMIC once more): try again
-            epd_pmic_wait(10)
+            time.sleep(1.0)  # another device refused, or the timer re-armed: look at the timer again
     if not ok:
+        if waits and waits[-1] is None:
+            die("suspend failed: the e-paper power IC stayed on for %d s (vpdd timer re-armed %d times), %d tries"
+                % (PMIC_BUDGET_S, len(rearms), tries), 1)
         die("suspend failed %d times (kernel log: PM: ... failed to suspend)" % tries, 1)
-    print(json.dumps({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waited, "tries": tries,
+    print(json.dumps({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waits[0], "pmic_waits": waits,
+                      "pmic_rearms": len(rearms), "pmic_rearm_at": rearms, "tries": tries,
                       "wakeup_irq": read("/sys/power/pm_wakeup_irq"), "mem_sleep": read("/sys/power/mem_sleep")}))
 
 

@@ -1,6 +1,6 @@
 // omarkable.localsend: LocalSend's receiver as an Omarchy bar panel. The bar shows the send glyph
-// and what omarkable-localsend status reports (off, a request waiting, a file arriving or just
-// received); a tap opens upstream's dropdown card (KeyboardPanel) with Accept and Decline while a
+// (dimmed while the receiver is off) and what omarkable-localsend status reports (a request waiting,
+// a file arriving or just received); a tap opens upstream's dropdown card (KeyboardPanel) with Accept and Decline while a
 // request waits, the receiver's switch, and a button for LocalSend's window (the terminal that sends
 // files and lists devices). Hidden when LocalSend is not installed (status prints nothing).
 // omarkable-localsend status lines: "LS off", "LS? <request>", "LS <- <file>", "LS msg <text>",
@@ -72,7 +72,9 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.glyph
-    labelText: vertical ? "" : root.off ? "off" : root.waiting ? "?" : root.receiving ? "..." : ""
+    // Off is the icon at upstream's dimmed opacity alone, no word beside it (the owner, 2026-12-29:
+    // "remove prefix/words, we just need icon opacity to be the indicator").
+    labelText: vertical ? "" : root.waiting ? "?" : root.receiving ? "..." : ""
     fontSize: root.labelPx
     dimmed: root.off
     tooltipText: ""

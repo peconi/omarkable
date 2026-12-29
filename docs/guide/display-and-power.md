@@ -47,7 +47,7 @@ Turning color on also switches the theme to its color variant: see [Themes](them
 The screen turns with the tablet, using its motion sensor.
 
 - **Rotation: Auto** (default) follows the tablet. **Locked** keeps the orientation the screen has at the moment you tap it.
-- **Folio keyboard: Keeps landscape** (default): while the Type Folio is attached, the screen stays in the keyboard's landscape orientation whatever the sensor says. Choose **Rotates too** to let it turn anyway.
+- **Folio keyboard: Rotates too** (default): the screen turns with the tablet also while the Type Folio is attached. Choose **Keeps landscape** to hold the keyboard's landscape orientation whatever the sensor says. A choice you made before stays.
 
 Touch and the Marker turn with the screen. A turn takes about two seconds and ends with one full-screen refresh. Lying flat on a table, the tablet keeps the orientation it had. While the pen is on the screen or near it, the screen waits and turns after you lift the pen.
 

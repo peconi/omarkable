@@ -132,19 +132,29 @@ sec("Remove: Package lists with pacman (upstream uses yay) and never offers the 
                                     "remove.service.ssh-agent", "remove.dictation")])
 sec("Update: two updates, each with its own row (docs/update.md). Omarchy is upstream's own row, unchanged:\n"
     "  // omarchy update, the supported way to update Omarchy and every system package (Arch Linux ARM and\n"
-    "  // Omarchy's packages from Omarchy's aarch64 mirrors). omarkable opens omarkable's update menu\n"
+    "  // Omarchy's packages from Omarchy's aarch64 mirrors). omarkable, right below it, opens omarkable's update menu\n"
     "  // (omarkable-update tui: check, changelog, update, channel, rollback) for omarkable's own files. No\n"
     "  // Packages row: a bare pacman -Syu is refused by Omarchy's update guard. Release channels rewrite\n"
     "  // pacman.conf (omarkable's menu picks the channel); firmware is reMarkable's; the drive password is\n"
     "  // Omarchy's disk encryption. Shell and Wi-Fi restart omarkable's bar and open the Network tab of Settings\n"
-    "  // (Omarchy's uses NetworkManager); Time and Bluetooth need their services.", [
-    ("update.omk-omarkable", {"icon": "\U000f06b0", "label": "omarkable", "aliases": ["omarkable", "update omarkable"],
-                              "important": True, "action": "omarkable-update tui"}),
+    "  // (Omarchy's uses NetworkManager); Time and Bluetooth need their services. The omarkable row takes the\n"
+    "  // id of Channel, the hidden row right after Omarchy, so it sits second (an extension's new ids come last).", [
+    # omarkable's own update, directly below upstream's Omarchy row at the top (the owner, 2026-12-29:
+    # "not at the end with a small weird icon"), with omarkable's mark from omarkable's icon font the way
+    # Omarchy's row shows Omarchy's logo (rootfs/fonts/omarkable.ttf, made by tools/make-icon-font.py).
+    # A new id would land at the end: upstream's MenuModel.js lists a submenu in the order ids first
+    # appear, upstream's file before the extension. So the row reuses the slot of Channel, the row right
+    # after Omarchy that the tablet hides (omarkable's own menu is where the channel is picked; Omarchy's
+    # Channel rows rewrite pacman.conf). Above Omarchy would take over upstream's update.omarchy itself.
+    ("update.channel", {"icon": "\U00100000", "iconFont": "omarkable", "label": "omarkable",
+                        "aliases": ["omarkable", "update omarkable"], "important": True,
+                        "action": "omarkable-update tui"}),
     ("update.time", row("update.time", when="systemctl is-enabled -q systemd-timesyncd")),
     ("update.process.shell", row("update.process.shell", action="omarkable-bar restart")),
     ("update.hardware.wifi", row("update.hardware.wifi", action="omarkable-grid wifi")),
     ("update.hardware.bluetooth", row("update.hardware.bluetooth", when="systemctl cat bluetooth.service")),
-] + [(i, {"when": HIDE}) for i in ("update.channel", "update.firmware", "update.password",
+] + [(i, {"when": HIDE}) for i in ("update.channel.stable", "update.channel.rc", "update.channel.edge",
+                                    "update.channel.dev", "update.firmware", "update.password",
                                     "update.process.hyprsunset", "update.config.hyprland",
                                     "update.config.hyprsunset", "update.config.dock", "update.hardware.audio",
                                     "update.hardware.trackpad")])

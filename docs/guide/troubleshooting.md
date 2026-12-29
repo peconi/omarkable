@@ -64,7 +64,7 @@ If it keeps happening, choose the crisp refresh level (Settings > Display & powe
 
 ## The screen turned the wrong way, or does not turn
 
-- With the Type Folio attached the screen stays in landscape on purpose. Settings > Display & power > Folio keyboard > Rotates too lets it turn.
+- With the Type Folio attached the screen stays in landscape only when Settings > Display & power > Folio keyboard is Keeps landscape; Rotates too (the default) lets it turn.
 - Settings > Display & power > Rotation: Locked keeps the screen as it is; tap Auto to follow the tablet again.
 - Lying flat on a table, the tablet cannot tell which way is up and keeps its orientation.
 

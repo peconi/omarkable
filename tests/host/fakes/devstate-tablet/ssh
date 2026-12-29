@@ -7,4 +7,13 @@ while [ $# -gt 0 ]; do
 done
 echo "ssh ${host:-none}" >>"${FAKE_LOG:?}"
 case ${host:-} in *nohost*) echo "ssh: connect to host $host port 22: Operation timed out" >&2; exit 255 ;; esac
+# FAKE_SSH_CUT=SUFFIX: a remote command ending in SUFFIX loses its connection after FAKE_SSH_CUT_BYTES
+# bytes of its output (the tablet's own stderr is lost with it)
+if [ -n "${FAKE_SSH_CUT:-}" ]; then
+  case "$*" in *"$FAKE_SSH_CUT")
+    env OMK_DEVSTATE_ROOT="${FAKE_TABLET_ROOT:?}" OMK_DEVSTATE_SETTLE=0 PATH="${FAKE_TABLET_BIN:?}:$PATH" bash -c "$*" 2>/dev/null |
+      head -c "${FAKE_SSH_CUT_BYTES:-100}"
+    exit 255 ;;
+  esac
+fi
 exec env OMK_DEVSTATE_ROOT="${FAKE_TABLET_ROOT:?}" OMK_DEVSTATE_SETTLE=0 PATH="${FAKE_TABLET_BIN:?}:$PATH" bash -c "$*"

@@ -15,7 +15,15 @@
 #   --remote NAME     the public remote in that checkout (default: public)
 #   --branch NAME     the public branch (default: main)
 #   --name NAME       the subject's name (default: the public repository's name from the remote URL)
-#   --version VER     the subject's version (default: v<TRAIN>.<N> when the tree has tools/version.sh)
+#   --version VER     the release's version (default: v<TRAIN>.<N> when the tree has tools/version.sh,
+#                     N the build number the published tree's tools/version.sh gives)
+#   --tag TAG         the release tag (default: VER, so v1.0.870)
+#   --title TITLE     the release title and the commit's subject (default: "<name> 1.0.870" for a
+#                     v<TRAIN>.<N> version, "<name> VER" for any other, such as the kernel's v6.12.49-omkN)
+#   --release         also create the GitHub release (the default for a v<TRAIN>.<N> version)
+#   --no-release      push only (the default for a given --version, such as the kernel's)
+#   --gh-repo O/R     the GitHub repository of the release (default $OMK_PUBLISH_GH_REPO, else from the
+#                     public remote's URL); gh is $OMK_PUBLISH_GH, else gh
 #   --changelog FILE  the commit body, a short changelog (default: the development commit subjects since
 #                     the last publish, one "- " line each, shown in the dry run for review)
 #   --scanner PATH    the maintainers' leak scanner, run over the candidate with every pass (history,
@@ -29,6 +37,11 @@
 # NBASE: tools/version.sh counts commits (N in vTRAIN.N), and the public history has far fewer than the
 # development one. When the tree's tools/version.sh reads NBASE, the published tree gets an NBASE that
 # makes the public N equal the development N of the same source, and never lower than the public main's.
+# A release IS a build: its tag is v<TRAIN>.<N> (v1.0.870), N the build number every tablet shows
+# (omarkable 1.0.870), and the tag must be above every numbered release tag of the public remote and
+# GitHub's Latest in version order (v1.0.870 is above the beta's v1.0.7; v1.0.10 is above v1.0.9).
+# With --execute the push comes first, then `gh release create TAG --target COMMIT --latest` with the
+# changelog as its notes (the tag is made on GitHub; no second git push).
 # Exit: 0 clean dry run or pushed; 1 refused (a scan finding or a failed check); 2 usage or setup error.
 # MIT License, part of omarkable (https://github.com/peconi/omarkable).
 
@@ -44,20 +57,24 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 CMD=publish
 case ${1:-} in publish | incoming) CMD=$1; shift ;; esac
 REPO="" REF=main REMOTE=public BRANCH=main NAME="" VERSION="" CHANGELOG="" SCANNER=${OMK_PUBLISH_SCANNER:-}
-SCAN_OPTS="" INITIAL=0 EXECUTE=0 KEEP=""
+SCAN_OPTS="" INITIAL=0 EXECUTE=0 KEEP="" TAG="" TITLE="" RELEASE="" GHREPO=${OMK_PUBLISH_GH_REPO:-} GH=${OMK_PUBLISH_GH:-gh}
 while [ $# -gt 0 ]; do
   case $1 in
-    --repo | --ref | --remote | --branch | --name | --version | --changelog | --scanner | --scan-opts | --keep)
+    --repo | --ref | --remote | --branch | --name | --version | --changelog | --scanner | --scan-opts | --keep | \
+      --tag | --title | --gh-repo)
       [ $# -ge 2 ] || die "$1 needs a value"
       case $1 in
+        --tag) TAG=$2 ;; --title) TITLE=$2 ;; --gh-repo) GHREPO=$2 ;;
         --repo) REPO=$2 ;; --ref) REF=$2 ;; --remote) REMOTE=$2 ;; --branch) BRANCH=$2 ;; --name) NAME=$2 ;;
         --version) VERSION=$2 ;; --changelog) CHANGELOG=$2 ;; --scanner) SCANNER=$2 ;; --scan-opts) SCAN_OPTS=$2 ;;
         --keep) KEEP=$2 ;;
       esac
       shift ;;
     --initial) INITIAL=1 ;;
+    --release) RELEASE=1 ;;
+    --no-release) RELEASE=0 ;;
     --execute) EXECUTE=1 ;;
-    -h | --help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -148,15 +165,54 @@ if [ -n "$vs" ] && g cat-file blob "$vs" | grep -q NBASE; then
   rm -f "$idx"
   okl "NBASE=$NBASE_NEW: the public N is $PUBN (development N $devn, public main's N $pubn)"
 fi
+# the notes part of a by-hand release command: the changelog file given, else none (gh release edit adds them)
+notes_hint() { if [ -n "$CHANGELOG" ] && [ -f "$CHANGELOG" ]; then printf -- '--notes-file %s' "$CHANGELOG"; else printf -- "--notes ''"; fi; }
+if [ -z "$GHREPO" ]; then
+  case $url in *github.com[:/]*) GHREPO=${url#*github.com[:/]}; GHREPO=${GHREPO%.git} ;; esac
+fi
 if [ -n "$PUB" ] && [ "$PTREE" = "$(g rev-parse "$PUB^{tree}")" ]; then
+  # an earlier run pushed this tree but its GitHub release failed: say so instead of "nothing to do"
+  # until the tag exists (made by hand, as that run said), never silently
+  ptag=$(g config --get "publish.$REMOTE.pendingRelease" 2>/dev/null || true)
+  if [ -n "$ptag" ] && [ "$(g config --get "publish.$REMOTE.pendingTarget" 2>/dev/null)" = "$(g rev-parse "$PUB")" ]; then
+    if [ -n "$(g ls-remote --tags "$REMOTE" "refs/tags/$ptag" 2>/dev/null)" ]; then
+      g config --unset "publish.$REMOTE.pendingRelease"; g config --unset "publish.$REMOTE.pendingTarget"
+      g config "publish.$REMOTE.lastTag" "$ptag"
+    else
+      say "the public $BRANCH ($(g rev-parse --short=7 "$PUB")) holds this tree, but its GitHub release $ptag was never created"
+      say "create it by hand: $GH release create $ptag --target $(g rev-parse "$PUB") $(notes_hint) --latest${GHREPO:+ -R $GHREPO}"
+      exit 1
+    fi
+  fi
   say "nothing to publish: the public $BRANCH ($(g rev-parse --short=7 "$PUB")) already holds this tree"
   exit 0
 fi
+AUTO=0
 if [ -z "$VERSION" ] && [ -n "$PUBN" ]; then
   train=$(g cat-file blob "$(blob_of "$SRC" TRAIN || echo none)" 2>/dev/null | tr -d ' \t\r\n')
-  [ -n "$train" ] && VERSION=v$train.$PUBN
+  [ -n "$train" ] && VERSION=v$train.$PUBN AUTO=1
 fi
 [ -n "$VERSION" ] || die "no version (--version VER): the tree has no tools/version.sh with NBASE and TRAIN"
+# The release: a product version (v<TRAIN>.<N>) is tagged as it is and shown without its v
+# ("omarkable 1.0.870", what the tablet shows); any other given version keeps its name.
+[ -n "$RELEASE" ] || RELEASE=$AUTO
+[ -n "$TAG" ] || TAG=$VERSION
+SHOWN=$VERSION
+case ${VERSION#v} in [0-9]*.[0-9]*.[0-9]*) case ${VERSION#v} in *[!0-9.]*) ;; *) SHOWN=${VERSION#v} ;; esac ;; esac
+[ -n "$TITLE" ] || TITLE="$NAME $SHOWN"
+
+# vkey TAG: a key that sorts numbered tags in version order as plain strings (v1.0.870 above v1.0.7,
+# v1.0.10 above v1.0.9); exit 1 for a tag that is not v and up to four numbers.
+vkey() {
+  local t=${1#v} k="" p i
+  case $t in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+  local IFS=.
+  # shellcheck disable=SC2206  # split on dots on purpose
+  local parts=($t)
+  [ ${#parts[@]} -ge 2 ] && [ ${#parts[@]} -le 4 ] || return 1
+  for i in 0 1 2 3; do p=${parts[$i]:-0}; k="$k$(printf '%012d' "$((10#$p))")."; done
+  printf '%s\n' "$k"
+}
 
 # the message: "<name> <version>", then the changelog
 last=$(g config --get "publish.$REMOTE.lastSource" 2>/dev/null || true)
@@ -172,9 +228,39 @@ elif [ -n "$last" ] && g merge-base --is-ancestor "$last" "$SRC" 2>/dev/null; th
 else
   printf '%s\n' "- the first publish of this source (no earlier publish recorded in this checkout)" > "$T/body"
 fi
-{ printf '%s %s\n\n' "$NAME" "$VERSION"; cat "$T/body"; } > "$T/msg"
+{ printf '%s\n\n' "$TITLE"; cat "$T/body"; } > "$T/msg"
 if grep -q -i -E 'co-authored|generated (with|by)|claude|anthropic|openai|codex|chatgpt|copilot|cerebras|hermes' "$T/msg"; then
   bad "the commit message carries an AI attribution or a tool name: edit the changelog (--changelog FILE)"
+fi
+
+# the release tag: numbered, and above every numbered release (the public remote's tags and GitHub's Latest)
+if [ "$RELEASE" = 1 ]; then
+  if ! newk=$(vkey "$TAG"); then
+    bad "the release tag $TAG is not a numbered version (v<TRAIN>.<N>)"
+  else
+    best="" bestk="" from=""
+    for t in $(g ls-remote --tags "$REMOTE" 2>/dev/null | awk '{ r = $2; sub("^refs/tags/", "", r); if (r !~ /[\^]/) print r }'); do
+      k=$(vkey "$t") || continue
+      if [[ $k > $bestk ]]; then best=$t bestk=$k from="a tag of $REMOTE"; fi
+    done
+    [ -n "$GHREPO" ] || bad "no GitHub repository for the release (--gh-repo OWNER/REPO)"
+    if [ -n "$GHREPO" ]; then
+      if ghl=$("$GH" api "repos/$GHREPO/releases/latest" --jq .tag_name 2> "$T/gh.err"); then
+        ghl=$(printf '%s' "$ghl" | tr -d ' \r\n')
+        if k=$(vkey "$ghl") && [[ $k > $bestk ]]; then best=$ghl bestk=$k from="GitHub's Latest release"; fi
+      elif ! grep -q -E 'Not Found|404' "$T/gh.err"; then
+        bad "cannot read GitHub's latest release of $GHREPO ($GH api): $(tr '\n' ' ' < "$T/gh.err" | cut -c1-200)"
+      fi
+    fi
+    if [ -n "$best" ] && ! [[ $newk > $bestk ]]; then
+      bad "the release tag $TAG is not above the latest release $best ($from): release numbers only go up"
+    elif [ -n "$best" ]; then
+      okl "the release tag $TAG is above the latest release $best ($from), in version order"
+    else
+      okl "the release tag $TAG is the first numbered release"
+    fi
+  fi
+  say "release: tag $TAG, title \"$TITLE\" (GitHub $GHREPO, marked Latest, the changelog as its notes)"
 fi
 
 # the commit: the publishing identity, the development commit's time (the same input gives the same id)
@@ -217,7 +303,7 @@ case $rc in
 esac
 
 say ""
-say "commit $NEW  $NAME $VERSION$([ -n "$PUB" ] && echo " (parent $(g rev-parse --short=7 "$PUB"))")"
+say "commit $NEW  $TITLE$([ -n "$PUB" ] && echo " (parent $(g rev-parse --short=7 "$PUB"))")"
 sed 's/^/  | /' "$T/msg"
 [ -n "$KEEP" ] && { mkdir -p "$KEEP" && cp -R "$T/cand" "$KEEP/" && say "candidate kept in $KEEP/cand"; }
 if [ "$FAILS" != 0 ]; then say "REFUSED: $FAILS failed check(s); nothing was pushed"; exit 1; fi
@@ -229,4 +315,17 @@ g push -q "$REMOTE" "$NEW:refs/heads/$BRANCH" || { say "push refused (did the pu
 g config "publish.$REMOTE.lastSource" "$SRC"
 g config "publish.$REMOTE.lastPublic" "$NEW"
 g fetch -q --no-tags "$REMOTE" "refs/heads/$BRANCH" 2>/dev/null
-say "published: $url $BRANCH is now $(g rev-parse --short=7 "$NEW") ($NAME $VERSION)"
+say "published: $url $BRANCH is now $(g rev-parse --short=7 "$NEW") ($TITLE)"
+[ "$RELEASE" = 1 ] || exit 0
+# The tag and the GitHub release on the commit just pushed (the tag is made on GitHub: no second push).
+if "$GH" release create "$TAG" --target "$NEW" --title "$TITLE" --notes-file "$T/body" --latest -R "$GHREPO" > "$T/gh.out" 2>&1; then
+  g config "publish.$REMOTE.lastTag" "$TAG"
+  g config --unset "publish.$REMOTE.pendingRelease" 2>/dev/null || true
+  g config --unset "publish.$REMOTE.pendingTarget" 2>/dev/null || true
+  say "released: $TAG \"$TITLE\" $(tail -n 1 "$T/gh.out")"
+else
+  g config "publish.$REMOTE.pendingRelease" "$TAG"; g config "publish.$REMOTE.pendingTarget" "$NEW"
+  say "the push is done, but the GitHub release failed: $(tail -n 3 "$T/gh.out" | tr '\n' ' ')"
+  say "create it by hand: $GH release create $TAG --target $NEW --title \"$TITLE\" $(notes_hint) --latest -R $GHREPO"
+  exit 1
+fi

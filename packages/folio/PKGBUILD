@@ -1,0 +1,73 @@
+# omarkable's TEMPORARY rebuild of Omarchy's folio 0.8.7-1 with the open upstream pull request
+# omacom/folio#660 (head 2cc2f9d, "Make taps and swipes work on a touchscreen") applied, so a finger
+# tap in Files selects instead of opening the right-click menu (omacom/folio#658). Approved by the
+# owner as a temporary exception (2026-12-29) until Omarchy's folio carries the fix; how it is
+# installed and dropped: docs/app-integration.md (the Folio row) and rootfs/bin/omarkable-folio-patch.
+#
+# Upstream's PKGBUILD (omacom/omarchy-pkgs pkgbuilds/folio/PKGBUILD at 10fc93d65c), changed only
+# where marked "omk". Folio is MIT licensed (its LICENSE is installed by its own cmake rules).
+# Maintainer of the original: David Heinemeier Hansson <david@hey.com>
+
+pkgname=folio
+pkgver=0.8.7
+# omk: was 1. makepkg takes only integer[.integer]; 1.1 sorts after upstream's 0.8.7-1 and before
+# any 0.8.7-2 or 0.8.8, so the next upstream build replaces this one in a normal `omarchy update`.
+pkgrel=1.1
+# omk: the description names the patch
+pkgdesc="Files: Omarchy's file manager, quiet, keyboard-first and following the theme (omarkable: temporary touch fix omacom/folio#660)"
+arch=('x86_64' 'aarch64')
+url='https://github.com/omacom/folio'
+license=('MIT')
+options=('!debug')
+depends=(
+  'glib2'
+  'hicolor-icon-theme'
+  'libarchive'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-imageformats'
+  'qt6-multimedia'
+  'qt6-svg'
+  'qt6-wayland'
+  'xdg-utils'
+  'zlib'
+)
+optdepends=(
+  'qt6-webengine: PDF previews (Qt PDF)'
+  'ffmpegthumbnailer: video thumbnails'
+  'papers: PDF thumbnails'
+  'poppler: PDF thumbnails without Papers'
+  'glycin: HEIC, JPEG XL and other image thumbnails'
+  'gvfs: browsing tailnet machines over SFTP'
+  'tailscale: listing tailnet machines and Taildrop'
+  'jq: the Tailscale plugin, which reads tailscale status with it'
+  'dropbox-cli: Dropbox sync status and share links'
+  'localsend: sharing with nearby devices'
+  'xdg-terminal-exec: Open Terminal Here'
+)
+makedepends=('cmake' 'gcc' 'make')
+checkdepends=('jq' 'poppler')
+# omk: the pull request's diff, byte for byte as GitHub serves it
+# (gh api repos/omacom/folio/pulls/660 -H 'Accept: application/vnd.github.v3.diff')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        'folio-pr660-2cc2f9d.patch')
+sha256sums=('a86ef55981056b302e5bf60cf2070c68ebd974c3077f47fd0e39a6c343278970'
+            'fe09990ecc3b92196b3188a02303ff20473880f8c8125ee2e6c9e248ccf4bc9f')
+
+# omk: apply the pull request
+prepare() {
+  cd "$srcdir/$pkgname-$pkgver"
+  patch -Np1 -i "$srcdir/folio-pr660-2cc2f9d.patch"
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./bin/build
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  # Folio's own install rules: the binary, desktop files, portal, icon,
+  # licence, docs and plugins, their commands still executable.
+  DESTDIR="$pkgdir" cmake --install build
+}

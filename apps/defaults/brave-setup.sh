@@ -19,11 +19,26 @@
 #      no sudo). Every theme switch repeats this: omarchy-theme-set runs omarchy-theme-set-browser.
 #   6. omarchy-lifecycle-dispatch post-install brave, as the user (a no-op on omarkable's platform)
 # device/tests/test-app-defaults.py (BraveIntegration) checks upstream's step list against this file.
+# Then omarkable's own step:
+#   7. the 1Password extension, ready the first time Brave opens (owner, 2026-12-29: downloading it in Brave
+#      takes a long time on the tablet). Its CRX comes from Google's Chrome Web Store update service at install
+#      time (never shipped: packages/proprietary.txt), is checked as Chromium checks a CRX (crx3-verify.py:
+#      the 1Password id, its developer signature and the Web Store's publisher signature), and is offered to
+#      Brave through an external-extensions file, so Brave installs it from the local file at its first start
+#      (about 7 s on the tablet instead of minutes of download) as a normal extension the user can remove
+#      (removed, it stays removed). A profile that already has the extension, and no file of ours yet (the
+#      user installed it himself), keeps its Brave as it is: nothing is written. Without a download (configs
+#      only, the image's leave-out, offline) the file names the Web Store's update URL instead, so Brave fetches
+#      it itself; the next full run puts the local CRX in. The file is never removed once written: Brave would
+#      uninstall an extension its external provider no longer lists.
 #
-# Environment: OMK_USER (omk), OMARCHY_PATH (/usr/share/omarchy), OMK_DRY_RUN=1 (print the plan, change nothing)
-# Test hooks: OMK_BRAVE_AS_CALLER=1 (the user steps run as the caller, in the caller's HOME, without root);
+# Environment: OMK_USER (omk), OMARCHY_PATH (/usr/share/omarchy), OMK_DRY_RUN=1 (print the plan, change nothing),
+# OMK_APP_CONFIGS_ONLY=1 (no download), OMK_LEAVE_OUT (names of packages/proprietary.txt an image leaves out)
+# Test hooks: OMK_BRAVE_AS_CALLER=1 (the user steps run as the caller, in the caller's HOME, without root;
+# then also OMK_BRAVE_EXT_ROOT, a scratch root for step 7's system paths, and OMK_CRX_PUBLISHER_SHA256);
 # OMARCHY_OPT_PATH (upstream's own: where brave-bin and WidevineCdm live, default /opt)
 set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 
 U=${OMK_USER:-omk}
 OP=${OMARCHY_PATH:-/usr/share/omarchy}
@@ -59,7 +74,7 @@ PREFS=$UH/.config/BraveSoftware/Brave-Browser/Default/Preferences
 THEME=$UH/.local/state/omarchy/current/theme/chromium.theme
 
 if [ "$DRY" = 1 ]; then
-  log "dry run: would set Brave up as omarchy-install-browser brave does: $POLICY_DIR, $CONF (upstream's flags and omarkable's), a new profile's title bar, the theme color"
+  log "dry run: would set Brave up as omarchy-install-browser brave does: $POLICY_DIR, $CONF (upstream's flags and omarkable's), a new profile's title bar, the theme color; the 1Password extension ready at Brave's first start (/usr/share/chromium/extensions)"
   exit 0
 fi
 
@@ -118,3 +133,69 @@ else log "warning: omarchy-theme-set-browser-policy ${hex#\#} failed"; fi
 # 6. the platform's post-install hook
 as_user omarchy-lifecycle-dispatch post-install brave || log "warning: omarchy-lifecycle-dispatch post-install brave failed"
 log "Brave set up as omarchy-install-browser brave does, with omarkable's flags"
+
+# 7. the 1Password extension from a local, verified CRX (see the header)
+XR=''
+if [ "${OMK_BRAVE_AS_CALLER:-0}" = 1 ]; then
+  # the test mode never writes the system paths: only into the scratch root it names
+  [ -n "${OMK_BRAVE_EXT_ROOT:-}" ] || { log "1password extension: test mode without OMK_BRAVE_EXT_ROOT: skipped"; exit 0; }
+  XR=$OMK_BRAVE_EXT_ROOT
+else
+  unset OMK_CRX_PUBLISHER_SHA256
+fi
+EXT_ID=aeblfdkhhhdcdjpifhhbdiojplfjncoa   # 1Password's Chrome Web Store id (support.1password.com, the store page)
+EXT_DIR=$XR/usr/share/chromium/extensions # Brave reads external-extension files here (the path is in its binary)
+CRX_DIR=$XR/usr/local/lib/omarkable/brave-extensions
+CRX=$CRX_DIR/$EXT_ID.crx
+EXT_JSON=$EXT_DIR/$EXT_ID.json
+WEBSTORE=https://clients2.google.com/service/update2/crx
+# A run stopped mid-download or mid-write (a killed install, Ctrl+C) leaves no partial CRX (18 MB on the
+# small system slot) or half-written file in the system paths.
+ext_cleanup() { rm -f "$CRX.omk-dl" "$EXT_JSON.omk-new" 2>/dev/null || true; }
+trap ext_cleanup EXIT
+trap 'ext_cleanup; trap - EXIT; exit 129' HUP
+trap 'ext_cleanup; trap - EXIT; exit 130' INT
+trap 'ext_cleanup; trap - EXIT; exit 143' TERM
+write_json() { # TEXT: the external-extensions file, atomically, root's and readable
+  mkdir -p "$EXT_DIR" && chmod 0755 "$EXT_DIR"
+  printf '%s\n' "$1" > "$EXT_JSON.omk-new" && chmod 0644 "$EXT_JSON.omk-new" && mv -f "$EXT_JSON.omk-new" "$EXT_JSON"
+}
+ext_fetch() { # download the CRX from the Web Store, verify it, install it; print its version
+  local maj tmp out
+  maj=$(timeout 30 "$OPT/brave-bin/brave" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1) || maj=''
+  case $maj in '' | *[!0-9]*) maj=159 ;; esac
+  mkdir -p "$CRX_DIR" && chmod 0755 "$CRX_DIR"
+  tmp=$CRX.omk-dl
+  rm -f "$tmp"
+  if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 1800 -o "$tmp" \
+      "$WEBSTORE?response=redirect&os=linux&arch=arm64&os_arch=aarch64&prod=chromiumcrx&prodchannel=stable&prodversion=$maj.0.0.0&acceptformat=crx3&x=id%3D$EXT_ID%26installsource%3Dondemand%26uc"; then
+    rm -f "$tmp"; log "1password extension: the download from the Chrome Web Store failed"; return 1
+  fi
+  if ! out=$(python3 "$HERE/crx3-verify.py" "$tmp" "$EXT_ID"); then
+    rm -f "$tmp"; log "1password extension: the downloaded CRX failed its check, not used"; return 1
+  fi
+  chmod 0644 "$tmp" && mv -f "$tmp" "$CRX" || { rm -f "$tmp"; log "1password extension: could not put the CRX in place"; return 1; }
+  printf '%s\n' "${out#* }"
+}
+has_ext() { # the session user's Brave profiles (any of them) already hold the extension
+  local d
+  for d in "$UH"/.config/BraveSoftware/Brave-Browser/*/Extensions/"$EXT_ID"; do [ -d "$d" ] && return 0; done
+  return 1
+}
+leave=0
+for n in ${OMK_LEAVE_OUT:-}; do [ "$n" = "$EXT_ID.crx" ] && leave=1; done
+if [ ! -e "$EXT_JSON" ] && has_ext; then
+  log "1password extension: the user's Brave already has it (installed by him): his Brave stays as it is"
+elif grep -qF "\"external_crx\": \"${CRX#"$XR"}\"" "$EXT_JSON" 2>/dev/null && [ -f "$CRX" ]; then
+  log "1password extension: Brave installs it from $CRX (kept)"
+elif [ "$leave" = 1 ] || [ "${OMK_APP_CONFIGS_ONLY:-0}" = 1 ] || ! ver=$(ext_fetch); then
+  [ "$leave" = 1 ] && log "1password extension: left out of this image (installed on the tablet by omarkable-left-out)"
+  [ "${OMK_APP_CONFIGS_ONLY:-0}" = 1 ] && log "configs only: skipped the 1password extension download (run apps/defaults/install.sh as root, online, for it)"
+  if [ ! -e "$EXT_JSON" ]; then
+    write_json "{\"external_update_url\": \"$WEBSTORE\"}"
+    log "1password extension: Brave fetches it from the Chrome Web Store at its next start ($EXT_JSON)"
+  fi
+else
+  write_json "{\"external_crx\": \"${CRX#"$XR"}\", \"external_version\": \"$ver\"}"
+  log "1password extension $ver: verified, Brave installs it from $CRX at its next start"
+fi

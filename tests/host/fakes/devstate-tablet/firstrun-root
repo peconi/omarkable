@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fake omarkable-firstrun-root for tests/host/test-devstate-all.sh: status, reset and pin on the fake
+# tablet ($OMK_DEVSTATE_ROOT), shaped like the real helper's output. pin writes a new hash, the session
+# user's shadow line (chpasswd) and the sudoers rule, as the real one does with OMK_FIRSTRUN_SYSTEM=1.
+R=${OMK_DEVSTATE_ROOT:?}
+S=$R/var/lib/omarkable/state
+echo "firstrun-root $*" >>"${FAKE_LOG:?}"
+case $1 in
+  status)
+    if [ -f "$S/pin.hash" ]; then k=$(cut -d' ' -f1 "$S/pin.hash"); elif [ -f "$S/pin.reset" ]; then k=reset; else k=none; fi
+    n=0 w=0
+    if [ -f "$S/lock.failures" ]; then n=$(cut -d' ' -f1 "$S/lock.failures"); w=60; fi
+    printf 'kind=%s\ndone=1\nwait=%s\nfailures=%s\n' "$k" "$w" "$n" ;;
+  reset)
+    [ -f "$S/pin.hash" ] || { echo result=none; exit 2; }
+    mv "$S/pin.hash" "$S/pin.hash.undo" && echo "reset pin now" >"$S/pin.reset" && rm -f "$S/lock.failures"
+    echo "reset (root)" >>"$S/logs/pin.log"
+    printf 'result=ok\nkind=pin\n' ;;
+  pin)
+    secret=$(sed -n 's/^secret=//p')
+    [ -f "$S/pin.hash" ] && { echo result=needold; exit 4; }
+    case ${FAKE_PIN_FAIL:-0} in 1) echo result=failed; exit 1 ;; esac
+    h=$(printf '%s' "$secret" | cksum | cut -d' ' -f1)
+    printf 'pin $6$fakesalt$%s\n' "$h" >"$S/pin.hash" && chmod 600 "$S/pin.hash"
+    rm -f "$S/pin.reset" "$S/pin.hash.undo" "$S/lock.failures"
+    sed 's/^omk:[^:]*:/omk:$6$fakesalt$'"$h"':/' "$R/etc/shadow" >"$R/etc/.shadow.fake" && mv "$R/etc/.shadow.fake" "$R/etc/shadow"
+    printf 'omk ALL=(ALL) ALL\n' >"$R/etc/sudoers.d/20-omarkable-firstrun"
+    echo result=ok ;;
+  *) echo "fake firstrun-root: $1?" >&2; exit 2 ;;
+esac

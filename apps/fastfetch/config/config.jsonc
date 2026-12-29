@@ -142,6 +142,13 @@
     },
     {
       "type": "command",
+      "key": "│ ├󰜘 Build",
+      "text": "/usr/local/bin/omarkable-sysinfo build",
+      "useOutput": "stdout",
+      "keyColor": "blue"
+    },
+    {
+      "type": "command",
       "key": "│ ├󰌨 Mode",
       "text": "/usr/local/bin/omarkable-sysinfo mode",
       "useOutput": "stdout",

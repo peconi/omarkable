@@ -191,6 +191,21 @@ getent group rfkill >/dev/null && usermod -aG rfkill "$U"
 # "!$6$...", and with the PIN rule in place no password opened sudo any more. Lock only a password that
 # was never set (an empty field: a login without a password); "!" or "*" is already no login. A PIN hash
 # an older build locked that way is unlocked again while the PIN rule asks for it.
+# Names: a booted full-mode root resolves through systemd-resolved's stub (127.0.0.53), which follows
+# the network the tablet is on. A plain copy of resolved's uplink list in /etc/resolv.conf (the
+# installer's chroot copy, left behind by an install from a base image) names the name servers of the
+# network the tablet was installed on; programs that read the file themselves (rmapi, every static Go
+# program) then fail on any other network: "dial tcp: lookup ...: i/o timeout" off the owner's home
+# Wi-Fi on 2026-12-29 while the browser worked. Only a copy carrying resolved's own header is
+# replaced, and only while resolved's stub exists (the booted root, never an install chroot).
+resolv_stub_link() { # ETC-DIR STUB-FILE
+  [ -e "$2" ] && [ -f "$1/resolv.conf" ] && [ ! -L "$1/resolv.conf" ] || return 0
+  grep -q 'man:systemd-resolved' "$1/resolv.conf" || return 0
+  ln -sfn ../run/systemd/resolve/stub-resolv.conf "$1/.resolv.conf.omk" && mv -f "$1/.resolv.conf.omk" "$1/resolv.conf" \
+    && echo "resolv.conf: a stale copy of another network's name servers replaced by systemd-resolved's stub"
+}
+is_full_root && resolv_stub_link /etc /run/systemd/resolve/stub-resolv.conf
+
 session_user_password() { # USER SHADOW PIN-RULE
   local pw
   pw=$(awk -F: -v u="$1" '$1 == u { print $2; exit }' "$2")
@@ -221,6 +236,11 @@ EOF
 
 # 6. System-wide e-ink defaults (ours, replaced on every install).
 install -D -m 0644 "$S/config/fontconfig/local.conf" /etc/fonts/local.conf
+# omarkable's icon font: omarkable's mark at U+100000, family "omarkable", which the Omarchy menu's
+# Update > omarkable row names in iconFont the way upstream's Omarchy row names its own logo font
+# (tools/make-icon-font.py). fc-cache so the shell finds it at its next start without a full rescan.
+install -D -m 0644 "$S/fonts/omarkable.ttf" /usr/share/fonts/omarkable/omarkable.ttf
+command -v fc-cache >/dev/null && { fc-cache -s /usr/share/fonts/omarkable >/dev/null 2>&1 || true; }
 install -D -m 0644 "$S/config/gtk-3.0/settings.ini" /etc/gtk-3.0/settings.ini
 # zathura (out of the default set, kept where it is installed): a white page surround and black on
 # white bars instead of its near-black defaults; a user's ~/.config/zathura/zathurarc comes after it.
@@ -250,6 +270,9 @@ install -D -m 0644 "$S/config/pacman/zz-omarkable-os-release.hook" /etc/pacman.d
 # Omarchy's backgrounds converted for the panel ahead of time after the picture package changes
 # (omarkable-theme backgrounds kick: a detached prebuild as the session user; docs/rootfs.md "Backgrounds").
 install -D -m 0644 "$S/config/pacman/zz-omarkable-backgrounds.hook" /etc/pacman.d/hooks/zz-omarkable-backgrounds.hook
+# Folio's TEMPORARY touch patch (omacom/folio#660): after folio changes, omarkable-folio-patch re-checks
+# it (drops it once folio is newer or carries the fix; docs/app-integration.md, the Folio row).
+install -D -m 0644 "$S/config/pacman/zz-omarkable-folio-patch.hook" /etc/pacman.d/hooks/zz-omarkable-folio-patch.hook
 # Omarchy's own boot hooks rebuild an initramfs and boot images for Omarchy's bootloaders after
 # upgrades. omarkable boots reMarkable's kernel from the stock fitImage (full mode) or none at all
 # (light mode): switch them off with /dev/null links of the same name (pacman's documented override).

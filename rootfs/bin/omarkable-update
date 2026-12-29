@@ -99,6 +99,9 @@ ver_sha() { # vT.N-SHA[-dirty] -> SHA
   local s=${1#*-}
   echo "${s%-dirty}"
 }
+ver_short() { # vT.N-SHA[-dirty] -> T.N, the number users see (omarkable 1.0.870); anything else as it is
+  case $1 in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f]*) local v=${1%%-*}; echo "${v#v}" ;; *) echo "$1" ;; esac
+}
 ver_ok() { case $1 in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) return 0 ;; esac; return 1; }
 ver_num() { # vT1.T2.N-SHA -> "T1 T2 N" (the train and the commit count), or exit 1
   local v=${1%%-*} a b n
@@ -553,7 +556,7 @@ cmd_check() { # [--quiet] [--auto]
   channel_relation "$inst"
   if [ "$REL" = same ]; then
     kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=current" "LAST_CHECK_CHANNEL=$ch" "AVAILABLE=" "AVAILABLE_SHA="
-    [ "$quiet" = 1 ] || echo "up to date: $inst (channel $ch)"
+    [ "$quiet" = 1 ] || echo "up to date: omarkable $(ver_short "$inst") (channel $ch)"
     return 1
   fi
   if [ "$REL" != newer ]; then
@@ -564,7 +567,7 @@ cmd_check() { # [--quiet] [--auto]
   fi
   kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=available" "LAST_CHECK_CHANNEL=$ch" \
     "AVAILABLE=$NEW_VER" "AVAILABLE_SHA=$NEW_SHA"
-  [ "$quiet" = 1 ] || echo "update available: $inst -> $NEW_VER (channel $ch)"
+  [ "$quiet" = 1 ] || echo "update available: $(ver_short "$inst") -> $(ver_short "$NEW_VER") (channel $ch)"
   return 0
 }
 
@@ -608,15 +611,18 @@ cmd_apply() {
       "AVAILABLE=$([ "$res" = available ] && echo "$NEW_VER")" "AVAILABLE_SHA=$([ "$res" = available ] && echo "$NEW_SHA")"
     # An older head is installed only when asked for by name (--channel) or with --reinstall.
     if [ "$res" = ahead ] && [ "$ch_given" = 0 ] && [ "$reinstall" = 0 ]; then
-      echo "Installed: $inst"
-      echo "Channel:   $NEW_VER ($FROM_DESC)"
+      echo "Installed: omarkable $(ver_short "$inst")"
+      echo "Channel:   omarkable $(ver_short "$NEW_VER") ($FROM_DESC)"
+      echo "Details:   $inst, $NEW_VER"
       explain_not_newer "$inst" "$ch"
       rm -rf "$UPD/incoming.d"
       return 0
     fi
   fi
-  echo "Installed: $inst"
-  echo "New:       $NEW_VER ($FROM_DESC)"
+  # The short display (omarkable 1.0.870); the whole versions, hashes and -dirty, on the Details line.
+  echo "Installed: omarkable $(ver_short "$inst")"
+  echo "New:       omarkable $(ver_short "$NEW_VER") ($FROM_DESC)"
+  echo "Details:   $inst -> $NEW_VER"
   if [ "$NEW_VER" = "$inst" ] && [ "$reinstall" = 0 ]; then
     echo "Already up to date."
     rm -rf "$UPD/incoming.d"
@@ -638,12 +644,12 @@ cmd_apply() {
     return 0
   fi
   if [ "$yes" != 1 ]; then
-    ask "Update omarkable from $inst to $NEW_VER now?" || { echo "Not updated."; rm -rf "$UPD/stage" "$UPD/incoming.d"; return 0; }
+    ask "Update omarkable from $(ver_short "$inst") to $(ver_short "$NEW_VER") now?" || { echo "Not updated."; rm -rf "$UPD/stage" "$UPD/incoming.d"; return 0; }
   fi
   old_pin=$(pin_tag "$FULLDIR/kernel-pin.env")
   snapshot_make "$UPD/stage" "$UPD/rollback.new" || die 1 "could not keep the current files (disk full?); nothing was changed"
-  echo "Kept the current files ($inst) for a rollback."
-  echo "Applying $NEW_VER ..."
+  echo "Kept the current files (omarkable $(ver_short "$inst")) for a rollback."
+  echo "Applying omarkable $(ver_short "$NEW_VER") ..."
   if ! apply_tree "$UPD/stage"; then
     log "applying $NEW_VER failed; putting $inst back"
     if apply_tree "$UPD/rollback.new" >/dev/null 2>&1 && snapshot_prune "$UPD/rollback.new"; then
@@ -663,7 +669,7 @@ cmd_apply() {
   history_add "updated $inst -> $NEW_VER ($FROM_DESC) restart=$APPLY_NEED"
   [ -n "$from" ] && case $from in "$UPD"/incoming/*) rm -rf "$from" ;; esac
   rm -rf "$UPD/incoming.d"
-  echo "Updated to $NEW_VER. Roll back with: omarkable update --rollback"
+  echo "Updated to omarkable $(ver_short "$NEW_VER"). Roll back with: omarkable update --rollback"
   pacman_sources
   new_pin=$(pin_tag "$FULLDIR/kernel-pin.env")
   ks=$(kernel_state)
@@ -700,9 +706,10 @@ cmd_rollback() {
   [ -d "$UPD/rollback/share" ] || die 3 "no earlier version is kept (the first update keeps one)"
   inst=$(installed)
   back=$(kv_get "$UPD/rollback/meta.env" VERSION)
-  echo "Installed: $inst"
-  echo "Back to:   ${back:-unknown}"
-  if [ "$yes" != 1 ]; then ask "Roll back to ${back:-the kept version} now?" || { echo "Not changed."; return 0; }; fi
+  echo "Installed: omarkable $(ver_short "$inst")"
+  echo "Back to:   omarkable $(ver_short "${back:-unknown}")"
+  echo "Details:   $inst -> ${back:-unknown}"
+  if [ "$yes" != 1 ]; then ask "Roll back to $(if [ -n "$back" ]; then echo "omarkable $(ver_short "$back")"; else echo "the kept version"; fi) now?" || { echo "Not changed."; return 0; }; fi
   # The current files become the next rollback, so running it again returns.
   snapshot_make "$UPD/rollback" "$UPD/rollback.new" || die 1 "could not keep the current files; nothing was changed"
   if ! apply_tree "$UPD/rollback"; then
@@ -719,7 +726,7 @@ cmd_rollback() {
   kv_set "$STATE" "INSTALLED=$(installed)" "INSTALLED_SHA=$(ver_sha "$(installed)")" "INSTALLED_FROM=rollback" \
     "INSTALLED_AT=$(now_utc)" "PREVIOUS=$inst"
   history_add "rolled back $inst -> $(installed) restart=$APPLY_NEED"
-  echo "Now at $(installed). Run omarkable update --rollback again to return to $inst."
+  echo "Now at omarkable $(ver_short "$(installed)"). Run omarkable update --rollback again to return to omarkable $(ver_short "$inst")."
   restart_after "$APPLY_NEED" "$UPD/rollback"
   echo "restart: $APPLY_NEED"
 }
@@ -844,7 +851,7 @@ describe_check() {
   [ -n "$last" ] || { echo never; return 0; }
   last="$(printf '%s' "${last%:*}" | tr T ' ') UTC"
   case $res in
-    available) echo "$last: $avail is available" ;;
+    available) echo "$last: omarkable $(ver_short "$avail") is available" ;;
     current) echo "$last: up to date" ;;
     ahead) echo "$last: up to date (the installed version is newer than the channel)" ;;
     private) echo "$last: GitHub asked for a login (push from a computer)" ;;
@@ -957,14 +964,16 @@ tui_header() {
   back=$(kv_get "$UPD/rollback/meta.env" VERSION)
   avail=$(kv_get "$STATE" AVAILABLE)
   printf 'omarkable updates\n\n'
-  printf '  Installed    %s\n' "$(installed)"
+  # The short display (omarkable 1.0.870); Details keeps the whole version with its hash and -dirty.
+  printf '  Installed    omarkable %s\n' "$(ver_short "$(installed)")"
+  printf '  Details      %s\n' "$(installed)"
   printf '  Channel      %s\n' "$(channel)"
   printf '  Last check   %s\n' "$(describe_check)"
-  printf '  Rollback     %s\n' "${back:-none}"
+  printf '  Rollback     %s\n' "$(if [ -n "$back" ]; then echo "omarkable $(ver_short "$back")"; else echo none; fi)"
   printf '  Auto check   %s\n' "$(auto_on && echo on || echo off)"
   printf '  Packages     Omarchy %s\n' "$(system_channel)"
   case $(kernel_state) in pending*) printf '  Kernel       a newly pinned kernel waits\n' ;; esac
-  [ -z "$avail" ] || [ "$avail" = "$(installed)" ] || printf '\n  %s is ready to install.\n' "$avail"
+  [ -z "$avail" ] || [ "$avail" = "$(installed)" ] || printf '\n  omarkable %s is ready to install.\n' "$(ver_short "$avail")"
 }
 cmd_tui() {
   local pick avail back ch only=${1:-}
@@ -987,10 +996,10 @@ cmd_tui() {
     [ "$UI" = fzf ] && printf '\033[H\033[2J'
     avail=$(kv_get "$STATE" AVAILABLE); back=$(kv_get "$UPD/rollback/meta.env" VERSION)
     set -- "Check for updates"
-    if [ -n "$avail" ] && [ "$avail" != "$(installed)" ]; then set -- "$@" "Update now to $avail" "Changelog"
+    if [ -n "$avail" ] && [ "$avail" != "$(installed)" ]; then set -- "$@" "Update now to $(ver_short "$avail")" "Changelog"
     elif [ -s "$UPD/changelog.txt" ]; then set -- "$@" "Changelog"; fi
     set -- "$@" "Update Omarchy and system packages" "Switch channel" "System packages channel: $(system_channel)"
-    [ -n "$back" ] && set -- "$@" "Roll back to $back"
+    [ -n "$back" ] && set -- "$@" "Roll back to $(ver_short "$back")"
     case $(kernel_state) in pending*) set -- "$@" "Update the kernel" ;; esac
     if auto_on; then set -- "$@" "Automatic check: turn off"; else set -- "$@" "Automatic check: turn on"; fi
     set -- "$@" "Close"

@@ -31,7 +31,7 @@ case ${1:-} in
     # The layout is the config's: logo (2 + 32 + 4 columns with the image, 30 with text) beside
     # 64 columns of boxes, the two credit lines and the color blocks; 40 rows hold every row plus the bottom padding. foot
     # clamps nothing, sway keeps a floating window on the output, and a smaller screen still scrolls fine.
-    exec foot --app-id "$APP_ID" --title "About this tablet" --window-size-chars=104x40 -- "$0" --render
+    exec foot --app-id "$APP_ID" --title "About this tablet" --window-size-chars=104x41 -- "$0" --render
     ;;
   *) sed -n '2,8p' "$0" >&2; exit 2 ;;
 esac

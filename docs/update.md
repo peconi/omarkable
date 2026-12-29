@@ -5,7 +5,7 @@ How a new omarkable version reaches a tablet, in full and in light mode. There a
 1. **Pull on the tablet**: `omarkable update`, or its touch menu (Omarchy menu > Update > omarkable, Settings > Update > Update now). The tablet fetches its channel from GitHub over https. This works once the repository is public; until then it explains that and points to the second way.
 2. **Push from a computer**: `tools/push-update.sh` (or `./install-omarchy.sh --update`) builds the checkout, finds the tablet over the USB-C cable or Wi-Fi, copies the payload and runs `omarkable update --from FILE --yes` on it.
 
-Two updates, each with its own row in Omarchy menu > Update: **Omarchy** (upstream's own row, unchanged) runs `omarchy update`, which updates Omarchy and every system package the supported Omarchy way (section 6); **omarkable** updates omarkable's own files (this document). `omarkable update --system` and the omarkable menu's system row run that same `omarchy update`; there is no second package path. Packages come from Omarchy's mirrors, never from an omarkable-hosted mirror (section 6). omarkable's kernel comes from our GitHub releases (section 7). Nothing in this document touches `/home/omk` or the reMarkable's files.
+Two updates, each with its own row in Omarchy menu > Update: **Omarchy** (upstream's own row, unchanged) runs `omarchy update`, which updates Omarchy and every system package the supported Omarchy way (section 6); **omarkable** updates omarkable's own files (this document). `omarkable update --system` and the omarkable menu's system row run that same `omarchy update`; there is no second package path. Packages come from Omarchy's mirrors, never from an omarkable-hosted mirror (section 6), with one temporary, owner-approved exception: a rebuild of Folio with upstream's touch fix, installed by the update's own apply step and replaced by the next Folio from Omarchy (docs/app-integration.md, the Folio row). omarkable's kernel comes from our GitHub releases (section 7). Nothing in this document touches `/home/omk` or the reMarkable's files.
 
 Status labels follow [the docs conventions](README.md): VERIFIED (run, with how), DESIGN (built, not yet run on a tablet), UNKNOWN.
 
@@ -56,7 +56,7 @@ The public repository needs no token. If GitHub answers with a login prompt (a p
 
 ## 2. The menu (TUI)
 
-Omarchy menu > Update > **omarkable** (the row `update.omk-omarkable` in `rootfs/config/omarchy/extensions/omarchy-menu.jsonc`; upstream's own **Omarchy** row, `omarchy update`, is shown unchanged above it) and Settings > Update > **Update now** open `omarkable-update tui` in Omarchy's floating terminal. It shows the installed version, the channel, the last check, the rollback version, the automatic check and the packages' channel, and offers:
+Omarchy menu > Update > **omarkable** (the second row, directly below upstream's own **Omarchy** row, `omarchy update`, which is shown unchanged at the top; the row is `update.channel` in `rootfs/config/omarchy/extensions/omarchy-menu.jsonc`: upstream's MenuModel.js lists a submenu in the order ids first appear, upstream's file before the extension, so a new id would come last, and Channel is the hidden row right after Omarchy; it draws omarkable's mark, U+100000 of omarkable's own icon font `rootfs/fonts/omarkable.ttf` (made by `tools/make-icon-font.py`, installed to `/usr/share/fonts/omarkable/` by `setup-chroot.sh`), named by `iconFont` the way upstream's row names its `omarchy` logo font, with the same em box and vertical metrics so the two marks match in size and baseline) and Settings > Update > **Update now** open `omarkable-update tui` in Omarchy's floating terminal. It shows the installed version, the channel, the last check, the rollback version, the automatic check and the packages' channel, and offers:
 
 - Check for updates (no PIN: sudo allows exactly `omarkable-update check`)
 - Update now to vX (when a check found one), Changelog
@@ -121,7 +121,7 @@ Full mode's panel bridge runs from the root, at `/usr/lib/omarkable/bin/omarkabl
 
 ## 5. Versions
 
-`v1.0.N-SHA7` as everywhere ([install.md](install.md), "Versions"): `/usr/local/share/omarkable/VERSION` is replaced by the update and read by `omarkable-version`, fastfetch and `/etc/os-release`.
+`v1.0.N-SHA7` as everywhere ([install.md](install.md), "Versions"), shown to people as omarkable 1.0.N, the build number (the update menu's Installed line, Update now to, Roll back to, the check's `update available: 1.0.855 -> 1.0.870`); the whole line with its commit is on the Details line: `/usr/local/share/omarkable/VERSION` is replaced by the update and read by `omarkable-version`, fastfetch and `/etc/os-release`.
 
 ## 6. System packages: Omarchy's mirrors and channels
 

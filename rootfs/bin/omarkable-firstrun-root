@@ -48,14 +48,13 @@ v0 rule, and then locks the session user's password, as before the first PIN: ne
 password nobody knows.
 """
 import fcntl
-import hmac
 import os
-import re
-import secrets
-import string
-import subprocess
 import sys
 import time
+# Only what `status` needs is imported here: the lock screen asks for the status at every session start,
+# while the session's programs keep all four cores busy, and hmac, re, secrets, string and subprocess
+# took 0.15 s of the helper's 0.27 s there (idle; the call took 1.5 to 2.1 s at the session's start,
+# tablet 2026-12-29). The commands that need them import them where they are used.
 
 VERSION = "1"
 STATE = os.environ.get("OMK_STATE_DIR") or "/var/lib/omarkable/state"
@@ -83,11 +82,13 @@ XKB_SYMBOLS = "/usr/share/X11/xkb/symbols"
 
 
 def valid_layout(v):
+    import re
     return re.fullmatch(r"[a-z]{2,8}", v) is not None and os.path.isfile(os.path.join(XKB_SYMBOLS, v))
 
 
 def valid_zone(v):
     """A zone name that exists as a TZif file under /usr/share/zoneinfo (no '..', no absolute path)."""
+    import re
     if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}", v) or v.split("/")[0] in ("posix", "right"):
         return False
     path = os.path.join(ZONEINFO, v)
@@ -101,7 +102,7 @@ def valid_zone(v):
 OPTIONAL = (("layout", "OMK_XKB_LAYOUT", valid_layout), ("tz", "OMK_TIMEZONE", valid_zone))
 FREE_TRIES = 4      # wrong tries before the first wait
 MAX_WAIT = 900      # seconds
-SALT_CHARS = string.ascii_letters + string.digits + "./"
+SALT_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./"  # string.ascii_letters + string.digits + "./"
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"}
 
 
@@ -130,6 +131,7 @@ def write_atomic(path, data, mode, like=None):
 
 def crypt6(secret, salt):
     """sha512-crypt ($6$) of secret with salt, by openssl; the secret goes through stdin only."""
+    import subprocess
     p = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "-stdin"], input=secret + "\n",
                        capture_output=True, text=True, env=ENV)
     out = p.stdout.strip()
@@ -154,6 +156,7 @@ def read_hash():
 
 def matches(secret, stored):
     salt = stored.split("$")[2]
+    import hmac
     return hmac.compare_digest(crypt6(secret, salt).encode(), stored.encode())
 
 
@@ -184,6 +187,7 @@ def clear_failures():
 
 def valid_secret(kind, secret):
     if kind == "pin":
+        import re
         return re.fullmatch(r"[0-9]{6}", secret) is not None
     if kind == "passphrase":
         return 8 <= len(secret) <= 128 and all(c.isprintable() for c in secret)
@@ -222,6 +226,7 @@ def merge_conf_locked(values):
     except FileNotFoundError:
         lines = []
     out, seen = [], set()
+    import re
     pat = re.compile(r"\s*(%s)=" % "|".join(sorted(values)))
     for ln in lines:
         m = pat.match(ln)
@@ -244,6 +249,7 @@ def merge_conf_locked(values):
 
 def system_apply(stored):
     """The PIN becomes the session user's password; then sudo asks for it (sudoers rule)."""
+    import subprocess
     p = subprocess.run(["chpasswd", "-e"], input="%s:%s\n" % (USER, stored), capture_output=True,
                        text=True, env=ENV)
     if p.returncode != 0:
@@ -260,6 +266,7 @@ def system_apply(stored):
     with open(tmp, "w") as f:
         f.write(rules)
     os.chmod(tmp, 0o440)
+    import subprocess
     p = subprocess.run(["visudo", "-cqf", tmp], capture_output=True, text=True, env=ENV)
     if p.returncode != 0:
         os.unlink(tmp)
@@ -280,6 +287,7 @@ def system_remove():
     except OSError as e:
         print("omarkable-firstrun-root: could not remove %s: %s" % (SUDOERS_DST, e), file=sys.stderr)
         return False
+    import subprocess
     p = subprocess.run(["chpasswd", "-e"], input="%s:!\n" % USER, capture_output=True, text=True, env=ENV)
     if p.returncode != 0:
         print("omarkable-firstrun-root: chpasswd failed, the password stays (sudo needs none now): " +
@@ -409,6 +417,7 @@ def cmd_apply():
             sys.exit(1 if result == "wrong" else 3)
     new = None
     if kind != "none":
+        import secrets
         salt = "".join(secrets.choice(SALT_CHARS) for _ in range(16))
         new = crypt6(secret, salt)
         write_atomic(HASH, "%s %s\n" % (kind, new), 0o600)
@@ -463,6 +472,7 @@ def cmd_pin():
             pass
         clear_failures()
     else:
+        import secrets
         salt = "".join(secrets.choice(SALT_CHARS) for _ in range(16))
         new = crypt6(secret, salt)
         write_atomic(HASH, "%s %s\n" % (kind, new), 0o600)

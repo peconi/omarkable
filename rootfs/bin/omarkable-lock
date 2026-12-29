@@ -22,8 +22,10 @@
 set -u
 case ${1:-} in -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
 self=$(readlink -f "$0")
-bin=$(dirname "$self")
-share=${OMK_SHARE:-$(dirname "$bin")}
+# no dirname, sed or other fork before the window that the shell can do itself: each one took about 0.1 s
+# while the session's programs start (tablet 2026-12-29)
+bin=${self%/*}
+share=${OMK_SHARE:-${bin%/*}}
 state=${OMK_STATE_DIR:-/var/lib/omarkable/state}
 ui=$bin/omarkable-firstrun-ui
 run=${XDG_RUNTIME_DIR:-/tmp}
@@ -47,8 +49,16 @@ else
 fi
 # stamped with the uptime AFTER the answer: the window's aged wait is never shorter than the helper's
 { read -r up _ < "${OMK_UPTIME:-/proc/uptime}"; } 2>/dev/null || up=""
-kind=$(printf '%s\n' "$st" | sed -n 's/^kind=//p' | sed -n 1p)
-wait_s=$(printf '%s\n' "$st" | sed -n 's/^wait=//p' | sed -n 1p)
+# the first kind= and the first wait= line
+kind="" wait_s="" k1="" w1=""
+while IFS= read -r l; do
+  case $l in
+    kind=*) [ -n "$k1" ] || { kind=${l#kind=}; k1=1; } ;;
+    wait=*) [ -n "$w1" ] || { wait_s=${l#wait=}; w1=1; } ;;
+  esac
+done <<EOF
+$st
+EOF
 [ -n "$kind" ] || kind=error
 [ "$kind" = none ] && exit 0
 # The first window takes this answer (OMK_LOCK_STATUS) instead of asking the helper again before its first
@@ -130,7 +140,7 @@ cover_off
       else
         # without -q: upstream's -q drops the reply, and isDnd's answer is the reply
         case $(omarchy-shell notifications isDnd 2>/dev/null) in
-          off) mkdir -p "$(dirname "$dndmark")" && : > "$dndmark" &&
+          off) mkdir -p "${dndmark%/*}" && : > "$dndmark" &&
                  omarchy-shell -q notifications setDnd on >/dev/null 2>&1; dnd=1 ;;
           on) dnd=1 ;;
         esac

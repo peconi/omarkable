@@ -1,5 +1,7 @@
-// omarkable.frontlight: the front light as an Omarchy bar panel. The bar shows the light's glyph and
-// level; a tap opens upstream's dropdown card (KeyboardPanel) with a slider and four steps, built from
+// omarkable.frontlight: the front light as an Omarchy bar panel. The bar shows the light's state in its
+// glyph (Light.js: a solid sun when off, half filled in between, hollow at full) and its level only
+// when the panel's "Show % in status bar" is on (off by default; omarkable-display bar-light-pct,
+// session.conf OMK_BAR_LIGHT_PCT, read back from the daemon's state file); a tap opens upstream's dropdown card (KeyboardPanel) with a slider and four steps, built from
 // upstream's own panel parts (qs.Ui: Panel, BarIconButton, PanelSlider, Button), so it looks and
 // behaves like Omarchy's panels (Escape or a tap outside closes it, Tab moves to the next panel).
 //
@@ -14,6 +16,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Light.js" as Light
 
 Panel {
   id: root
@@ -28,7 +31,31 @@ Panel {
   readonly property var steps: [
     { label: "Off", value: 0 }, { label: "Low", value: 20 }, { label: "Medium", value: 50 }, { label: "Full", value: 100 }
   ]
-  readonly property string glyph: String.fromCodePoint(0xF00DF)   // nf-md-brightness_6
+  readonly property string glyph: String.fromCodePoint(0xF00DF)   // nf-md-brightness_6 (the panel's hero)
+
+  // Show % in status bar: the saved choice (omarkable-display's state file), or the one just tapped
+  // until the daemon's file says the same (at most 5 s), so the bar changes at once.
+  property var st: ({})
+  property var pendingPct: undefined
+  readonly property bool showPct: pendingPct !== undefined ? pendingPct
+    : (st.bar_light_pct === "on" ? true : false)
+  function setShowPct(on) {
+    root.pendingPct = on
+    Quickshell.execDetached(["omarkable-display", "bar-light-pct", on ? "on" : "off"])
+    pendingTimeout.restart()
+  }
+  FileView {
+    id: stateFile
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarkable-display.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try { root.st = JSON.parse(text()) } catch (e) { }
+      if (root.pendingPct !== undefined && (root.st.bar_light_pct === "on") === root.pendingPct) root.pendingPct = undefined
+    }
+  }
+  Timer { id: pendingTimeout; interval: 5000; onTriggered: root.pendingPct = undefined }
 
   // A finger that bounces on the glass gives two presses; the second would close the panel again.
   property double lastToggle: 0
@@ -39,9 +66,14 @@ Panel {
     root.toggle()
   }
 
+  // A poll reloads both files; the level is taken when a load has finished (onLoaded). Reading
+  // text() right after reload() gave the previous poll's value: on the tablet the bar's icon showed
+  // the light one poll late (half filled a minute after the light went to full).
   function read() {
     cur.reload()
     max.reload()
+  }
+  function take() {
     var c = parseInt(String(cur.text()).trim(), 10), m = parseInt(String(max.text()).trim(), 10)
     root.level = (isFinite(c) && isFinite(m) && m > 0) ? Math.round(c * 100 / m) : -1
   }
@@ -55,8 +87,8 @@ Panel {
 
   function label(p) { return p <= 0 ? "off" : Commons.I18n.formatNumber(p) + "%" }
 
-  FileView { id: cur; path: root.light + "/actual_brightness"; blockLoading: true; printErrors: false }
-  FileView { id: max; path: root.light + "/max_brightness"; blockLoading: true; printErrors: false }
+  FileView { id: cur; path: root.light + "/actual_brightness"; printErrors: false; onLoaded: root.take(); onLoadFailed: root.take() }
+  FileView { id: max; path: root.light + "/max_brightness"; printErrors: false; onLoaded: root.take() }
   // The LED driver ramps for 640 ms; read the level it settled on.
   Timer { id: settle; interval: 900; onTriggered: root.read() }
   Timer { interval: root.opened ? 5000 : root.pollMs; running: true; repeat: true; onTriggered: root.read() }
@@ -71,11 +103,25 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.glyph
-    labelText: root.present && !vertical && setting("showPercentage", false) ? root.label(root.level) : ""
+    text: Light.glyph(root.level)
+    labelText: root.present && !vertical ? Light.label(root.level, root.showPct, Commons.I18n.formatNumber) : ""
     fontSize: root.labelPx
     tooltipText: ""
     onPressed: function(b) { if (root.present) root.tap() }
+
+    // Off: the hollow sun's round middle filled in the glyph's own ink (Light.js), centered on the
+    // glyph's painted middle as upstream's BarIconButton reports it.
+    Rectangle {
+      readonly property real d: Math.round(button.glyphPaintedWidth * Light.DISC)
+      visible: root.present && Light.disc(root.level) && d > 0
+      width: d
+      height: d
+      radius: d / 2
+      antialiasing: true
+      x: Math.round(button.width / 2 + button.opticalCenterErrorX + button.labelExtent / 2 - d / 2)
+      y: Math.round(button.height / 2 + button.opticalCenterErrorY - d / 2)
+      color: button.active && button.useActiveColor ? button.activeColor : button.foreground
+    }
   }
 
   KeyboardPanel {
@@ -210,6 +256,45 @@ Panel {
               selected: root.level === modelData.value
               onClicked: root.setLevel(modelData.value)
             }
+          }
+        }
+
+        PanelSeparator { foreground: root.bar.foreground }
+
+        // ---------- Show % in status bar (the owner, 2026-12-29: at the bottom, under Steps) ----------
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(pctLabel.implicitHeight, pctSwitch.implicitHeight)
+
+          Text {
+            id: pctLabel
+            text: "Show % in status bar"
+            textFormat: Text.PlainText
+            color: root.bar.foreground
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            elide: Text.ElideRight
+            anchors.left: parent.left
+            anchors.right: pctSwitch.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          ToggleSwitch {
+            id: pctSwitch
+            checked: root.showPct
+            trackHeight: Math.round(Style.font.body * 1.6)
+            foreground: root.bar.foreground
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            onToggled: root.setShowPct(!root.showPct)
+          }
+
+          MouseArea {
+            anchors.fill: parent
+            z: -1
+            onClicked: root.setShowPct(!root.showPct)
           }
         }
       }

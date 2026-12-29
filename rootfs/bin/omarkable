@@ -7,7 +7,8 @@
 #   omarkable --update [OPTIONS]     --rollback, --system, --kernel, --dry-run; see omarkable-update --help)
 #   omarkable update tui             the touch menu (Omarchy menu > Update > omarkable)
 #   omarkable update check           is there a newer version? (omarkable-update check; no PIN asked)
-#   omarkable --version              the installed version
+#   omarkable --version              the installed version: omarkable 1.0.N (N is the build number)
+#   omarkable version --long         the whole version: v1.0.N-COMMIT, -dirty for a modified tree
 #   omarkable pin reset              root only (SSH from the computer you installed from): forget the
 #   omarkable pinreset, resetpin     PIN; the lock screen asks for a new one on the tablet at once, and
 #   omarkable pin --reset            that new PIN unlocks it. Nothing else changes
@@ -67,7 +68,11 @@ case ${1:-help} in
     esac
     exit 0 ;;
   keys) shift; exec sh "$here/omarkable-keys" "$@" ;;
-  -V | --version | version) exec sh "$here/omarkable-version" --pretty ;;
-  -h | --help | help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -V | --version | version)
+    shift
+    # omarkable 1.0.N (the build number); --long: the whole version with its commit and -dirty.
+    w=--pretty; [ "${1:-}" = --long ] && { w=--long; shift; }
+    exec sh "$here/omarkable-version" "$w" "$@" ;;
+  -h | --help | help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "omarkable: unknown command $1 (inside the root: update, pin, keys, --version; start and stop run on the reMarkable side)" >&2; exit 2 ;;
 esac

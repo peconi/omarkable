@@ -72,4 +72,9 @@ printf 'kind=none\n' | "$H" pin > "$S/o11" 2>&1; rc=$?
 printf 'kind=pin\nsecret=112233\n' | "$H" pin > "$S/o12" 2>&1
 grep -q result=ok "$S/o12" && [ "$(stat -c %a "$S/pin.hash" 2>/dev/null)" = 600 ] \
   && ok "pin: a new PIN with none set needs no old one, pin.hash 0600" || bad "pin set after removal"
+
+# 7. status, the lock screen's call at every session start, loads none of what only the other commands need
+mods=$(python3 -I -X importtime "$H" status 2>&1 >/dev/null | awk -F'|' '/^import time:/ {gsub(/ /, "", $3); print $3}' \
+  | grep -xE 'hmac|re|secrets|string|subprocess' | tr '\n' ' ')
+[ -z "$mods" ] && ok "status imports none of hmac, re, secrets, string, subprocess" || bad "status imports: $mods"
 exit $fail

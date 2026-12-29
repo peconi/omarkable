@@ -282,18 +282,22 @@
 
   // Update: two updates, each with its own row (docs/update.md). Omarchy is upstream's own row, unchanged:
   // omarchy update, the supported way to update Omarchy and every system package (Arch Linux ARM and
-  // Omarchy's packages from Omarchy's aarch64 mirrors). omarkable opens omarkable's update menu
+  // Omarchy's packages from Omarchy's aarch64 mirrors). omarkable, right below it, opens omarkable's update menu
   // (omarkable-update tui: check, changelog, update, channel, rollback) for omarkable's own files. No
   // Packages row: a bare pacman -Syu is refused by Omarchy's update guard. Release channels rewrite
   // pacman.conf (omarkable's menu picks the channel); firmware is reMarkable's; the drive password is
   // Omarchy's disk encryption. Shell and Wi-Fi restart omarkable's bar and open the Network tab of Settings
-  // (Omarchy's uses NetworkManager); Time and Bluetooth need their services.
-  "update.omk-omarkable": {"icon":"󰚰","label":"omarkable","aliases":["omarkable","update omarkable"],"important":true,"action":"omarkable-update tui"},
+  // (Omarchy's uses NetworkManager); Time and Bluetooth need their services. The omarkable row takes the
+  // id of Channel, the hidden row right after Omarchy, so it sits second (an extension's new ids come last).
+  "update.channel": {"icon":"􀀀","iconFont":"omarkable","label":"omarkable","aliases":["omarkable","update omarkable"],"important":true,"action":"omarkable-update tui"},
   "update.time": {"icon":"","label":"Time","action":"omarchy-launch-floating-terminal-with-presentation omarchy-update-time","when":"systemctl is-enabled -q systemd-timesyncd"},
   "update.process.shell": {"icon":"󰍜","label":"Shell","action":"omarkable-bar restart"},
   "update.hardware.wifi": {"icon":"󱚾","label":"Wi-Fi","action":"omarkable-grid wifi"},
   "update.hardware.bluetooth": {"icon":"󰂯","label":"Bluetooth","action":"omarchy-launch-floating-terminal-with-presentation omarchy-restart-bluetooth","when":"systemctl cat bluetooth.service"},
-  "update.channel": {"when":"false"},
+  "update.channel.stable": {"when":"false"},
+  "update.channel.rc": {"when":"false"},
+  "update.channel.edge": {"when":"false"},
+  "update.channel.dev": {"when":"false"},
   "update.firmware": {"when":"false"},
   "update.password": {"when":"false"},
   "update.process.hyprsunset": {"when":"false"},
@@ -302,10 +306,6 @@
   "update.config.dock": {"when":"false"},
   "update.hardware.audio": {"when":"false"},
   "update.hardware.trackpad": {"when":"false"},
-  "update.channel.stable": {"when":"false"},
-  "update.channel.rc": {"when":"false"},
-  "update.channel.edge": {"when":"false"},
-  "update.channel.dev": {"when":"false"},
 
   // Window: the Super+key window bindings for pen and finger (a two-finger tap opens this menu,
   // omarkable-gestures; docs/pen.md "Gestures"). Each row acts on the window that had focus.

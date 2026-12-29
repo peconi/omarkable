@@ -42,6 +42,10 @@
   omarkable-display bar transparent|solid
                                   Status bar: the wallpaper shows through the bar, or the theme's
                                   background color behind it (upstream's bar background none|opaque)
+  omarkable-display bar-battery-pct on|off|toggle
+  omarkable-display bar-light-pct on|off|toggle
+                                  Show % in status bar for the battery (on by default; under 5 %
+                                  always shown) and the front light (off by default)
   omarkable-display autosleep 5|15|30|45|60|off   (off = never)
                                   sleep after that many idle minutes (full mode)
   omarkable-display wake-net on|off
@@ -91,6 +95,10 @@ How each part works (docs/rootfs.md "Display and power settings"):
   omarkable-shell-profile; Omarchy Shell watches that file and reflows at once.
 - Status bar: OMK_BAR_BACKGROUND, turned into shell.json's bar.background (transparent: "none", as
   upstream ships it; solid: "opaque") by omarkable-shell-profile --bar; the shell watches the file.
+- Show % in status bar: OMK_BAR_BATTERY_PCT (on by default) and OMK_BAR_LIGHT_PCT (off), set by
+  `bar-battery-pct` and `bar-light-pct` on|off|toggle from the battery and front light panels and
+  written to the state file, which the bar's battery and front light items read (the battery's
+  percent always shows under 5 %).
 - Auto-sleep: swayidle runs `omarkable-display sleep` after the chosen idle time.
 """
 import json
@@ -192,13 +200,20 @@ COLOR_APP_LIST = "xournalpp,rnote,omaview,imv,swayimg,loupe,eog,zathura,mcomix,b
 # yet: from OMK_COLOR, see LEGACY_PARTS). New installs: Apps only (the operator's ruling of 2026-12-27).
 # The refresh level defaults to calm (the owner, 2026-12-28: "Default refresh on system should be Calm,
 # rather than balanced"): every session.conf without OMK_REFRESH_LEVEL; a level written there stays.
+# The Type Folio rotates with the sensor by default (the owner, 2026-12-29: "Folio Keyboard default
+# setting should be set to Rotates too"): every session.conf without OMK_KEYBOARD_LANDSCAPE (only a
+# choice in Settings writes it); an on or off written there stays.
 DEFAULTS = {"OMK_REFRESH_LEVEL": "calm", "OMK_COLOR": "wallpaper", "OMK_COLOR_ON": "wallpaper", "OMK_ROTATION": "auto",
             "OMK_COLOR_BAR": "", "OMK_COLOR_WALLPAPER": "", "OMK_COLOR_LAST": "", "OMK_COLOR_APPS_ADD": "",
             "OMK_COLOR_APPS_REMOVE": "",
-            "OMK_ROTATION_LOCKED": "landscape", "OMK_KEYBOARD_LANDSCAPE": "on", "OMK_POWER_PROFILE": "balanced",
+            "OMK_ROTATION_LOCKED": "landscape", "OMK_KEYBOARD_LANDSCAPE": "off", "OMK_POWER_PROFILE": "balanced",
             "OMK_AUTOSLEEP": "30", "OMK_SCALE": "1.75", "OMK_MENU_TEXT": "medium",
             "OMK_COLOR_APPS": "auto", "OMK_COLOR_APP_LIST": COLOR_APP_LIST, "OMK_WAKE_NET": "off",
-            "OMK_PALM": "auto", "OMK_BAR_BACKGROUND": "transparent"}
+            "OMK_PALM": "auto", "OMK_BAR_BACKGROUND": "transparent",
+            # Show % in status bar (the battery and front light panels' last row): the battery's percent
+            # on, the front light's off (its icon shows off, dimmed or full); the bar always shows the
+            # battery's percent under 5 %.
+            "OMK_BAR_BATTERY_PCT": "on", "OMK_BAR_LIGHT_PCT": "off"}
 # A setting the daemon saved counts over the file while its root helper (run in the background)
 # has not finished writing it, at most this long; then the file wins again.
 PENDING_S = 30
@@ -592,7 +607,7 @@ def menu_overlay(level, seats, zone, scale=1, panel="none"):
 def wanted_orientation(conf, keyboard, sensor, current):
     """Which orientation to show: the folio's landscape while the keyboard is attached (when that
     rule is on), the locked one, else the sensor's (lying flat keeps the current one)."""
-    if keyboard and conf.get("OMK_KEYBOARD_LANDSCAPE", "on") == "on":
+    if keyboard and conf.get("OMK_KEYBOARD_LANDSCAPE", DEFAULTS["OMK_KEYBOARD_LANDSCAPE"]) == "on":
         return "landscape"
     if conf.get("OMK_ROTATION", "auto") == "locked":
         lk = conf.get("OMK_ROTATION_LOCKED", "landscape")
@@ -805,10 +820,17 @@ def ask_daemon(line, timeout=8):
     return json.loads(data or b"{}")
 
 
+def on_off(conf, key):
+    """An on/off setting as saved, or its default when missing or not on/off."""
+    v = conf.get(key)
+    return v if v in ("on", "off") else DEFAULTS[key]
+
+
 SAVE_KEYS = {"level": "OMK_REFRESH_LEVEL", "profile": "OMK_POWER_PROFILE",
              "autosleep": "OMK_AUTOSLEEP", "keyboard-landscape": "OMK_KEYBOARD_LANDSCAPE", "rotation": "OMK_ROTATION",
              "menu-text": "OMK_MENU_TEXT", "wake-net": "OMK_WAKE_NET", "palm": "OMK_PALM",
-             "bar": "OMK_BAR_BACKGROUND"}
+             "bar": "OMK_BAR_BACKGROUND", "bar-battery-pct": "OMK_BAR_BATTERY_PCT",
+             "bar-light-pct": "OMK_BAR_LIGHT_PCT"}
 
 
 def color_save_offline(argv, conf):
@@ -1071,6 +1093,7 @@ class Daemon:
               "wake_net": c["OMK_WAKE_NET"], "wake_net_now": wake_net_reason(c, stay_awake_hold()),
               "palm": c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto",
               "bar": c.get("OMK_BAR_BACKGROUND") if c.get("OMK_BAR_BACKGROUND") in BAR_BACKGROUND else "transparent",
+              "bar_battery_pct": on_off(c, "OMK_BAR_BATTERY_PCT"), "bar_light_pct": on_off(c, "OMK_BAR_LIGHT_PCT"),
               "last_sleep": self.last_sleep}
         return st
 
@@ -1560,6 +1583,17 @@ class Daemon:
             self.later("zones", 0.3, lambda: (self.apply_zones(force=True), self.check_overlay()))
             self.write_state()
             return self.apply_bar(arg)
+        if cmd in ("bar-battery-pct", "bar-light-pct"):
+            # Show % in status bar: the panels read it back from the state file, so the bar changes
+            # at once; nothing else to apply.
+            key = SAVE_KEYS[cmd]
+            v = ("off" if on_off(c, key) == "on" else "on") if arg == "toggle" else arg
+            if v not in ("on", "off"):
+                return "%s: on, off or toggle" % cmd
+            self.save(**{key: v})
+            log("status bar %s percent %s" % ("battery" if cmd == "bar-battery-pct" else "front light", v))
+            self.write_state()
+            return None
         if cmd == "autosleep":
             if arg not in AUTOSLEEP:
                 return "autosleep: 5, 15, 30, 45, 60 or off (never)"

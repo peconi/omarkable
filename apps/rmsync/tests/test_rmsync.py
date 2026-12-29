@@ -7,6 +7,8 @@ tests/fake-rmapi and a fake cloud in a temporary folder.
                                                       rmscene/rmc; run them with the venv's python)
   OMK_RMSYNC_VENV=/path/to/venv python3 apps/rmsync/tests/test_rmsync.py
 """
+import contextlib
+import functools
 import importlib.machinery
 import importlib.util
 import io
@@ -792,6 +794,99 @@ class WriteTests(Base):
         self.assertIn("1 stroke for page 1", out)
         self.assertIn("add --yes", err)                          # no terminal here, so nothing was written
 
+    def _tui_state(self, docs):
+        st = self.home / ".local/state/omarkable/rmsync/state.json"
+        st.parent.mkdir(parents=True, exist_ok=True)
+        st.write_text(json.dumps({"version": 1, "host": self.fake.url, "last_sync": 0, "last_attempt": 0,
+                                  "docs": docs}))
+
+    def _tui(self, steps, stdin, **env):
+        script = self.t / "fzf-script"
+        script.write_text(steps)
+        env = dict(OMK_RMSYNC_FZF=str(HERE / "fake-fzf"), OMK_FAKE_FZF_SCRIPT=str(script), **env)
+        os.environ.update(env)
+        try:
+            return self.run_cli("tui", stdin=stdin)
+        finally:
+            for k in env:
+                os.environ.pop(k, None)
+
+    @unittest.skipUnless(HAVE_PAGES, "rmscene not importable")
+    def test_ctrl_e_writes_without_an_rmapi_listing(self):
+        # The TUI knows the notebook's id, so ctrl-e needs only the sync API: no rmapi run (on
+        # 2026-12-29 its `rmapi -json find /` was what failed off the home network, and ctrl-e with it)
+        self._tui_state({self.doc: {"path": "/omarkable test", "type": "notebook", "files": {"omarkable test.pdf": "x"}}})
+        app = self.t / "pen-app"
+        app.write_text(f"#!{sys.executable}\nimport gzip, sys\np = sys.argv[1]\nopen(p + '.seen', 'w').write(p)\n"
+                       "x = gzip.decompress(open(p, 'rb').read()).decode().replace('<layer>\\n</layer>', "
+                       "'<layer><stroke tool=\"pen\" color=\"#000000ff\" width=\"1.41\">1 1 50 50</stroke></layer>')\n"
+                       "open(p, 'wb').write(gzip.compress(x.encode()))\n")
+        app.chmod(0o755)
+        before = len(self.calls())
+        rc, out, err = self._tui("ctrl-e\nesc\n", "1\n\n", OMK_RMSYNC_PEN_APP=str(app), OMK_FAKE_NETFAIL="99")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.calls()[before:], [])               # rmapi never ran
+        (d,) = (self.home / ".local/share/omarkable/rmsync/edits").iterdir()
+        self.assertTrue((d / "page.xopp.seen").exists())        # the pen app got the page
+        self.assertIn("1 stroke for page 1", out)
+        self.assertNotIn("failed", err)
+
+    def test_a_dead_address_costs_seconds_not_the_request_timeout(self):
+        # A hotspot whose IPv6 swallows packets: the cloud's first address takes the SYN and never
+        # answers. A listener with a full accept queue stands for it (Linux and BSD drop the SYN).
+        import socket
+        from unittest import mock
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        dead.listen(0)
+        self.addCleanup(dead.close)
+        for _ in range(8):
+            c = socket.socket()
+            c.setblocking(False)
+            with contextlib.suppress(OSError):
+                c.connect(dead.getsockname())
+            self.addCleanup(c.close)
+        time.sleep(0.3)
+        probe = socket.socket()
+        probe.settimeout(1.5)
+        try:
+            probe.connect(dead.getsockname())
+            hangs = False
+        except socket.timeout:
+            hangs = True
+        except OSError:
+            hangs = False
+        probe.close()
+        if not hangs:
+            self.skipTest("this kernel refuses a full listener instead of dropping the SYN")
+        live = ("127.0.0.1", self.fake.httpd.server_address[1])
+        real = socket.getaddrinfo
+
+        def gai(host, port, *a, **k):
+            if host == "cloud.test":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", dead.getsockname()),
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", live)]
+            return real(host, port, *a, **k)
+        os.environ["OMK_RMSYNC_HOST"] = f"http://cloud.test:{live[1]}"
+        self.m.HTTP_TIMEOUT, self.m.CONNECT_TIMEOUT = 12, 2
+        t0 = time.monotonic()
+        with mock.patch("socket.getaddrinfo", gai):
+            c = self.m.Cloud()
+            c._http = functools.partial(type(c)._http, c)     # no retry pauses hide the time
+            self.assertEqual(c.root()[0], self.fake.root[0])     # a token, then the root: 2 connections
+            c.get(self.fake.root[0], "root.docSchema")           # a third, straight to the good address
+        self.assertLess(time.monotonic() - t0, 8)
+
+    def test_ctrl_e_on_a_pdf_says_notebooks_only_at_once(self):
+        self._tui_state({self.other: {"path": "/a paper", "type": "pdf", "files": {"a paper.pdf": "y"}}})
+        before = len(self.calls())
+        rc, out, err = self._tui("ctrl-e\nesc\n", "\n\n")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("notebooks only", err)
+        self.assertNotIn("page to write on", out)                # no question first
+        self.assertEqual((self.calls()[before:], self.fake.log), ([], []))   # and nothing asked of the cloud
+
+
     def test_xopp_conversion(self):
         frame = self.m.FRAME
         w, h = frame[2] * self.m.PT, frame[3] * self.m.PT
@@ -868,6 +963,134 @@ class WriteTests(Base):
         rc, out, err = self.run_cli("write-back", str(d), "--yes", "--rebase")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.fake.root[1], g + 1)
+
+
+class NetTests(Base):
+    """Off the home network (2026-12-29): rmapi's name lookup or connection timed out while the
+    tablet had internet. A run that fails before any request reached the cloud is retried with
+    a pause, and one that keeps failing says in plain words what does not work."""
+
+    def setUp(self):
+        super().setUp()
+        self.pair()
+        self.set_nodes([node(ID[0], "a paper")])
+        self.add_pdf(ID[0])
+        self.slept = []
+        real_sleep = time.sleep
+        # the module shares the time module: no real retry pauses. Short sleeps stay real: subprocess's
+        # own wait for rmapi polls with them, and counting those made the pause count depend on load.
+        time.sleep = lambda s: self.slept.append(s) if float(s) >= 1 else real_sleep(s)
+        self.addCleanup(setattr, time, "sleep", real_sleep)
+        self.m.net_diagnose = lambda hosts=None: "TEST DIAGNOSIS"
+
+    def tearDown(self):
+        os.environ.pop("OMK_FAKE_NETFAIL", None)
+        super().tearDown()
+
+    def finds(self):
+        return [c for c in self.calls() if " find " in f" {c} "]
+
+    def test_a_dial_timeout_is_retried_with_growing_pauses(self):
+        os.environ["OMK_FAKE_NETFAIL"] = "2"
+        rc, out, err = self.run_cli("sync", "--force")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.finds()), 3)
+        self.assertEqual(len(self.slept), 2)
+        self.assertLess(self.slept[0], self.slept[1])
+        self.assertIn("trying again", err)
+        self.assertTrue((self.home / "reMarkable" / "a paper.pdf").exists())
+
+    def test_a_network_that_stays_down_is_explained_in_plain_words(self):
+        os.environ["OMK_FAKE_NETFAIL"] = "99"
+        rc, out, err = self.run_cli("sync", "--force")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.finds()), 4)                   # the first try and 3 more
+        self.assertIn("cannot reach reMarkable's cloud", err)
+        self.assertIn("tried 4 times", err)
+        self.assertIn("TEST DIAGNOSIS", err)
+        self.assertIn("check the tablet's connection", err)
+        self.assertNotIn("auth.go", err)                         # no log prefixes from rmapi
+        self.assertNotIn("Traceback", err)
+
+    def test_the_pause_said_is_the_wait_whatever_the_name_server_does(self):
+        # Review 2026-12-29: warm_dns ran before the pause and waited for each lookup, so "trying again
+        # in 5 s" could mean 45 s with a name server that takes the query and never answers.
+        import socket
+        import threading
+        from unittest import mock
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def slow(*a, **k):
+            gate.wait(1.0)
+            raise socket.gaierror(-3, "Temporary failure in name resolution")
+        os.environ["OMK_FAKE_NETFAIL"] = "1"
+        t0 = time.monotonic()
+        with mock.patch("socket.getaddrinfo", slow):
+            rc, out, err = self.run_cli("sync", "--force")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.slept), 1)
+        self.assertLess(time.monotonic() - t0, 1.5)              # the lookups ran during the pause
+
+    def test_a_bad_retry_setting_gives_the_default_not_a_traceback(self):
+        m = load(dict(self.env, OMK_RMSYNC_NET_RETRY="5,soon,30"))
+        self.assertEqual(m.NET_RETRY, [5.0, 15.0, 30.0])
+        self.assertEqual(load(dict(self.env, OMK_RMSYNC_NET_RETRY="1,2")).NET_RETRY, [1.0, 2.0])
+        m = load(dict(self.env, OMK_RMSYNC_CONNECT_TIMEOUT="soon", OMK_RMSYNC_RESOLVE_TIMEOUT="x"))
+        self.assertEqual((m.CONNECT_TIMEOUT, m.RESOLVE_TIMEOUT), (10.0, 20.0))
+        m = load(dict(self.env, OMK_RMSYNC_CONNECT_TIMEOUT="3", OMK_RMSYNC_RESOLVE_TIMEOUT="-1"))
+        self.assertEqual((m.CONNECT_TIMEOUT, m.RESOLVE_TIMEOUT), (3.0, 20.0))
+
+    def test_a_name_server_that_never_answers_costs_the_lookup_limit_not_forever(self):
+        # Review 2026-12-29 (medium): connect_any's getaddrinfo had no time limit of its own.
+        import socket
+        import threading
+        from unittest import mock
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def hangs(*a, **k):
+            gate.wait(4.0)
+            return []
+        self.m.RESOLVE_TIMEOUT = 0.5
+        t0 = time.monotonic()
+        with mock.patch("socket.getaddrinfo", hangs):
+            with self.assertRaises(OSError) as cm:
+                self.m.connect_any(("cloud.test", 443), timeout=30)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("did not answer for cloud.test", str(cm.exception))
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(-2, "Name or service not known")):
+            with self.assertRaises(socket.gaierror):                # its own errors come through as they are
+                self.m.connect_any(("cloud.test", 443), timeout=30)
+
+    def test_other_rmapi_errors_are_not_retried(self):
+        (self.home / ".config/omarkable/rmsync/rmapi.conf").write_text("devicetoken: \"\"\n")
+        rc, out, err = self.run_cli("sync", "--force")
+        self.assertEqual((rc, self.slept), (1, []))
+
+    def test_the_diagnosis_names_what_failed(self):
+        import socket
+        from unittest import mock
+        m = load(self.env)                                       # the real net_diagnose
+        url = "https://webapp-prod.cloud.remarkable.engineering"
+        with mock.patch.object(m, "default_route", lambda: False):
+            self.assertIn("no network connection", m.net_diagnose([url]))
+        with mock.patch.object(m, "default_route", lambda: True), \
+                mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(-3, "Temporary failure")):
+            text = m.net_diagnose([url])
+        self.assertIn("did not answer for webapp-prod.cloud.remarkable.engineering", text)
+        self.assertIn("sign-in page", text)
+        # names resolve, but nothing accepts a connection: a closed local port stands for the cloud
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        fake = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        with mock.patch.object(m, "default_route", lambda: True), \
+                mock.patch("socket.getaddrinfo", lambda *a, **k: fake if k.get("family", a[2] if len(a) > 2 else 0)
+                           != socket.AF_INET6 else []):
+            text = m.net_diagnose([f"https://cloud.test:{port}"])
+        self.assertIn("did not accept a connection", text)
 
 
 class TuiLookTests(Base):

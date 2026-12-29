@@ -14,6 +14,8 @@
   launcher; omaview floats as upstream's window rule has it; the app grid's Music tile and glyphs.
 Each check was seen red before apps/media existed.
 """
+import io
+import contextlib
 import os
 import re
 import shutil
@@ -212,6 +214,108 @@ class Session(unittest.TestCase):
             self.assertIn('("%s", "%s")' % (word, glyph), grid)
         for key in ("image", "music"):
             self.assertRegex(grid, r'"%s": g\(0x[0-9A-F]+\)' % key)
+
+
+SHIM = os.path.join(REPO, "rootfs", "shims", "omaview")
+
+
+class ChooserFirst(unittest.TestCase):
+    """rootfs/shims/omaview: Media Viewer started with no file (the app grid's tile, `omaview open` with
+    an empty %F) shows the file chooser first and then the player with what was picked, never omaview's
+    empty black window (the owner saw a small black square, then the chooser behind it, 2026-12-29)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.log = os.path.join(self.tmp, "log")
+        self.real = os.path.join(self.tmp, "omaview-real")
+        with open(self.real, "w") as f:
+            f.write('#!/bin/sh\necho "real $*" >> "%s"\n' % self.log)
+        self.picker = os.path.join(self.tmp, "picker")
+        with open(self.picker, "w") as f:
+            f.write('#!/bin/sh\necho pick >> "%s"\nprintf "%%s" "$FAKE_PICKED"\nexit "${FAKE_CODE:-0}"\n' % self.log)
+        os.chmod(self.real, 0o755)
+        os.chmod(self.picker, 0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_shim(self, *args, picked="", code=0):
+        env = dict(os.environ, OMK_OMAVIEW_REAL=self.real, OMK_OMAVIEW_PICKER=self.picker,
+                   FAKE_PICKED=picked, FAKE_CODE=str(code), HOME=self.tmp)
+        r = subprocess.run([SHIM, *args], env=env, capture_output=True, text=True, timeout=30)
+        log = open(self.log).read().splitlines() if os.path.exists(self.log) else []
+        return r, log
+
+    def test_shim_is_executable(self):
+        self.assertTrue(os.access(SHIM, os.X_OK), SHIM)
+
+    def test_no_file_opens_the_chooser_then_the_player(self):
+        for args in ((), ("open",)):
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            r, log = self.run_shim(*args, picked="/tmp/a b.jpg\n/tmp/c.mp4\n")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(log, ["pick", "real open /tmp/a b.jpg /tmp/c.mp4"], args)
+
+    def test_cancel_opens_nothing(self):
+        r, log = self.run_shim("open", code=1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log, ["pick"])
+
+    def test_a_chooser_that_fails_falls_back_to_omaview(self):
+        r, log = self.run_shim("open", code=2)
+        self.assertEqual(log, ["pick", "real open"])
+
+    def test_files_go_straight_to_omaview(self):
+        for args in (("open", "/tmp/x.png"), ("/tmp/x.png",), ("--help",)):
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            r, log = self.run_shim(*args)
+            self.assertEqual(log, ["real " + " ".join(args)], args)
+
+    def test_portal_request_as_omaviews_own(self):
+        """The chooser asks what omaview's own Ctrl+O asks (src/portalfilepicker.cpp at 0.1.2): several
+        files, an Open button, pictures, videos and music first, All files second, starting in Pictures,
+        else Videos, else home."""
+        from importlib.machinery import SourceFileLoader
+        mod = SourceFileLoader("omaview_shim", SHIM).load_module()
+        home = self.tmp
+        o = mod.portal_options(home)
+        self.assertTrue(o["multiple"])
+        self.assertTrue(o["modal"])
+        self.assertEqual(o["accept_label"], "Open")
+        self.assertEqual(o["current_folder"], home)
+        os.makedirs(os.path.join(home, "Videos"))
+        self.assertEqual(mod.portal_options(home)["current_folder"], os.path.join(home, "Videos"))
+        os.makedirs(os.path.join(home, "Pictures"))
+        self.assertEqual(mod.portal_options(home)["current_folder"], os.path.join(home, "Pictures"))
+        first, everything = o["filters"]
+        self.assertEqual([r for _, r in first[1]], ["image/*", "video/*", "audio/*"])
+        self.assertTrue(all(kind == 1 for kind, _ in first[1]))   # 1: a MIME type
+        self.assertEqual(everything, ("All files", [(0, "*")]))
+        self.assertEqual(o["current_filter"], first)
+
+    def test_a_uri_that_is_not_a_local_file_is_skipped_not_a_failure(self):
+        """Review 2026-12-29: one picked URI that is not a file:// path made the whole pick fail (the
+        empty player came up instead of the other files picked)."""
+        from importlib.machinery import SourceFileLoader
+        mod = SourceFileLoader("omaview_shim2", SHIM).load_module()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = mod.paths_from_uris(["file:///home/omk/Pictures/a%20b.png", "https://example.org/c.png",
+                                       "file://localhost/home/omk/Videos/d.mp4", "smb://nas/e.jpg"])
+        self.assertEqual(got, ["/home/omk/Pictures/a b.png", "/home/omk/Videos/d.mp4"])
+        self.assertIn("not a local file, skipped: https://example.org/c.png", err.getvalue())
+        self.assertEqual(mod.paths_from_uris([]), [])
+
+    def test_the_portal_call_has_its_own_time_limit(self):
+        from importlib.machinery import SourceFileLoader
+        mod = SourceFileLoader("omaview_shim3", SHIM).load_module()
+        self.assertTrue(0 < mod.CALL_TIMEOUT_MSEC <= 120000)
+        with open(SHIM, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MSEC, None)", src)
+        self.assertNotIn("filename_from_uri", src)
 
 
 if __name__ == "__main__":

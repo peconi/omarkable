@@ -89,9 +89,11 @@ modules = [
     "break",
     heading("Software", SW),
     *colored(SW, [
-    # The omarkable version (omarkable v1.0.N-SHA7 on the base system) in bold (SGR 1), so it reads
-    # first on a screenshot, with color off too.
+    # The omarkable version (omarkable 1.0.N on the base system, N the build number) in bold (SGR 1),
+    # so it reads first on a screenshot, with color off too; Build is its details line (v1.0.N-SHA7,
+    # -dirty for a build of a modified tree).
     cmd(TOP, 0xF303, "OS", "os", outputColor="1"),
+    cmd(MID, 0xF0718, "Build", "build"),
     cmd(MID, 0xF0328, "Mode", "mode"),
     {"type": "title", "key": key(MID, 0xF07C0, "Host"), "format": "{host-name}"},
     cmd(MID, 0xF013, "Kernel", "kernel"),

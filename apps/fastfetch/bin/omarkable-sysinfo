@@ -182,17 +182,25 @@ installed_date() {
   t=$(stat -c %Y "$SHARE" 2>/dev/null) || return 1
   date -d "@$t" +%F
 }
+# The VERSION file (vTRAIN.N-SHA7 from tools/version.sh, written by the installer and the dev loop).
+version_line() { rd "$SHARE/VERSION" 2>/dev/null; }
 f_os() {
   local v base
-  # The VERSION file (vTRAIN.N-SHA7 from tools/version.sh, written by the installer and the dev loop).
-  v=$(rd "$SHARE/VERSION" 2>/dev/null) || v=
-  [ -n "$v" ] || v="(version unknown)"
+  # The short display: omarkable 1.0.N, the build number (the Build line below keeps the commit).
+  v=$(version_line) || v=
+  case $v in
+    v[0-9]*.[0-9]*.[0-9]*-*) v=${v%%-*}; v=${v#v} ;;
+    "") v="(version unknown)" ;;
+  esac
   # The base system as its filesystem package ships it: /etc/os-release can be rewritten by
   # packages installed on top (Omarchy's settings package names the system Omarchy there).
   base=$(. "$ROOTDIR/usr/lib/os-release" 2>/dev/null && echo "${NAME:-}")
   [ -n "$base" ] || base=$(. "$ROOTDIR/etc/os-release" 2>/dev/null && echo "${NAME:-}")
   echo "omarkable $v on ${base:-Linux}"
 }
+
+# The details line: the whole version with its commit, and -dirty for a build of a modified tree.
+f_build() { version_line || true; }
 
 f_installed() {
   local d days
@@ -226,11 +234,11 @@ f_theme() {
   elif [ -n "$name$sname" ]; then echo "$name$sname"; fi
 }
 
-FIELDS="tablet soc gpu display light battery pen keyboard wifi emmc os mode kernel theme installed"
+FIELDS="tablet soc gpu display light battery pen keyboard wifi emmc os build mode kernel theme installed"
 # fastfetch shows stderr too, so nothing goes there except the usage line.
 case ${1:-} in
   all) for f in $FIELDS; do printf '%-9s %s\n' "$f:" "$("f_$f" 2>/dev/null)"; done ;;
-  tablet|soc|gpu|display|light|battery|pen|keyboard|wifi|emmc|os|mode|kernel|theme|installed) "f_$1" 2>/dev/null || true ;;
+  tablet|soc|gpu|display|light|battery|pen|keyboard|wifi|emmc|os|build|mode|kernel|theme|installed) "f_$1" 2>/dev/null || true ;;
   *) echo "usage: omarkable-sysinfo {$(echo "$FIELDS" | tr ' ' '|')|all}" >&2; exit 2 ;;
 esac
 exit 0

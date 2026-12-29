@@ -4,14 +4,39 @@
 # settings) in a private folder on this computer, so a dev reinstall does not mean pairing and adding
 # everything again. A release test stays clean: nothing is ever restored unless you ask.
 #
-#   tools/dev/devstate.sh save    [--host H] [--only PARTS] [--name NAME] [--from-root DIR]
-#   tools/dev/devstate.sh restore [SET] [--host H] [--only PARTS] [--force-adapter] [--dry-run] [--yes]
+#   tools/dev/devstate.sh save    [--host H] [--only PARTS] [--name NAME] [--from-root DIR] [--full]
+#   tools/dev/devstate.sh restore [SET] [--host H] [--only PARTS] [--force-adapter] [--force] [--dry-run] [--yes]
 #   tools/dev/devstate.sh list
+#   tools/dev/devstate.sh verify [SET]
+#   tools/dev/devstate.sh pin borrow|return|--check [--host H] [--force]
 #
-#   PARTS          comma separated: bluetooth, wifi, rmsync, files, settings, keys.
-#                  save takes bluetooth,wifi,rmsync,files,keys by default (settings only with --only);
-#                  restore puts back bluetooth,wifi,rmsync,keys by default (files and settings only
-#                  with --only)
+#   save           without --only: EVERYTHING (tools/dev/devstate_all.py, its ROOTS and EXCLUDE lists):
+#                  the session user's whole home (every app's data: 1Password, Signal, Brave, KOReader,
+#                  shell history, ~/.ssh, the Drive's files), Wi-Fi, Bluetooth, Tailscale, every
+#                  omarkable setting with the PIN hash and lockout, the user's shadow line, the PIN's
+#                  sudo rule, hostname, time zone, locale, printers, root's authorized_keys; caches
+#                  excluded. Content addressed: only files changed since the previous everything set
+#                  travel, the rest is linked from it; every file's sha256 is taken on the tablet and
+#                  checked against the copy, and the manifest (files.jsonl: path, type, mode, owner,
+#                  size, mtime, sha256) is verified before the set is kept. --full: no previous set
+#   restore        an everything set: all of it back with its modes and owners (the services that read
+#                  it stopped and started around it), then verified against the manifest; refused on
+#                  another device (exit 4) unless --force. An old set: the parts as before
+#   verify SET     rehash every object of an everything set against its manifest
+#   pin borrow     save the owner's PIN state byte for byte (pin.hash, lock.failures, pin.reset,
+#                  pin.hash.undo, the PIN's sudoers rule, his shadow line) into the store, then set the
+#                  agents' test PIN the product's way (omarkable pin reset, then the helper's pin
+#                  command); refused while a borrowed state is saved (exit 5)
+#   pin return     his saved state back byte for byte (sha256 of each file checked), his lockout
+#                  counter as it was (none the agents caused; his own saved one comes back with its
+#                  wait), `omarkable pin status` must say a PIN is set; refused when nothing is
+#                  borrowed (exit 5). A borrow and a return hold a lock (exit 5 while another runs)
+#   pin --check    borrowed or returned, and whether the tablet holds his state; changes nothing
+#   PARTS          comma separated: bluetooth, wifi, rmsync, files, settings, keys; dev is the narrow
+#                  set (bluetooth,wifi,rmsync,files,keys) the tool saved before everything mode.
+#                  save without --only saves everything (above); save --only PARTS saves just those
+#                  parts. Restoring such a set puts back bluetooth,wifi,rmsync,keys by default (files
+#                  and settings only with --only)
 #   keys           the owner's own SSH public keys, from this computer: save records each one's name
 #                  and fingerprint (never a key body), restore adds each through the installer
 #                  (install-omarchy.sh --add-key FILE), so it logs in as root on the tablet; the first
@@ -28,19 +53,23 @@
 #   --dry-run      restore: show what would change and stop. Without --yes restore always shows this
 #                  first and asks before it writes anything (no answer is no)
 #   --force-adapter  restore pairings saved for another Bluetooth adapter onto this tablet's adapter
-#                  (pairings belong to an adapter's address; without it a different adapter is refused)
+#                  (pairings belong to an adapter's address; without it a different adapter is refused),
+#                  for an everything set and a parts set alike
 #
 # The sets live in $OMK_DEVSTATE_DIR (default ~/.config/omarkable/devstate/<set>/): folders 0700, files
 # 0600, refused inside a git repository. They hold secrets (link keys, Wi-Fi passphrases, the cloud
 # token): this tool never prints them, list shows names and counts only. The tablet half is
 # tools/dev/devstate-tablet.sh, sent over ssh at each run; restore works in full mode only.
-# Exit: 0 done, 1 failed, 2 usage, 3 no full-mode tablet reachable, 4 refused: another Bluetooth adapter.
+# Exit: 0 done, 1 failed, 2 usage, 3 no full-mode tablet reachable, 4 refused: another Bluetooth adapter
+# or another device, 5 refused: a PIN borrow over a saved one, or a return with none saved.
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 TABLET=$HERE/devstate-tablet.sh
 REPO=$(cd "$HERE/../.." && pwd -P)
 INSTALLER=${OMK_DEVSTATE_INSTALLER:-$REPO/install-omarchy.sh}
+ALLPY=$HERE/devstate_all.py
+PY=${OMK_DEVSTATE_PYTHON:-python3}
 STORE=${OMK_DEVSTATE_DIR:-$HOME/.config/omarkable/devstate}
 ALL_PARTS="bluetooth wifi rmsync files settings keys"
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10"
@@ -51,9 +80,15 @@ die() { rc=$1; shift; printf 'devstate: %s\n' "$*" >&2; exit "$rc"; }
 
 VERB=${1:-}
 [ $# -gt 0 ] && shift
-HOST="" ONLY="" NAME="" FROM="" SET="" FORCE=0 DRY=0 YES=0
+HOST="" ONLY="" NAME="" FROM="" SET="" FORCE=0 DRY=0 YES=0 FULL=0 FORCEDEV=0 PINVERB=""
+if [ "$VERB" = pin ]; then PINVERB=${1:-}; [ $# -gt 0 ] && shift; fi
 while [ $# -gt 0 ]; do
   case $1 in
+    --full) FULL=1 ;;
+    --force) FORCEDEV=1 ;;
+    --check)
+      [ "$VERB" = pin ] || die 2 "--check is for pin"
+      case $PINVERB in "" | --check | check) PINVERB=--check ;; *) die 2 "pin $PINVERB takes no --check (pin --check is a verb of its own)" ;; esac ;;
     --host) [ $# -ge 2 ] || die 2 "--host needs a value"; HOST=$2; shift ;;
     --only) [ $# -ge 2 ] || die 2 "--only needs a value"; ONLY=$2; shift ;;
     --name) [ $# -ge 2 ] || die 2 "--name needs a value"; NAME=$2; shift ;;
@@ -73,6 +108,8 @@ case $HOST in *[!A-Za-z0-9@._:-]* | -*) die 2 "bad --host $HOST" ;; esac
 parts_of() { # LIST DEFAULT: the parts asked for, checked, in the tool's order
   local want p ok out=""
   want=$(printf '%s' "${1:-$2}" | tr ',' ' ')
+  # dev: the narrow set the tool saved before everything mode
+  want=$(for p in $want; do if [ "$p" = dev ]; then printf ' bluetooth wifi rmsync files keys'; else printf ' %s' "$p"; fi; done)
   for p in $want; do
     ok=0; for a in $ALL_PARTS; do [ "$p" = "$a" ] && ok=1; done
     [ "$ok" = 1 ] || die 2 "unknown part $p (parts: $ALL_PARTS)"
@@ -216,8 +253,25 @@ EOF
   [ "$bad" = 0 ]
 }
 
+# all ARGS: the everything and PIN halves (devstate_all.py) with this run's host, store and --from-root
+all() { DS_HOST=$HOST DS_FROM=$FROM DS_SSH_OPTS=$SSH_OPTS OMK_DEVSTATE_DIR=$STORE "$PY" "$ALLPY" host "$@"; }
+is_all_set() { [ -f "$1/files.jsonl" ] && grep -qx 'parts everything' "$1/manifest" 2>/dev/null; }
+
+do_save_all() {
+  [ -n "$NAME" ] || NAME=$(date -u +%Y-%m-%dT%H%M%S)
+  case $NAME in *[!A-Za-z0-9._-]* | .* | '') die 2 "bad --name $NAME (letters, digits, . _ -)" ;; esac
+  store_check
+  if [ -n "$FROM" ]; then
+    [ -d "$FROM" ] || die 2 "--from-root: no folder $FROM"
+    FROM=$(cd "$FROM" && pwd -P)
+  fi
+  store_make
+  if [ "$FULL" = 1 ]; then all save "$NAME" --full; else all save "$NAME"; fi
+}
+
 do_save() {
   local parts p rc dest tmp n=0
+  [ -n "$ONLY" ] || { do_save_all; return; }
   parts=$(parts_of "$ONLY" "bluetooth,wifi,rmsync,files,keys") || exit 2
   [ -n "$NAME" ] || NAME=$(date -u +%Y-%m-%dT%H%M%S)
   case $NAME in *[!A-Za-z0-9._-]* | .* | '') die 2 "bad --name $NAME (letters, digits, . _ -)" ;; esac
@@ -292,7 +346,8 @@ do_list() {
   [ -d "$STORE" ] || { log "no saved sets in $STORE"; return 0; }
   for s in "$STORE"/*; do
     [ -f "$s/manifest" ] || continue
-    found=1; summary "$s"
+    found=1
+    if is_all_set "$s"; then all list "${s##*/}"; else summary "$s"; fi
   done
   [ "$found" = 1 ] || log "no saved sets in $STORE"
 }
@@ -308,6 +363,13 @@ do_restore() {
   case $SET in *[!A-Za-z0-9._-]* | .*) die 2 "bad set name $SET" ;; esac
   s=$STORE/$SET
   [ -f "$s/manifest" ] || die 1 "no set named $SET in $STORE (tools/dev/devstate.sh list)"
+  if is_all_set "$s"; then
+    [ -z "$ONLY" ] || die 2 "$SET is an everything set: it restores whole (no --only)"
+    set -- "$SET"; [ "$FORCEDEV" = 1 ] && set -- "$@" --force; [ "$DRY" = 1 ] && set -- "$@" --dry-run
+    [ "$FORCE" = 1 ] && set -- "$@" --force-adapter
+    [ "$YES" = 1 ] && set -- "$@" --yes
+    all restore "$@"; return
+  fi
   have=""
   KEYS=""
   for p in $parts; do
@@ -368,10 +430,26 @@ do_restore() {
   log "restored:$have"
 }
 
+do_verify() {
+  local s
+  if [ -z "$SET" ]; then for s in "$STORE"/*; do is_all_set "$s" && SET=${s##*/}; done; fi
+  [ -n "$SET" ] || die 1 "no everything set in $STORE"
+  case $SET in *[!A-Za-z0-9._-]* | .*) die 2 "bad set name $SET" ;; esac
+  all verify "$SET"
+}
+
+do_pin() {
+  case $PINVERB in borrow | return | --check | check) ;; *) usage >&2; die 2 "pin: borrow, return or --check" ;; esac
+  store_check
+  if [ "$FORCEDEV" = 1 ]; then all pin "$PINVERB" --force; else all pin "$PINVERB"; fi
+}
+
 case $VERB in
   save) do_save ;;
   restore) do_restore ;;
   list) do_list ;;
+  verify) do_verify ;;
+  pin) do_pin ;;
   -h | --help | help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

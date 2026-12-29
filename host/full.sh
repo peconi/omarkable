@@ -303,7 +303,7 @@ omk_full_methods() {
   omk_say ""
   omk_say "Install methods (estimated times for this tablet over the USB-C cable):"
   if [ "$img" = 1 ]; then
-    omk_say "  1) Download the base image: about $(omk_image_minutes) minutes ($(omk_idx_field "$OMK_IMAGE_LINE" version), $(($(omk_idx_field "$OMK_IMAGE_LINE" size) / 1000000)) MB"
+    omk_say "  1) Download the base image: about $(omk_image_minutes) minutes (omarkable $(omk_version_short "$(omk_idx_field "$OMK_IMAGE_LINE" version)"), $(($(omk_idx_field "$OMK_IMAGE_LINE" size) / 1000000)) MB"
     omk_say "     from $OMK_IMAGE_BASE), plus the update to the current version when the tablet has internet."
   else
     if [ "$want" = tablet ]; then omk_say "  1) Download the base image: not checked (--method tablet)."

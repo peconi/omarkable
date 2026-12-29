@@ -4,7 +4,11 @@
 n=${0##*/}
 echo "$n $*" >>"${FAKE_LOG:?}"
 case $n in
-  systemctl | chown | omarkable-theme | omarkable-display) exit 0 ;;
+  systemctl)
+    # FAKE_SYSTEMCTL_HANG=VERB: that verb hangs (a unit that never stops or starts)
+    if [ -n "${FAKE_SYSTEMCTL_HANG:-}" ] && [ "$1" = "$FAKE_SYSTEMCTL_HANG" ]; then sleep 10; fi
+    exit 0 ;;
+  chown | omarkable-theme | omarkable-display) exit 0 ;;
   omarkable-usbmode)
     # status as omarkable-usbmode prints it: FAKE_NO_DRIVE=1 is a fresh install that has no drive yet
     if [ "${FAKE_NO_DRIVE:-0}" = 1 ]; then printf '%s\n' 'mode: network' 'drive: none'

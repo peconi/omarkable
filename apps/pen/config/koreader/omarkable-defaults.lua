@@ -8,6 +8,8 @@
 --    state file records that it was offered.
 -- 2. settings.reader.lua: download_dir (where catalog downloads land) is set to ~/Documents/Books
 --    once when the user has none; a user's own choice stays.
+-- 3. settings.reader.lua: the global document defaults (Render mode book, L/R margins 20, top and
+--    bottom 15), each once and only where the user has no global value of his own.
 -- A file that does not load is left alone. Every write goes to a temp file, is read back and
 -- compared with what was meant, and only then renamed into place.
 -- SPDX-License-Identifier: MIT
@@ -178,10 +180,33 @@ end
 local reader_path = kodir .. "/settings.reader.lua"
 local reader = read(reader_path)
 if reader then
+    local changed = false
     if reader.download_dir == nil and not done["download-dir"] then
         reader.download_dir = home .. "/Documents/Books"
-        if write(reader_path, reader) then record("download-dir") end
-    else
+        changed = true
+    end
+    -- 3. KOReader's global document defaults, what its own "Set as default" (a hold on an option in
+    --    the bottom menu) writes: Render mode book, left and right margins 20, top and bottom 15 (the
+    --    owner, 2026-12-29). KOReader v2026.07.1's own: web (readertypeset.lua gives a new book 3 when
+    --    no global value is set), {10, 10}, 15 and 15. Only where the user has no global value of his
+    --    own, and once: a value is never written again after it was applied. A book already opened
+    --    keeps the values in its own settings (its .sdr sidecar), which this never reads.
+    for _, d in ipairs({
+        { "copt_block_rendering_mode", 2 },          -- creoptions.lua: 0 legacy, 1 flat, 2 book, 3 web
+        { "copt_h_page_margins", { 20, 20 } },       -- L/R Margins (DCREREADER_CONFIG_H_MARGIN_SIZES_X_LARGE)
+        { "copt_t_page_margin", 15 },                -- Top Margin
+        { "copt_b_page_margin", 15 },                -- Bottom Margin
+    }) do
+        local key, value = d[1], d[2]
+        if reader[key] == nil and not done[key] then
+            reader[key] = type(value) == "table" and { value[1], value[2] } or value
+            changed = true
+        end
+    end
+    if not changed or write(reader_path, reader) then
         record("download-dir")
+        for _, key in ipairs({ "copt_block_rendering_mode", "copt_h_page_margins", "copt_t_page_margin", "copt_b_page_margin" }) do
+            record(key)
+        end
     end
 end

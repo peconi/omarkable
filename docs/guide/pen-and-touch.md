@@ -33,6 +33,10 @@ To move a window with a finger:
 1. Hold Super (the reMarkable key, or the key you chose as Super; see [Keyboard shortcuts](keyboard.md)) and drag the window with one finger.
 2. Expected: a floating window follows your finger; a tiled window shows where it will go and moves there when you lift your finger. The app under your finger gets no touch while Super is held, and lifting Super after a move does not switch palm rejection.
 
+The app grid scrolls when you drag up or down anywhere on it, also when the drag starts on an app's tile; a tap on a tile still opens the app.
+
+In Files (Folio) a finger tap selects a file or folder (a double tap opens it), holding a finger on it for about a second opens its menu, and a swipe that starts on a file scrolls the list. Upstream's Folio 0.8.7 opened the menu on every tap (omacom/folio#658); omarkable installs a rebuild with upstream's proposed fix (omacom/folio#660) until Omarchy's Folio has it, and the next Folio update from Omarchy replaces the rebuild by itself. A file can no longer be dragged to another folder with a finger: hold it and use Cut or Copy, or drag it with the pen.
+
 Palm rejection still applies: with the pen near the screen, or with palm rejection On, a finger does nothing.
 
 Start a swipe right at the edge of the screen and move about 1.5 cm inward. In Xournal++ and KOReader the pen keeps drawing and selecting, so pen swipes and pen press-and-hold do nothing there; use a finger. Turn gestures off with `OMK_GESTURES=off` in `state/session.conf`.
@@ -65,6 +69,7 @@ Two apps are made for the pen. Both open from the app grid.
 - Long-press to select text, then use the highlight menu with the pen for highlights and notes.
 - Your books go in `~/Documents/Books`. It starts with a few public-domain books: Walden, Pride and Prejudice, Alice's Adventures in Wonderland, Frankenstein, The Adventures of Sherlock Holmes, The Time Machine, Meditations and The Art of War from [Standard Ebooks](https://standardebooks.org), and the King James Bible from [eBible.org](https://ebible.org). They come with omarkable itself, no download needed. Delete any you do not want; they do not come back.
 - More books, on the tablet, over Wi-Fi: in KOReader's file browser open the top menu, tap the search (magnifier) tab, then OPDS catalog, then Standard Ebooks. Browse by subject, author or newest, or search, tap a book and choose the EPUB download. It lands in `~/Documents/Books`. KOReader's other free catalogs (Project Gutenberg, Internet Archive and more) are in the same list, and the + button adds your own. omarkable adds Standard Ebooks only once: if you remove it, it stays removed.
+- Page layout: books open with KOReader's **Render mode** on **book** (KOReader's own default is web) and left and right margins of 20, top and bottom 15. omarkable sets these once as KOReader's defaults (what a hold on an option and Set as default does), only where you have no default of your own, and never for a book you already opened: each book keeps its own settings, so change an older book in its own bottom menu (Render mode, and the margins under the crop icon).
 - From a terminal: `koreader book.epub`.
 
 reMarkable's own notebook and reader app cannot run inside omarkable; your reMarkable notebooks stay in the reMarkable software.

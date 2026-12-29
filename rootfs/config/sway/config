@@ -269,6 +269,11 @@ for_window [app_id="omarkable-localsend"] floating enable
 # floats centered, as upstream's system.lua has it (omaview, apps/media).
 for_window [app_id="^org\.omarchy\.(impala|bluetui|wiremix)$"] floating enable, resize set 875 600, move position center
 for_window [app_id="^omaview$"] floating enable, move position center
+# The portal's dialogs float, centered, at the floating-window size, as upstream's system.lua tags them
+# (xdg-desktop-portal-gtk: "every one of its windows belongs in the floating treatment"; folio-chooser,
+# Folio's chooser where it is the portal's FileChooser). Tiled, a chooser opened from a floating app
+# (omaview's Ctrl+O, LocalSend's) mapped behind it; floating, it maps above and takes the focus.
+for_window [app_id="^(xdg-desktop-portal-gtk|folio-chooser)$"] floating enable, resize set 875 600, move position center
 for_window [app_id="wvkbd"] floating enable, sticky enable, border none
 # The on-screen keyboard must stay above the app grid and Settings (overlay layer): wvkbd is itself
 # a layer-shell surface, so nothing to do here; listed for whoever looks for it.

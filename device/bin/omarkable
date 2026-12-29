@@ -9,7 +9,8 @@
 #   omarkable test-headless [SECS]     start sway off-screen (xochitl keeps running), open a
 #                                      terminal, take a screenshot, measure memory, stop again
 #                                      (exit 3 = skipped because another sway runs in the chroot)
-#   omarkable --version                the omarkable version in the root (v1.0.612-3eae645)
+#   omarkable --version                the omarkable version in the root (omarkable 1.0.612: the build number)
+#   omarkable version --long           the whole version line (v1.0.612-3eae645, -dirty when modified)
 #   omarkable update [OPTIONS]         update omarkable with the root's updater (omarkable-update:
 #                                      --yes, --channel C, --from FILE, --rollback, --system;
 #                                      docs/update.md); restarts a running session when needed
@@ -24,7 +25,7 @@
 # is killed. Settings: $OMK_HOME/state/session.conf (see docs/rootfs.md).
 set -eu
 # --help first: it needs no installed omarkable (tools/render-commands.py runs it on a computer).
-case ${1:-} in -h | --help | help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case ${1:-} in -h | --help | help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 _self=$(readlink -f "$0")
 _dir=$(dirname "$_self")
@@ -521,7 +522,14 @@ case "$cmd" in
     # loop), else the payload's copy on this side.
     _v=$(head -n 1 "$R$OMK_SHARE_IN_ROOT/VERSION" 2>/dev/null || true)
     [ -n "$_v" ] || _v=$(head -n 1 "$OMK_PAYLOAD/VERSION" 2>/dev/null || true)
-    echo "omarkable ${_v:-(version unknown)}" ;;
-  -h|--help|help) sed -n '2,24p' "$_self" ;;
-  *) sed -n '2,24p' "$_self" >&2; exit 2 ;;
+    # omarkable 1.0.N (the build number); --long: the whole line with its commit and -dirty.
+    if [ "${1:-}" = --long ]; then echo "omarkable ${_v:-(version unknown)}"
+    else
+      case $_v in
+        v[0-9]*.[0-9]*.[0-9]*-*) _s=${_v%%-*}; echo "omarkable ${_s#v}" ;;
+        *) echo "omarkable ${_v:-(version unknown)}" ;;
+      esac
+    fi ;;
+  -h|--help|help) sed -n '2,25p' "$_self" ;;
+  *) sed -n '2,25p' "$_self" >&2; exit 2 ;;
 esac

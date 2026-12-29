@@ -13,7 +13,7 @@ submodule for the cases that check upstream's files at the pin (they skip withou
   line (Theme.js, run in node), Wallpaper with its place in the cycle and two arrows (Walls.js, run in
   node), Wake on LAN, then Power... and System Settings side by side, half width each.
 - The app grid lists every tile by name, digits first (omarkable-grid list_apps with a fake Gio).
-- Small windows (the speed tests, Omarchy's floating TUIs) float, centered (sway's for_window rules,
+- Small windows (the speed tests, Omarchy's floating TUIs, the portal's file choosers) float, centered (sway's for_window rules,
   matched with Python's re, as sway's PCRE2 matches these patterns).
 """
 import ast
@@ -388,6 +388,23 @@ class SmallWindowsFloat(unittest.TestCase):
             self.assertIn("move position center", c, app)
         for app in ("Omarchy", "About", "TUI.float", "org.omarchy.bash"):
             self.assertIn("resize set 875 600", self.commands(app), app)
+
+    def test_file_choosers_float_in_front(self):
+        """The portal's dialogs (xdg-desktop-portal-gtk's file chooser, Folio's chooser) float, centered,
+        at upstream's floating-window size, as default/hypr/apps/system.lua tags them. Tiled, the
+        chooser omaview asked for sat behind omaview's floating window (the owner, 2026-12-29)."""
+        path = upstream_file(os.path.join("default", "hypr", "apps", "system.lua"))
+        if path:
+            lua = read(path)
+            for app in ("xdg-desktop-portal-gtk", "folio-chooser"):
+                self.assertIn('o.window("%s", { tag = "+floating-window" })' % app, lua)
+        for app in ("xdg-desktop-portal-gtk", "folio-chooser"):
+            c = self.commands(app)
+            self.assertIn("floating enable", c, app)
+            self.assertIn("move position center", c, app)
+            self.assertIn("resize set 875 600", c, app)
+        for app in ("xdg-desktop-portal-gtk-x", "org.gnome.Nautilus"):
+            self.assertNotIn("floating enable", self.commands(app), app)
 
     def test_update_about_and_notices_float(self):
         self.assertEqual(self.app_id_in("rootfs/bin/omarkable-update", r"exec foot -a (\S+)"), "org.omarchy.terminal")

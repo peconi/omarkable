@@ -364,7 +364,7 @@ t_fresh_install_and_rerun() {
   echo v1.0.612-3eae645 >"$C/repo/VERSION"
   inst "" --light --yes --wait 0
   expect_rc 0
-  has "omarkable version to install: v1.0.612-3eae645"
+  has "omarkable version to install: 1.0.612"
   cat "$LOG"/cmds/* | grep -q 'OMK_EXPECT=' || bad "a new VERSION was not uploaded"
   file_has "$C/dev/home/root/omarkable/payload/VERSION" "v1.0.612-3eae645"
   finish_case

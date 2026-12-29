@@ -1,0 +1,259 @@
+diff --git a/src/FileRow.qml b/src/FileRow.qml
+index c5e5c8ded..2bf697bca 100644
+--- a/src/FileRow.qml
++++ b/src/FileRow.qml
+@@ -241,6 +241,8 @@ Item {
+     // Like the tiles: dragged, a row is a file for the sidebar or another
+     // app. The window carries the drag (see FileDrag).
+     DragHandler {
++        // A finger scrolls the view instead.
++        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
+         target: null
+         enabled: row.kind !== "item"
+         // Dragging a selected item takes the whole selection along. The list
+diff --git a/src/FileTile.qml b/src/FileTile.qml
+index 833bdca7f..c5f775f71 100644
+--- a/src/FileTile.qml
++++ b/src/FileTile.qml
+@@ -180,6 +180,8 @@ Item {
+ 
+         // A plugin's item isn't a file to hand anywhere.
+         DragHandler {
++            // A finger scrolls the view instead.
++            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
+             target: null
+             enabled: tile.kind !== "item"
+             // Dragging a selected item takes the whole selection along. The list
+diff --git a/src/FolderColumns.qml b/src/FolderColumns.qml
+index 319785824..ca2f5d8bc 100644
+--- a/src/FolderColumns.qml
++++ b/src/FolderColumns.qml
+@@ -522,9 +522,8 @@ FocusScope {
+                         onHeightChanged: if (!revealed) revealNext()
+                         ColumnDrop { items: column; folder: ancestor.path }
+                         ColumnEmptyClick { items: column; folder: ancestor.path }
+-                        TapHandler {
+-                            acceptedButtons: Qt.RightButton
+-                            onTapped: (point) => {
++                        MenuHandler {
++                            onOpened: (point) => {
+                                 const index = column.indexAt(point.position.x, point.position.y)
+                                 view.contextMenu(index >= 0 ? column.model.get(index) : null, ancestor.path, point.scenePosition)
+                             }
+@@ -563,9 +562,8 @@ FocusScope {
+                 model: backend.folder
+                 onContentYChanged: if (!backend.navigating && !view.selectingPicked) view.lastPickedPath = ""
+ 
+-                TapHandler {
+-                    acceptedButtons: Qt.RightButton
+-                    onTapped: (point) => view.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
++                MenuHandler {
++                    onOpened: (point) => view.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
+                 }
+                 Band { view: here; rowHeight: view.rowHeight }
+                 ColumnDrop { items: here; folder: backend.path }
+@@ -616,9 +614,8 @@ FocusScope {
+                 height: row.height
+                 visible: view.selected.isDir === true
+                 onVisibleChanged: Qt.callLater(row.forceLayout)
+-                TapHandler {
+-                    acceptedButtons: Qt.RightButton
+-                    onTapped: (point) => {
++                MenuHandler {
++                    onOpened: (point) => {
+                         const index = inside.indexAt(point.position.x, point.position.y)
+                         view.contextMenu(index >= 0 ? inside.model.get(index) : null, view.selected.path, point.scenePosition)
+                     }
+diff --git a/src/FolderGrid.qml b/src/FolderGrid.qml
+index 0ad40e711..fcf8bf77d 100644
+--- a/src/FolderGrid.qml
++++ b/src/FolderGrid.qml
+@@ -40,9 +40,8 @@ GridView {
+ 
+     // Right-click on an item (selecting it) or on empty space.
+     signal contextMenu(var item, string folder, point at)
+-    TapHandler {
+-        acceptedButtons: Qt.RightButton
+-        onTapped: (point) => grid.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
++    MenuHandler {
++        onOpened: (point) => grid.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
+     }
+ 
+     clip: true
+diff --git a/src/FolderList.qml b/src/FolderList.qml
+index b34008a8d..1078e3cf8 100644
+--- a/src/FolderList.qml
++++ b/src/FolderList.qml
+@@ -76,9 +76,8 @@ FileListView {
+ 
+     // Right-click on an item (selecting it) or on empty space.
+     signal contextMenu(var item, string folder, point at)
+-    TapHandler {
+-        acceptedButtons: Qt.RightButton
+-        onTapped: (point) => list.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
++    MenuHandler {
++        onOpened: (point) => list.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
+     }
+ 
+     focus: true
+diff --git a/src/MenuHandler.qml b/src/MenuHandler.qml
+new file mode 100644
+index 000000000..186e7b656
+--- /dev/null
++++ b/src/MenuHandler.qml
+@@ -0,0 +1,21 @@
++import QtQuick
++import QtQuick.Templates as T
++
++// Opens a context menu: on a right-click, or by holding a finger on a
++// touchscreen. Touches have no buttons, so `acceptedButtons` alone would let
++// every quick tap through as well.
++TapHandler {
++    id: handler
++    signal opened(var point)
++    acceptedButtons: Qt.RightButton
++    onTapped: (point, button) => { if (button === Qt.RightButton) opened(point) }
++    onLongPressed: {
++        if (handler.point.device.type !== PointerDevice.TouchScreen)
++            return
++        opened(handler.point)
++        // A button under the finger lets go of it, or it would click on release.
++        letGo.when = handler.parent instanceof T.AbstractButton
++        letGo.when = false
++    }
++    readonly property Binding letGo: Binding { target: handler.parent; property: "enabled"; value: false; when: false }
++}
+diff --git a/src/Sidebar.qml b/src/Sidebar.qml
+index bac0d412e..aae82196e 100644
+--- a/src/Sidebar.qml
++++ b/src/Sidebar.qml
+@@ -514,9 +514,8 @@ Rectangle {
+                     glyph: modelData.icon
+                     active: sidebar.activePath === modelData.path
+                     onClicked: sidebar.go(modelData.path)
+-                    TapHandler {
+-                        acceptedButtons: Qt.RightButton
+-                        onTapped: (point) => sidebar.showPlaceMenu(homeRow.modelData, false, null, point.scenePosition)
++                    MenuHandler {
++                        onOpened: (point) => sidebar.showPlaceMenu(homeRow.modelData, false, null, point.scenePosition)
+                     }
+                 }
+             }
+@@ -567,9 +566,8 @@ Rectangle {
+                         y: visible && sidebar.draggedPin.index < pinRow.index ? parent.height - height : 0
+                         color: theme.accent
+                     }
+-                    TapHandler {
+-                        acceptedButtons: Qt.RightButton
+-                        onTapped: (point) => sidebar.showPlaceMenu(pinRow.modelData, true, null, point.scenePosition)
++                    MenuHandler {
++                        onOpened: (point) => sidebar.showPlaceMenu(pinRow.modelData, true, null, point.scenePosition)
+                     }
+                 }
+             }
+@@ -618,10 +616,9 @@ Rectangle {
+                     glyph: modelData.icon
+                     active: sidebar.activePath === modelData.path
+                     onClicked: sidebar.go(modelData.path)
+-                    TapHandler {
+-                        acceptedButtons: Qt.RightButton
++                    MenuHandler {
+                         enabled: viewRow.modelData.icon === "recent"
+-                        onTapped: (point) => sidebar.showRecentMenu(null, point.scenePosition)
++                        onOpened: (point) => sidebar.showRecentMenu(null, point.scenePosition)
+                     }
+                 }
+             }
+@@ -657,9 +654,8 @@ Rectangle {
+                         translator.language // Re-read when the language (and so its digits) changes.
+                         return modelData.free < 0 ? "" : Format.free(modelData.free)
+                     }
+-                    TapHandler {
+-                        acceptedButtons: Qt.RightButton
+-                        onTapped: (point) => sidebar.showDriveMenu(driveRow.modelData, null, point.scenePosition)
++                    MenuHandler {
++                        onOpened: (point) => sidebar.showDriveMenu(driveRow.modelData, null, point.scenePosition)
+                     }
+                     IconButton {
+                         id: eject
+diff --git a/tests/test_ui.cpp b/tests/test_ui.cpp
+index 17544c603..71e6ee6ea 100644
+--- a/tests/test_ui.cpp
++++ b/tests/test_ui.cpp
+@@ -6,6 +6,7 @@
+ #include <QPainter>
+ #include <QQmlPropertyMap>
+ #include <QSignalSpy>
++#include <QStyleHints>
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -2901,13 +2902,67 @@ private slots:
+         // Scrolled well down, by putting the cursor far on.
+         root->setProperty("cursor", 60);
+         // In the columns, in the column of the folder shown, after its parent's.
+-        const QPoint at(viewType == "FolderColumns" ? 390 : 200, window->height() / 2);
++        // On a tile in the grid, not in the space around one.
++        const QPoint at(viewType == "FolderColumns" ? 390 : 100, 160);
+         QVariant expected;
+         // Once the view has scrolled to the cursor and drawn what's there.
+         QTRY_VERIFY((QMetaObject::invokeMethod(root.get(), "nameAt", Q_RETURN_ARG(QVariant, expected), Q_ARG(QVariant, at.x()), Q_ARG(QVariant, at.y())),
+                      !expected.toString().isEmpty()));
+         QTest::mouseClick(window, Qt::RightButton, {}, at);
+         QTRY_COMPARE(root->property("menuFor").toString(), expected.toString());
++
++        // On a touchscreen a tap opens no menu, holding does, and a swipe
++        // scrolls rather than dragging the file away.
++        root->setProperty("menuFor", "");
++        static QPointingDevice *finger = QTest::createTouchDevice();
++        QTest::touchEvent(window, finger).press(0, at, window);
++        QTest::touchEvent(window, finger).release(0, at, window);
++        QCOMPARE(root->property("menuFor").toString(), QString());
++        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
++        QTest::touchEvent(window, finger).press(0, at, window);
++        QTRY_COMPARE(root->property("menuFor").toString(), expected.toString());
++        QTest::touchEvent(window, finger).release(0, at, window);
++        QTest::touchEvent(window, finger).press(0, at, window);
++        for (int y = 5; y <= 240; y += 5) {
++            QTest::qWait(10);
++            QTest::touchEvent(window, finger).move(0, at + QPoint(0, y), window);
++        }
++        QTest::touchEvent(window, finger).release(0, at + QPoint(0, 240), window);
++        QVariant after;
++        QVERIFY(QMetaObject::invokeMethod(root.get(), "nameAt", Q_RETURN_ARG(QVariant, after), Q_ARG(QVariant, at.x()), Q_ARG(QVariant, at.y())));
++        QVERIFY(after.toString() != expected.toString());
++    }
++
++    // Holding a sidebar row opens its menu without also going to its folder
++    // when the finger lifts.
++    void holdingAButtonOpensItsMenuWithoutClickingIt()
++    {
++        QQmlEngine engine;
++        QQmlComponent component(&engine);
++        component.setData(R"(
++            import QtQuick
++            import QtQuick.Templates as T
++            Window {
++                width: 200; height: 100; visible: true
++                property int clicks: 0
++                property int menus: 0
++                T.AbstractButton { anchors.fill: parent; onClicked: clicks++; MenuHandler { onOpened: menus++ } }
++            }
++        )", QUrl::fromLocalFile(sourceFolder() + "/HoldTest.qml"));
++        std::unique_ptr<QObject> root(component.create());
++        QVERIFY2(root, qPrintable(component.errorString()));
++        auto *window = qobject_cast<QQuickWindow *>(root.get());
++        QVERIFY(QTest::qWaitForWindowExposed(window));
++        static QPointingDevice *finger = QTest::createTouchDevice();
++        const QPoint at(100, 50);
++        QTest::touchEvent(window, finger).press(0, at, window);
++        QTRY_COMPARE(root->property("menus").toInt(), 1);
++        QTest::touchEvent(window, finger).release(0, at, window);
++        QCOMPARE(root->property("clicks").toInt(), 0);
++        QTest::touchEvent(window, finger).press(0, at, window);
++        QTest::touchEvent(window, finger).release(0, at, window);
++        QCOMPARE(root->property("clicks").toInt(), 1);
++        QCOMPARE(root->property("menus").toInt(), 1);
+     }
+ 
+     // The columns' own right-click handlers, for a folder on the way here

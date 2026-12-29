@@ -137,7 +137,7 @@ for B in $BASHES; do
 
   CASE="bash $V: save"
   mk_tablet "$TAB" "$A1"; fill_tablet "$TAB" "$A1"; : >"$LOG"
-  D save --host fake-full --name first >"$OUT" 2>&1; rc=$?
+  D save --host fake-full --name first --only dev >"$OUT" 2>&1; rc=$?
   is "$CASE: exit" "$rc" 0
   SET=$S/first
   is "$CASE: store 0700" "$(mode_of "$S")" drwx------
@@ -164,7 +164,7 @@ for B in $BASHES; do
   has "$W/rmsync.list" "home/omk/.config/omarkable/rmsync/rmapi.conf"
   has "$OUT" "saved: $SET"
   secrets_absent "$OUT" "$SET/manifest" "$SET/index"
-  D save --host fake-full --name first >"$OUT" 2>&1; is "$CASE: an existing set is never overwritten" "$?" 1
+  D save --host fake-full --name first --only dev >"$OUT" 2>&1; is "$CASE: an existing set is never overwritten" "$?" 1
 
   CASE="bash $V: save --only settings,wifi, a timestamped name"
   D save --host fake-full --only settings,wifi >"$OUT" 2>&1; is "$CASE: exit" "$?" 0
@@ -347,7 +347,7 @@ for B in $BASHES; do
   DK list >"$OUT" 2>&1
   has "$OUT" "keys: 2 key(s): ~/.ssh/id_ed25519.pub (ED25519, named in Forgot PIN?), ~/.ssh/id_rsa.pub (RSA 2048)"
   # in the default parts
-  DK save --host fake-full --name k2 >"$OUT" 2>&1; is "$CASE: default save: exit" "$?" 0
+  DK save --host fake-full --name k2 --only dev >"$OUT" 2>&1; is "$CASE: default save: exit" "$?" 0
   has "$KS/k2/manifest" "parts bluetooth wifi rmsync files keys"
 
   CASE="bash $V: keys list"

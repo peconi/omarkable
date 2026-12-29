@@ -261,6 +261,30 @@ EOF
   merge
   check "merge: a user's own download folder is kept" '[ "$(luaget "$K/settings.reader.lua" "t.download_dir")" = /mine ]' "$T/merge.out"
 
+  # KOReader's global document defaults (the owner, 2026-12-29: "default in the app the Render mode
+  # to book not web, and set L/R margins default to 20 (top and bottom can stay as 15)"): the keys
+  # KOReader's own "Set as default" writes (copt_ + the option's name in creoptions.lua), only where
+  # the user has no global value of his own; per-book settings (the .sdr sidecars) are never read.
+  # KOReader v2026.07.1: Render mode is block_rendering_mode 0 legacy, 1 flat, 2 book, 3 web
+  # (readertypeset.lua falls back to 3 for a new book when no global value is set).
+  docdef() { luaget "$K/settings.reader.lua" "tostring(t.copt_block_rendering_mode) .. ' ' .. tostring(t.copt_h_page_margins and t.copt_h_page_margins[1]) .. ',' .. tostring(t.copt_h_page_margins and t.copt_h_page_margins[2]) .. ' ' .. tostring(t.copt_t_page_margin) .. ' ' .. tostring(t.copt_b_page_margin)"; }
+  printf 'return {\n    ["download_dir"] = "/mine",\n    ["lastdir"] = "/x",\n}\n' > "$K/settings.reader.lua"; rm -f "$ST"
+  mkdir -p "$HH/Books/A.sdr"; printf 'return {\n    ["copt_block_rendering_mode"] = 3,\n    ["copt_h_page_margins"] = { 10, 10 },\n}\n' > "$HH/Books/A.sdr/metadata.epub.lua"
+  cp "$HH/Books/A.sdr/metadata.epub.lua" "$T/sidecar.before"
+  merge
+  check "docdefaults: no global values: Render mode book (2), L/R margins 20, top and bottom 15" '[ $rc = 0 ] && [ "$(docdef)" = "2 20,20 15 15" ]' "$T/merge.out"
+  check "docdefaults: the other reader settings stay" '[ "$(luaget "$K/settings.reader.lua" "t.download_dir .. t.lastdir")" = "/mine/x" ]'
+  check "docdefaults: a book's own settings (its sidecar) are untouched" 'cmp -s "$HH/Books/A.sdr/metadata.epub.lua" "$T/sidecar.before"'
+  cp "$K/settings.reader.lua" "$T/reader.after"; merge
+  check "docdefaults: a second run changes nothing" '[ $rc = 0 ] && cmp -s "$K/settings.reader.lua" "$T/reader.after"' "$T/merge.out"
+  printf 'return {\n    ["copt_block_rendering_mode"] = 3,\n    ["copt_h_page_margins"] = { 12, 14 },\n    ["copt_t_page_margin"] = 5,\n}\n' > "$K/settings.reader.lua"; rm -f "$ST"
+  merge
+  check "docdefaults: the user's own global values stay (web, 12/14, top 5); only the unset bottom gets 15" '[ $rc = 0 ] && [ "$(docdef)" = "3 12,14 5 15" ]' "$T/merge.out"
+  printf 'return { }\n' > "$K/settings.reader.lua"
+  merge
+  check "docdefaults: once applied, a value the user later cleared is not written again" '[ $rc = 0 ] && [ "$(docdef)" = "nil nil,nil nil nil" ]' "$T/merge.out"
+  check "docdefaults: the seed for new installs carries the same values" 'grep -q "\"copt_block_rendering_mode\"\] = 2," "$P/config/koreader/settings.reader.lua" && grep -q "\"copt_h_page_margins\"\] = { 20, 20 }," "$P/config/koreader/settings.reader.lua" && grep -q "\"copt_t_page_margin\"\] = 15," "$P/config/koreader/settings.reader.lua" && grep -q "\"copt_b_page_margin\"\] = 15," "$P/config/koreader/settings.reader.lua"'
+
   # The patch, with KOReader's modules stood in: the original downloadFile records the URL it gets.
   printf '<?xml version="1.0"?>\n<html><head><meta http-equiv="refresh" content="0; url=/ebooks/a/b/downloads/a_b.epub?download-token=1.ab&amp;x=1" /></head></html>\n' > "$T/thanks.html"
   cat > "$T/harness.lua" <<'EOF'

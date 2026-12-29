@@ -26,6 +26,7 @@ full mode).
 """
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pwd
 import shutil
@@ -983,6 +984,128 @@ class PanelHeldFull(unittest.TestCase):
         for fn in ("heroText", "flowLabel", "flowValue", "rateLabel", "rateValue", "batteryIcon"):
             self.assertIn("PowerFull.%s(" % fn, qml)
         self.assertIn("holdPanel(", qml)
+
+
+# What the bar's battery and front light items show (bar/PowerFull.js barGlyph/barLabel,
+# plugins/omarkable.frontlight/Light.js), run in node. Prints JSON.
+STATUS_JS = r"""
+const P = require(process.argv[1]), L = require(process.argv[2]);
+const cp = s => s ? s.codePointAt(0).toString(16) : "";
+const out = {bat: {}, chg: {}, lbl: {}, light: {}};
+for (const f of [0, 0.03, 0.049, 0.05, 0.12, 0.47, 0.5, 0.91, 0.95, 1]) {
+  out.bat[f] = cp(P.barGlyph(f, "discharging"));
+  out.chg[f] = cp(P.barGlyph(f, "charging"));
+  out.lbl[f] = [P.barLabel(f, true), P.barLabel(f, false)];
+}
+out.full = cp(P.barGlyph(0.98, "fully-charged")); out.pending = cp(P.barGlyph(0.98, "pending-charge"));
+out.unknown = cp(P.barGlyph(0.5, "unknown"));
+out.show = [P.showPercent({}, "bar_battery_pct", true), P.showPercent({bar_battery_pct: "off"}, "bar_battery_pct", true),
+            P.showPercent({}, "bar_light_pct", false), P.showPercent({bar_light_pct: "on"}, "bar_light_pct", false)];
+for (const l of [-1, 0, 1, 20, 50, 99, 100])
+  out.light[l] = [L.fill(l), cp(L.glyph(l)), L.disc(l), L.label(l, true), L.label(l, false)];
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+class BarStatus(unittest.TestCase):
+    """The bar's battery and front light items (the owner, 2026-12-29): icons that say the state
+    without a percent (the battery filled in tenths with a bolt beside it on a charger, the front light
+    a solid sun when off, half filled in between and hollow at full), a percent only when the panel's
+    "Show % in status bar" is on (battery on, front light off by default), the battery's always under
+    5 %, and LocalSend off shown by its dimmed icon alone."""
+
+    BAR = os.path.join(os.path.dirname(os.path.dirname(APP)), "rootfs", "config", "omarchy", "bar")
+    PLUG = os.path.join(os.path.dirname(os.path.dirname(APP)), "rootfs", "config", "omarchy", "plugins")
+
+    def run_js(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        p = subprocess.run([node, "-e", STATUS_JS, os.path.join(self.BAR, "PowerFull.js"),
+                            os.path.join(self.PLUG, "omarkable.frontlight", "Light.js")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def read(self, *parts):
+        with open(os.path.join(*parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_battery_fill_by_tenths_and_a_bolt_on_the_charger(self):
+        o = self.run_js()
+        bat, chg = o["bat"], o["chg"]
+        # upstream's own MDI battery glyphs: empty, 10 ... 90, full; the charging set has the bolt beside
+        self.assertEqual([bat[k] for k in ("0", "0.03", "0.05", "0.12", "0.47", "0.5", "0.91", "0.95", "1")],
+                         ["f008e", "f008e", "f007a", "f007a", "f007e", "f007e", "f0082", "f0079", "f0079"])
+        self.assertEqual([chg[k] for k in ("0", "0.05", "0.47", "0.91", "1")],
+                         ["f089f", "f089c", "f089d", "f008b", "f0085"])
+        self.assertEqual(len(set(bat.values()) & set(chg.values())), 0)       # every charging glyph has the bolt
+        self.assertEqual((o["full"], o["pending"]), ("f0085", "f0085"))        # full on the cable: bolt too
+        self.assertEqual(o["unknown"], "f007e")
+
+    def test_battery_percent_as_chosen_and_always_under_5(self):
+        o = self.run_js()
+        lbl = o["lbl"]
+        self.assertEqual(lbl["0.47"], ["47%", ""])
+        self.assertEqual(lbl["0.03"], ["3%", "3%"])
+        self.assertEqual(lbl["0.049"], ["5%", "5%"])     # 4.9 % is under 5 %: shown (rounded)
+        self.assertEqual(lbl["0.05"], ["5%", ""])
+        self.assertEqual(o["show"], [True, False, False, True])   # defaults: battery on, light off
+
+    def test_front_light_icon_says_off_half_full(self):
+        light = self.run_js()["light"]
+        self.assertEqual(light["0"][:3], ["full", "f00de", True])       # off: hollow sun + solid disc
+        for l in ("1", "20", "50", "99"):
+            self.assertEqual(light[l][:3], ["half", "f00df", False])    # on below full: half filled
+        self.assertEqual(light["100"][:3], ["none", "f00de", False])    # full: hollow
+        self.assertEqual(light["-1"][3:], ["", ""])                      # no front light: no label
+        self.assertEqual(light["0"][3:], ["0%", ""])
+        self.assertEqual(light["50"][3:], ["50%", ""])
+
+    def test_bar_items_use_them(self):
+        tb = self.read(self.BAR, "TouchBar.qml")
+        self.assertIn("PowerFull.barGlyph(w.fraction, w.state)", tb)
+        self.assertIn("PowerFull.barLabel(w.fraction, root.showBatteryPct, Commons.I18n.formatNumber)", tb)
+        self.assertIn('Qt.resolvedUrl("BarPercentRow.qml")', tb)
+        self.assertIn('"omarkable-display", "bar-battery-pct"', tb)
+        self.assertIn("root.pctPanel(root.powerPanels[i])", tb)
+        bw = self.read(self.BAR, "BatteryWatch.qml")
+        self.assertIn("UPower.displayDevice", bw)
+        self.assertNotIn("onBattery", bw.split("import QtQuick", 1)[1].replace("on-battery", ""))
+        row = self.read(self.BAR, "BarPercentRow.qml")
+        self.assertIn('text: "Show % in status bar"', row)
+        self.assertIn("readonly property bool omkPctRow: true", row)
+        fl = self.read(self.PLUG, "omarkable.frontlight", "Panel.qml")
+        self.assertIn('import "Light.js" as Light', fl)
+        self.assertIn("text: Light.glyph(root.level)", fl)
+        self.assertIn("Light.label(root.level, root.showPct, Commons.I18n.formatNumber)", fl)
+        self.assertIn('"omarkable-display", "bar-light-pct"', fl)
+        # the toggle is the panel's last row, under Steps
+        self.assertLess(fl.index('text: "Steps"'), fl.index('text: "Show % in status bar"'))
+        self.assertLess(fl.index("model: root.steps"), fl.index('text: "Show % in status bar"'))
+
+    def test_front_light_level_is_taken_when_the_load_finished(self):
+        # on the tablet the icon lagged one poll: read() took cur.text() right after cur.reload()
+        fl = self.read(self.PLUG, "omarkable.frontlight", "Panel.qml")
+        body = fl.split("function read() {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("text()", body)
+        self.assertIn('path: root.light + "/actual_brightness"; printErrors: false; onLoaded: root.take()', fl)
+        self.assertNotIn("blockLoading", fl)
+
+    def test_upstream_bar_button_has_what_the_disc_reads(self):
+        # the off disc sits on the glyph's painted middle as upstream's BarIconButton reports it
+        up = os.path.join(os.path.dirname(os.path.dirname(APP)), "upstream", "omarchy", "shell", "Ui", "BarIconButton.qml")
+        if not os.path.isfile(up):
+            self.skipTest("upstream submodule not checked out")
+        src = self.read(up)
+        for prop in ("readonly property real opticalCenterErrorX:", "readonly property real opticalCenterErrorY:",
+                     "readonly property real glyphPaintedWidth:", "readonly property real labelExtent:"):
+            self.assertIn(prop, src)
+
+    def test_localsend_off_is_the_dimmed_icon_alone(self):
+        ls = self.read(self.PLUG, "omarkable.localsend", "Panel.qml")
+        self.assertNotIn('"off"', ls.split("BarIconButton {", 1)[1].split("KeyboardPanel {", 1)[0])
+        self.assertIn("dimmed: root.off", ls)
 
 
 class Activation(unittest.TestCase):

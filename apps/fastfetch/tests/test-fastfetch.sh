@@ -63,7 +63,8 @@ text = "".join(l for l in open(sys.argv[1], encoding="utf-8") if not l.lstrip().
 c = json.loads(text)
 cmds = [m["text"].split()[1] for m in c["modules"] if isinstance(m, dict) and m.get("type") == "command"]
 assert c["logo"]["source"] == "/usr/local/lib/omarkable/fastfetch/logo.txt"
-assert set(cmds) <= set("tablet soc gpu display light battery pen keyboard wifi emmc os mode kernel theme installed".split()), cmds
+assert set(cmds) <= set("tablet soc gpu display light battery pen keyboard wifi emmc os build mode kernel theme installed".split()), cmds
+assert cmds.index("build") == cmds.index("os") + 1, cmds  # the Build details line right under the OS line
 os_row = [m for m in c["modules"] if isinstance(m, dict) and m.get("text", "").endswith(" os")]
 assert len(os_row) == 1 and os_row[0].get("outputColor") == "1", os_row
 # Colors: the theme's terminal palette by name only, so a theme change recolors it (the paper variant's
@@ -171,10 +172,12 @@ echo down > "$S/class/net/wlan0/operstate"
 eq "wifi down" "$(si wifi)" "NXP IW612, Wi-Fi 6, not connected"
 eq "emmc" "$(si emmc)" "58.32 GiB eMMC (TY2964)"
 eq "os without a version file" "$(si os)" "omarkable (version unknown) on Arch Linux ARM"
+eq "build without a version file is empty" "$(si build)" ""
 mkdir -p "$RT/usr/local/share/omarkable"; echo v1.0.612-3eae645 > "$RT/usr/local/share/omarkable/VERSION"
-eq "os with the version file (tools/version.sh's line)" "$(si os)" "omarkable v1.0.612-3eae645 on Arch Linux ARM"
+eq "os with the version file (tools/version.sh's line)" "$(si os)" "omarkable 1.0.612 on Arch Linux ARM"
 echo v1.0.613-0abcdef-dirty > "$RT/usr/local/share/omarkable/VERSION"
-eq "os with a dirty build's version" "$(si os)" "omarkable v1.0.613-0abcdef-dirty on Arch Linux ARM"
+eq "os with a dirty build's version: the number only" "$(si os)" "omarkable 1.0.613 on Arch Linux ARM"
+eq "build: the details line keeps the whole version, -dirty included" "$(si build)" "v1.0.613-0abcdef-dirty"
 eq "mode light (root is a bind of a subdirectory)" "$(si mode)" "light, beside the stock reMarkable OS"
 echo '22 1 179:2 / / rw,relatime shared:1 - ext4 /dev/mmcblk0p2 rw' > "$P/self/mountinfo"
 eq "mode full (booted root)" "$(si mode)" "full, on the spare system slot"

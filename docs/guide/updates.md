@@ -11,7 +11,7 @@ How to keep omarkable current. On the tablet, an update pushed from a computer o
 
 ## From the tablet
 
-1. Open the Omarchy menu (the omarkable mark at the top left of the bar), then **Update** > **omarkable**. Settings > Update > **Update now** opens the same menu.
+1. Open the Omarchy menu (the omarkable mark at the top left of the bar), then **Update** > **omarkable** (second row, with the omarkable mark, right below Omarchy's own row with Omarchy's logo). Settings > Update > **Update now** opens the same menu.
 2. Tap **Check for updates**. Expected: "update available: vOLD -> vNEW" or "up to date".
 3. Tap **Changelog** to read what changed, then **Update now to vNEW**. Type your PIN if you set one. Expected: "Updated to vNEW". If the desktop needs a restart, it restarts by itself (full mode).
 
@@ -23,7 +23,7 @@ If the tablet cannot reach the repository (no internet, or GitHub asks for a log
 
 The gear at the top right of the bar, then System Settings and the **Update** tab (or `omarkable-grid settings update`). It has a section for each:
 
-- **omarkable**: the installed version and channel and what the last check found. **Check for updates** checks right there (no PIN needed); **Update now** opens the update menu above; **Roll back to vOLD** appears once there is a version to go back to and opens the rollback, which asks before it changes anything; **Daily check** On or Off (on by default: it only shows a notice on the bar when a newer build exists, stays quiet offline, and nothing installs by itself).
+- **omarkable**: the installed version (omarkable 1.0.N, N the build number; the Details row under it adds the commit) and channel and what the last check found. **Check for updates** checks right there (no PIN needed); **Update now** opens the update menu above; **Roll back to vOLD** appears once there is a version to go back to and opens the rollback, which asks before it changes anything; **Daily check** On or Off (on by default: it only shows a notice on the bar when a newer build exists, stays quiet offline, and nothing installs by itself).
 - **Omarchy**: the installed Omarchy version and its channel (from Omarchy's own `omarchy-version` and `omarchy-version-channel`), when the last full system update ran (pacman's log) and what the last check found. **Check** runs Omarchy's own check (`omarchy-update-available`, the one Omarchy's bar uses) and counts the packages waiting (`checkupdates`); it installs nothing. **Update Omarchy** opens Omarchy's own update in a terminal, exactly like Omarchy menu > Update > Omarchy (next section). A system update can take a while on the tablet, half an hour or more when many packages changed: keep it charging.
 
 ## From a computer
@@ -52,7 +52,7 @@ Omarchy's own check asks for 10 GiB free, which full mode's 4 GiB system never h
 
 ## Going back
 
-Menu > **Roll back to vOLD** (or `omarkable update --rollback`) returns to the version before the last update. Doing it again returns to the newer one.
+Menu > **Roll back to 1.0.OLD** (or `omarkable update --rollback`) returns to the version before the last update. Doing it again returns to the newer one.
 
 ## Automatic check
 

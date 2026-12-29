@@ -29,7 +29,7 @@ The grid shows any other installed app with a desktop entry after these, sorted 
 
 ## Pictures and music
 
-- **Pictures**: a photo opens in Omarchy's Media Viewer (omaview) from Files or a terminal (`omaview open photo.heic`). iPhone photos (HEIC) open too. In a terminal, `chafa photo.heic` draws the picture right in the window.
+- **Pictures**: a photo opens in Omarchy's Media Viewer (omaview) from Files or a terminal (`omaview open photo.heic`). The Media Viewer tile first shows the file chooser (it starts in Pictures); the viewer then opens with the pictures or videos you picked, in front. File choosers float, centered, in front of the app that asked for them. iPhone photos (HEIC) open too. In a terminal, `chafa photo.heic` draws the picture right in the window.
 - **Music**: the Music tile (or Super+Shift+Alt+M) opens cliamp, Omarchy's music player in the terminal; a song opened in Files starts playing in it. Press `o` to browse folders, `?` for its keys. The tablet has no speaker: sound goes to Bluetooth headphones in full mode (docs/guide/bluetooth.md).
 - **Radio**: the Radio Atlas tile in the app grid (or Omarchy menu > Trigger > Radio Atlas) opens Radio Atlas (full mode), live radio from around the world; its globe is on the bar only while Radio Atlas is open or a station plays, and a tap on it opens Radio Atlas too: drag the globe, tap a station's dot or a country, or use the shuffle button for a random station; the player at the bottom pauses and stops it. Sound goes to Bluetooth headphones. Tested on a tablet on 2026-12-27 (open, a random station, stop); a flick of the globe coasts for a moment, which the panel draws as a short burst of fast updates.
 
@@ -79,6 +79,8 @@ sudo pacman -S <package>
 Once you have set a PIN, sudo asks for it (or the passphrase); without a PIN it does not ask. Expected: pacman lists the packages, asks to confirm, and installs. Pick packages built for aarch64 that work without a GPU.
 
 The default set already has Brave (the one browser omarkable ships) and 1Password, the app and its CLI, both from upstream Omarchy's own aarch64 packages.
+
+Brave opens with the 1Password extension already installed: omarkable downloads it from the Chrome Web Store when it installs the apps, checks its signatures the way Brave does, and Brave adds it from that local copy in a few seconds the first time it starts, instead of a long download on the tablet. It is an ordinary extension: you can remove it in Brave's Extensions page, and it stays removed. If you had already added it yourself, your Brave is left as it is.
 
 Brave is set up the way Omarchy's own browser installer sets it up: its colors follow the theme (white with omarkable's themes), the Copy URL and yt-dlp extensions are loaded, and the flags live in `~/.config/brave-flags.conf` (one flag per line; omarkable's lines there keep it off the GPU). Details: [Packages, Browser](../packages.md#browser).
 

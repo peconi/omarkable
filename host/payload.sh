@@ -23,6 +23,12 @@ omk_payload_dirs() {
   if [ -f "$OMK_REPO/VERSION" ]; then OMK_PAYLOAD_DIRS="${OMK_PAYLOAD_DIRS:+$OMK_PAYLOAD_DIRS }VERSION"; fi
 }
 
+# omk_version_short VERSION: what users see, the build number (v1.0.612-3eae645[-dirty] -> 1.0.612);
+# anything else as it is. The whole line stays in the payload's VERSION file and --verbose.
+omk_version_short() {
+  case $1 in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f]*) local v=${1%%-*}; printf '%s\n' "${v#v}" ;; *) printf '%s\n' "$1" ;; esac
+}
+
 # omk_payload_version: OMK_VERSION is the version this copy installs (vTRAIN.N-SHA7). In a git
 # checkout tools/version.sh works it out (-dirty with uncommitted changes) and writes it to VERSION
 # at the repo root (ignored by git), which goes into the payload: the tablet has no .git, and every
@@ -56,7 +62,9 @@ omk_check_payload_local() {
     light | full)
       omk_payload_version
       if [ -n "$OMK_VERSION" ]; then
-        omk_ok "omarkable version to install: $OMK_VERSION"
+        omk_dirty=""; case $OMK_VERSION in *-dirty) omk_dirty=" (a build of a modified tree)" ;; esac
+        omk_ok "omarkable version to install: $(omk_version_short "$OMK_VERSION")$omk_dirty"
+        omk_verbose "the whole version: $OMK_VERSION"
       else
         omk_info "omarkable version: unknown (not a git checkout and no VERSION file); the tablet shows it as unknown"
       fi

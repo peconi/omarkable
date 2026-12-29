@@ -30,6 +30,27 @@ printf 'SUMMARY\tx\tfindings=0 locations=0\n'; exit 0
 EOF
 chmod +x "$T/scan.sh"
 
+# the fake gh: records each call; `api .../releases/latest` prints gh.latest (else GitHub's 404 when
+# there is no release), `release create TAG --target SHA` puts the tag into the public repository
+cat > "$T/gh" <<'EOF'
+#!/usr/bin/env bash
+t=$(dirname "$0"); printf '%s\n' "$*" >> "$t/gh.calls"
+case "$1 $2" in
+  "api repos/"*)
+    [ -s "$t/gh.latest" ] && { cat "$t/gh.latest"; exit 0; }
+    echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  "release create")
+    [ -e "$t/gh.fail" ] && { echo 'gh: HTTP 502: Bad Gateway' >&2; exit 1; }
+    tag=$3 target=""; shift 3
+    while [ $# -gt 0 ]; do case $1 in --target) target=$2; shift ;; --title) printf '%s\n' "$2" > "$t/gh.title" ;; esac; shift; done
+    git -C "$t/public.git" tag "$tag" "$target" || exit 1
+    echo "https://github.com/x/y/releases/tag/$tag" ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$T/gh"
+export OMK_PUBLISH_GH=$T/gh OMK_PUBLISH_GH_REPO=testowner/public
+
 # the development repository: version.sh, TRAIN, the key and vendor checks, a few commits
 D=$T/dev
 mkdir -p "$D/tools" && git init -q "$D"
@@ -56,6 +77,8 @@ rc=$(run); eq "an empty public repository without --initial: exit 2" "$rc" 2
 rc=$(run --initial); eq "first dry run: exit 0" "$rc" 0
 has "dry run says so" "Dry run: nothing was pushed" "$T/out"
 eq "dry run pushed nothing" "$(git -C "$T/public.git" for-each-ref | wc -l | tr -d ' ')" 0
+grep -q '^release create' "$T/gh.calls" 2>/dev/null && bad "a dry run created a release" || ok "a dry run creates no release"
+has "the dry run names the tag and title" "release: tag v$(cat "$REPO/TRAIN").3, title \"public $(cat "$REPO/TRAIN").3\"" "$T/out"
 eq "the scanner ran on the candidate" "$(wc -l < "$T/scan.calls" | tr -d ' ')" 1
 eq "no candidate ref left behind" "$(git -C "$D" for-each-ref refs/publish-candidate | wc -l | tr -d ' ')" 0
 id1=$(sed -n 's/^commit \([0-9a-f]*\) .*/\1/p' "$T/out")
@@ -66,7 +89,12 @@ eq "the same source gives the same commit id" "$id2" "$id1"
 rc=$(run --initial --execute); eq "first publish: exit 0" "$rc" 0
 eq "public main is the predicted commit" "$(git -C "$T/public.git" rev-parse main)" "$id1"
 eq "public history: one commit" "$(pub_count)" 1
-eq "its subject is name and version" "$(git -C "$T/public.git" log -1 --format=%s main)" "public v$(cat "$REPO/TRAIN").3"
+eq "its subject is the release title, name and build number" "$(git -C "$T/public.git" log -1 --format=%s main)" "public $(cat "$REPO/TRAIN").3"
+eq "the release is tagged v<train>.<build> on the published commit" "$(git -C "$T/public.git" rev-parse "v$(cat "$REPO/TRAIN").3^{commit}" 2>/dev/null)" "$id1"
+eq "the release title is name and build number" "$(cat "$T/gh.title" 2>/dev/null)" "public $(cat "$REPO/TRAIN").3"
+has "the GitHub release is marked Latest" "^release create v$(cat "$REPO/TRAIN").3 .*--latest" "$T/gh.calls"
+has "the release notes are the changelog" "^release create v$(cat "$REPO/TRAIN").3 .*--notes-file" "$T/gh.calls"
+eq "the tag is recorded" "$(git -C "$D" config publish.public.lastTag)" "v$(cat "$REPO/TRAIN").3"
 eq "identity" "$(git -C "$T/public.git" log -1 --format='%an <%ae>' main)" "peconi <59170+peconi@users.noreply.github.com>"
 leaked=0; for c in $(dev_ids); do git -C "$T/public.git" cat-file -e "$c^{commit}" 2>/dev/null && leaked=1; done
 eq "no development commit in the public repository" "$leaked" 0
@@ -115,7 +143,12 @@ git -C "$T/contrib" push -q origin main
 has "incoming lists the pull request" "a contributor's fix" "$T/out"
 pick=$(sed -n 's/^  \(git cherry-pick -x [0-9a-f]*\) .*/\1/p' "$T/out" | head -n 1)
 (cd "$D" && $pick > /dev/null 2>&1); eq "the cherry-pick applies" "$(cat "$D/pr.txt" 2>/dev/null)" "fix"
+# the beta's release names (v1.0, v1.0.9): a lexical sort puts v1.0.9 above v1.0.1x, the version order not
+git -C "$T/public.git" tag v1.0 main^ && git -C "$T/public.git" tag v1.0.9 main^
+n_next=$(( $(git -C "$D" rev-list --count main) ))
 rc=$(run --execute); eq "publish after the pull request: exit 0" "$rc" 0
+has "the new tag is checked against the old ones in version order" "above the latest release v1.0.9" "$T/out"
+eq "the release after the beta names is v<train>.<build>" "$(git -C "$T/public.git" rev-parse "v$(cat "$REPO/TRAIN").$n_next^{commit}" 2>/dev/null)" "$(git -C "$T/public.git" rev-parse main)"
 eq "it builds on the pull request" "$(git -C "$T/public.git" log -1 --format=%s main^)" "a contributor's fix"
 eq "public history: four commits" "$(pub_count)" 4
 git -C "$T/c1" pull -q --ff-only
@@ -125,6 +158,45 @@ eq "the version follows the development one" "$pubn" "$devn"
 # 7 a public main that is part of the development history is refused
 git init -q --bare "$T/bad.git" && git -C "$D" push -q "$T/bad.git" main && git -C "$D" remote add bad "$T/bad.git"
 rc=$(run --remote bad); eq "shared history: exit 1" "$rc" 1; has "named" "shares history" "$T/out"
+# 7b a tag that is not above the latest release is refused (a git tag, or GitHub's Latest), nothing pushed
+commit f.txt six "sixth change"
+before=$(git -C "$T/public.git" rev-parse main)
+git -C "$T/public.git" tag v1.0.900 main
+rc=$(run --execute); eq "a tag below the latest git tag: exit 1" "$rc" 1
+has "names the higher release" "not above the latest release v1.0.900" "$T/out"
+eq "nothing pushed below the latest tag" "$(git -C "$T/public.git" rev-parse main)" "$before"
+git -C "$T/public.git" tag -d v1.0.900 > /dev/null
+echo v1.0.950 > "$T/gh.latest"
+rc=$(run --execute); eq "a tag below GitHub's Latest release: exit 1" "$rc" 1
+has "names GitHub's Latest" "not above the latest release v1.0.950" "$T/out"
+eq "nothing pushed below GitHub's Latest" "$(git -C "$T/public.git" rev-parse main)" "$before"
+: > "$T/gh.latest"
+n6=$(git -C "$D" rev-list --count main)
+git -C "$T/public.git" tag "v1.0.$n6" main
+rc=$(run --execute); eq "a tag that already exists: exit 1" "$rc" 1
+eq "nothing pushed over an existing tag" "$(git -C "$T/public.git" rev-parse main)" "$before"
+git -C "$T/public.git" tag -d "v1.0.$n6" > /dev/null
+# a given --version (the kernel repository, v6.12.49-omkN) keeps its name and makes no GitHub release
+: > "$T/gh.calls"
+rc=$(run --version v6.12.49-omk9); eq "a given --version: dry run exit 0" "$rc" 0
+has "a given version keeps its v in the subject" "public v6.12.49-omk9" "$T/out"
+grep -q '^release: tag' "$T/out" && bad "a given --version plans a release" || ok "a given --version plans no release"
+
+# 7b a release that failed after its push is not forgotten: the next run says so until the tag exists
+commit h.txt eight "eighth change"
+nr=v$(cat "$REPO/TRAIN").$(git -C "$D" rev-list --count main)
+: > "$T/gh.fail"
+rc=$(run --execute); eq "the push done, the release failed: exit 1" "$rc" 1
+rm -f "$T/gh.fail"
+rc=$(run --execute); eq "the next run does not call it nothing to publish: exit 1" "$rc" 1
+has "it names the release never created" "GitHub release $nr was never created" "$T/out"
+has "it says how to create it" "release create $nr --target $(git -C "$T/public.git" rev-parse main)" "$T/out"
+grep -q -- '--notes-file CHANGELOG' "$T/out" && bad "the by-hand command names a CHANGELOG file that is not there" || ok "the by-hand command names no missing notes file"
+git -C "$T/public.git" tag "$nr" main
+rc=$(run --execute); eq "once the tag exists: nothing to publish, exit 0" "$rc" 0
+has "and says nothing to publish" "nothing to publish" "$T/out"
+eq "the made tag is recorded" "$(git -C "$D" config publish.public.lastTag)" "$nr"
+
 # 8 the push is a plain fast-forward: no force anywhere in the script
 eq "one push in the script, a plain fast-forward" "$(grep -E '^([^#]*[^a-z])?g(it)? push ' "$P" | grep -v -c -E ' -f( |$)|--force|\+')" 1
 

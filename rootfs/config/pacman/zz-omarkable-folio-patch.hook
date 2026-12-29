@@ -1,0 +1,16 @@
+# omarkable (installed by setup-chroot.sh): after any transaction that installs, upgrades or removes
+# folio, omarkable-folio-patch re-checks its TEMPORARY touch patch (omacom/folio#660): a newer folio
+# (or one that already carries the fix) drops it and frees its cached packages; upstream's 0.8.7-1
+# back on the device is re-patched by the next omarkable update. It records the state for
+# omarkable-gestures and never runs pacman itself (docs/app-integration.md, the Folio row).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = folio
+
+[Action]
+Description = omarkable: checking Folio's temporary touch patch
+When = PostTransaction
+Exec = /usr/bin/sh -c "h=/usr/local/share/omarkable/bin/omarkable-folio-patch; [ -f $h ] || exit 0; bash $h hook; exit 0"

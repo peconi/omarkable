@@ -39,7 +39,10 @@ omk_session_active && omk_die "a session is running; run 'omarkable stop' first"
 # the root holds now (both read again by omarkable-version, fastfetch and /etc/os-release).
 new_ver=$(head -n 1 "$SRC/VERSION" 2>/dev/null || true)
 old_ver=$(head -n 1 "$OMK_ROOT$OMK_SHARE_IN_ROOT/VERSION" 2>/dev/null || true)
-step "installing omarkable ${new_ver:-(no version in the payload)}; installed now: ${old_ver:-none}"
+# What users see: the build number (v1.0.612-3eae645 -> 1.0.612); the VERSION file keeps the whole line.
+ver_show() { case $1 in v[0-9]*.[0-9]*.[0-9]*-*) _s=${1%%-*}; echo "omarkable ${_s#v}" ;; '') echo "$2" ;; *) echo "omarkable $1" ;; esac; }
+new_show=$(ver_show "$new_ver" "omarkable (no version)")
+step "installing omarkable ${new_show#omarkable }; installed now: $(ver_show "$old_ver" none)"
 mkdir -p /home/root 2>/dev/null || true
 free_mb=$(df -m /home | awk 'NR > 1 && NF >= 4 { v = $(NF-2) } END { print v + 0 }')
 if [ ! -f "$OMK_ROOT/.omk-rootfs" ] && [ "$free_mb" -lt "$NEED_MB" ]; then
@@ -273,5 +276,5 @@ if [ "${OMK_SMOKE:-1}" = 1 ] && { [ "$changed" = 1 ] || [ "${OMK_SMOKE:-}" = 1 ]
 else
   echo "$marker" | omk_write_if_changed "$OMK_STATE/installed" >/dev/null
 fi
-[ "$changed" = 1 ] && step "installed omarkable ${new_ver:-(no version)}. Start the desktop with: $OMK_HOME/bin/omarkable start" || step "nothing else to do; omarkable ${new_ver:-(no version)} is installed"
+[ "$changed" = 1 ] && step "installed $new_show. Start the desktop with: $OMK_HOME/bin/omarkable start" || step "nothing else to do; $new_show is installed"
 printf '%s install ok (changed=%s)\n' "$(date '+%F %T')" "$changed" >&3

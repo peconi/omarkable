@@ -43,8 +43,11 @@ fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 
+T=$(mktemp -d "${TMPDIR:-/tmp}/omk-profile-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+
 # --- 1 + 2: upstream's JavaScript models ---
-node - "$UP" "$P" "$REPO" <<'JS' || fail=1
+OMK_T=$T node - "$UP" "$P" "$REPO" <<'JS' || fail=1
 const fs = require('fs'), path = require('path')
 const [up, p, repo] = process.argv.slice(2)
 let failed = 0
@@ -86,6 +89,20 @@ speed.length === 2 && ['network', 'disk'].every(k => st(k) && st(k).action === '
     st(k).icon === d.find(x => x.id === 'trigger.tests.' + k + '-speedtest').icon) &&
   fs.existsSync(path.join(repo, 'rootfs/bin/omarkable-speedtest'))
   ? ok('Speed Test rows run omarkable-speedtest network|disk with upstream labels and icons') : bad('Speed Test rows: ' + JSON.stringify(speed))
+// Update: upstream's Omarchy row first, exactly as it ships, and omarkable's own update directly below it
+// at the top (the owner, 2026-12-29: not at the end), drawn with omarkable's mark from omarkable's own
+// icon font the way upstream's row draws Omarchy's logo (iconFont; the font is checked in section 1b).
+const upd = kids('update')
+const upOmarchy = d.find(x => x.id === 'update.omarchy')
+const omkUpd = upd[1]
+upd.length > 2 && upd[0].id === 'update.omarchy' && JSON.stringify(Object.assign({}, upd[0], { order: 0 })) === JSON.stringify(Object.assign({}, upOmarchy, { order: 0 }))
+  ? ok('Update starts with upstream\'s Omarchy row, unchanged') : bad('Update starts with ' + JSON.stringify(upd[0] && upd[0].label) + ' (rows: ' + upd.map(e => e.label).join(', ') + ')')
+const cp = omkUpd ? omkUpd.icon.codePointAt(0) : 0
+omkUpd && omkUpd.label === 'omarkable' && omkUpd.action === 'omarkable-update tui' && omkUpd.important && omkUpd.aliases.includes('omarkable')
+  ? ok('omarkable\'s update row is second, directly below Omarchy (Update: ' + upd.map(e => e.label).join(', ') + ')') : bad('second Update row is ' + JSON.stringify(omkUpd && omkUpd.label) + ' (rows: ' + upd.map(e => e.label).join(', ') + ')')
+omkUpd && omkUpd.iconFont === 'omarkable' && [...omkUpd.icon].length === 1 && cp >= 0x100000 && cp <= 0x10FFFD
+  ? ok('omarkable\'s row draws U+' + cp.toString(16).toUpperCase() + ' from the omarkable icon font') : bad('omarkable row icon ' + JSON.stringify(omkUpd && [omkUpd.icon, omkUpd.iconFont]))
+fs.writeFileSync(path.join(process.env.OMK_T, 'omk-update-glyph'), String(cp))
 // Style > Theme: a submenu of exactly omarkable's e-ink themes (rootfs/themes/*.toml, in their order),
 // not upstream's picker of every Omarchy theme; each row switches with omarkable-theme.
 const th = r.items['appearance.theme']
@@ -135,6 +152,79 @@ for (const w of ['omarchy.menu', 'omarchy.clock', 'omarchy.weather', 'omarchy.tr
 process.exit(failed)
 JS
 
+# --- 1b: omarkable's icon font (rootfs/fonts/omarkable.ttf), read with the standard library: the glyph
+# the Update row names is there, in a font named omarkable, drawn in the same em box with the same
+# vertical metrics as upstream's Omarchy logo (default/fonts/omarchy/omarchy.ttf, U+E900), so the two
+# marks share size and baseline in the menu; the image and every update install it for fontconfig.
+python3 - "$REPO" "$UP" "$(cat "$T/omk-update-glyph" 2>/dev/null || echo 0)" <<'PY' || fail=1
+import os, struct, subprocess, sys
+repo, up, cp = sys.argv[1], sys.argv[2], int(sys.argv[3])
+failed = 0
+def ok(m): print("ok   " + m)
+def bad(m):
+    global failed
+    print("FAIL " + m); failed = 1
+def tables(b):
+    n = struct.unpack(">H", b[4:6])[0]
+    return {b[12 + 16 * i:16 + 16 * i].decode("latin-1"): struct.unpack(">II", b[20 + 16 * i:28 + 16 * i]) for i in range(n)}
+def font(path):
+    b = open(path, "rb").read(); t = tables(b)
+    tb = lambda k: b[t[k][0]:t[k][0] + t[k][1]]
+    head, hhea, os2, name, cmap = tb("head"), tb("hhea"), tb("OS/2"), tb("name"), tb("cmap")
+    upem = struct.unpack(">H", head[18:20])[0]; locfmt = struct.unpack(">h", head[50:52])[0]
+    asc, desc, gap = struct.unpack(">hhh", hhea[4:10]); nhm = struct.unpack(">H", hhea[34:36])[0]
+    typo = struct.unpack(">hhh", os2[68:74]); win = struct.unpack(">HH", os2[74:78])
+    cnt, so = struct.unpack(">HH", name[2:6]); fam = set()
+    for i in range(cnt):
+        pid, eid, lid, nid, ln, off = struct.unpack(">HHHHHH", name[6 + 12 * i:18 + 12 * i])
+        if nid == 1:
+            raw = name[so + off:so + off + ln]
+            fam.add(raw.decode("utf-16-be") if pid in (0, 3) else raw.decode("latin-1"))
+    cm = {}
+    for i in range(struct.unpack(">H", cmap[2:4])[0]):
+        off = struct.unpack(">I", cmap[8 + 8 * i:12 + 8 * i])[0]
+        if struct.unpack(">H", cmap[off:off + 2])[0] == 12:
+            for g in range(struct.unpack(">I", cmap[off + 12:off + 16])[0]):
+                a, z, gid = struct.unpack(">III", cmap[off + 16 + 12 * g:off + 28 + 12 * g])
+                for c in range(a, z + 1): cm[c] = gid + c - a
+    loca = tb("loca"); glyf = tb("glyf")
+    def glyph(gid):
+        if locfmt: s, e = struct.unpack(">II", loca[4 * gid:4 * gid + 8])
+        else: s, e = (2 * x for x in struct.unpack(">HH", loca[2 * gid:2 * gid + 4]))
+        if e <= s: return None
+        return struct.unpack(">hhhhh", glyf[s:s + 10])
+    hm = tb("hmtx")
+    adv = lambda gid: struct.unpack(">H", hm[4 * min(gid, nhm - 1):4 * min(gid, nhm - 1) + 2])[0]
+    return dict(upem=upem, vert=(asc, desc, gap, typo, win), fam=fam, cmap=cm, glyph=glyph, adv=adv)
+mine_p = os.path.join(repo, "rootfs/fonts/omarkable.ttf")
+theirs_p = os.path.join(up, "default/fonts/omarchy/omarchy.ttf")
+if not os.path.exists(mine_p):
+    bad("no rootfs/fonts/omarkable.ttf"); sys.exit(1)
+mine, theirs = font(mine_p), font(theirs_p)
+ok("icon font family omarkable") if "omarkable" in mine["fam"] else bad("icon font family is %s" % mine["fam"])
+g = mine["glyph"](mine["cmap"][cp]) if cp in mine["cmap"] else None
+ok("U+%X maps to a drawn glyph (%d contours)" % (cp, g[0])) if g and g[0] > 0 else bad("U+%X has no glyph in omarkable.ttf" % cp)
+og = theirs["glyph"](theirs["cmap"][0xE900]); ogid = theirs["cmap"][0xE900]
+same = mine["upem"] == theirs["upem"] and mine["vert"] == theirs["vert"]
+ok("same em (%d) and vertical metrics as omarchy.ttf %s" % (mine["upem"], mine["vert"])) if same else bad("metrics %s %s vs omarchy.ttf %s %s" % (mine["upem"], mine["vert"], theirs["upem"], theirs["vert"]))
+if g:
+    ok("the mark fills the Omarchy logo's box %s, advance %d" % (og[1:], theirs["adv"](ogid))) if g[1:] == og[1:] and mine["adv"](mine["cmap"][cp]) == theirs["adv"](ogid) else bad("mark box %s adv %d vs Omarchy logo %s adv %d" % (g[1:], mine["adv"](mine["cmap"][cp]), og[1:], theirs["adv"](ogid)))
+setup = open(os.path.join(repo, "rootfs/setup-chroot.sh")).read()
+ok("setup-chroot.sh installs it to /usr/share/fonts/omarkable/ and refreshes fontconfig") if '"$S/fonts/omarkable.ttf" /usr/share/fonts/omarkable/omarkable.ttf' in setup and "fc-cache" in setup else bad("setup-chroot.sh does not install the icon font")
+gen = os.path.join(repo, "tools/make-icon-font.py")
+if not os.path.exists(gen):
+    bad("no tools/make-icon-font.py")
+else:
+    out = os.path.join(os.environ.get("TMPDIR", "/tmp"), "omk-icon-font-%d.ttf" % os.getpid())
+    # The generator needs fonttools; OMK_FONTTOOLS_PYTHON names a python that has it (exit 3: it is missing).
+    r = subprocess.run([os.environ.get("OMK_FONTTOOLS_PYTHON", sys.executable), gen, out], capture_output=True, text=True)
+    if r.returncode == 3: ok("tools/make-icon-font.py present (fonttools not installed here: byte check skipped)")
+    elif r.returncode == 0 and open(out, "rb").read() == open(mine_p, "rb").read(): ok("tools/make-icon-font.py rebuilds rootfs/fonts/omarkable.ttf byte for byte")
+    else: bad("tools/make-icon-font.py output differs from rootfs/fonts/omarkable.ttf (rc %d) %s" % (r.returncode, r.stderr[-300:]))
+    if os.path.exists(out): os.remove(out)
+sys.exit(failed)
+PY
+
 # --- 3: the hyprctl shim, read like Style.qml's applyBatchOptionsJson ---
 out=$(SWAYSOCK=/x HYPRLAND_INSTANCE_SIGNATURE='' bash "$REPO/rootfs/shims/hyprctl" -j --batch "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled")
 printf '%s' "$out" | node -e '
@@ -146,8 +236,6 @@ process.exit(reduce === true && radius === 0 ? 0 : 1)' && ok "hyprctl shim: anim
 if SWAYSOCK=/x HYPRLAND_INSTANCE_SIGNATURE='' bash "$REPO/rootfs/shims/hyprctl" monitors >/dev/null 2>&1; then bad "hyprctl shim answered monitors"; else ok "hyprctl shim fails other calls"; fi
 
 # --- 4: omarkable-shell-profile with a fake home ---
-T=$(mktemp -d "${TMPDIR:-/tmp}/omk-profile-test.XXXXXX")
-trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/home" "$T/src/extensions" "$T/up/config/omarchy/extensions" "$T/skel/.config/omarchy/branding" "$T/skel/.config/omarchy/extensions"
 cp "$P/shell.json" "$P/shell-fallbacks.json" "$P/shell.toml" "$T/src/"; cp "$P/extensions/omarchy-menu.jsonc" "$T/src/extensions/"
 cp "$UP/config/omarchy/shell.json" "$T/up/config/omarchy/shell.json"

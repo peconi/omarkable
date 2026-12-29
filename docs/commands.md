@@ -45,7 +45,8 @@ session launcher and knows the same update verbs.
   omarkable --update [OPTIONS]     --rollback, --system, --kernel, --dry-run; see omarkable-update --help)
   omarkable update tui             the touch menu (Omarchy menu > Update > omarkable)
   omarkable update check           is there a newer version? (omarkable-update check; no PIN asked)
-  omarkable --version              the installed version
+  omarkable --version              the installed version: omarkable 1.0.N (N is the build number)
+  omarkable version --long         the whole version: v1.0.N-COMMIT, -dirty for a modified tree
   omarkable pin reset              root only (SSH from the computer you installed from): forget the
   omarkable pinreset, resetpin     PIN; the lock screen asks for a new one on the tablet at once, and
   omarkable pin --reset            that new PIN unlocks it. Nothing else changes
@@ -72,7 +73,8 @@ omarkable: light-mode session launcher (runs on the stock reMarkable OS as root)
   omarkable test-headless [SECS]     start sway off-screen (xochitl keeps running), open a
                                      terminal, take a screenshot, measure memory, stop again
                                      (exit 3 = skipped because another sway runs in the chroot)
-  omarkable --version                the omarkable version in the root (v1.0.612-3eae645)
+  omarkable --version                the omarkable version in the root (omarkable 1.0.612: the build number)
+  omarkable version --long           the whole version line (v1.0.612-3eae645, -dirty when modified)
   omarkable update [OPTIONS]         update omarkable with the root's updater (omarkable-update:
                                      --yes, --channel C, --from FILE, --rollback, --system;
                                      docs/update.md); restarts a running session when needed
@@ -343,19 +345,18 @@ example v1.0.612-3eae645), which the host installer and the dev loop write from 
 the tablet has no .git. POSIX sh: it also runs from the stock side (BusyBox) with --root.
 
   omarkable-version                      v1.0.612-3eae645
-  omarkable-version --pretty             omarkable v1.0.612-3eae645
+  omarkable-version --pretty             omarkable 1.0.612 (what users see: the build number, no hash)
+  omarkable-version --long               omarkable v1.0.612-3eae645 (the whole version: commit, -dirty)
   omarkable-version --train | --n | --sha | --id      1.0 | 612 | 3eae645 | 1.0.612
   omarkable-version --json               {"version":"v1.0.612-3eae645","train":"1.0","n":612,...}
   omarkable-version --os-release         /etc/os-release as it should read: rootfs/os-release with
-                                         PRETTY_NAME="omarkable v1.0.612-3eae645",
+                                         PRETTY_NAME="omarkable 1.0.612",
                                          VERSION="1.0.612 (3eae645)", VERSION_ID=1.0.612, BUILD_ID=3eae645
   omarkable-version --write-os-release   write that to /etc/os-release when it differs (setup, the
                                          pacman hook, install-light.sh); refuses the stock OS's file
   --root DIR                             the root at DIR (light mode from the stock side)
 Exit: 0; 1 no VERSION file or not a version (the os-release forms then keep rootfs/os-release's
 lines and exit 0); 2 usage; 3 refused (the target is the reMarkable OS's own os-release).
-ROOT=
-WHAT=version
 ```
 
 <a id="display"></a>
@@ -424,6 +425,10 @@ omarkable-display: the tablet's display and power settings, live in the running 
   omarkable-display bar transparent|solid
                                   Status bar: the wallpaper shows through the bar, or the theme's
                                   background color behind it (upstream's bar background none|opaque)
+  omarkable-display bar-battery-pct on|off|toggle
+  omarkable-display bar-light-pct on|off|toggle
+                                  Show % in status bar for the battery (on by default; under 5 %
+                                  always shown) and the front light (off by default)
   omarkable-display autosleep 5|15|30|45|60|off   (off = never)
                                   sleep after that many idle minutes (full mode)
   omarkable-display wake-net on|off
@@ -473,6 +478,10 @@ How each part works (docs/rootfs.md "Display and power settings"):
   omarkable-shell-profile; Omarchy Shell watches that file and reflows at once.
 - Status bar: OMK_BAR_BACKGROUND, turned into shell.json's bar.background (transparent: "none", as
   upstream ships it; solid: "opaque") by omarkable-shell-profile --bar; the shell watches the file.
+- Show % in status bar: OMK_BAR_BATTERY_PCT (on by default) and OMK_BAR_LIGHT_PCT (off), set by
+  `bar-battery-pct` and `bar-light-pct` on|off|toggle from the battery and front light panels and
+  written to the state file, which the bar's battery and front light items read (the battery's
+  percent always shows under 5 %).
 - Auto-sleep: swayidle runs `omarkable-display sleep` after the chosen idle time.
 ```
 
@@ -1028,8 +1037,7 @@ The reMarkable cloud: pair, sync, upload. Runs on: Tablet: full and light mode. 
 
 ```text
 usage: omarkable-rmsync [-h] [--version]
-                        {pair,unpair,status,auto,background,ls,get,put,sync,new,append-page,add-layer,rename,move,mkdir,edit,write-back,restore,backups,tui,open}
-                        ...
+                        {pair,unpair,status,auto,background,ls,get,put,sync,new,append-page,add-layer,rename,move,mkdir,edit,write-back,restore,backups,tui,open} ...
 
 the reMarkable cloud on omarkable
 
@@ -1429,6 +1437,7 @@ These files ship with omarkable but are not commands to type: helpers, services 
 | `rootfs/bin/omarkable-brand` | internal: the branding files the bar, the lock screen and the wallpaper read |
 | `rootfs/bin/omarkable-firstrun-root` | root-only helper of the first-run wizard and the lock screen, through its sudo rule |
 | `rootfs/bin/omarkable-firstrun-ui` | internal: the wizard's and lock screen's screens, started by omarkable-firstrun and omarkable-lock |
+| `rootfs/bin/omarkable-folio-patch` | root-only: the update's apply step and a pacman hook run it (Folio's temporary touch patch, docs/app-integration.md) |
 | `rootfs/bin/omarkable-gestures` | a daemon sway starts (pen and finger gestures; docs/pen.md lists them) |
 | `rootfs/bin/omarkable-menu-system` | internal: the system menu of the waybar fallback bar (Super+Escape there) |
 | `rootfs/bin/omarkable-session-init` | runs once when the session starts |

@@ -19,7 +19,7 @@ omarkable puts an Omarchy-style Linux desktop on your reMarkable Paper Pro: Arch
 
 **Full mode is a dual boot.** omarkable runs as its own system from the tablet's spare system slot, and the reMarkable OS stays on the other slot with your notebooks, a restart away. **Light mode. Try it: runs as an app on your reMarkable OS.**
 
-It is an independent, MIT-licensed community project. Home page: [omarkable.org](https://omarkable.org). What is in this release: [v1.0 release notes](docs/releases/v1.0.md).
+It is an independent, MIT-licensed community project. Home page: [omarkable.org](https://omarkable.org). What is in this release: [v1.0 release notes](docs/releases/v1.0.md). A release is a build we publish; its number is the build number, the one the tablet shows (omarkable 1.0.N).
 
 > [!IMPORTANT]
 > Turning on Developer Mode erases the tablet once. Sync your notebooks to the reMarkable cloud or export them before you begin. Full mode changes how your tablet starts: read the [Disclaimer](docs/disclaimer.md) and [Recovery](docs/recovery.md) first.

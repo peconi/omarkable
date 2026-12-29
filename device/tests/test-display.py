@@ -385,7 +385,8 @@ class Orientation(unittest.TestCase):
     C = dict(D.DEFAULTS)
 
     def test_keyboard_wins(self):
-        self.assertEqual(D.wanted_orientation(self.C, True, "portrait", "landscape"), "landscape")
+        c = dict(self.C, OMK_KEYBOARD_LANDSCAPE="on")
+        self.assertEqual(D.wanted_orientation(c, True, "portrait", "landscape"), "landscape")
 
     def test_keyboard_rule_off(self):
         c = dict(self.C, OMK_KEYBOARD_LANDSCAPE="off")
@@ -610,6 +611,63 @@ class CalmByDefault(unittest.TestCase):
                                ({"OMK_REFRESH_LEVEL": "crisp"}, "crisp")):
                 me = types.SimpleNamespace(conf=conf)
                 self.assertEqual(ns["display_state"](me)["level"], want, conf)
+
+
+class FolioRotatesByDefault(unittest.TestCase):
+    """The owner, 2026-12-29: "Folio Keyboard default setting should be set to Rotates too". A
+    session.conf without OMK_KEYBOARD_LANDSCAPE (every new install, and every user who never chose
+    in Settings: only a choice writes the key) reads off, so an attached Type Folio no longer holds
+    landscape; a value written there (the user's own choice, on or off) stays."""
+
+    def test_new_install_and_unchosen_read_rotates(self):
+        self.assertEqual(D.DEFAULTS["OMK_KEYBOARD_LANDSCAPE"], "off")
+        self.assertEqual(conf_from("")["OMK_KEYBOARD_LANDSCAPE"], "off")
+        self.assertEqual(conf_from("OMK_COLOR=off\nOMK_SCALE=1.75\n")["OMK_KEYBOARD_LANDSCAPE"], "off")
+
+    def test_the_folio_attached_rotates_with_the_sensor(self):
+        for conf in (conf_from(""), {}):  # read from a file, and a dict that lacks the key
+            self.assertEqual(D.wanted_orientation(conf, True, "portrait", "landscape"), "portrait")
+
+    def test_a_chosen_value_stays(self):
+        on = conf_from("OMK_KEYBOARD_LANDSCAPE=on\n")
+        self.assertEqual(on["OMK_KEYBOARD_LANDSCAPE"], "on")
+        self.assertEqual(D.wanted_orientation(on, True, "portrait", "landscape"), "landscape")
+        self.assertEqual(conf_from("OMK_KEYBOARD_LANDSCAPE=off\n")["OMK_KEYBOARD_LANDSCAPE"], "off")
+
+    def test_another_setting_never_writes_the_default(self):
+        # The apply path saves only what changed: a Refresh change writes no Folio line.
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf = conf_from("")
+        calls = []
+        real = D.subprocess.Popen
+        D.subprocess.Popen = lambda argv, **kw: calls.append(argv) or type("P", (), {"poll": lambda s: 0})()
+        try:
+            dm.save(OMK_REFRESH_LEVEL="crisp")
+        finally:
+            D.subprocess.Popen = real
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("OMK_KEYBOARD_LANDSCAPE", calls[0])
+
+    def test_settings_without_the_daemon_state_shows_rotates(self):
+        import ast
+        import types
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+            tree = ast.parse(f.read())
+        grid = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Grid"][0]
+        fn = [n for n in grid.body if isinstance(n, ast.FunctionDef) and n.name == "display_state"][0]
+        with tempfile.TemporaryDirectory() as run:
+            ns = {"os": os, "json": json, "RUN": run}
+            exec(compile(ast.Module(body=[fn], type_ignores=[]), "omarkable-grid", "exec"), ns)
+            for conf, want in (({}, "off"), ({"OMK_KEYBOARD_LANDSCAPE": "on"}, "on")):
+                me = types.SimpleNamespace(conf=conf)
+                self.assertEqual(ns["display_state"](me)["keyboard_landscape"], want, conf)
+
+    def test_docs_say_rotates_is_the_default(self):
+        with open(os.path.join(REPO, "docs", "guide", "display-and-power.md")) as f:
+            guide = f.read()
+        self.assertIn("**Folio keyboard: Rotates too** (default)", guide)
+        with open(os.path.join(REPO, "docs", "rootfs.md")) as f:
+            self.assertIn("| `OMK_KEYBOARD_LANDSCAPE` | `off` |", f.read())
 
 
 class HelpTexts(unittest.TestCase):
@@ -1648,14 +1706,17 @@ class BarPanels(unittest.TestCase):
 
     def test_front_light_icon_only(self):
         # The owner (2026-12-27): the front light item shows its icon only, no percent beside it (a tap
-        # shows the level in its panel). Upstream's own items call that showPercentage (omarchy.power);
-        # the plugin reads the same setting, off unless shell.json turns it on.
+        # shows the level in its panel). Since 2026-12-29 the percent is the panel's own "Show % in
+        # status bar" (session.conf OMK_BAR_LIGHT_PCT, off by default), read from omarkable-display's
+        # state file, never shell.json (a choice there would make the file the user's edit).
         cfg = self.run_profile(self.ALL)[0]
         fl = [e for e in self.entries(cfg) if e["id"] == "omarkable.frontlight"][0]
         self.assertFalse(fl.get("showPercentage", False))
         with open(os.path.join(self.PLUGINS, "omarkable.frontlight", "Panel.qml")) as f:
             q = f.read()
-        self.assertIn('labelText: root.present && !vertical && setting("showPercentage", false) ? root.label(root.level) : ""', q)
+        self.assertIn('labelText: root.present && !vertical ? Light.label(root.level, root.showPct, Commons.I18n.formatNumber) : ""', q)
+        self.assertNotIn('setting("showPercentage"', q)
+        self.assertEqual(D.DEFAULTS["OMK_BAR_LIGHT_PCT"], "off")
 
     def test_bar_only_run_rewrites_just_shell_json(self):
         # omarkable-radio and omarkable-display run `--bar` on a change: shell.json alone, fast, the
@@ -2136,16 +2197,25 @@ class UpdateTab(unittest.TestCase):
         self.assertIn('root("update-auto", v', grid_method(self.src, "omk_auto"))
 
     def test_omarkable_text(self):
-        f = grid_ns("omk_update_text")["omk_update_text"]
+        f = grid_ns("omk_update_text", "omk_version_short")["omk_update_text"]
         ver, seen = f({"installed": "v1.0.9-abcdef0", "channel": "main", "last_check": "2026-12-27T18:01:02Z",
                        "last_result": "current"})
-        self.assertEqual(ver, "v1.0.9-abcdef0, channel main")
+        self.assertEqual(ver, "omarkable 1.0.9, channel main")
         self.assertEqual(seen, "up to date (checked 2026-12-27 18:01 UTC)")
         _, seen = f({"installed": "v1.0.9-abcdef0", "last_check": "2026-12-27T18:01:02Z",
                      "last_result": "available", "available": "v1.0.12-1234567"})
-        self.assertEqual(seen, "v1.0.12-1234567 is available (checked 2026-12-27 18:01 UTC)")
+        self.assertEqual(seen, "omarkable 1.0.12 is available (checked 2026-12-27 18:01 UTC)")
         ver, seen = f({})
         self.assertEqual((ver, seen), ("version unknown, channel main", "never checked"))
+        # The short display: the build number only; the hash and -dirty stay in the Details row.
+        short = grid_ns("omk_version_short")["omk_version_short"]
+        self.assertEqual(short("v1.0.870-f1c823b"), "1.0.870")
+        self.assertEqual(short("v1.0.613-0abcdef-dirty"), "1.0.613")
+        self.assertEqual(short("weird"), "weird")
+        self.assertEqual(short(""), "")
+        rows = grid_method(self.src, "omk_update_rows")
+        self.assertIn('"Details"', rows)
+        self.assertIn('"Roll back to " + omk_version_short(st["rollback"])', rows)
 
     def test_omarchy_section_runs_upstreams_update(self):
         rows = grid_method(self.src, "omarchy_rows")
@@ -3094,6 +3164,242 @@ class SuspendWritesOnce(unittest.TestCase):
         self.assertEqual(res["tries"], 2)
 
 
+class SuspendFollowsThePanelTimer(unittest.TestCase):
+    """The e-paper power IC (G2194) refuses a suspend while its 30 s power-down timer runs
+    (vpdd_timeout_ms > 0). On the tablet the timer re-armed itself once right as it ran out, about
+    35 s after the sleep request (2026-12-29: every sleep refused at the helper's 45 s limit, refused
+    again after its blind 3 s + 10 s retry wait, then suspended on try 3 about 62 s after the request;
+    the first sleep after a boot used up all 4 tries and failed). The helper now follows the timer:
+    it writes "mem" only when the timer reads 0, polls finely in the timer's last second so a short
+    window before a re-arm is seen, waits the whole timer again after a refusal, and gives up only
+    after a time budget. Simulated here on a virtual clock."""
+
+    class Pmic:
+        """vpdd_timeout_ms on a virtual clock: runs out at off_at, then re-arms to 30 s `rearms`
+        times, `gap` seconds after running out. kernel_side: the re-arm also happens while a suspend
+        is under way (the G2194's suspend callback runs about 0.45 s after the write), else the
+        suspend's freeze of user space stops it (the write wins once it lands in the window)."""
+
+        def __init__(self, left_s, rearms=0, gap=0.1, kernel_side=True, slack=0.0):
+            self.off_at, self.rearms, self.gap, self.kernel_side = left_s, rearms, gap, kernel_side
+            self.slack = slack   # the kernel timer still pending this long after it reads 0
+            self.seen_rearms = 0
+
+        def left_ms(self, t):
+            while self.rearms and t >= self.off_at + self.gap:
+                self.off_at += self.gap + 30.0
+                self.rearms -= 1
+                self.seen_rearms += 1
+            return max(0, int(round((self.off_at - t) * 1000))) if t < self.off_at else 0
+
+        def pending(self, t):
+            """The driver's timer_pending(): the timer wheel fires a 30 s timer up to one wheel step
+            (2.048 s at HZ 250) after its expiry, while vpdd_timeout_ms already reads 0. Its callback
+            relaxes the PMIC's wakeup source (1-0048), so that reads active exactly while pending."""
+            return self.left_ms(t) > 0 or self.off_at <= t < self.off_at + self.slack
+
+        def refuses(self, t):
+            return self.pending(t + 0.45 if self.kernel_side else t)
+
+    def run_helper(self, pmic, pmic_file=True, ws_file=True):
+        import contextlib
+        import io
+        import json
+        loader = importlib.machinery.SourceFileLoader(
+            "omk_settings_root_follow", os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(m)
+        clk = [0.0]
+        writes = []          # (virtual time, timer ms at that moment, refused)
+        real_open, real_write, real_close = os.open, os.write, os.close
+        vpdd = "/sys/bus/i2c/devices/1-0048/vpdd_timeout_ms"
+        ws = "/sys/class/wakeup/wakeup7/active_time_ms"
+
+        def fake_open(path, flags, *a):
+            return 9999 if path == "/sys/power/state" else real_open(path, flags, *a)
+
+        def fake_write(fd, data):
+            if fd != 9999:
+                return real_write(fd, data)
+            left = pmic.left_ms(clk[0])   # before refuses(), which looks 0.45 s ahead
+            refused = pmic.refuses(clk[0])
+            writes.append((round(clk[0], 2), left, refused))
+            if refused:
+                clk[0] += 0.5
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            clk[0] += 20.0   # asleep
+            return len(data)
+
+        def fake_close(fd):
+            if fd != 9999:
+                real_close(fd)
+
+        def fake_sleep(s):
+            clk[0] += max(0.0, s)
+
+        def fake_read(path, default=""):
+            if path == vpdd:
+                return str(pmic.left_ms(clk[0]))
+            if path == ws:
+                return "1234" if pmic.pending(clk[0]) else "0"
+            return {"/sys/power/wake_lock": "omarkable-panel", "/sys/power/state": "freeze mem"}.get(path, default)
+
+        m.read = fake_read
+        m.write = lambda path, value: True          # the RTC alarm
+        m.pmic_timer = lambda: vpdd if pmic_file else None
+        m.pmic_wakeup_source = lambda timer: ws if ws_file and timer else None
+        out = io.StringIO()
+        from unittest import mock
+        code = None
+        with mock.patch.dict(os.environ, {"OMK_SUSPEND_ANY": "1"}), \
+                mock.patch("glob.glob", lambda pat, **k: [vpdd] if pmic_file and pat.endswith("vpdd_timeout_ms") else []), \
+                mock.patch.object(m.subprocess, "run"), mock.patch.object(m.time, "sleep", fake_sleep), \
+                mock.patch.object(m.time, "monotonic", lambda: clk[0]), \
+                mock.patch.object(m.time, "time", lambda: 1.8e9 + clk[0]), \
+                mock.patch.object(m.os, "open", fake_open), mock.patch.object(m.os, "write", fake_write), \
+                mock.patch.object(m.os, "close", fake_close), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                m.cmd_suspend(["--wake-after", "20"])
+            except SystemExit as e:
+                code = e.code
+        lines = out.getvalue().strip().splitlines()
+        return code, writes, (json.loads(lines[-1]) if lines else None)
+
+    def assert_suspended(self, code, writes):
+        self.assertIsNone(code, "the helper gave up; writes (time, timer ms, refused): %s" % writes)
+        self.assertTrue(writes and not writes[-1][2], writes)
+
+    def test_never_writes_while_the_timer_runs(self):
+        """Old helper: waited 45 s (the re-armed timer still ran), wrote, was refused, retried after a
+        blind 3 s + 10 s, refused again: two writes the panel's timer was bound to refuse."""
+        pmic = self.Pmic(31.0, rearms=1)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        self.assertEqual([w for w in writes if w[1] > 0], [], writes)
+
+    def test_suspends_right_after_the_panel_powers_down(self):
+        """The suspend that works lands within a second of the timer's final run-out, not up to 13 s
+        later (the old blind retry wait)."""
+        pmic = self.Pmic(31.0, rearms=1)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        self.assertLessEqual(writes[-1][0] - pmic.off_at, 1.0, writes)
+
+    def test_first_sleep_after_boot_two_rearms_still_suspends(self):
+        """The first sleep after a boot: the timer re-armed twice. Old helper: 4 tries within ~85 s,
+        all refused, 'suspend failed 4 times'."""
+        pmic = self.Pmic(31.0, rearms=2)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        self.assertLessEqual(writes[-1][0] - pmic.off_at, 1.0, writes)
+        self.assertEqual(res["pmic_rearms"], len(res["pmic_rearm_at"]))
+        self.assertGreaterEqual(res["pmic_rearms"], 1)
+
+    def test_waits_for_the_kernel_timer_to_fire_not_only_for_the_0(self):
+        """Tablet, 2026-12-29 (v1.0.924, 5 sleeps after a boot): every sleep was refused once right at
+        the timer's 0 ("vpdd timer running") and went in 1.4 s later on try 2. HZ 250: the 30 s timer
+        fires up to 2.048 s after it reads 0, and the driver refuses while it is still pending (a
+        device trace read 0 for 0.44 s with the PMIC's wakeup source still active). The helper waits
+        for the wakeup source too, so the one write lands."""
+        pmic = self.Pmic(31.0, slack=1.6)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        self.assertEqual([w for w in writes if w[2]], [], writes)
+        self.assertEqual(res["tries"], 1, res)
+        self.assertLessEqual(writes[-1][0] - (pmic.off_at + pmic.slack), 0.5, writes)
+
+    def test_a_wakeup_source_that_stays_active_does_not_block_the_suspend(self):
+        """The wakeup source can be active without the timer (enable_nowait's 250 ms pre-enable): the
+        wait for it is bounded, the suspend still goes ahead."""
+        pmic = self.Pmic(31.0, slack=60.0)
+        code, writes, res = self.run_helper(pmic)
+        self.assertTrue(writes, writes)
+        self.assertLessEqual(writes[0][0] - pmic.off_at, 3.0, writes)
+
+    def test_without_a_wakeup_source_file_writes_at_the_0(self):
+        pmic = self.Pmic(31.0)
+        code, writes, res = self.run_helper(pmic, ws_file=False)
+        self.assert_suspended(code, writes)
+        self.assertLessEqual(writes[-1][0] - pmic.off_at, 0.2, writes)
+
+    def test_a_short_window_before_the_rearm_is_caught(self):
+        """When the write lands in the moment the timer reads 0 before re-arming (the suspend freezes
+        whatever would re-arm it), the tablet sleeps about 31 s in, on the first try. The old poll
+        slept up to 0.2 s past the run-out and never saw the 0."""
+        pmic = self.Pmic(31.0, rearms=1, gap=0.15, kernel_side=False)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        self.assertEqual(len(writes), 1, writes)
+        self.assertLess(writes[0][0], 32.0, writes)
+        self.assertEqual(res["tries"], 1)
+
+    def test_a_timer_that_never_stops_gives_up_within_the_budget(self):
+        pmic = self.Pmic(31.0, rearms=1000)
+        t0 = time.monotonic()
+        code, writes, res = self.run_helper(pmic)
+        self.assertLess(time.monotonic() - t0, 10, "the simulated wait must not take real time")
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(writes), 6, writes)
+        self.assertEqual([w for w in writes if w[1] > 0], [], writes)
+
+    def test_no_power_ic_file_suspends_at_once(self):
+        code, writes, res = self.run_helper(self.Pmic(0.0), pmic_file=False)
+        self.assert_suspended(code, writes)
+        self.assertEqual(len(writes), 1)
+        self.assertLess(writes[0][0], 1.0)
+
+    # the diff review of 2026-12-29 (findings 15-17)
+    def test_rearm_times_are_one_timeline_from_the_suspends_start(self):
+        """pmic_rearm_at counts from the suspend's start, so two re-arms about 32 s apart read as
+        such; before, each wait counted from its own start (0.0 and 0.0)."""
+        pmic = self.Pmic(31.0, rearms=2)
+        code, writes, res = self.run_helper(pmic)
+        self.assert_suspended(code, writes)
+        at = res["pmic_rearm_at"]
+        self.assertTrue(at, res)
+        self.assertGreater(at[0], 30.0, at)
+        self.assertEqual(at, sorted(at), at)
+
+    def test_the_wait_never_sleeps_past_its_limit(self):
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader(
+            "omk_settings_root_limit", os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(m)
+        clk = [0.0]
+        m.pmic_timer = lambda: "/sys/bus/i2c/devices/1-0048/vpdd_timeout_ms"
+        m.read = lambda path, default="": "30000"
+
+        def fake_sleep(s):
+            clk[0] += max(0.0, s)
+        with mock.patch.object(m.time, "sleep", fake_sleep), mock.patch.object(m.time, "monotonic", lambda: clk[0]):
+            self.assertIsNone(m.epd_pmic_wait(0.1))
+        self.assertLessEqual(clk[0], 0.16, "slept %.2f s for a 0.1 s limit" % clk[0])
+
+    def test_no_rearm_counted_when_the_timer_never_read_0(self):
+        """A wait that ended on an unreadable timer (not on 0), then a refused write: the running
+        timer in the next wait is no re-arm (before: was_off = tries > 0 counted one)."""
+        base = self.Pmic
+
+        class Garbled(base):
+            def __init__(self):
+                base.__init__(self, 31.0)
+                self.reads = self.writes = 0
+
+            def left_ms(self, t):
+                self.reads += 1
+                return "busy" if self.reads == 1 else base.left_ms(self, t)
+
+            def refuses(self, t):
+                self.writes += 1
+                return self.writes == 1 or base.refuses(self, t)
+        code, writes, res = self.run_helper(Garbled())
+        self.assert_suspended(code, writes)
+        self.assertEqual(res["pmic_rearms"], 0, res)
+        self.assertEqual(res["pmic_rearm_at"], [], res)
+
+
 PEN = os.path.join(REPO, "rootfs", "config", "omarchy", "plugins", "omarkable.pen")
 
 
@@ -3678,25 +3984,27 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertIn('if self.mode == "lock" and not getattr(self, "lock_drawn", False):', render)
 
     # --- the lock
-    def fake_status(self, lbin, kind="pin", shell_up=True):
+    def fake_status(self, lbin, kind="pin", shell_up=True, status=None):
         """The lock's status fakes: the UI (records a status call), the root helper (kind=...), sudo -n,
         and pgrep for Omarchy Shell's process (running, or not yet at the session's start)."""
         L = self.log
         self.fake("omarkable-firstrun-ui", '#!/bin/sh\necho "ui $*" >> "%s"\n[ "$1" = status ] && echo pin\n' % L, where=lbin)
         self.fake("omarkable-firstrun-root", '#!/bin/sh\n[ "$1" = status ] && printf "kind=%s\\nwait=0\\n"\n'
                   % kind, where=lbin)
+        if status is not None:   # the helper's whole answer, as given
+            self.fake("omarkable-firstrun-root", '#!/bin/sh\n[ "$1" = status ] && printf "%%b" "%s"\n' % status, where=lbin)
         self.fake("sudo", '#!/bin/sh\necho "sudo $*" >> "%s"\n[ "$1" = -n ] && shift\n'
                           'while case $1 in *=*) true ;; *) false ;; esac; do export "$1"; shift; done\nexec "$@"\n' % L)
         self.fake("pgrep", '#!/bin/sh\necho "pgrep $*" >> "%s"\nexit %d\n' % (L, 0 if shell_up else 1))
 
     def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None, kind="pin", shell_up=True,
-                 foot=None, background=False, uptime=None):
+                 foot=None, background=False, uptime=None, status=None):
         lbin = os.path.join(self.tmp, "lockbin")
         os.makedirs(lbin, exist_ok=True)
         import shutil
         shutil.copy(self.LOCK, os.path.join(lbin, "omarkable-lock"))
         os.chmod(os.path.join(lbin, "omarkable-lock"), 0o755)
-        self.fake_status(lbin, kind, shell_up)
+        self.fake_status(lbin, kind, shell_up, status)
         state = os.path.join(self.tmp, "state")
         os.makedirs(state, exist_ok=True)
         open(os.path.join(state, "firstrun.done"), "w").close()
@@ -3814,6 +4122,45 @@ class LockScreenOnTop(unittest.TestCase):
         # again asks the helper itself (a failed try since may have changed the wait).
         self.assertEqual(self.footenv_lock("pin"), ["footenv 1 [kind=pin wait=0 at=123.45]", "footenv 2 []"])
         self.assertEqual(sum(1 for c in self.calls() if c.endswith("omarkable-firstrun-root status")), 1, self.calls())
+
+    def test_lock_forks_no_sed_or_dirname_before_its_window(self):
+        # While the session's programs start, each fork took about 0.1 s of the lock screen (tablet
+        # 2026-12-29): the lock finds its folders and reads the helper's answer with the shell alone.
+        for tool in ("sed", "dirname"):
+            self.fake(tool, '#!/bin/sh\necho "%s $*" >> "%s"\nexec /usr/bin/%s "$@"\n' % (tool, self.log, tool))
+        self.assertEqual(self.footenv_lock("pin")[0], "footenv 1 [kind=pin wait=0 at=123.45]")
+        calls = self.calls()
+        first_foot = next(i for i, c in enumerate(calls) if c.startswith("footenv "))
+        self.assertEqual([c for c in calls[:first_foot] if c.split()[0] in ("sed", "dirname")], [], calls)
+
+    def test_lock_reads_the_first_kind_and_wait_lines(self):
+        # the helper's answer in any order: the first kind= and the first wait= line count, as with sed before
+        n = os.path.join(self.tmp, "foot.n")
+        foot = ('#!/bin/sh\nn=$(cat "%s" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "%s"\n'
+                'echo "footenv $n [$OMK_LOCK_STATUS]" >> "%s"\necho ok > "$OMK_UI_RESULT_FILE"\nexit 0\n' % (n, n, self.log))
+        for text, want in (("done=1\\nwait=30\\nkind=passphrase\\nfailures=5\\nkind=pin\\nwait=7\\n",
+                            "footenv 1 [kind=passphrase wait=30 at=123.45]"),
+                           ("kind=pin\\nwait=\\nwait=9\\n", "footenv 1 []"),
+                           ("kind=pin\\nwait=12x\\n", "footenv 1 []"),
+                           ("xkind=none\\nkind=pin\\n wait=3\\nwait=4", "footenv 1 [kind=pin wait=4 at=123.45]")):
+            for f in (self.log, n):
+                os.path.exists(f) and os.remove(f)
+            r, guard, mark = self.run_lock(foot=foot, uptime="123.45 67.89\n", status=text)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([c for c in self.calls() if c.startswith("footenv ")], [want], text)
+
+    def test_root_helper_loads_little_for_status(self):
+        # The lock's status call at the session's start: hmac, re, secrets, string and subprocess took 0.15 s
+        # of the helper's 0.27 s (idle) and the call 1.5 to 2.1 s there (tablet 2026-12-29). Here as a non-root
+        # user the helper stops at its root check, after its module-level imports.
+        helper = os.path.join(REPO, "rootfs", "bin", "omarkable-firstrun-root")
+        r = subprocess.run(["python3", "-I", "-X", "importtime", helper, "status"], capture_output=True, text=True,
+                           timeout=60, env={"PATH": "/usr/bin:/bin"})
+        if os.geteuid() == 0:
+            self.skipTest("root: the helper would run")
+        self.assertIn("must run as root", r.stderr)
+        loaded = {l.split("|")[-1].strip() for l in r.stderr.splitlines() if l.startswith("import time:")}
+        self.assertEqual(loaded & {"hmac", "re", "secrets", "string", "subprocess"}, set())
 
     def test_lock_hands_no_status_but_a_pin_or_passphrase(self):
         # a reset (the UI asks for a new PIN) or no answer: the UI asks the helper itself, as before
@@ -4818,6 +5165,68 @@ exit 0
             self.assertNotIn("omarkable-remarkable-chord", f.read())                      # not in the locked mode
         kb = open(os.path.join(REPO, "rootfs", "bin", "omarkable-keybindings"), encoding="utf-8").read()
         self.assertIn('("S+Esc", "Power menu; Ctrl+Alt+rM x2: rM", "$mod+Escape")', kb)    # on the Super+K sheet
+
+
+class BarPercent(unittest.TestCase):
+    """Show % in status bar (the owner, 2026-12-29): a toggle at the bottom of the front light and
+    battery panels, saved in session.conf (OMK_BAR_BATTERY_PCT on, OMK_BAR_LIGHT_PCT off by default)
+    through omarkable-display, whose state file the bar's items read, so the bar changes at once and
+    the user's choice survives restarts, syncs and updates (nothing but the root helper writes it)."""
+
+    setUp = KeepTheUsersSize.setUp
+    tearDown = KeepTheUsersSize.tearDown
+    write = KeepTheUsersSize.write
+    daemon = KeepTheUsersSize.daemon
+    helper = KeepTheUsersSize.helper
+
+    def test_defaults_battery_on_light_off(self):
+        self.write("")
+        st = self.daemon().state()
+        self.assertEqual((st["bar_battery_pct"], st["bar_light_pct"]), ("on", "off"))
+        self.write("OMK_BAR_BATTERY_PCT=maybe\n")                  # not a choice: the default
+        self.assertEqual(self.daemon().state()["bar_battery_pct"], "on")
+
+    def test_the_users_choice_is_read_back(self):
+        self.write("OMK_BAR_BATTERY_PCT=off\nOMK_BAR_LIGHT_PCT=on\n")
+        dm = self.daemon()
+        st = dm.state()
+        self.assertEqual((st["bar_battery_pct"], st["bar_light_pct"]), ("off", "on"))
+        self.assertIsNone(dm.command("status"))                   # a reload keeps the file's values
+        self.assertEqual(dm.state()["bar_light_pct"], "on")
+
+    def test_commands_save_and_write_the_state_file(self):
+        self.write("OMK_SCALE=1.75\n")
+        dm = self.daemon()
+        self.assertIsNone(dm.command("bar-light-pct on"))
+        self.assertEqual(dm.conf["OMK_BAR_LIGHT_PCT"], "on")
+        with open(D.STATEF) as f:
+            self.assertEqual(json.load(f)["bar_light_pct"], "on")
+        self.assertIsNone(dm.command("bar-battery-pct toggle"))
+        self.assertEqual(dm.conf["OMK_BAR_BATTERY_PCT"], "off")
+        with open(D.STATEF) as f:
+            self.assertEqual(json.load(f)["bar_battery_pct"], "off")
+        self.assertIn("on, off or toggle", dm.command("bar-battery-pct maybe"))
+        # without a daemon the command saves the plain choice for the next session
+        self.assertEqual(D.SAVE_KEYS["bar-battery-pct"], "OMK_BAR_BATTERY_PCT")
+        self.assertEqual(D.SAVE_KEYS["bar-light-pct"], "OMK_BAR_LIGHT_PCT")
+
+    def test_root_helper_saves_only_on_or_off(self):
+        self.write("OMK_SCALE=1.75\n")
+        self.assertEqual(self.helper("set", "OMK_BAR_LIGHT_PCT", "on").returncode, 0)
+        self.assertEqual(self.helper("set", "OMK_BAR_BATTERY_PCT", "off").returncode, 0)
+        self.assertNotEqual(self.helper("set", "OMK_BAR_BATTERY_PCT", "50").returncode, 0)
+        conf = D.read_conf(self.conf)
+        self.assertEqual((conf["OMK_SCALE"], conf["OMK_BAR_LIGHT_PCT"], conf["OMK_BAR_BATTERY_PCT"]), ("1.75", "on", "off"))
+
+    def test_no_apply_step_writes_them(self):
+        # the dev loop and the user's update run these; only the root helper may write the choice
+        for rel in ("rootfs/setup-chroot.sh", "device/omk-sync.sh", "rootfs/bin/omarkable-shell-profile"):
+            path = os.path.join(REPO, rel)
+            self.assertTrue(os.path.isfile(path), rel)        # a moved apply step must move this check too
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("OMK_BAR_BATTERY_PCT", src, rel)
+            self.assertNotIn("OMK_BAR_LIGHT_PCT", src, rel)
 
 
 if __name__ == "__main__":

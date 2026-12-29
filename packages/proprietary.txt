@@ -5,7 +5,8 @@
 # exactly as the on-tablet install does (omarkable-left-out, which the computer runs after the first
 # start; offline: `sudo omarkable-left-out` later on the tablet).
 # Format: KIND NAME APP LICENSE   (# comment)
-#   KIND package: a pacman package the APP's installer adds; file: a download the APP's installer makes
+#   KIND package: a pacman package the APP's installer adds; file: a download the APP's installer (or a
+#   script it runs, apps/APP/*.sh) makes, by its file name
 #   LICENSE: as the package's own metadata gives it (pacman -Si, [omarchy] aarch64, 2026-12-28)
 # Checked and kept in the image (free licenses in their metadata): every other [omarchy] name of
 # apps/defaults/omarchy-repo.txt (omarchy, omarchy-settings, omarchy-nvim, folio, plain, omaview,
@@ -19,3 +20,4 @@
 package claude-code    defaults  LicenseRef-claude-code             # Anthropic's commercial terms
 package 1password      defaults  LicenseRef-1Password-Proprietary   # the 1Password desktop app
 package 1password-cli  defaults  custom                             # op, under 1Password's own terms
+file    aeblfdkhhhdcdjpifhhbdiojplfjncoa.crx  defaults  LicenseRef-1Password-Proprietary  # 1Password's Brave extension (Chrome Web Store CRX; apps/defaults/brave-setup.sh step 7)

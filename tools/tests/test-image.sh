@@ -639,11 +639,11 @@ okpr=1
 while read -r kind name app _lic; do
   case $kind in
     package) grep -qE "^$name +default" "$REPO/apps/defaults/omarchy-repo.txt" && [ "$app" = defaults ] || okpr=0 ;;
-    file) grep -q "$name" "$REPO/apps/$app/install.sh" || okpr=0 ;;
+    file) cat "$REPO/apps/$app/"*.sh | grep -q "${name%.*}" || okpr=0 ;;
     *) okpr=0 ;;
   esac
 done < <(sed 's/#.*//' "$pr" | awk NF)
-if [ $okpr = 1 ] && [ "$(sed 's/#.*//' "$pr" | awk NF | wc -l | tr -d ' ')" = 3 ] && ! sed 's/#.*//' "$pr" | grep -qi 'doom' && grep -q 'PROPRIETARY=${OMK_IMAGE_PROPRIETARY:-leave-out}' "$REPO/tools/image/build.sh" \
+if [ $okpr = 1 ] && [ "$(sed 's/#.*//' "$pr" | awk NF | wc -l | tr -d ' ')" = 4 ] && ! sed 's/#.*//' "$pr" | grep -qi 'doom' && grep -q 'PROPRIETARY=${OMK_IMAGE_PROPRIETARY:-leave-out}' "$REPO/tools/image/build.sh" \
   && grep -q 'BUILDER=native' "$REPO/tools/image/build.sh" && grep -q 'extra=(OMK_LEAVE_OUT="$leave")' "$REPO/tools/image/build.sh" \
   && grep -q 'tools/image/sources.sh" manifest' "$REPO/tools/image/build.sh" && grep -q 'tools/image/owners.py' "$REPO/tools/image/build.sh" \
   && grep -q 'OMK_LEAVE_OUT' "$REPO/apps/defaults/install.sh" && ! grep -q 'OMK_LEAVE_OUT' "$REPO/apps/doom/install.sh" \

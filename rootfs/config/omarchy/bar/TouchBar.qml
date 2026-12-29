@@ -81,7 +81,9 @@
 // seconds while the panel is closed (every 10 s while it is open).
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import "PowerFull.js" as PowerFull
 
 Item {
@@ -112,6 +114,16 @@ Item {
   property var penPanels: []            // battery panels' KeyboardPanels whose content gets the pen section
   property var penSection: null         // the PenSection.qml component
   property bool penBroken: false        // the pen's files failed to load: do not try again every walk
+  // The bar's battery item (PowerFull.barGlyph, barLabel): the fuel gauge's charge and state through
+  // UPower (BatteryWatch.qml, made with the first battery widget), the percent as the user chose it
+  // in the panel's "Show % in status bar" (BarPercentRow.qml, kept last in the panel).
+  property var batteryWatch: null
+  property var pctRow: null             // the BarPercentRow.qml component
+  property bool pctBroken: false
+  property var st: ({})                 // omarkable-display's state file
+  property var pendingPct: undefined    // the choice just tapped, until the state file says the same
+  readonly property bool showBatteryPct: pendingPct !== undefined ? pendingPct
+    : PowerFull.showPercent(st, "bar_battery_pct", true)
   readonly property int clockPx: settings && settings.clockFontSize ? settings.clockFontSize : 24
   readonly property int statusPx: settings && settings.statusFontSize ? settings.statusFontSize : 20
   readonly property int penPollMs: Math.max(10, Number(settings && settings.penInterval ? settings.penInterval : 300)) * 1000
@@ -161,12 +173,83 @@ Item {
       if (root.penPanels.indexOf(d) < 0) {
         root.penPanels = root.penPanels.concat([d])
         var kp = d
-        kp.loadedContentChanged.connect(function() { if (kp.loadedContent) root.addPen(panelItem, kp.loadedContent) })
+        kp.loadedContentChanged.connect(function() {
+          if (kp.loadedContent) { root.addPen(panelItem, kp.loadedContent); root.addPct(panelItem, kp.loadedContent) }
+        })
         root.penWatch.fast = Qt.binding(function() { return !!panelItem.opened })
       }
       if (d.loadedContent) addPen(panelItem, d.loadedContent)
     }
   }
+
+  function watchBattery() {
+    if (root.batteryWatch || root.pctBroken) return root.batteryWatch
+    var c = Qt.createComponent(Qt.resolvedUrl("BatteryWatch.qml"))
+    if (c.status !== Component.Ready) {
+      console.warn("omarkable TouchBar: BatteryWatch.qml: " + c.errorString())
+      root.pctBroken = true
+      return null
+    }
+    root.batteryWatch = c.createObject(root)
+    return root.batteryWatch
+  }
+
+  function setBatteryPct(on) {
+    root.pendingPct = on
+    Quickshell.execDetached(["omarkable-display", "bar-battery-pct", on ? "on" : "off"])
+    pctTimeout.restart()
+  }
+
+  // "Show % in status bar" at the bottom of the battery panel's content Column, below the pen
+  // section: made once, and made again at the end when something was added after it.
+  function addPct(panelItem, content) {
+    var col = contentColumn(content)
+    if (!col || root.pctBroken) return
+    var kids = col.children || []
+    var last = kids.length ? kids[kids.length - 1] : null
+    for (var i = 0; i < kids.length; i++) {
+      if (kids[i] && kids[i].omkPctRow) {
+        if (kids[i] === last) return
+        kids[i].destroy()
+      }
+    }
+    if (!root.pctRow) {
+      var c = Qt.createComponent(Qt.resolvedUrl("BarPercentRow.qml"))
+      if (c.status !== Component.Ready) {
+        console.warn("omarkable TouchBar: BarPercentRow.qml: " + c.errorString())
+        root.pctBroken = true
+        return
+      }
+      root.pctRow = c
+    }
+    var row = root.pctRow.createObject(col, { bar: panelItem.bar })
+    if (!row) return
+    row.checked = Qt.binding(function() { return root.showBatteryPct })
+    row.toggled.connect(function() { root.setBatteryPct(!root.showBatteryPct) })
+  }
+
+  function pctPanel(panelItem) {
+    if (root.pctBroken || !panelItem || !("batteryInfo" in panelItem)) return
+    var data = panelItem.data || []
+    for (var i = 0; i < data.length; i++) {
+      var d = data[i]
+      if (d && ("loadedContent" in d) && d.loadedContent) addPct(panelItem, d.loadedContent)
+    }
+  }
+
+  FileView {
+    id: stateFile
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarkable-display.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try { root.st = JSON.parse(text()) } catch (e) { }
+      if (root.pendingPct !== undefined && PowerFull.showPercent(root.st, "bar_battery_pct", true) === root.pendingPct)
+        root.pendingPct = undefined
+    }
+  }
+  Timer { id: pctTimeout; interval: 5000; onTriggered: root.pendingPct = undefined }
 
   function isEditArea(o) {
     return o && ("dragThreshold" in o) && ("suppressClick" in o) && ("enabled" in o)
@@ -250,13 +333,23 @@ Item {
 
   function holdPanel(panelItem) {
     if (!panelItem || !("batteryInfo" in panelItem) || !("heroStatusText" in panelItem)) return
-    // the bar's own battery glyph (upstream's BarIconButton), corrected the same way
+    // the bar's own battery glyph and percent (upstream's BarIconButton): the battery's own state and
+    // charge (BatteryWatch.qml), the percent as chosen in the panel and always under 5 %
     var kids = panelItem.children || []
     for (var k = 0; k < kids.length; k++) {
       var b = kids[k]
       if (b && ("labelText" in b) && ("text" in b) && root.heldItems.indexOf(b) < 0
           && typeof panelItem.batteryIcon === "function" && b.text === panelItem.batteryIcon()) {
-        b.text = Qt.binding(function() { return PowerFull.batteryIcon(panelItem, panelItem.batteryIcon()) })
+        var w = root.watchBattery()
+        if (w) {
+          var bb = b
+          bb.text = Qt.binding(function() { return PowerFull.barGlyph(w.fraction, w.state) })
+          bb.labelText = Qt.binding(function() {
+            return bb.vertical ? "" : PowerFull.barLabel(w.fraction, root.showBatteryPct, Commons.I18n.formatNumber)
+          })
+        } else {
+          b.text = Qt.binding(function() { return PowerFull.batteryIcon(panelItem, panelItem.batteryIcon()) })
+        }
         root.heldItems = root.heldItems.concat([b])
       }
     }
@@ -433,6 +526,7 @@ Item {
       markPanel(item)
       holdPanel(item)
       penPanel(item)
+      pctPanel(item)
     }
     var INK_PANELS = ["omarchy.power", "omarchy.network"]
     if (INK_PANELS.indexOf(item.moduleName) >= 0) {
@@ -468,6 +562,7 @@ Item {
       for (var i = 0; i < root.powerPanels.length; i++) {
         root.markPanel(root.powerPanels[i])
         root.holdPanel(root.powerPanels[i])
+        root.pctPanel(root.powerPanels[i])
       }
       for (i = 0; i < root.inkPanels.length; i++) root.inkPanel(root.inkPanels[i])
     }

@@ -79,6 +79,7 @@ What is not under a free license, from the package metadata of the default set (
 | claude-code | apps/defaults | LicenseRef-claude-code (Anthropic's commercial terms) |
 | 1password | apps/defaults | LicenseRef-1Password-Proprietary |
 | 1password-cli | apps/defaults | custom (1Password's terms) |
+| aeblfdkhhhdcdjpifhhbdiojplfjncoa.crx (a file: 1Password's Brave extension from the Chrome Web Store) | apps/defaults (brave-setup.sh step 7) | LicenseRef-1Password-Proprietary |
 
 DOOM1.WAD is not free software either (id Software's shareware terms, Debian non-free), but those terms let everyone copy and pass on the unmodified file, so it is not in the list and the image carries it (section 4c).
 

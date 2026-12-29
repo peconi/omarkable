@@ -107,14 +107,18 @@ eq "no VERSION file: says unknown" "$(cat "$T/none.out")" "unknown"
 eq "no VERSION file: os-release is rootfs/os-release" "$(ov --os-release)" "$(cat "$REPO/rootfs/os-release")"
 echo v1.0.612-3eae645 > "$F/usr/local/share/omarkable/VERSION"
 eq "omarkable-version" "$(ov)" "v1.0.612-3eae645"
-eq "--pretty" "$(ov --pretty)" "omarkable v1.0.612-3eae645"
+eq "--pretty is the short display: omarkable and the build number, no hash" "$(ov --pretty)" "omarkable 1.0.612"
+eq "--long keeps the whole version with its hash" "$(ov --long)" "omarkable v1.0.612-3eae645"
+eq "omarkable version: the short display" "$(sh "$REPO/rootfs/bin/omarkable" version --root "$F")" "omarkable 1.0.612"
+eq "omarkable version --long: the whole version" "$(sh "$REPO/rootfs/bin/omarkable" version --long --root "$F")" "omarkable v1.0.612-3eae645"
+eq "omarkable --version: the short display" "$(sh "$REPO/rootfs/bin/omarkable" --version --root "$F")" "omarkable 1.0.612"
 eq "--train" "$(ov --train)" "1.0"
 eq "--n" "$(ov --n)" "612"
 eq "--sha" "$(ov --sha)" "3eae645"
 eq "--id" "$(ov --id)" "1.0.612"
 eq "--json" "$(ov --json)" '{"version":"v1.0.612-3eae645","train":"1.0","n":612,"sha":"3eae645","id":"1.0.612","dirty":false}'
 ov --os-release > "$T/osr"
-for l in 'NAME="omarkable"' 'PRETTY_NAME="omarkable v1.0.612-3eae645"' 'ID=omarkable' 'ID_LIKE=arch' \
+for l in 'NAME="omarkable"' 'PRETTY_NAME="omarkable 1.0.612"' 'ID=omarkable' 'ID_LIKE=arch' \
   'VERSION="1.0.612 (3eae645)"' 'VERSION_ID=1.0.612' 'BUILD_ID=3eae645' 'LOGO=omarkable'; do
   if grep -qxF "$l" "$T/osr"; then ok "os-release has $l"; else bad "os-release has $l" "$(cat "$T/osr")"; fi
 done
@@ -136,6 +140,9 @@ ov --write-os-release
 if grep -qxF 'VERSION="1.0.613 (0abcdef-dirty)"' "$F/etc/os-release" && grep -qxF 'BUILD_ID=0abcdef-dirty' "$F/etc/os-release"; then
   ok "a dirty build is visible in os-release"; else bad "dirty build in os-release" "$(cat "$F/etc/os-release")"; fi
 eq "a dirty build: --sha is the hash alone" "$(ov --sha)" "0abcdef"
+eq "a dirty build: --pretty shows only the number" "$(ov --pretty)" "omarkable 1.0.613"
+eq "a dirty build: --long keeps -dirty" "$(ov --long)" "omarkable v1.0.613-0abcdef-dirty"
+grep -qxF 'PRETTY_NAME="omarkable 1.0.613"' "$F/etc/os-release" && ok "a dirty build: PRETTY_NAME is the short display" || bad "a dirty build: PRETTY_NAME" "$(cat "$F/etc/os-release")"
 S=$T/stock; mkdir -p "$S/etc" "$S/usr/local/share/omarkable"
 cp "$REPO/rootfs/os-release" "$S/usr/local/share/omarkable/os-release"
 printf 'NAME="Codex Linux"\nIMG_VERSION="3.29.1.0"\n' > "$S/etc/os-release"
@@ -155,7 +162,8 @@ case $m in *"missing VERSION"*) bad "the manifest calls VERSION missing" ;; *) o
 dirs=$(OMK_REPO=$P bash -c '. "$1"; omk_payload_dirs light; echo "$OMK_PAYLOAD_DIRS"' sh "$REPO/host/payload.sh")
 eq "the payload carries VERSION" "$dirs" "device rootfs VERSION"
 has "the host installer writes VERSION with tools/version.sh" 'tools/version.sh" --write "$OMK_REPO/VERSION"' "$REPO/host/payload.sh"
-has "the host installer prints the version it installs" 'omarkable version to install: $OMK_VERSION' "$REPO/host/payload.sh"
+has "the host installer prints the version it installs" 'omarkable version to install: ' "$REPO/host/payload.sh"
+eq "the host installer's short display" "$(bash -c '. "$1"; omk_version_short v1.0.612-3eae645-dirty; omk_version_short unknown' sh "$REPO/host/payload.sh")" "$(printf '1.0.612\nunknown')"
 grep -qxF '/VERSION' "$REPO/.gitignore" && ok "the generated VERSION is ignored by git" || bad "the generated VERSION is ignored by git"
 # device: the dev loop, install-light, setup, the hook, full mode's marker, the launcher.
 has "the dev loop stages VERSION from tools/version.sh" 'omk-tree.sh" "$REPO" "$STAGE" --version "$ver"' "$REPO/device/omk-sync.sh"
@@ -163,7 +171,7 @@ rm -rf "$T/tree"; bash "$REPO/device/omk-tree.sh" "$REPO" "$T/tree" >/dev/null 2
 eq "device/omk-tree.sh writes the checkout's version as share/VERSION" "$(cat "$T/tree/share/VERSION" 2>/dev/null)" "$(bash "$REPO/tools/version.sh" 2>/dev/null)"
 has "install-light.sh copies VERSION into the root" 'cp "$SRC/VERSION" "$vshare/VERSION.omk-new"' "$REPO/device/install-light.sh"
 has "install-light.sh writes the root's os-release from the stock side" 'omarkable-version" --root "$OMK_ROOT" --write-os-release' "$REPO/device/install-light.sh"
-has "install-light.sh prints the version it installs" 'installing omarkable ${new_ver' "$REPO/device/install-light.sh"
+has "install-light.sh prints the version it installs by its number" 'installing omarkable ${new_show' "$REPO/device/install-light.sh"
 has "setup-chroot.sh writes os-release through omarkable-version" 'omarkable-version" --write-os-release' "$REPO/rootfs/setup-chroot.sh"
 has "the pacman hook writes os-release through omarkable-version" 'omarkable-version; \[ -f $v \] || exit 0; sh $v --write-os-release' "$REPO/rootfs/config/pacman/zz-omarkable-os-release.hook"
 has "full mode's install marker records the version" 'omarkable_version=$(head -n 1 "$OMK_STAGE_ROOT/usr/local/share/omarkable/VERSION"' "$REPO/full/install-full.sh"
@@ -171,9 +179,10 @@ H=$T/x/omarkable
 mkdir -p "$H/root/usr/local/share/omarkable" "$H/payload"
 eq "omarkable --version without a VERSION file" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" --version 2>&1)" "omarkable (version unknown)"
 echo v1.0.600-1111111 > "$H/payload/VERSION"
-eq "omarkable --version falls back to the payload" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" --version 2>&1)" "omarkable v1.0.600-1111111"
+eq "omarkable --version falls back to the payload" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" --version 2>&1)" "omarkable 1.0.600"
 echo v1.0.612-3eae645 > "$H/root/usr/local/share/omarkable/VERSION"
-eq "omarkable --version reads the root's VERSION" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" --version 2>&1)" "omarkable v1.0.612-3eae645"
+eq "omarkable --version reads the root's VERSION" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" --version 2>&1)" "omarkable 1.0.612"
+eq "omarkable version --long (stock side) keeps the hash" "$(OMK_HOME=$H sh "$REPO/device/bin/omarkable" version --long 2>&1)" "omarkable v1.0.612-3eae645"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

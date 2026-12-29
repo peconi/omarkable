@@ -449,15 +449,24 @@ def omk_update_status(run=None):
         return {}
 
 
+def omk_version_short(v):
+    """The version users see: v1.0.870-f1c823b (-dirty) -> 1.0.870, the build number; anything else as
+    it is. The whole string stays in the Details row."""
+    import re
+    m = re.match(r"v(\d+(?:\.\d+)+)-[0-9a-f]{7,40}(?:-dirty)?$", v or "")
+    return m.group(1) if m else (v or "")
+
+
 def omk_update_text(st):
-    """The omarkable section's two lines from omk_update_status(): the version with its channel, and
-    what the last check found."""
+    """The omarkable section's two lines from omk_update_status(): the version (omarkable 1.0.N) with
+    its channel, and what the last check found."""
     last = (st.get("last_check") or "")[:16].replace("T", " ")
     res = st.get("last_result") or ""
     if not last:
         seen = "never checked"
     elif res == "available":
-        seen = "%s is available (checked %s UTC)" % (st.get("available") or "a new version", last)
+        avail = omk_version_short(st.get("available"))
+        seen = "%s is available (checked %s UTC)" % (("omarkable " + avail) if avail else "a new version", last)
     elif res in ("current", "ahead"):
         seen = "up to date (checked %s UTC)" % last
     elif res == "private":
@@ -466,7 +475,8 @@ def omk_update_text(st):
         seen = "no network at the last check (%s UTC)" % last
     else:
         seen = "the last check failed (%s UTC)" % last
-    return "%s, channel %s" % (st.get("installed") or "version unknown", st.get("channel") or "main"), seen
+    inst = omk_version_short(st.get("installed"))
+    return "%s, channel %s" % (("omarkable " + inst) if inst else "version unknown", st.get("channel") or "main"), seen
 
 
 def last_system_update(path="/var/log/pacman.log"):
@@ -923,8 +933,16 @@ class Grid:
         if not self.resident:
             with open(PIDF, "w") as f:
                 f.write("%d %s\n" % (os.getpid(), asked))
+        # The same page built again (a setting applied, a list refreshed) keeps its scroll position;
+        # another tab, the Color apps editor or Settings opened again start at the top.
+        key = self.page_key(mode)
+        keep = None
+        if self.page is not None and getattr(self, "shown_key", None) == key:
+            adj = self.page_adjustment()
+            keep = adj.get_value() if adj is not None else None
         if self.page:
             self.win.remove(self.page)
+        self.shown_key = key
         if mode == "apps" and self.apps_cache is not None:
             self.page, self.apps_cache = self.apps_cache, None
             self.win.add(self.page)
@@ -935,9 +953,43 @@ class Grid:
         self.page.get_style_context().add_class("omk")
         self.win.add(self.page)
         {"apps": self.build_apps, "settings": self.build_settings}[mode]()
+        self.shown_key = self.page_key(mode)  # build_settings may have corrected the tab
         self.page.show_all()
+        if keep:
+            self.keep_scroll(self.page_adjustment(), keep)
         if mode != "apps":  # no focus frame on the first button for finger and pen users
             GLib.idle_add(lambda: (self.win.set_focus(None), False)[1])
+
+    def page_key(self, mode):
+        """What a page shows: its mode, and in Settings the tab and whether Color apps is being edited."""
+        if mode != "settings":
+            return (mode,)
+        return (mode, getattr(self, "settings_tab", "general"), bool(getattr(self, "color_apps_edit", False)))
+
+    def keep_scroll(self, adj, v):
+        """Scroll a page that was just built again back to v. Its adjustment learns the page's height
+        with the first size allocation (before anything is drawn, so the panel never shows the top
+        first): set the value on each "changed" until the page is tall enough, at most 2 s."""
+        if adj is None or v <= 0:
+            return
+        st = {}
+
+        def stop():
+            h = st.pop("h", None)
+            if h is not None:
+                adj.disconnect(h)
+            return False
+
+        def put(a):
+            top = a.get_upper() - a.get_page_size()
+            if top <= 0:
+                return
+            self.scroll_to(a, v)
+            if top >= v:
+                stop()
+        st["h"] = adj.connect("changed", put)
+        put(adj)
+        GLib.timeout_add(2000, stop)
 
     def header(self, title, back=None):
         h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
@@ -1028,7 +1080,8 @@ class Grid:
         """A scrolled page a finger and the pen can scroll, with its scroll column. GTK 3 pans a
         scrolled window only with kinetic scrolling on (off here: its glide ghosts on e-ink) and never
         for a pen, so a drag gesture anywhere on the page moves the list in DRAG_STEP steps; a drag
-        claims the touch, a tap still reaches the button under it. The column (scroll_column: COL_MM
+        claims the touch, a tap still reaches the button under it (an app tile's tap comes from this
+        gesture's end: tap_through). The column (scroll_column: COL_MM
         wide, under the close button, on the left for left hands) holds Up, the scroll bar (a press
         or a drag on it moves the page there) and Down, and shows only while the page does not fit."""
         adj = sw.get_vadjustment()
@@ -1044,6 +1097,7 @@ class Grid:
         st = {}
 
         def begin(_g, _x, _y):
+            self.tap_tile = None  # the tile under this press sets it next (tap_through), after this capture phase
             st.update(v0=adj.get_value(), claimed=False)
 
         def update(g, _dx, dy):
@@ -1053,8 +1107,18 @@ class Grid:
                 st["claimed"] = True
                 g.set_state(Gtk.EventSequenceState.CLAIMED)
             self.scroll_to(adj, st["v0"] - round(dy / self.DRAG_STEP) * self.DRAG_STEP)
+
+        def cancel(*_):
+            self.tap_tile = None
+
+        def end(_g, _dx, _dy):
+            tile, self.tap_tile = getattr(self, "tap_tile", None), None
+            if tile is not None and not st.get("claimed"):
+                GLib.idle_add(lambda: (tile.clicked(), False)[1])  # a press that never became a drag: a tap
         drag.connect("drag-begin", begin)
         drag.connect("drag-update", update)
+        drag.connect("cancel", cancel)
+        drag.connect("drag-end", end)
         self.gestures = [g for g in getattr(self, "gestures", []) if g.get_widget() is not None] + [drag]
         w, edge = scroll_column(self.out_scale())
         self.col_css(w)
@@ -1096,6 +1160,23 @@ class Grid:
             row.pack_end(col, False, False, 0)
         GLib.idle_add(lambda: (fits(), False)[1])
         return row
+
+    def tap_through(self, b):
+        """An app tile that leaves its press to the page's drag gesture (scrolled). GTK 3's button claims
+        a touch or a click the moment it goes down, which ends every other gesture on that sequence, so
+        a drag that began on a tile never scrolled the grid (only one in a gap did). The tile takes no
+        primary press itself: the page's drag scrolls once it moves DRAG_START, and a press that ends
+        before that is the tile's click. Keys (Enter, Space) still activate the focused tile."""
+        def press(_b, ev):
+            t = ev.get_event_type()
+            primary = t in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType._2BUTTON_PRESS, Gdk.EventType._3BUTTON_PRESS) \
+                and ev.get_button()[1] == Gdk.BUTTON_PRIMARY
+            if t == Gdk.EventType.TOUCH_BEGIN or primary:
+                self.tap_tile = b
+                return True
+            return t in (Gdk.EventType.TOUCH_UPDATE, Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL)
+        b.connect("button-press-event", press)
+        b.connect("touch-event", press)
 
     @staticmethod
     def scroll_to(adj, v):
@@ -1181,6 +1262,7 @@ class Grid:
             v.pack_start(nm, False, False, 0)
             b.add(v)
             b.connect("clicked", lambda _b, app=a: self.launch(app))
+            self.tap_through(b)  # a drag that starts on the tile scrolls the grid
             child = Gtk.FlowBoxChild()
             child.set_can_focus(False)
             child.add(b)
@@ -1346,7 +1428,7 @@ class Grid:
                     "color_bar": c.get("OMK_COLOR_BAR") or ("on" if lv in ("bar", "wallpaper", "all") else "off"),
                     "color_wallpaper": c.get("OMK_COLOR_WALLPAPER") or ("on" if lv in ("wallpaper", "all") else "off"),
                     "color_apps": "all" if lv == "all" and not chosen else c.get("OMK_COLOR_APPS", "auto"),
-                    "rotation": c.get("OMK_ROTATION", "auto"), "keyboard_landscape": c.get("OMK_KEYBOARD_LANDSCAPE", "on"),
+                    "rotation": c.get("OMK_ROTATION", "auto"), "keyboard_landscape": c.get("OMK_KEYBOARD_LANDSCAPE", "off"),
                     "profile": c.get("OMK_POWER_PROFILE", "balanced"), "autosleep": {"10": "15"}.get(c.get("OMK_AUTOSLEEP", "30"), c.get("OMK_AUTOSLEEP", "30")),
                     "size": {"1.5": "compact", "1.75": "medium", "2": "large"}.get(c.get("OMK_SCALE", "1.75"), ""),
                     "menu_text": c.get("OMK_MENU_TEXT", "medium"), "orientation": "", "sleep_supported": False,
@@ -1588,11 +1670,14 @@ class Grid:
         st = omk_update_status()
         ver, seen = omk_update_text(st)
         self.row(box, "Version", [], note=self.note(ver))
+        if st.get("installed"):
+            # The whole version: the commit it was built from, -dirty for a modified tree.
+            self.row(box, "Details", [], note=self.note(st["installed"]))
         self.row(box, "Last check", [], note=self.note(seen))
         b = [self.button(GL["refresh"] + "  Check for updates", lambda *_: self.omk_check(), "seg"),
              self.button("Update now", lambda *_: self.tool(["omarkable-update", "tui"]), "seg")]
         if st.get("rollback"):
-            b.append(self.button("Roll back to " + st["rollback"],
+            b.append(self.button("Roll back to " + omk_version_short(st["rollback"]),
                                  lambda *_: self.tool(["omarkable-update", "tui", "rollback"]), "seg"))
         self.row(box, "Update", b)
         auto = "on" if st.get("auto") else "off"

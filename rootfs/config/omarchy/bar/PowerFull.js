@@ -52,6 +52,49 @@ function batteryIcon(p, icon) {
   return ON_BATTERY_ICONS[i]
 }
 
+// The bar's own battery item (omarkable; the owner, 2026-12-29: "the battery indicator/icon should
+// show the fill maybe in 10% segments so we can see it emptying ... it should really show a little
+// lightning bolt on the battery or next to it to indicate it is charging"). Upstream's glyph set
+// (Model.js), chosen from the battery's own state as the fuel gauge reports it through UPower
+// (charging, fully-charged, pending-charge, discharging), never from UPower's on-battery: the Marker
+// holder's Wireless supply keeps that false off the cable, and the panel's charger line
+// (omarchy-battery-status) is only read while the panel is open, so the bar kept the icon of the last
+// time the panel was opened (no bolt after plugging in). Fill by the nearest tenth: 0 to 4 % reads
+// empty, 95 % and more full. On a charger: the same fill with a bolt beside it.
+var BAR_ICONS = ["\u{F008E}", "\u{F007A}", "\u{F007B}", "\u{F007C}", "\u{F007D}", "\u{F007E}", "\u{F007F}",
+  "\u{F0080}", "\u{F0081}", "\u{F0082}", "\u{F0079}"]
+var BAR_CHARGING_ICONS = ["\u{F089F}", "\u{F089C}", "\u{F0086}", "\u{F0087}", "\u{F0088}", "\u{F089D}",
+  "\u{F0089}", "\u{F089E}", "\u{F008A}", "\u{F008B}", "\u{F0085}"]
+
+function onCharger(state) {
+  return state === "charging" || state === "fully-charged" || state === "pending-charge"
+}
+
+function tenths(fraction) {
+  var f = Number(fraction)
+  return Math.max(0, Math.min(10, Math.round((isFinite(f) ? f : 0) * 10)))
+}
+
+function barGlyph(fraction, state) {
+  return (onCharger(state) ? BAR_CHARGING_ICONS : BAR_ICONS)[tenths(fraction)]
+}
+
+// The percent beside it: as the user chose (Battery panel: Show % in status bar, on by default),
+// and always under 5 %, whatever the choice.
+function barLabel(fraction, show, fmt) {
+  var pct = Math.max(0, Math.min(100, Number(fraction) * 100))
+  if (!isFinite(pct) || !(show || pct < 5)) return ""
+  var n = Math.round(pct)
+  return (typeof fmt === "function" ? fmt(n) : String(n)) + "%"
+}
+
+// The two "Show % in status bar" choices from omarkable-display's state file (session.conf's
+// OMK_BAR_BATTERY_PCT and OMK_BAR_LIGHT_PCT); a missing key (an older daemon) reads the default.
+function showPercent(st, key, dflt) {
+  var v = st ? st[key] : undefined
+  return v === "on" ? true : v === "off" ? false : !!dflt
+}
+
 function heldFull(p) {
   var info = (p && p.batteryInfo) || {}
   return !!(p && p.chargeThresholdActive && !p.discharging && info.state === "fully-charged"
@@ -105,6 +148,11 @@ if (typeof module !== "undefined") {
     onBattery: onBattery,
     view: view,
     batteryIcon: batteryIcon,
+    onCharger: onCharger,
+    tenths: tenths,
+    barGlyph: barGlyph,
+    barLabel: barLabel,
+    showPercent: showPercent,
     heldFull: heldFull,
     wrapperFull: wrapperFull,
     heroText: heroText,

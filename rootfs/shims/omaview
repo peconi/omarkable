@@ -1,0 +1,153 @@
+#!/usr/bin/python3
+# omaview shim: Omarchy's Media Viewer (upstream's omaview, unchanged), except that a start with no file
+# shows the file chooser first. Linked into /usr/local/bin, which comes before /usr/bin on PATH, so the
+# app grid's tile and every launcher running omaview.desktop's `omaview open %F` come here.
+#
+# Why: omaview with no file opens a window painted black whatever the theme (its Main.qml: "The
+# picture's surround is black whatever the theme, as every player's is") with a play button in the
+# theme's accent, which is black on the e-ink paper themes, so the owner saw a small black square with
+# no controls (2026-12-29). A tap there asks for files. On the panel the empty player is never useful:
+# the chooser comes first, then omaview opens at the size of what was picked, in front.
+#
+#   omaview [open]            the portal's file chooser (the request omaview's own Ctrl+O makes:
+#                             several files, an Open button, pictures, videos and music first, starting
+#                             in Pictures, else Videos, else home); picked: the real omaview with them;
+#                             cancelled: nothing opens; no chooser (portal down): the real omaview, as
+#                             upstream starts it, so the app still opens
+#   omaview ARGS...           any file or option: the real omaview unchanged
+#
+# The D-Bus request is upstream's omarchy-file-select (a Response signal arrives only on the connection
+# that asked, so the call and the wait share one connection), with omaview's own options.
+# Tests: OMK_OMAVIEW_REAL (default /usr/bin/omaview), OMK_OMAVIEW_PICKER (a command printing one picked
+# path per line, exit 1 nothing picked, 2 chooser failed: omarchy-file-select's contract).
+import os
+import shlex
+import subprocess
+import sys
+import urllib.parse
+
+REAL = os.environ.get("OMK_OMAVIEW_REAL", "/usr/bin/omaview")
+NOTHING_PICKED, CHOOSER_FAILED = 1, 2
+ANSWER_TIMEOUT_SEC = 600
+# The OpenFile call itself (the portal answers it at once with a request handle; the dialog's answer
+# comes later as a signal, under ANSWER_TIMEOUT_SEC). GDBus's -1 meant its default of 25 s; a portal
+# that is still being started on a busy tablet gets 60 s, then the chooser counts as failed.
+CALL_TIMEOUT_MSEC = 60000
+
+
+def media_filter():
+    return ("Pictures, videos and music", [(1, "image/*"), (1, "video/*"), (1, "audio/*")])
+
+
+def open_folder(home):
+    """omaview's openFolder(): Pictures, else Videos, else home (xdg-user-dirs names first)."""
+    names = {"PICTURES": "Pictures", "VIDEOS": "Videos"}
+    try:
+        with open(os.path.join(home, ".config", "user-dirs.dirs"), encoding="utf-8") as f:
+            for ln in f:
+                key, _, val = ln.strip().partition("=")
+                key = key.replace("XDG_", "").replace("_DIR", "")
+                if key in names and val:
+                    names[key] = val.strip('"').replace("$HOME/", "").replace("$HOME", "")
+    except OSError:
+        pass
+    for key in ("PICTURES", "VIDEOS"):
+        d = os.path.join(home, names[key])
+        if names[key] and os.path.isdir(d):
+            return d
+    return home
+
+
+def portal_options(home):
+    first = media_filter()
+    return {"accept_label": "Open", "modal": True, "multiple": True, "current_folder": open_folder(home),
+            "filters": [first, ("All files", [(0, "*")])], "current_filter": first}
+
+
+def paths_from_uris(uris):
+    """The local paths of the picked URIs. A URI that is not a local file (a chooser can return one
+    for a network place) is skipped with a note instead of dropping every other file picked."""
+    paths = []
+    for u in uris:
+        p = urllib.parse.urlsplit(u)
+        if p.scheme == "file" and p.netloc in ("", "localhost") and p.path:
+            paths.append(os.fsdecode(urllib.parse.unquote_to_bytes(p.path)))
+        else:
+            print("omaview: not a local file, skipped: %s" % u, file=sys.stderr)
+    return paths
+
+
+def portal_pick():
+    """The paths picked through org.freedesktop.portal.FileChooser, and an exit code as above."""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+    except (ImportError, ValueError):
+        return [], CHOOSER_FAILED
+    o = portal_options(os.path.expanduser("~"))
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        loop = GLib.MainLoop()
+        uris = []
+
+        def on_response(_c, _s, _p, _i, _sig, params):
+            code, results = params.unpack()
+            if code == 0:
+                uris.extend(results.get("uris", []))
+            loop.quit()
+
+        def subscribe(path):
+            bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response",
+                                 path, None, Gio.DBusSignalFlags.NONE, on_response)
+
+        token = "omaview%d" % os.getpid()
+        predicted = "/org/freedesktop/portal/desktop/request/%s/%s" % (
+            bus.get_unique_name()[1:].replace(".", "_"), token)
+        subscribe(predicted)
+        options = {
+            "handle_token": GLib.Variant("s", token),
+            "accept_label": GLib.Variant("s", o["accept_label"]),
+            "modal": GLib.Variant("b", o["modal"]),
+            "multiple": GLib.Variant("b", o["multiple"]),
+            "current_folder": GLib.Variant("ay", o["current_folder"].encode() + b"\0"),
+            "filters": GLib.Variant("a(sa(us))", o["filters"]),
+            "current_filter": GLib.Variant("(sa(us))", o["current_filter"]),
+        }
+        handle = bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                               "org.freedesktop.portal.FileChooser", "OpenFile",
+                               GLib.Variant("(ssa{sv})", ("", "Open", options)), None,
+                               Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MSEC, None).unpack()[0]
+        if handle != predicted:
+            subscribe(handle)
+        GLib.timeout_add_seconds(ANSWER_TIMEOUT_SEC, loop.quit)
+        loop.run()
+        paths = paths_from_uris(uris)
+    except GLib.Error as e:
+        print("omaview: file chooser: %s" % e.message, file=sys.stderr)
+        return [], CHOOSER_FAILED
+    return paths, (0 if paths else NOTHING_PICKED)
+
+
+def pick():
+    cmd = os.environ.get("OMK_OMAVIEW_PICKER")
+    if not cmd:
+        return portal_pick()
+    r = subprocess.run(shlex.split(cmd), stdout=subprocess.PIPE, text=True)
+    return [p for p in r.stdout.splitlines() if p], r.returncode
+
+
+def main(args):
+    files = args[1:] if args[:1] == ["open"] else args
+    if files:
+        os.execv(REAL, [REAL] + args)
+    paths, code = pick()
+    if code == 0 and paths:
+        os.execv(REAL, [REAL, "open"] + paths)
+    if code == NOTHING_PICKED:
+        return 0
+    os.execv(REAL, [REAL] + args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

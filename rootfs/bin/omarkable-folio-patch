@@ -1,0 +1,226 @@
+#!/usr/bin/bash
+# omarkable-folio-patch: omarkable's TEMPORARY touch fix for Files (Folio). Owner-approved exception
+# to running upstream's packages unchanged (2026-12-29, Folio only), until Omarchy's folio carries
+# the fix. docs/app-integration.md (the Folio row) explains it.
+#
+# The bug (omacom/folio#658): Folio's right-click handlers are `TapHandler { acceptedButtons:
+# Qt.RightButton }`; Qt checks buttons only for mouse and pen events, so every finger tap opens the
+# context menu. The fix is the open upstream pull request omacom/folio#660 (a tap selects, a hold
+# opens the menu, a swipe on an item scrolls). Folio's QML is compiled into /usr/bin/folio (Qt
+# resources and qmlcachegen), so there are no loose files to patch: the fix is a rebuild of
+# Omarchy's own PKGBUILD with #660 applied (packages/folio), version 0.8.7-1.1, published as a
+# release asset and pinned by sha256 in config/folio-patch.env.
+#
+#   omarkable-folio-patch apply     install the pinned rebuild, only over the exact upstream build it
+#                                   was made from (version AND /usr/bin/folio sha256), keeping that
+#                                   upstream package (and its signature) for rollback; anything else
+#                                   is left alone and logged (an unknown build is refused, never
+#                                   patched)
+#   omarkable-folio-patch hook      after a pacman transaction that touched folio (the pacman hook):
+#                                   re-check and record, never runs pacman -U
+#   omarkable-folio-patch status    print the state
+#   omarkable-folio-patch rollback  put the kept upstream package back and stop applying the patch
+#   omarkable-folio-patch enable    apply it again at the next apply (undoes rollback's stop)
+#
+# The patch drops itself: once the installed folio is newer than the build it replaces (pacman
+# replaces 0.8.7-1.1 with any 0.8.7-2 or 0.8.8 in a normal `omarchy update`), or already carries
+# #660's change (its MenuHandler is compiled in), apply and hook do nothing more and delete the
+# cached packages. The state file's touch_menu=yes tells omarkable-gestures that Folio opens its own
+# menu on a finger hold (so the gesture daemon's right-click does not double it).
+#
+# Exit: 0 fine (patched now, active, fixed upstream, dropped, not installed, disabled);
+#       3 refused (an installed build this patch was not made for); 4 failed (download, check,
+#       pacman); 2 usage. The update path ignores the code after logging it.
+set -u
+
+S=${OMK_SHARE:-/usr/local/share/omarkable}
+PIN=${OMK_FOLIO_PIN:-$S/config/folio-patch.env}
+ROOT=${OMK_FOLIO_ROOT:-}
+STATE_DIR=${OMK_FOLIO_STATE:-$ROOT/var/lib/omarkable/folio-patch}
+LOG=${OMK_FOLIO_LOG:-$ROOT/var/log/omarkable-folio-patch.log}
+PACMAN=${OMK_FOLIO_PACMAN:-/usr/bin/pacman}
+VERCMP=${OMK_FOLIO_VERCMP:-vercmp}
+CACHE=${OMK_FOLIO_PKGCACHE:-$ROOT/var/cache/pacman/pkg}
+BIN=$ROOT/usr/bin/folio
+STATE=$STATE_DIR/state
+
+log() {
+  printf 'omarkable-folio-patch: %s\n' "$*" >&2
+  { mkdir -p "$(dirname "$LOG")" && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$LOG"; } 2>/dev/null || true
+}
+
+sha_of() {   # file -> sha256, empty when missing
+  [ -f "$1" ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1
+  else shasum -a 256 < "$1" | cut -d' ' -f1; fi
+}
+
+pin() {   # KEY -> its value in the pin file (KEY=value lines, no quotes)
+  sed -n "s/^$1=//p" "$PIN" 2>/dev/null | tail -n 1
+}
+
+[ -f "$PIN" ] || { log "no pin file $PIN"; exit 4; }
+FOR_VER=$(pin FOLIO_PATCH_FOR)
+FOR_BIN_SHA=$(pin FOLIO_PATCH_FOR_BIN_SHA256)
+FOR_FILE=$(pin FOLIO_PATCH_FOR_FILE)
+FOR_URL=$(pin FOLIO_PATCH_FOR_URL)
+FOR_PKG_SHA=$(pin FOLIO_PATCH_FOR_PKG_SHA256)
+FOR_SIG_SHA=$(pin FOLIO_PATCH_FOR_SIG_SHA256)
+P_VER=$(pin FOLIO_PATCH_VERSION)
+P_BIN_SHA=$(pin FOLIO_PATCH_BIN_SHA256)
+P_FILE=$(pin FOLIO_PATCH_FILE)
+P_URL=$(pin FOLIO_PATCH_URL)
+P_PKG_SHA=$(pin FOLIO_PATCH_SHA256)
+for v in FOR_VER FOR_BIN_SHA FOR_FILE FOR_URL FOR_PKG_SHA FOR_SIG_SHA P_VER P_BIN_SHA P_FILE P_URL P_PKG_SHA; do
+  [ -n "${!v}" ] || { log "pin file $PIN lacks $v"; exit 4; }
+done
+
+installed() { "$PACMAN" -Q folio 2>/dev/null | awk '$1 == "folio" {print $2}'; }
+
+# classify: sets ST (none active foreign patchable fixed dropped unknown), INST and BIN_SHA
+classify() {
+  INST=$(installed)
+  BIN_SHA=$(sha_of "$BIN")
+  if [ -z "$INST" ]; then ST=none; return; fi
+  if [ "$INST" = "$P_VER" ]; then
+    if [ "$BIN_SHA" = "$P_BIN_SHA" ]; then ST=active; else ST=foreign; fi
+    return
+  fi
+  if [ "$INST" = "$FOR_VER" ] && [ "$BIN_SHA" = "$FOR_BIN_SHA" ]; then ST=patchable; return; fi
+  # #660's handler, compiled in (qrc:/FolioUI/MenuHandler.qml): upstream carries the fix
+  if [ -f "$BIN" ] && grep -q MenuHandler "$BIN" 2>/dev/null; then ST=fixed; return; fi
+  if [ "$("$VERCMP" "$INST" "$FOR_VER" 2>/dev/null)" -gt 0 ] 2>/dev/null; then ST=dropped; return; fi
+  ST=unknown
+}
+INST='' BIN_SHA='' ST=''
+
+write_state() {   # STATE-WORD
+  local touch=no
+  case $1 in active | fixed) touch=yes ;; esac
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  chmod 0755 "$STATE_DIR" 2>/dev/null || true
+  printf 'state=%s\ninstalled=%s\ntouch_menu=%s\npatch=%s\ntime=%s\n' "$1" "${INST:-none}" "$touch" "$P_VER" "$(date -u +%FT%TZ)" > "$STATE.new" \
+    && chmod 0644 "$STATE.new" && mv -f "$STATE.new" "$STATE"
+}
+
+forget_packages() {   # the patch no longer applies: free the cached packages
+  rm -f "$STATE_DIR/$P_FILE" "$STATE_DIR/$P_FILE.part" 2>/dev/null
+  rm -rf "$STATE_DIR/orig" 2>/dev/null
+}
+
+fetch() {   # URL DEST SHA256: download and check, atomically
+  local url=$1 dest=$2 want=$3
+  [ "$(sha_of "$dest")" = "$want" ] && return 0
+  rm -f "$dest.part"
+  if ! curl -fsSL --connect-timeout 20 --max-time 300 -o "$dest.part" "$url" 2>/dev/null; then
+    rm -f "$dest.part"; log "download failed: $url"; return 1
+  fi
+  if [ "$(sha_of "$dest.part")" != "$want" ]; then
+    rm -f "$dest.part"; log "refused $url: its sha256 is not the pinned $want"; return 1
+  fi
+  mv -f "$dest.part" "$dest"
+}
+
+keep_original() {   # the upstream package (and signature) this patch replaces, for rollback
+  local d=$STATE_DIR/orig
+  mkdir -p "$d" || return 1
+  if [ "$(sha_of "$d/$FOR_FILE")" != "$FOR_PKG_SHA" ] && [ "$(sha_of "$CACHE/$FOR_FILE")" = "$FOR_PKG_SHA" ]; then
+    cp -f "$CACHE/$FOR_FILE" "$d/$FOR_FILE.part" && mv -f "$d/$FOR_FILE.part" "$d/$FOR_FILE"
+  fi
+  if [ "$(sha_of "$d/$FOR_FILE.sig")" != "$FOR_SIG_SHA" ] && [ "$(sha_of "$CACHE/$FOR_FILE.sig")" = "$FOR_SIG_SHA" ]; then
+    cp -f "$CACHE/$FOR_FILE.sig" "$d/$FOR_FILE.sig.part" && mv -f "$d/$FOR_FILE.sig.part" "$d/$FOR_FILE.sig"
+  fi
+  fetch "$FOR_URL" "$d/$FOR_FILE" "$FOR_PKG_SHA" && fetch "$FOR_URL.sig" "$d/$FOR_FILE.sig" "$FOR_SIG_SHA"
+}
+
+pacman_u() {   # FILE: install one package file (past Omarchy's direct-pacman guard)
+  OMARCHY_ALLOW_DIRECT_PACMAN=1 "$PACMAN" -U --noconfirm "$1" >&2
+}
+
+report() {   # STATE-WORD: the log line for a state apply and hook leave alone
+  case $1 in
+    none) log "folio is not installed: nothing to do" ;;
+    active) log "active: folio $INST is omarkable's rebuild with omacom/folio#660" ;;
+    fixed) log "folio $INST already carries omacom/folio#660's change: the patch is dropped" ;;
+    dropped) log "folio $INST is newer than $FOR_VER, the build the patch is for: the patch is dropped" ;;
+    foreign) log "REFUSED: folio $INST has the patch's version but not its binary (sha256 $BIN_SHA): left alone" ;;
+    unknown) log "REFUSED: folio $INST (sha256 $BIN_SHA) is not the build the patch is for ($FOR_VER, $FOR_BIN_SHA): not patched" ;;
+  esac
+}
+
+cmd=${1:-}
+case $cmd in
+  apply)
+    classify; st=$ST
+    write_state "$st"
+    case $st in
+      patchable) ;;
+      fixed | dropped) forget_packages; report "$st"; exit 0 ;;
+      foreign | unknown) report "$st"; exit 3 ;;
+      *) report "$st"; exit 0 ;;
+    esac
+    if [ -e "$STATE_DIR/disabled" ]; then
+      log "disabled (omarkable-folio-patch rollback): folio $INST stays upstream's; 'omarkable-folio-patch enable' to apply it again"
+      exit 0
+    fi
+    if ! keep_original; then
+      log "could not keep upstream's $FOR_FILE for rollback: not patching (offline? the next update tries again)"
+      exit 4
+    fi
+    if ! fetch "$P_URL" "$STATE_DIR/$P_FILE" "$P_PKG_SHA"; then
+      log "could not get the rebuild $P_FILE: not patching (the next update tries again)"
+      exit 4
+    fi
+    if ! pacman_u "$STATE_DIR/$P_FILE"; then
+      log "pacman -U $P_FILE failed: folio stays $INST"
+      classify; st=$ST; write_state "$st"; exit 4
+    fi
+    classify; st=$ST
+    write_state "$st"
+    if [ "$st" != active ]; then log "after pacman -U folio is $INST ($st), not the pinned rebuild"; exit 4; fi
+    log "patched: folio $FOR_VER -> $P_VER (omacom/folio#660); upstream's package kept in $STATE_DIR/orig; a running Folio keeps the old build until it restarts"
+    exit 0
+    ;;
+  hook)
+    classify; st=$ST
+    write_state "$st"
+    case $st in
+      patchable)
+        if [ -e "$STATE_DIR/disabled" ]; then log "folio $INST: upstream's build (patch disabled)"
+        else log "folio $INST is upstream's build again: the next omarkable update re-applies the patch"; fi ;;
+      fixed | dropped) forget_packages; report "$st" ;;
+      *) report "$st" ;;
+    esac
+    exit 0
+    ;;
+  status)
+    classify; st=$ST
+    echo "state=$st installed=${INST:-none} patch=$P_VER for=$FOR_VER disabled=$([ -e "$STATE_DIR/disabled" ] && echo yes || echo no)"
+    exit 0
+    ;;
+  rollback)
+    classify; st=$ST
+    mkdir -p "$STATE_DIR" && : > "$STATE_DIR/disabled"
+    if [ "$st" != active ]; then
+      write_state "$st"; log "rollback: folio $INST is not the patched build: nothing to put back (the patch stays disabled)"; exit 0
+    fi
+    o=$STATE_DIR/orig/$FOR_FILE
+    if [ "$(sha_of "$o")" != "$FOR_PKG_SHA" ] && ! keep_original; then
+      log "rollback: upstream's $FOR_FILE is not kept and cannot be downloaded"; exit 4
+    fi
+    if ! pacman_u "$o"; then log "rollback: pacman -U $o failed"; classify; st=$ST; write_state "$st"; exit 4; fi
+    classify; st=$ST; write_state "$st"
+    log "rolled back: folio $INST is upstream's build ($st); the patch stays disabled until 'omarkable-folio-patch enable'"
+    [ "$st" = patchable ] || exit 4
+    exit 0
+    ;;
+  enable)
+    rm -f "$STATE_DIR/disabled"
+    log "enabled: the next apply installs the patch where it fits"
+    exit 0
+    ;;
+  *)
+    echo "usage: omarkable-folio-patch apply|hook|status|rollback|enable" >&2
+    exit 2
+    ;;
+esac

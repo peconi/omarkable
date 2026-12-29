@@ -280,6 +280,30 @@ class Policy(unittest.TestCase):
             self.assertFalse(G.allowed(("longpress", 0.5, 0.5, "touch"), app, "default", False), app)
         self.assertTrue(G.allowed(("longpress", 0.5, 0.5, "touch"), "org.gnome.Nautilus", "default", False))
 
+    def test_folio_own_long_press_only_with_its_touch_menu(self):
+        """Files (Folio) opens its own menu on a finger hold only with omacom/folio#660 (omarkable's
+        temporary rebuild, or upstream's build once it carries the fix); omarkable-folio-patch's
+        state says so (touch_menu=yes). Without it the daemon's right-click is the only hold menu."""
+        lp = ("longpress", 0.5, 0.5, "touch")
+        old = G.FOLIO_PATCH_STATE
+        with tempfile.TemporaryDirectory() as d:
+            st = os.path.join(d, "state")
+            G.FOLIO_PATCH_STATE = st
+            try:
+                self.assertTrue(G.allowed(lp, "folio", "default", False))   # no state file
+                with open(st, "w") as f:
+                    f.write("state=dropped\ninstalled=0.8.8-1\ntouch_menu=no\n")
+                self.assertTrue(G.allowed(lp, "folio", "default", False))
+                with open(st, "w") as f:
+                    f.write("state=active\ninstalled=0.8.7-1.1\ntouch_menu=yes\n")
+                for app in ("folio", "org.omarchy.folio"):
+                    self.assertFalse(G.allowed(lp, app, "default", False), app)
+                self.assertTrue(G.allowed(("longpress", 0.5, 0.5, "pen"), "folio", "default", False))
+                self.assertTrue(G.allowed(lp, "org.gnome.Nautilus", "default", False))
+                self.assertTrue(G.allowed(lp, "foot", "default", False))
+            finally:
+                G.FOLIO_PATCH_STATE = old
+
     def test_locked(self):
         for a in (("edge", "top", "touch"), ("twotap", 0.5, 0.5), ("longpress", 0.5, 0.5, "touch")):
             self.assertFalse(G.allowed(a, "foot", "default", True))

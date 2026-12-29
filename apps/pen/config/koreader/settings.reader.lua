@@ -11,4 +11,10 @@ return {
     ["lastdir"] = "@HOME@/Documents/Books",
     -- Books downloaded from a catalog (OPDS catalog in the file browser's menu) land there too.
     ["download_dir"] = "@HOME@/Documents/Books",
+    -- Document defaults (omarkable-defaults.lua step 3 merges the same into an existing file):
+    -- Render mode book (KOReader's own is web), left and right margins 20, top and bottom 15.
+    ["copt_block_rendering_mode"] = 2,
+    ["copt_h_page_margins"] = { 20, 20 },
+    ["copt_t_page_margin"] = 15,
+    ["copt_b_page_margin"] = 15,
 }

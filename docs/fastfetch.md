@@ -58,7 +58,8 @@ Read at run time inside the chroot (its `/proc` and `/sys` are fresh instances o
 | Pen | `elants-marker-battery` (then any `*marker-battery`): capacity and status when `present` is 1 | Marker not connected |
 | Keyboard | `rM_Keyboard` in `/proc/bus/input/devices` | reMarkable Type Folio |
 | Wi-Fi | the wireless interface's SDIO id (`0471:0205` = NXP IW612, as in Linux's `sdio_ids.h`) and `operstate`; the network name is never shown | NXP IW612, Wi-Fi 6, connected |
-| OS | `/usr/local/share/omarkable/VERSION` (`vTRAIN.N-SHA7` from `tools/version.sh`, written by the installer and the dev loop; docs/install.md "Versions"; else `(version unknown)`) on the base system's name from `/usr/lib/os-release`, in bold | omarkable v1.0.612-3eae645 on Arch Linux ARM |
+| OS | `/usr/local/share/omarkable/VERSION` as the build number (`omarkable 1.0.612`; the file holds `vTRAIN.N-SHA7` from `tools/version.sh`, written by the installer and the dev loop; docs/install.md "Versions"; else `(version unknown)`) on the base system's name from `/usr/lib/os-release`, in bold | omarkable 1.0.612 on Arch Linux ARM |
+| Build | the same file's whole line, `v1.0.612-3eae645` (`-dirty` for a build of a modified tree): the details line under OS | `v1.0.612-3eae645` |
 | Mode | light when the mount at `/` is a bind of a subdirectory (`/proc/self/mountinfo` root field), else full (full mode's `state/installed` is a copy of light mode's and still says light, so the slot's `/usr/lib/omarkable/full/boot-ok` decides first) | light, beside the stock reMarkable OS; in full mode: full, on the spare system slot |
 | Host, WM, Packages, Shell, Terminal, Font, Uptime | fastfetch's own modules | omarkable, Sway 1.12, pacman count, bash, foot 1.29.0 |
 | Kernel | `uname -r`; the vendor build suffix is shortened | Linux 6.12.49 (reMarkable's stock kernel) |

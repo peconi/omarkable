@@ -62,7 +62,14 @@ The rules that keep your notebooks safe:
 - omarkable only adds: a new page, or a new layer of strokes. It never erases or changes strokes that are already there.
 - Before every write it saves a full copy of the notebook on omarkable.
 - If the notebook changed in the cloud since you opened the page (you wrote on it in the reMarkable software meanwhile), the write stops with "nothing was overwritten". Your page stays saved on omarkable: when the page opened, omarkable printed a line `omarkable-rmsync write-back <folder>`; run that line with `--rebase` added to put your strokes on top of the newer version.
-- Notebooks only: not the pages of PDFs or EPUBs, and not pages last written before reMarkable OS 3.0.
+- Notebooks only: not the pages of PDFs or EPUBs, and not pages last written before reMarkable OS 3.0. Ctrl+E on a PDF or EPUB says so at once.
+
+## When the network is slow or does not answer
+
+- Syncing, uploading and writing need the internet; reading the copy on the tablet does not.
+- When reMarkable's cloud does not answer, omarkable waits and tries again by itself (after 5, 15 and 30 seconds) and shows each try.
+- When it still cannot get through, it says what it found, in plain words: no network connection, the network's name server (DNS) not answering, the cloud's address not accepting connections (a network that needs a sign-in page first, as in hotels and trains, often does that: open the browser once), or IPv6 broken on that network.
+- On a network whose IPv6 does not work (some phone hotspots), writing on a notebook uses IPv4 and waits at most 10 seconds per address, and at most 20 seconds for a name server that does not answer.
 
 Rename, move and folders work from a terminal: `omarkable-rmsync rename "/Folder/Name" "New name"`, `move "/Folder/Name" /Other`, `mkdir /New`.
 

@@ -572,6 +572,273 @@ class BraveIntegration(unittest.TestCase):
                 self.assertEqual(hexc, "#ffffff", "%s %s" % (i, variant))
 
 
+class BraveOnePasswordExtension(unittest.TestCase):
+    """The 1Password extension is in Brave the first time it opens (owner, 2026-12-29: "it takes quite a
+    long time to download and install it manually (this is a slow tablet)"). brave-setup.sh step 7 downloads
+    the CRX from the Chrome Web Store's update service at install time (never shipped), checks it as Chromium
+    does (apps/defaults/crx3-verify.py) and names it in an external-extensions file in
+    /usr/share/chromium/extensions, which Brave installs from at its start (the tablet, 2026-12-29: unpacked
+    and its service worker running 7.0 s after a fresh-profile start; a Web Store download at start had not
+    finished after 280 s). A user who already has it keeps his Brave untouched."""
+    ID = "aeblfdkhhhdcdjpifhhbdiojplfjncoa"
+    VERIFY = os.path.join(REPO, "apps", "defaults", "crx3-verify.py")
+
+    # --- a CRX3 of our own, built and signed with fresh keys (protobuf and signing as crx3.proto says) ---
+    @staticmethod
+    def pb(num, data):
+        def varint(n):
+            out = b""
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out += bytes([b | (0x80 if n else 0)])
+                if not n:
+                    return out
+        return varint(num << 3 | 2) + varint(len(data)) + data
+
+    def keys(self, d):
+        if hasattr(self, "_keys"):
+            return self._keys
+        out = {}
+        for name, alg in (("dev", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]),
+                          ("pub", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"])):
+            k = os.path.join(d, name + ".pem")
+            subprocess.run(["openssl", "genpkey", *alg, "-out", k], check=True, capture_output=True)
+            der = subprocess.run(["openssl", "pkey", "-in", k, "-pubout", "-outform", "DER"], check=True,
+                                 capture_output=True).stdout
+            out[name] = (k, der)
+        self._keys = out
+        return out
+
+    def sign(self, key, msg, d):
+        m = os.path.join(d, "msg")
+        with open(m, "wb") as f:
+            f.write(msg)
+        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", key, m], check=True, capture_output=True).stdout
+
+    def make_crx(self, d, path, version="8.12.51.2", publisher=True, flip_archive=False, bad_pub_sig=False):
+        import hashlib, io, struct, zipfile
+        ks = self.keys(d)
+        dev_id = "".join("abcdefghijklmnop"[int(c, 16)] for c in hashlib.sha256(ks["dev"][1]).hexdigest()[:32])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("manifest.json", '{"manifest_version": 3, "name": "t", "version": "%s"}' % version)
+            z.writestr("background.js", "// test\n")
+        archive = buf.getvalue()
+        signed = self.pb(1, hashlib.sha256(ks["dev"][1]).digest()[:16])
+        msg = b"CRX3 SignedData\x00" + struct.pack("<I", len(signed)) + signed + archive
+        header = self.pb(2, self.pb(1, ks["dev"][1]) + self.pb(2, self.sign(ks["dev"][0], msg, d)))
+        if publisher:
+            sig = self.sign(ks["pub"][0], msg + (b"x" if bad_pub_sig else b""), d)
+            header += self.pb(3, self.pb(1, ks["pub"][1]) + self.pb(2, sig))
+        header += self.pb(10000, signed)
+        if flip_archive:
+            archive = archive[:-30] + bytes([archive[-30] ^ 1]) + archive[-29:]
+        with open(path, "wb") as f:
+            f.write(b"Cr24" + struct.pack("<II", 3, len(header)) + header + archive)
+        return dev_id, hashlib.sha256(ks["pub"][1]).hexdigest()
+
+    def verify(self, path, ident, pub_hex):
+        return subprocess.run([sys.executable, self.VERIFY, path, ident], capture_output=True, text=True,
+                              env=dict(os.environ, OMK_CRX_PUBLISHER_SHA256=pub_hex))
+
+    def test_the_verifier_takes_a_good_crx_and_refuses_every_bad_one(self):
+        with tempfile.TemporaryDirectory(prefix="omk-crx-test.") as d:
+            good = os.path.join(d, "good.crx")
+            ident, pub = self.make_crx(d, good)
+            p = self.verify(good, ident, pub)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, ident + " 8.12.51.2"), p.stderr)
+            # the real Web Store publisher hash is pinned, so the test publisher is refused without the hook
+            p = subprocess.run([sys.executable, self.VERIFY, good, ident], capture_output=True, text=True,
+                               env={k: v for k, v in os.environ.items() if k != "OMK_CRX_PUBLISHER_SHA256"})
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("no Chrome Web Store publisher proof", p.stderr)
+            with open(self.VERIFY) as f:
+                self.assertIn("61f7f2a6bfcf74cd0bc1fe2497cc9b04254c658f79f2145392867ea8366367cf", f.read())
+            p = self.verify(good, self.ID, pub)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("not " + self.ID, p.stderr)
+            for name, kw, why in (("flip", {"flip_archive": True}, "signature does not verify"),
+                                  ("nopub", {"publisher": False}, "no Chrome Web Store publisher proof"),
+                                  ("badpub", {"bad_pub_sig": True}, "ECDSA signature does not verify")):
+                bad = os.path.join(d, name + ".crx")
+                self.make_crx(d, bad, **kw)
+                p = self.verify(bad, ident, pub)
+                self.assertEqual(p.returncode, 1, name)
+                self.assertIn(why, p.stderr, name)
+            with open(os.path.join(d, "zip.crx"), "wb") as f:
+                f.write(b"PK\x03\x04not a crx")
+            self.assertIn("no Cr24 magic", self.verify(os.path.join(d, "zip.crx"), ident, pub).stderr)
+
+    # --- brave-setup.sh step 7, in a scratch root, with a stand-in curl that serves a CRX ---
+    def setup_env(self, root, serve=None):
+        env, home, opt, log = BraveIntegration.fake(self, root)
+        xr = os.path.join(root, "xr")
+        os.makedirs(xr)
+        bin_ = os.path.join(root, "bin")
+        with open(os.path.join(bin_, "curl"), "w") as f:
+            f.write('#!/bin/sh\necho "curl $*" >> "%s"\nout=\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+                    '[ -n "%s" ] || exit 6\ncp "%s" "$out"\n' % (log, serve or "", serve or ""))
+        os.chmod(os.path.join(bin_, "curl"), 0o755)
+        env.update(OMK_BRAVE_EXT_ROOT=xr)
+        return env, home, xr, log
+
+    def paths(self, xr):
+        return (os.path.join(xr, "usr", "share", "chromium", "extensions", self.ID + ".json"),
+                os.path.join(xr, "usr", "local", "lib", "omarkable", "brave-extensions", self.ID + ".crx"))
+
+    def curls(self, log):
+        return [ln for ln in (BraveIntegration.read(self, log) or "").splitlines() if ln.startswith("curl ")]
+
+    def served(self, root, **kw):
+        """A CRX that claims 1Password's id is impossible to sign here, so the stand-in serves one signed with
+        test keys and the run expects its own id: brave-setup.sh's EXT_ID is swapped in a copy of the script."""
+        crx = os.path.join(root, "served.crx")
+        ident, pub = self.make_crx(root, crx, **kw)
+        return crx, ident, pub
+
+    def run_step(self, env, ident=None, **extra):
+        setup = BraveIntegration.SETUP
+        if ident:
+            src = open(setup).read().replace("EXT_ID=" + self.ID, "EXT_ID=" + ident)
+            setup = os.path.join(env["HOME"], "..", "brave-setup.sh")
+            with open(setup, "w") as f:
+                f.write(src)
+            shutil.copy(self.VERIFY, os.path.join(os.path.dirname(setup), "crx3-verify.py"))
+        return subprocess.run(["bash", setup], env=dict(env, **extra), capture_output=True, text=True, timeout=120)
+
+    def test_a_fresh_install_offers_brave_the_verified_crx(self):
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            crx, ident, pub = self.served(root)
+            env, home, xr, log = self.setup_env(root, serve=crx)
+            p = self.run_step(env, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            js = os.path.join(xr, "usr", "share", "chromium", "extensions", ident + ".json")
+            dst = os.path.join(xr, "usr", "local", "lib", "omarkable", "brave-extensions", ident + ".crx")
+            import json
+            self.assertEqual(json.load(open(js)), {"external_crx": "/usr/local/lib/omarkable/brave-extensions/%s.crx" % ident,
+                                                   "external_version": "8.12.51.2"}, p.stderr)
+            self.assertEqual(open(dst, "rb").read(), open(crx, "rb").read())
+            self.assertEqual(oct(os.stat(dst).st_mode & 0o777), "0o644")
+            self.assertEqual(oct(os.stat(js).st_mode & 0o777), "0o644")
+            (url,) = [c for c in self.curls(log)]
+            self.assertIn("https://clients2.google.com/service/update2/crx?response=redirect", url)
+            self.assertIn("x=id%3D" + ident, url)
+            self.assertFalse(os.path.exists(os.path.join(home, ".config", "BraveSoftware", "Brave-Browser", "Default", "Extensions")),
+                             "the extension reaches the profile only through Brave's own install")
+            # a second run keeps the file and downloads nothing
+            p = self.run_step(env, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual((p.returncode, len(self.curls(log))), (0, 1), p.stderr)
+
+    def test_a_run_stopped_mid_download_leaves_no_partial_file(self):
+        """Review 2026-12-29: a killed install left the partial download (up to 18 MB) in
+        /usr/local/lib/omarkable/brave-extensions until the next full run."""
+        import signal
+        import time
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            env, home, xr, log = self.setup_env(root, serve=None)
+            started = os.path.join(root, "curl-started")
+            with open(os.path.join(root, "bin", "curl"), "w") as f:
+                f.write('#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+                        'printf partial > "$out"\n: > "%s"\nexec sleep 30\n' % started)
+            p = subprocess.Popen(["bash", BraveIntegration.SETUP], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                end = time.monotonic() + 60
+                while not os.path.exists(started) and p.poll() is None and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(started), "the download never started")
+                os.killpg(p.pid, signal.SIGTERM)
+                p.communicate(timeout=30)
+            finally:
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+            d = os.path.dirname(self.paths(xr)[1])
+            self.assertEqual(sorted(os.listdir(d)) if os.path.isdir(d) else [], [])
+            self.assertNotEqual(p.returncode, 0)
+
+    def test_a_crx_that_fails_its_check_is_never_used(self):
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            crx, ident, pub = self.served(root, flip_archive=True)
+            env, home, xr, log = self.setup_env(root, serve=crx)
+            p = self.run_step(env, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("failed its check", p.stderr)
+            js = os.path.join(xr, "usr", "share", "chromium", "extensions", ident + ".json")
+            d = os.path.join(xr, "usr", "local", "lib", "omarkable", "brave-extensions")
+            self.assertEqual(os.listdir(d), [])
+            self.assertNotIn("external_crx", open(js).read())
+            self.assertIn('"external_update_url": "https://clients2.google.com/service/update2/crx"', open(js).read())
+
+    def test_configs_only_and_the_images_leave_out_download_nothing(self):
+        import json
+        for extra in ({"OMK_APP_CONFIGS_ONLY": "1"}, {"OMK_LEAVE_OUT": "claude-code %s.crx 1password" % self.ID}):
+            with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+                env, home, xr, log = self.setup_env(root, serve=None)
+                p = self.run_step(env, **extra)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                js, crx = self.paths(xr)
+                self.assertEqual(self.curls(log), [], extra)
+                self.assertFalse(os.path.exists(crx), extra)
+                self.assertEqual(json.load(open(js)), {"external_update_url": "https://clients2.google.com/service/update2/crx"})
+
+    def test_an_update_puts_the_local_crx_in_place_of_the_url_and_never_removes_the_file(self):
+        import json
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            crx, ident, pub = self.served(root)
+            env, home, xr, log = self.setup_env(root, serve=crx)
+            js = os.path.join(xr, "usr", "share", "chromium", "extensions", ident + ".json")
+            p = self.run_step(env, ident, OMK_APP_CONFIGS_ONLY="1")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("external_update_url", open(js).read())
+            # Brave installed it from the URL meanwhile: the profile has it, and the file stays ours
+            os.makedirs(os.path.join(home, ".config", "BraveSoftware", "Brave-Browser", "Default", "Extensions", ident, "1_0"))
+            p = self.run_step(env, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.load(open(js))["external_version"], "8.12.51.2")
+            # offline later: the file keeps naming the CRX
+            env2 = dict(env, PATH=env["PATH"])
+            os.remove(os.path.join(root, "served.crx"))
+            p = self.run_step(env2, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("external_crx", open(js).read())
+            self.assertTrue(os.path.isfile(os.path.join(xr, "usr", "local", "lib", "omarkable", "brave-extensions", ident + ".crx")))
+
+    def test_a_user_who_already_has_it_keeps_his_brave_as_it_is(self):
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            crx, ident, pub = self.served(root)
+            env, home, xr, log = self.setup_env(root, serve=crx)
+            mine = os.path.join(home, ".config", "BraveSoftware", "Brave-Browser", "Profile 1", "Extensions", ident, "8.12.51.2_0")
+            os.makedirs(mine)
+            p = self.run_step(env, ident, OMK_CRX_PUBLISHER_SHA256=pub)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("already has it", p.stderr)
+            self.assertEqual(self.curls(log), [])
+            self.assertFalse(os.path.exists(os.path.join(xr, "usr", "share", "chromium")))
+            self.assertEqual(os.listdir(os.path.dirname(mine)), ["8.12.51.2_0"])
+
+    def test_the_test_mode_never_writes_system_paths(self):
+        with tempfile.TemporaryDirectory(prefix="omk-brave-test.") as root:
+            env, home, xr, log = self.setup_env(root)
+            del env["OMK_BRAVE_EXT_ROOT"]
+            p = self.run_step(env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("test mode without OMK_BRAVE_EXT_ROOT: skipped", p.stderr)
+            self.assertEqual(self.curls(log), [])
+
+    def test_the_crx_is_proprietary_and_left_out_of_images(self):
+        rows = [ln.split() for ln in open(os.path.join(REPO, "packages", "proprietary.txt")).read().splitlines()
+                if ln.strip() and not ln.startswith("#")]
+        self.assertIn(["file", self.ID + ".crx", "defaults", "LicenseRef-1Password-Proprietary"], [r[:4] for r in rows])
+        s = open(BraveIntegration.SETUP).read()
+        self.assertIn('[ "$n" = "$EXT_ID.crx" ] && leave=1', s)
+        self.assertIn("EXT_ID=" + self.ID, s)
+        # nothing of the extension is in the repo: no CRX, no pinned hash of it
+        tracked = subprocess.run(["git", "-C", REPO, "ls-files"], capture_output=True, text=True).stdout.split()
+        self.assertFalse([t for t in tracked if t.endswith(".crx") and "1password" in t.lower() or self.ID + ".crx" == os.path.basename(t)])
+
+
 class OnePassword(unittest.TestCase):
     """The 1Password app and CLI are default apps (operator, 2026-12-26: "we are missing 1Password"):
     both from upstream Omarchy's own aarch64 repository, the app's 614 MiB on full mode's data partition,

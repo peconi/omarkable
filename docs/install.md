@@ -32,7 +32,7 @@ Or run `./install-omarchy.sh` and choose the mode when asked (light is the defau
 
 ## What the installer does, step by step
 
-1. **Checks this computer**: the tools above, and that this copy of omarkable has the files to install. It prints the version it installs (`omarkable version to install: v1.0.612-3eae645`, see [Versions](#versions)) and writes it to `VERSION` at the top of the checkout.
+1. **Checks this computer**: the tools above, and that this copy of omarkable has the files to install. It prints the version it installs (`omarkable version to install: 1.0.612`, see [Versions](#versions)) and writes it to `VERSION` at the top of the checkout.
 2. **Waits for the tablet** at `10.11.99.1`, the address the tablet always has on the USB-C cable. Connect the cable and wake the tablet; the installer waits up to 3 minutes (`--wait`) and explains Developer Mode if nothing answers. On the first connection it pins the tablet's SSH identity in `~/.ssh/omarkable_known_hosts`, so a different device answering later is refused.
 3. **Sets up the SSH key** `~/.ssh/omarkable_ed25519` (created if missing, used only for the tablet). The first time, it asks for the tablet's root password once. Find it on the tablet: Settings > General > Help > About > Copyrights and licenses; the General Information section shows the user (root) and the password. You type it into the hidden prompt; if it is wrong you are asked again (three tries). The password is never stored, logged or put on a command line: it reaches ssh for that one login through a helper's environment. The installer then adds the key to `/home/root/.ssh/authorized_keys` on the tablet (other keys there stay untouched) and checks that key login works, so you are never asked again; the uninstaller and updates use the same key. A fresh computer needs nothing beforehand: no key, no `--key`. `--key FILE` uses another key (created the same way if missing), for example one the tablet already trusts; full mode accepts only the keys the reMarkable side had when full mode was installed.
 4. **Checks the tablet**: the model must be the Paper Pro (`reMarkable Ferrari`), Developer Mode, the reMarkable OS version against the tested list (3.29.1.0 so far), free space on `/home`, the battery (at least 30% unless charging), and the tablet's Wi-Fi: if the tablet is offline you are told to join Wi-Fi on the tablet (Settings > Wi-Fi) and the installer checks again when you press Enter.
@@ -180,7 +180,15 @@ An installed tablet updates itself: `omarkable update` on the tablet, or Omarchy
 
 ## Versions
 
-omarkable's version reads `vTRAIN.N-SHA7`, for example `v1.0.612-3eae645`:
+One number names an omarkable version everywhere: the build number. A release is a build we publish, and its
+number is the build number: the release tagged `v1.0.870` is build 870, and every screen shows it as
+**omarkable 1.0.870** (`omarkable version`, About this tablet and `fastfetch`, Settings > Update, the update
+menu, the installers). The beta releases `v1.0` to `v1.0.7` keep their names; numbers only go up, so every
+comparison still holds (1.0.870 is above 1.0.7, and every tablet compares builds, never release names).
+
+Behind the short number sits the whole version, `vTRAIN.N-SHA7`, for example `v1.0.612-3eae645`, shown
+only where details belong (`omarkable version --long`, the Build line of About, the Details row of
+Settings > Update and of the update menu, `--verbose` on the computer):
 
 - `TRAIN` is the file `TRAIN` at the top of the repository (`1.0`). It changes only when the owner says so.
 - `N` is `git rev-list --count HEAD` of the commit that was installed, plus the number in the file `NBASE` at the top of the repository when there is one (written into the public repository by each publish, docs/publishing.md, so a public build shows the same number as the development build of the same source and keeps growing past the beta builds): it grows with every commit and is the only part that moves.
@@ -191,8 +199,8 @@ omarkable's version reads `vTRAIN.N-SHA7`, for example `v1.0.612-3eae645`:
 The tablet has no `.git`, so the version travels as one file, the only source on the tablet:
 
 1. The host installer writes the line to `VERSION` at the top of the checkout (ignored by git) and pushes it with the payload: `/home/root/omarkable/payload/VERSION`. The dev loop (`device/omk-sync.sh`) pushes the same line for the checkout it syncs.
-2. `install-light.sh` copies it into the root as `/usr/local/share/omarkable/VERSION` and prints `installing omarkable v1.0.612-3eae645; installed now: <the previous version>` and, at the end, `installed omarkable v1.0.612-3eae645`. Full mode's slot is built from that root, and `install-full.sh` records the version in the install marker `full/state/installed-root_b.env` (`omarkable_version=`, shown by `install-full.sh status`).
-3. Every reader on the tablet uses that file: `omarkable-version` (both modes, inside the root: `--pretty`, `--id`, `--sha`, `--json`), `omarkable --version` (light mode, on the reMarkable side), the About screen and `fastfetch` (the OS row, `omarkable v1.0.612-3eae645 on Arch Linux ARM`, in bold), `neofetch` (fastfetch under that name while neofetch itself is not installed) and `/etc/os-release` in the omarkable root (`PRETTY_NAME="omarkable v1.0.612-3eae645"`, `VERSION="1.0.612 (3eae645)"`, `VERSION_ID=1.0.612`, `BUILD_ID=3eae645`), which `omarkable-version --write-os-release` writes at setup, at every install and sync, and after pacman replaces it. The reMarkable side's own `/etc/os-release` is never written (the writer refuses it).
+2. `install-light.sh` copies it into the root as `/usr/local/share/omarkable/VERSION` and prints `installing omarkable 1.0.612; installed now: <the previous version>` and, at the end, `installed omarkable 1.0.612`. Full mode's slot is built from that root, and `install-full.sh` records the version in the install marker `full/state/installed-root_b.env` (`omarkable_version=`, shown by `install-full.sh status`).
+3. Every reader on the tablet uses that file: `omarkable-version` (both modes, inside the root: `--pretty` for `omarkable 1.0.612`, `--long` for `omarkable v1.0.612-3eae645`, `--id`, `--sha`, `--json`), `omarkable version [--long]` (inside the root, and in light mode on the reMarkable side), the About screen and `fastfetch` (the OS row, `omarkable 1.0.612 on Arch Linux ARM`, in bold, and the Build row under it, `v1.0.612-3eae645`), `neofetch` (fastfetch under that name while neofetch itself is not installed) and `/etc/os-release` in the omarkable root (`PRETTY_NAME="omarkable v1.0.612-3eae645"`, `VERSION="1.0.612 (3eae645)"`, `VERSION_ID=1.0.612`, `BUILD_ID=3eae645`), which `omarkable-version --write-os-release` writes at setup, at every install and sync, and after pacman replaces it. The reMarkable side's own `/etc/os-release` is never written (the writer refuses it).
 
 ## For developers
 
