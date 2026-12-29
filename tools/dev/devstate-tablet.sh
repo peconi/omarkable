@@ -154,8 +154,19 @@ rmsync() { # plan|apply
   return 0
 }
 
+# The Drive is exFAT, which keeps no owners and no modes: onto it only the content and the times
+# (GNU cp --preserve=timestamps; a cp without it keeps all it can with -p and fails on the owners).
+drive_copy() { # SRC DST
+  case $(cp --help 2>&1) in
+    *--preserve*) cp -R --preserve=timestamps "$1/." "$2/" ;;
+    *) cp -pR "$1/." "$2/" ;;
+  esac
+}
+# SRC DST: every file under SRC is under DST, byte for byte
+all_same() { local f; while IFS= read -r f; do same "$f" "$2/${f#"$1/"}" || return 1; done < <(find "$1" -type f); return 0; }
+# Each folder reports its own result and a failed one skips none of the others; the part fails at the end.
 files() { # plan|apply
-  local act=$1 d new chg same_ f rel
+  local act=$1 d new chg same_ f rel bad=""
   for d in Documents Drive .config/koreader; do
     [ -d "$T/$H/$d" ] || continue
     new=0 chg=0 same_=0
@@ -165,12 +176,27 @@ files() { # plan|apply
     done < <(find "$T/$H/$d" -type f)
     log "files: $d: $new new, $chg changed, $same_ already there"
     [ "$act" = apply ] || continue
-    mkdir -p "$R/$H/$d" && cp -pR "$T/$H/$d/." "$R/$H/$d/" || die "files: copy into $d failed"
-    if [ "$d" = Drive ]; then chown -R "$U:$U" "$R/$H/$d" 2>/dev/null || true   # an exFAT drive has no owners
-    else chown -R "$U:$U" "$R/$H/$d" || die "files: chown of $d failed"; fi
+    if ! mkdir -p "$R/$H/$d" 2>"$T/err"; then
+      log "files: $d: FAILED: cannot make the folder: $(head -n 1 "$T/err")"; bad="$bad $d"; continue
+    fi
+    if [ "$d" = Drive ]; then
+      # a copy that only failed to keep owners or modes is done once every saved file is there
+      if ! drive_copy "$T/$H/$d" "$R/$H/$d" 2>"$T/err" && ! all_same "$T/$H/$d" "$R/$H/$d"; then
+        log "files: $d: FAILED: $(head -n 1 "$T/err")"; bad="$bad $d"; continue
+      fi
+      chown -R "$U:$U" "$R/$H/$d" 2>/dev/null || true
+      log "files: $d: copied (content and times; the Drive keeps no owners)"
+      continue
+    fi
+    if ! cp -pR "$T/$H/$d/." "$R/$H/$d/" 2>"$T/err"; then
+      log "files: $d: FAILED: $(head -n 1 "$T/err")"; bad="$bad $d"; continue
+    fi
+    if ! chown -R "$U:$U" "$R/$H/$d"; then log "files: $d: FAILED: chown to $U"; bad="$bad $d"; continue; fi
+    log "files: $d: copied"
   done
   [ "$act" = apply ] || return 0
   chown "$U:$U" "$R/$H/.config" 2>/dev/null || true
+  if [ -n "$bad" ]; then log "files: FAILED:$bad (every other folder copied)"; return 1; fi
   log "files: copied, owned by $U"
 }
 
@@ -186,22 +212,27 @@ as_session() { # CMD...: in the live session as its user
   setpriv --reuid="$U" --regid="$U" --init-groups -- env -i HOME="/home/$U" USER="$U" PATH=/usr/local/bin:/usr/bin \
     XDG_RUNTIME_DIR="/run/user/$(uid_of "$U")" SWAYSOCK="$SOCK" "$@"
 }
-settings_cmds() { # the product commands for the saved settings, one per line
+# The order matters, so that no command undoes another (rootfs/bin/omarkable-display): a power profile
+# sets its own refresh level (PROFILES), so the profile goes first and the saved level after it; a color
+# tick that turns all color off or on switches the theme's variant (apply_color runs omarkable-theme
+# variant), so the theme with its saved variant goes after the ticks, and its background after the theme.
+# bar, rotation and size change nothing else.
+settings_cmds() { # the product commands for the saved settings, one per line, in that order
   local c=$T/$CONF j=$T/$TH/current.json v id var bg
   id=$(json_get "$j" id); var=$(json_get "$j" variant); bg=$(json_get "$j" background)
-  if word "$id"; then
-    if word "$var"; then echo "omarkable-theme set $id --variant $var"; else echo "omarkable-theme set $id"; fi
-  fi
-  word "$bg" && echo "omarkable-theme background set $bg"
+  v=$(conf_get "$c" OMK_POWER_PROFILE); case $v in saver | balanced | performance) echo "omarkable-display profile $v" ;; esac
   v=$(conf_get "$c" OMK_REFRESH_LEVEL); case $v in calm | balanced | crisp) echo "omarkable-display level $v" ;; esac
   v=$(conf_get "$c" OMK_COLOR_BAR); case $v in on | off) echo "omarkable-display color bar $v" ;; esac
   v=$(conf_get "$c" OMK_COLOR_WALLPAPER); case $v in on | off) echo "omarkable-display color wallpaper $v" ;; esac
   v=$(conf_get "$c" OMK_COLOR_APPS); case $v in auto | all | off) echo "omarkable-display color-apps $v" ;; esac
   v=$(conf_get "$c" OMK_BAR_BACKGROUND); case $v in solid | transparent) echo "omarkable-display bar $v" ;; esac
-  v=$(conf_get "$c" OMK_POWER_PROFILE); case $v in saver | balanced | performance) echo "omarkable-display profile $v" ;; esac
   v=$(conf_get "$c" OMK_ROTATION); case $v in auto | locked) echo "omarkable-display rotation $v" ;; esac
   v=$(conf_get "$c" OMK_SCALE)
   case $v in 1.5) echo "omarkable-display size compact" ;; 1.75) echo "omarkable-display size medium" ;; 2 | 2.0) echo "omarkable-display size large" ;; esac
+  if word "$id"; then
+    if word "$var"; then echo "omarkable-theme set $id --variant $var"; else echo "omarkable-theme set $id"; fi
+  fi
+  word "$bg" && echo "omarkable-theme background set $bg"
   return 0
 }
 settings() { # plan|apply

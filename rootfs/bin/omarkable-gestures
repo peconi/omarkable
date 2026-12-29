@@ -34,10 +34,11 @@ is up. The edges follow the current rotation (the bridge's status file).
 Super + finger: sway 1.12 checks the floating modifier for the pen's tip but hands a touch
 straight to any app that takes touch, so Super + finger never reached its window move. While a key
 that is Super (the keyboard settings' choice, read from the keyboards' evdev nodes, read-only) is
-held and no finger is down, the daemon takes the touch screen for itself (EVIOCGRAB, the only time
-it does), and the first finger drives its virtual pointer's left button: sway's own floating_modifier
-move and tiling drag run exactly as for the pen, and the app gets no touch. The screen is given back
-once Super is up and every finger lifted. Not while palm rejection is On, the pen is near (the touch
+held and no finger is down (a resting palm does not count), the daemon takes the touch screen for
+itself (EVIOCGRAB, the only time it does), and the first finger drives its virtual pointer's left
+button: sway's own floating_modifier move and tiling drag run exactly as for the pen, and the app
+gets no touch. The screen is given back once Super is up and every finger lifted (a palm still
+resting does not hold it). Not while palm rejection is On, the pen is near (the touch
 is a palm), or the lock screen or the first-run screens are up. The chord is marked in
 $XDG_RUNTIME_DIR/omarkable-super.chord, so the reMarkable key's lone-tap switch (palm rejection)
 ignores the release that ends a Super + finger or Super + pen move.
@@ -51,7 +52,10 @@ Palms: the digitizer marks a resting hand as a palm (ABS_MT_TOOL_TYPE MT_TOOL_PA
 kernel keeps per slot until the next value), and libinput gives the apps nothing for it. The daemon
 does the same with the node it reads: a palm contact is no gesture, no second finger and never the
 Super + finger pointer, and a contact that turns palm ends its gesture with no action (a live Super +
-finger move lets go of the button where it is); it stays ignored until it lifts.
+finger move lets go of the button where it is); it stays ignored until it lifts. Nor does a palm keep
+the screen from being taken or hold it: only fingers do. A palm libinput saw going down that lifts
+while the screen is taken lifted for the daemon alone, so at the release the daemon ends it for
+libinput too (a release frame written into the node), or the apps would lose taps afterwards.
 
 Settings in state/session.conf: OMK_GESTURES=off turns the gestures off, OMK_OSK_AUTO=off keeps
 the keyboard from showing by itself. Log: state/logs/user/gestures.log. docs/pen.md "Gestures".
@@ -670,12 +674,21 @@ def find_device(name):
     return None
 
 
-def open_device(name, axes):
+def open_device(name, axes, write=False):
+    """The device's node and its axes' ranges. `write`: open it for writing too where allowed (the
+    touch screen's palm release, Daemon.update_grab), else read-only."""
     path = find_device(name)
     if not path:
         return None, None
+    fd = None
+    if write:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            log("%s (%s) for writing: %s" % (name, path, e))
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
         log("%s (%s): %s" % (name, path, e))
         return None, None
@@ -761,6 +774,12 @@ class Daemon:
     # daemon built without __init__ has them too.
     tools = None
     palms = None
+    # Palm release (update_grab): each slot's tracking id as libinput last saw it, taken with the grab;
+    # the node the release frames go to (the touch node itself); the daemon's own frames still to come
+    # back on its read side, as [slot, tracking id, deadline].
+    seen = None
+    touch_out = None
+    own = None
 
     def __init__(self, dry_run=False, assume_detached=False):
         conf = read_conf()
@@ -771,7 +790,7 @@ class Daemon:
         self.rec = Recognizer(output_mm(self.rotate))
         self.osk = Osk(auto=conf.get("OMK_OSK_AUTO", "on") != "off")
         self.last_action = 0.0
-        self.touch, self.trange = open_device(TOUCH_NAME, (ABS_MT_X, ABS_MT_Y)) if self.gestures else (None, None)
+        self.touch, self.trange = open_device(TOUCH_NAME, (ABS_MT_X, ABS_MT_Y), write=True) if self.gestures else (None, None)
         self.pen, self.prange = open_device(PEN_NAME, (ABS_X, ABS_Y)) if self.gestures else (None, None)
         self.slot = 0
         self.slots = {}      # slot -> [tracking id, x, y, changed, tracking id at the last frame]
@@ -997,13 +1016,71 @@ class Daemon:
 
     def update_grab(self):
         """Takes the touch screen while Super is held, never under a finger the apps already have,
-        and gives it back once Super is up and every finger lifted."""
-        if self.touch is None or self.drag is not None or any(s[0] >= 0 for s in self.slots.values()):
+        and gives it back once Super is up and every finger lifted. A palm counts for neither: one
+        resting when Super goes down does not keep the screen from being taken (libinput gives the
+        apps nothing for it anyway, and while the screen is taken the daemon ignores it too), and one
+        still resting when Super is up and the fingers are gone does not hold the screen."""
+        palms = self.palms or ()
+        if self.touch is None or self.drag is not None or any(
+                s[0] >= 0 and slot not in palms for slot, s in self.slots.items()):
             return
         want = (self.super_held and display_palm() != "on"
                 and not os.path.exists(LOCK_GUARD) and not os.path.exists(FIRSTRUN_TOUCH))
-        if want != self.grabbed and self.grab_touch(want):
+        if want == self.grabbed:
+            return
+        stale = [] if want else self.stale_contacts()
+        for slot, tid in stale:  # back to the contact libinput has, seen by the daemon alone
+            self.inject(slot, tid)
+        if self.grab_touch(want):
             self.grabbed = want
+            if want:
+                self.seen = {i: tid for i, tid in enumerate(self.slot_ids()) if tid >= 0}
+        if not want and stale:
+            ids = self.slot_ids()
+            for slot, tid in stale:
+                if slot < len(ids) and ids[slot] == tid:
+                    self.inject(slot, -1)
+                    log("touch screen given back: slot %d (tracking id %d) lifted while it was taken; "
+                        "released for libinput" % (slot, tid))
+                else:
+                    log("touch screen given back: slot %d changed (%d) before its release; left alone" % (
+                        slot, ids[slot] if slot < len(ids) else -1))
+
+    def slot_ids(self):
+        """Every slot's tracking id now: the kernel's (EVIOCGMTSLOTS), else the daemon's own reading."""
+        try:
+            return mt_slots(self.touch, ABS_MT_ID)
+        except OSError:
+            return [self.slots.get(i, [-1])[0] for i in range(max(self.slots, default=-1) + 1)]
+
+    def stale_contacts(self):
+        """The slots libinput still holds a contact in although it ended while the screen was taken:
+        down when the screen was taken (libinput saw that), empty now. A slot that is down again
+        (the same contact or a new one) is left alone: libinput takes its later lift for the old
+        contact's. A contact that began while the screen was taken needs nothing either: libinput
+        never saw it begin, and libevdev discards its lift (-1 to -1)."""
+        seen, self.seen = self.seen or {}, None
+        if not seen:
+            return []
+        ids = self.slot_ids()
+        return [(slot, tid) for slot, tid in sorted(seen.items()) if slot < len(ids) and ids[slot] < 0]
+
+    def inject(self, slot, tid):
+        """Writes one frame (slot, tracking id, SYN_REPORT) into the touch node; the kernel passes it on
+        as if the digitizer had sent it (evdev write -> input_inject_event), to the daemon alone while
+        it holds the grab. The kernel drops a tracking id equal to the slot's last value, so a palm
+        that already lifted is first set back to its old id under the grab, then released after it.
+        The tool type is left as it is. The frame comes back on the daemon's read side (own)."""
+        fd = self.touch if self.touch_out is None else self.touch_out
+        try:
+            os.write(fd, b"".join(EVENT.pack(0, 0, t, c, v) for t, c, v in (
+                (EV_ABS, ABS_MT_SLOT, slot), (EV_ABS, ABS_MT_ID, tid), (EV_SYN, 0, 0))))
+        except OSError as e:
+            log("touch screen: writing slot %d's frame: %s" % (slot, e))
+            return
+        if self.own is None:
+            self.own = []
+        self.own.append([slot, tid, time.monotonic() + 2.0])
 
     def grab_touch(self, on):
         if self.dry:
@@ -1076,6 +1153,8 @@ class Daemon:
             self.tools = {}
         if self.palms is None:
             self.palms = set()
+        if self.own:
+            self.own = [o for o in self.own if o[2] > t]
         for typ, code, val in read_events(self.touch):
             if typ == EV_ABS:
                 if code == ABS_MT_SLOT:
@@ -1085,6 +1164,13 @@ class Daemon:
                     self.tools[self.slot] = val
                     continue
                 s = self.slots.setdefault(self.slot, [-1, 0, 0, False, -1])
+                if code == ABS_MT_ID and self.own and self.own[0][:2] == [self.slot, val]:
+                    del self.own[0]  # the daemon's own frame (inject): the slot follows, no contact
+                    s[0] = s[4] = val
+                    s[3] = False
+                    if val < 0:
+                        self.palms.discard(self.slot)
+                    continue
                 if code == ABS_MT_ID:
                     s[0] = val
                 elif code == ABS_MT_X:

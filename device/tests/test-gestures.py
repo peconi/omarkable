@@ -22,6 +22,8 @@
   finger is down, the first finger driving the virtual pointer's left button (sway's floating move and
   tiling drag, as for Super + pen) and no gesture; without Super, with the pen near, with palm
   rejection On or a finger already down, nothing changes; the chord marker for `palm next`;
+- a palm that lifts while Super has the touch screen is released for libinput afterwards (class
+  PalmLift: a fake kernel and libevdev's slot rule), never a slot that is down again;
 - auto-rotation waits while the bridge's pen flag ($XDG_RUNTIME_DIR/omarkable-pen.active) is there
   (omarkable-display's decide, the three lines it has for this).
 """
@@ -816,17 +818,318 @@ class PalmContacts(FakeDevices, unittest.TestCase):
         d.touch_events()
         self.assertEqual(len(self.pointer_calls()), n, "the palm drives the pointer no further")
         self.key(d, self.KEY_RIGHTMETA, 0)
-        self.assertNotIn(("grab", False), self.calls, "the screen stays taken while the palm is down")
+        self.assertEqual(self.calls[-1], ("grab", False), "given back at Super up: a palm does not hold the screen")
+        n = len(self.calls)
         self.put("touch", [(3, G.ABS_MT_ID, -1), (0, 0, 0)])
         self.assertEqual(d.touch_events(), [])
         self.assertEqual(self.buttons(), [1, 0], "no second button up at the lift")
-        self.assertEqual(self.calls[-1], ("grab", False), "given back once the palm lifts")
+        self.assertEqual(len(self.calls), n, "the palm's lift changes nothing")
+
+    # A hand already resting on the glass when Super goes down (the owner's real case; the first
+    # tablet run of the palm change showed the drag going to the app): only fingers keep the helper
+    # from taking the screen, a palm never does, and it stays ignored while the screen is taken.
+    def test_a_resting_palm_does_not_keep_super_from_taking_the_screen(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)  # the hand rests
+        self.assertEqual(self.calls, [])
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.calls, [("grab", True)], "a resting palm does not block the grab")
+        acts = self.touch(d, [(1032, 1416), (1032, 1700), (1032, 2000)], slot=0, tid=5, tool=self.FINGER)
+        self.assertEqual(acts, [], "the finger is the pointer's, not a gesture's")
+        W, H = self.W, self.H
+        self.assertEqual(self.pointer_calls(), [
+            ("motion", 500, 375, W, H), ("button", self.BTN_LEFT, 1),
+            ("motion", 600, 375, W, H), ("motion", 706, 375, W, H),
+            ("button", self.BTN_LEFT, 0)])
+        self.assertEqual(self.chord(), "held")
+        n = len(self.calls)
+        self.put("touch", [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_X, 700), (3, G.ABS_MT_Y, 2500), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(len(self.calls), n, "the palm drives nothing while the screen is taken")
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls[-1], ("grab", False), "Super up, no finger: given back, the palm still resting")
+        self.assertEqual(self.chord(), "released")
+        n = len(self.calls)
+        self.put("touch", [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(len(self.calls), n, "the palm's lift changes nothing")
+
+    def test_a_resting_finger_still_blocks_the_grab_with_a_palm_down_too(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+        self.touch(d, [(1032, 1416)], slot=0, tid=3, tool=self.FINGER, lift=False)
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.calls, [], "never grab under a finger the apps already have")
+        self.put("touch", [(3, G.ABS_MT_SLOT, 0), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        d.touch_events()
+        self.assertEqual(self.calls, [("grab", True)], "taken once the finger lifts, the palm still resting")
+
+    def test_a_palm_that_lifts_during_the_move_changes_nothing(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.touch(d, [(1032, 1416), (1032, 1700)], slot=0, tid=5, tool=self.FINGER, lift=False)
+        self.put("touch", [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(self.buttons(), [1], "the move goes on")
+        self.put("touch", [(3, G.ABS_MT_SLOT, 0), (3, G.ABS_MT_X, 1032), (3, G.ABS_MT_Y, 2000), (0, 0, 0),
+                           (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        W, H = self.W, self.H
+        self.assertEqual(self.pointer_calls(), [
+            ("motion", 500, 375, W, H), ("button", self.BTN_LEFT, 1),
+            ("motion", 600, 375, W, H), ("motion", 706, 375, W, H),
+            ("button", self.BTN_LEFT, 0)])
+        self.assertEqual([c for c in self.calls if c[0] == "grab"], [("grab", True)], "Super still held: kept")
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls[-1], ("grab", False))
 
     def test_the_daemon_starts_from_the_slots_tool_types(self):
         with open(SRC) as f:
             src = f.read()
         init = src.split("    def __init__(self, dry_run=False", 1)[1].split("\n    def ", 1)[0]
         self.assertRegex(init, r"mt_slots\(self\.touch, ABS_MT_TOOL_TYPE\)")
+
+
+class FakeTouchKernel:
+    """The kernel side of the touch node for PalmLift: an event whose value equals the slot's last one
+    is dropped (input_handle_abs_event), and an empty frame with it; events written into the node pass
+    exactly like the digitizer's (evdev write -> input_inject_event); every frame goes to the daemon's
+    read pipe and, unless the daemon holds EVIOCGRAB, to a libinput reader that keeps libevdev's slot
+    state (sanitize_event discards a tracking id going -1 -> -1 or N -> M)."""
+
+    SLOT, ID = 0x2F, 0x39
+
+    def __init__(self, daemon_w):
+        self.w = daemon_w
+        self.slot = self.sent_slot = 0
+        self.vals = {}          # (slot, MT code) -> value
+        self.frame = []
+        self.grabbed = False
+        self.li_slot, self.li = 0, {}   # libinput's tracking id per slot
+        self.invalid = 0
+        self.written = []       # (grabbed at the time, frame) of every frame the daemon wrote
+
+    def ids(self, n=10):
+        return [self.vals.get((i, self.ID), -1) for i in range(n)]
+
+    def feed(self, events, own=False):
+        frame = []
+        for t, c, v in events:
+            frame.append((t, c, v))
+            if t == 0 and c == 0:
+                if own:
+                    self.written.append((self.grabbed, frame))
+                frame = []
+            if t == 3 and c == self.SLOT:
+                self.slot = v
+            elif t == 3 and self.SLOT < c <= 0x3F:
+                if self.vals.get((self.slot, c), -1 if c == self.ID else 0) == v:
+                    continue
+                self.vals[(self.slot, c)] = v
+                if self.slot != self.sent_slot:
+                    self.frame.append((3, self.SLOT, self.slot))
+                    self.sent_slot = self.slot
+                self.frame.append((t, c, v))
+            elif t == 0 and c == 0:
+                if self.frame:
+                    self.deliver(self.frame + [(0, 0, 0)])
+                self.frame = []
+            else:
+                self.frame.append((t, c, v))
+
+    def deliver(self, evs):
+        os.write(self.w, b"".join(G.EVENT.pack(0, 0, t, c, v) for t, c, v in evs))
+        if self.grabbed:
+            return
+        for t, c, v in evs:
+            if t == 3 and c == self.SLOT:
+                self.li_slot = v
+            elif t == 3 and c == self.ID:
+                if (v < 0) == (self.li.get(self.li_slot, -1) < 0):
+                    self.invalid += 1
+                else:
+                    self.li[self.li_slot] = v
+
+    def libinput_ids(self, n=10):
+        return [self.li.get(i, -1) for i in range(n)]
+
+
+class PalmLift(FakeDevices, unittest.TestCase):
+    """A palm that libinput saw going down before Super took the screen and that lifts while the
+    screen is taken: the lift reaches only the daemon, so libinput would keep a contact in that slot
+    and later lose taps. At the release the daemon ends it for libinput: the kernel drops a tracking
+    id equal to the slot's last value, so it sets the slot back to the old contact while the grab
+    still holds (only the daemon sees that) and writes the release frame right after, never for a
+    slot that is down again, and it ignores both frames when they come back on its own read side."""
+
+    TOOL_TYPE, FINGER, PALM = 0x37, 0, 2
+    before_grab_change = None   # run in the fake grab, under the old state
+
+    def daemon(self, conf="", palm="auto"):
+        d = super().daemon(conf, palm)
+        self.kernel = FakeTouchKernel(self.fds["touch"][1])
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.out = r
+        d.touch_out = w
+
+        def grab(on):
+            self.pump()
+            if self.before_grab_change:
+                self.before_grab_change(on)
+            self.kernel.grabbed = on
+            self.calls.append(("grab", on))
+            return True
+        d.grab_touch = grab
+        d.slot_ids = lambda: (self.pump(), self.kernel.ids())[1]
+        self.rec_calls = []
+        for name in ("down", "up", "move"):
+            real = getattr(d.rec, name)
+            setattr(d.rec, name, lambda *a, _n=name, _f=real: self.rec_calls.append(_n) or _f(*a))
+        return d
+
+    def pump(self):
+        try:
+            data = os.read(self.out, 1 << 16)
+        except BlockingIOError:
+            return
+        self.kernel.feed([e[2:] for e in G.EVENT.iter_unpack(data)], own=True)
+
+    def put(self, name, events):
+        if name != "touch":
+            return super().put(name, events)
+        self.pump()
+        self.kernel.feed(events)
+
+    def touch(self, d, pts, slot=0, tid=5, tool=None, lift=True):
+        return PalmContacts.touch(self, d, pts, slot, tid, tool, lift)
+
+    def lift(self, d, slot):
+        self.put("touch", [(3, G.ABS_MT_SLOT, slot), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        return d.touch_events()
+
+    def super_move(self, d, during=None, before_up=None):
+        """Super down, a finger drag in slot 0 (with `during` run mid-drag), the finger up, Super up
+        (`before_up` runs right before it)."""
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.calls, [("grab", True)])
+        self.touch(d, [(1032, 1416), (1032, 1700)], slot=0, tid=5, tool=self.FINGER, lift=False)
+        if during:
+            during()
+        self.put("touch", [(3, G.ABS_MT_SLOT, 0), (3, G.ABS_MT_X, 1032), (3, G.ABS_MT_Y, 2000), (0, 0, 0),
+                           (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        if before_up:
+            before_up()
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls[-1], ("grab", False))
+        self.pump()
+
+    def test_a_palm_that_lifts_during_the_move_is_released_for_libinput(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+        self.assertEqual(self.kernel.libinput_ids()[1], 4, "libinput saw the palm go down")
+        self.super_move(d, during=lambda: self.lift(d, 1))
+        self.assertEqual(self.kernel.written, [
+            (True, [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, 4), (0, 0, 0)]),
+            (False, [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, -1), (0, 0, 0)])],
+            "the slot set back to the palm under the grab, then exactly one release frame after it")
+        self.assertEqual(self.kernel.libinput_ids(), self.kernel.ids(), "libinput holds no stale contact")
+        self.assertEqual(self.kernel.libinput_ids()[1], -1)
+        self.assertEqual(self.kernel.invalid, 0, "libinput never sees a tracking id it must discard")
+        n = len(self.calls)
+        self.assertEqual(d.touch_events(), [], "the daemon reads its own two frames back")
+        self.assertEqual(len(self.calls), n, "and they drive nothing")
+        self.assertEqual(d.slots[1][0], -1)
+        self.assertNotIn(1, d.palms)
+        self.touch(d, [(1032, 1416)], slot=0, tid=8, tool=self.FINGER)
+        self.assertEqual(self.kernel.libinput_ids(), [-1] * 10, "a later tap begins and ends for libinput")
+
+    def test_own_frames_are_no_contact_even_when_the_slot_reads_finger(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+
+        def during():
+            self.lift(d, 1)
+            self.touch(d, [(800, 2400)], slot=1, tid=7, tool=self.FINGER)  # a second finger, ignored
+        self.super_move(d, during=during)
+        self.assertEqual(len(self.kernel.written), 2)
+        self.assertEqual(self.kernel.libinput_ids(), self.kernel.ids())
+        del self.rec_calls[:]
+        n = len(self.calls)
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(self.rec_calls, [], "no gesture contact from the daemon's own frames")
+        self.assertEqual(len(self.calls), n)
+        self.assertEqual(d.slots[1][0], -1)
+
+    def test_no_write_while_the_palm_still_rests(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+        self.super_move(d)
+        self.assertEqual(self.kernel.written, [])
+        self.assertEqual(self.kernel.libinput_ids()[1], 4)
+        self.lift(d, 1)
+        self.assertEqual(self.kernel.libinput_ids(), [-1] * 10, "its lift after the release reaches libinput")
+        self.assertEqual(self.kernel.invalid, 0)
+
+    def test_no_write_without_a_palm(self):
+        d = self.daemon()
+        self.super_move(d)
+        self.assertEqual(self.kernel.written, [])
+        self.assertEqual(self.kernel.libinput_ids(), [-1] * 10)
+
+    def test_no_write_for_a_slot_that_is_down_again(self):
+        """The kernel's slot state is read right before writing: a new contact in the palm's slot
+        that the daemon has not read yet is left alone; libinput takes its lift for the palm's."""
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+
+        def again():
+            self.kernel.feed([(3, G.ABS_MT_SLOT, 1), (3, self.TOOL_TYPE, self.PALM), (3, G.ABS_MT_ID, 9),
+                              (3, G.ABS_MT_X, 520), (0, 0, 0)])  # down again, not read yet
+        self.super_move(d, during=lambda: self.lift(d, 1), before_up=again)
+        self.assertEqual(self.kernel.written, [])
+        self.assertEqual(d.touch_events(), [])
+        self.lift(d, 1)
+        self.assertEqual(self.kernel.libinput_ids(), [-1] * 10)
+        self.assertEqual(self.kernel.invalid, 0)
+
+    def test_no_release_for_a_slot_that_changed_after_it_was_set_back(self):
+        """The slot is read again right before the release frame: one the digitizer ended under the
+        grab after the daemon set it back gets none (the kernel would drop it anyway)."""
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)
+
+        def drop(on):
+            if not on:
+                self.kernel.feed([(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.before_grab_change = drop
+        self.super_move(d, during=lambda: self.lift(d, 1))
+        self.assertEqual(self.kernel.written, [(True, [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, 4), (0, 0, 0)])])
+        n = len(self.calls)
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(len(self.calls), n)
+        self.assertEqual(d.slots[1][0], -1)
+
+    def test_a_palm_that_lands_during_the_move_is_left_alone(self):
+        """libinput never saw its start, so nothing is written; its lift after the release reaches
+        libinput as -1 -> -1, which libevdev discards, and both agree the slot is empty."""
+        d = self.daemon()
+        self.super_move(d, during=lambda: self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False))
+        self.assertEqual(self.kernel.written, [])
+        self.assertEqual(self.kernel.libinput_ids()[1], -1)
+        self.lift(d, 1)
+        self.assertEqual(self.kernel.invalid, 1, "the lift of a contact libinput never saw is discarded")
+        self.assertEqual(self.kernel.libinput_ids(), self.kernel.ids())
+
+    def test_the_touch_node_opens_for_writing(self):
+        with open(SRC) as f:
+            src = f.read()
+        init = src.split("    def __init__(self, dry_run=False", 1)[1].split("\n    def ", 1)[0]
+        self.assertRegex(init, r"open_device\(TOUCH_NAME, \(ABS_MT_X, ABS_MT_Y\), write=True\)")
 
 
 if __name__ == "__main__":

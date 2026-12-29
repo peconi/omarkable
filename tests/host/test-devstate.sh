@@ -7,6 +7,9 @@
 # (bluetooth, wifi, rmsync), files and settings only with --only, bluetoothd stopped and started around
 # the pairings, the adapter check and --force-adapter, settings only through the product's commands in
 # the session, a light-mode or missing tablet refused, and no link key, passphrase or token in any output.
+# The fake tablet's Drive behaves like exFAT (tests/host/fakes/devstate-tablet/cp: a copy keeping owners
+# copies the content, then fails): files still restores KOReader after the Drive, a real failure in one
+# folder skips none of the others and fails the run; settings go in an order where none undoes another.
 # Runs under every bash it finds (macOS's 3.2 and a newer one). Exit 0 when every case passed.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -21,6 +24,12 @@ has() { if grep -qF -- "$2" "$1" 2>/dev/null; then ok; else bad "$1 lacks: $2"; 
 lacks() { if grep -qF -- "$2" "$1" 2>/dev/null; then bad "$1 has: $2"; else ok; fi; }
 is() { if [ "$2" = "$3" ]; then ok; else bad "$1: got '$2', want '$3'"; fi; }
 mode_of() { ls -ld "$1" 2>/dev/null | cut -c1-10; }
+# FILE A B: the first line holding A comes before the first line holding B
+before() {
+  local a b
+  a=$(grep -nF -- "$2" "$1" 2>/dev/null | head -n 1 | cut -d: -f1); b=$(grep -nF -- "$3" "$1" 2>/dev/null | head -n 1 | cut -d: -f1)
+  if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then ok; else bad "$1: '$2' (line ${a:-none}) not before '$3' (line ${b:-none})"; fi
+}
 
 # The fake tablet's secrets are built at run time, so no secret-looking literal sits in this file.
 LK=$(seq 10 25 | tr -d '\n')
@@ -82,6 +91,7 @@ ln -sf "$HERE/fakes/devstate-tablet/ssh" "$BIN/ssh"
 for t in systemctl chown bluetoothctl setpriv omarkable-rmsync omarkable-theme omarkable-display; do
   ln -sf "$HERE/fakes/devstate-tablet/tablet-cmd" "$TBIN/$t"
 done
+ln -sf "$HERE/fakes/devstate-tablet/cp" "$TBIN/cp"
 
 # every bash here with its own major version: macOS's 3.2 and a newer one where installed
 BASHES="" SEEN=""
@@ -200,6 +210,11 @@ for B in $BASHES; do
   has "$TAB/home/omk/Documents/book.epub" "a book"
   has "$TAB/home/omk/Documents/book.sdr/metadata.epub.lua" "page 12"
   has "$TAB/home/omk/Drive/notes.txt" "on the drive"
+  # the exFAT Drive refused the owners after copying: fine, and KOReader still comes after it
+  has "$OUT" "files: Drive: copied"
+  lacks "$OUT" "FAILED"
+  has "$TAB/home/omk/.config/koreader/settings.reader.lua" "return {}"
+  has "$OUT" "files: copied, owned by omk"
   [ ! -e "$TAB/home/omk/.config/koreader/cache" ] && ok || bad "KOReader's cache came back"
   has "$LOG" "chown -R omk:omk $TAB/home/omk/Documents"
   : >"$LOG"
@@ -209,6 +224,13 @@ for B in $BASHES; do
   has "$LOG" "omarkable-display level calm"
   has "$LOG" "omarkable-display color wallpaper on"
   has "$LOG" "omarkable-display size medium"
+  # a profile sets its own refresh level: the saved level goes after it
+  before "$LOG" "omarkable-display profile balanced" "omarkable-display level calm"
+  # a color tick that turns color off or on switches the theme's variant: the theme goes after the ticks
+  before "$LOG" "omarkable-display color bar off" "omarkable-theme set omarkable --variant color"
+  before "$LOG" "omarkable-display color wallpaper on" "omarkable-theme set omarkable --variant color"
+  before "$LOG" "omarkable-display color-apps auto" "omarkable-theme set omarkable --variant color"
+  before "$LOG" "omarkable-theme set omarkable" "omarkable-theme background set 1-paper-wink"
   has "$LOG" "session SWAYSOCK=/run/user/1000/sway-ipc.1000.42.sock"
   has "$OUT" "OMK_CMD_STYLE is mac in the set"
   lacks "$TAB/var/lib/omarkable/state/session.conf" "OMK_CMD_STYLE"
@@ -217,6 +239,25 @@ for B in $BASHES; do
   D restore "${SET2##*/}" --host fake-full --only settings --yes >"$OUT" 2>&1; is "$CASE: settings without a session: exit" "$?" 1
   has "$OUT" "no running session"
   lacks "$LOG" "omarkable-display"
+
+  CASE="bash $V: restore files, one folder really fails"
+  mk_tablet "$TAB" "$A1"; rm -rf "$TAB/home/omk/Documents"; : >"$TAB/home/omk/Documents"; : >"$LOG"
+  D restore first --host fake-full --only files,rmsync --yes >"$OUT" 2>&1; rc=$?
+  [ "$rc" != 0 ] && ok || bad "a failed folder: exit 0"
+  has "$OUT" "files: Documents: FAILED"
+  has "$TAB/home/omk/Drive/notes.txt" "on the drive"
+  has "$TAB/home/omk/.config/koreader/settings.reader.lua" "return {}"
+  has "$OUT" "files: FAILED: Documents"
+  has "$TAB/home/omk/.config/omarkable/rmsync/rmapi.conf" "$TK"
+  mk_tablet "$TAB" "$A1"; : >"$LOG"
+  FAKE_DRIVE_FULL=1 D restore first --host fake-full --only files --yes >"$OUT" 2>&1; rc=$?
+  [ "$rc" != 0 ] && ok || bad "nothing copied onto the Drive: exit 0"
+  has "$OUT" "files: Drive: FAILED"
+  has "$OUT" "No space left on device"
+  [ ! -e "$TAB/home/omk/Drive/notes.txt" ] && ok || bad "the full Drive got the file"
+  has "$TAB/home/omk/Documents/book.epub" "a book"
+  has "$TAB/home/omk/.config/koreader/settings.reader.lua" "return {}"
+  secrets_absent "$OUT"
 
   CASE="bash $V: another adapter"
   mk_tablet "$TAB" "$A2"; : >"$LOG"

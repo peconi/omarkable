@@ -1,0 +1,31 @@
+#!/bin/sh
+# Fake cp for tests/host/test-devstate.sh: the tablet's Drive is exFAT, which keeps no owners or modes.
+# A copy into FAKE_TABLET_ROOT/home/omk/Drive that asks to keep them (-p, -a, --archive, --preserve with
+# more than timestamps) copies the content, then fails the way GNU cp does there. FAKE_DRIVE_FULL=1: every
+# copy into the Drive fails with nothing copied (a real failure). Anything else is the real cp.
+keep=0
+for a in "$@"; do
+  case $a in
+    --preserve=timestamps) ;;
+    --preserve* | --archive) keep=1 ;;
+    --*) ;;
+    -*p* | -*a*) keep=1 ;;
+  esac
+done
+for dst in "$@"; do :; done   # the last argument: the destination
+case $dst in
+  "${FAKE_TABLET_ROOT:?}/home/omk/Drive"*)
+    if [ "${FAKE_DRIVE_FULL:-}" = 1 ]; then
+      echo "cp: error writing '$dst': No space left on device" >&2; exit 1
+    fi
+    if [ "$keep" = 1 ]; then
+      n=$#
+      for a in "$@"; do case $a in -*) ;; *) set -- "$@" "$a" ;; esac; done
+      shift "$n"
+      /bin/cp -R "$@" || exit 1
+      echo "exfat-cp kept no owners: $dst" >>"${FAKE_LOG:?}"
+      echo "cp: failed to preserve ownership for '$dst': Operation not permitted" >&2
+      exit 1
+    fi ;;
+esac
+exec /bin/cp "$@"
