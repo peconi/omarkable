@@ -3614,6 +3614,69 @@ class LockScreenOnTop(unittest.TestCase):
             self.assertIn('for f in "$S"/shims/*; do [ -f "$f" ] && ln -sfn "$f" "/usr/local/bin/$(basename "$f")"', f.read())
         self.assertTrue(os.access(self.SHIM, os.X_OK))
 
+    # --- the lock's first frame before Omarchy Shell's start (the session's start)
+    def bar_start(self, guard_pid=None, mark_after=None, wait=None):
+        """omarkable-bar run once (Omarchy Shell) with a fake tablet profile and quickshell: seconds from
+        its start to quickshell's. guard_pid: the lock's guard file names it; mark_after: the lock's
+        first-frame mark appears after that many seconds."""
+        import time
+        op = os.path.join(self.tmp, "omarchy")
+        os.makedirs(os.path.join(op, "shell"), exist_ok=True)
+        open(os.path.join(op, "shell", "shell.qml"), "w").close()
+        stamp = os.path.join(self.tmp, "qs.started")
+        self.fake("quickshell", '#!/bin/sh\n/usr/bin/python3 -c "import time; print(time.time())" > "%s"\n' % stamp)
+        self.fake("omarkable-shell-profile", "#!/bin/sh\nexit 0\n")
+        guard = os.path.join(self.run_dir, "omarkable-locked")
+        mark = os.path.join(self.run_dir, "omarkable-lock-drawn")
+        for f in (guard, mark, stamp):
+            if os.path.exists(f):
+                os.remove(f)
+        if guard_pid is not None:
+            with open(guard, "w") as f:
+                f.write("%s\n" % guard_pid)
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.run_dir,
+               "OMARCHY_PATH": op, "OMK_SHELL": "omarchy"}
+        if wait is not None:
+            env["OMK_BAR_LOCK_WAIT"] = str(wait)
+        t0 = time.time()
+        p = subprocess.Popen(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-bar")], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if mark_after is not None:
+            time.sleep(mark_after)
+            open(mark, "w").close()
+        p.wait(timeout=60)
+        with open(stamp) as f:
+            return float(f.read()) - t0
+
+    def test_bar_starts_the_shell_after_the_lock_frame(self):
+        live = subprocess.Popen(["sleep", "60"])
+        try:
+            fast = self.bar_start()                                             # no lock: at once
+            self.assertGreaterEqual(self.bar_start(guard_pid=live.pid, mark_after=2.0), 1.9)   # until the frame
+            capped = self.bar_start(guard_pid=live.pid, wait=1)                 # no frame: OMK_BAR_LOCK_WAIT
+            self.assertGreaterEqual(capped, 0.9)
+            self.assertLess(capped, fast + 1.8)
+        finally:
+            live.kill()
+            live.wait()
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertLess(self.bar_start(guard_pid=dead.pid), fast + 0.8)        # a dead lock's guard: at once
+        self.assertLess(fast, 1.5)
+
+    def test_lock_clears_the_frame_mark_and_the_ui_leaves_it(self):
+        mark = os.path.join(self.run_dir, "omarkable-lock-drawn")
+        open(mark, "w").close()
+        foot = ('#!/bin/sh\nif [ -e "%s" ]; then echo "foot mark" >> "%s"; else echo "foot nomark" >> "%s"; fi\n'
+                'echo ok > "$OMK_UI_RESULT_FILE"\n' % (mark, self.log, self.log))
+        self.run_lock(foot=foot)
+        self.assertIn("foot nomark", self.calls())
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-firstrun-ui")) as f:
+            ui = f.read()
+        render = ui[ui.index("    def render(self"):ui.index("    def logo_escape(")]
+        self.assertIn('"omarkable-lock-drawn"', render)
+        self.assertIn('if self.mode == "lock" and not getattr(self, "lock_drawn", False):', render)
+
     # --- the lock
     def fake_status(self, lbin, kind="pin", shell_up=True):
         """The lock's status fakes: the UI (records a status call), the root helper (kind=...), sudo -n,
@@ -3627,7 +3690,7 @@ class LockScreenOnTop(unittest.TestCase):
         self.fake("pgrep", '#!/bin/sh\necho "pgrep $*" >> "%s"\nexit %d\n' % (L, 0 if shell_up else 1))
 
     def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None, kind="pin", shell_up=True,
-                 foot=None, background=False):
+                 foot=None, background=False, uptime=None):
         lbin = os.path.join(self.tmp, "lockbin")
         os.makedirs(lbin, exist_ok=True)
         import shutil
@@ -3676,6 +3739,10 @@ class LockScreenOnTop(unittest.TestCase):
             open(mark, "w").close()
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.run_dir,
                "OMK_STATE_DIR": state, "OMK_SHARE": self.tmp, "OMK_LOCK_WATCH_SECS": "0.2"}
+        if uptime is not None:   # the clock the lock stamps its status with (/proc/uptime on the tablet)
+            env["OMK_UPTIME"] = os.path.join(self.tmp, "uptime")
+            with open(env["OMK_UPTIME"], "w") as f:
+                f.write(uptime)
         if background:
             return subprocess.Popen(["sh", os.path.join(lbin, "omarkable-lock")], env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True), guard, mark
@@ -3728,6 +3795,33 @@ class LockScreenOnTop(unittest.TestCase):
                         calls)
         self.assertNotIn("ui status", calls)
         self.assertTrue(any(c.startswith("foot ") for c in calls), calls)
+
+    def footenv_lock(self, kind):
+        # foot: records the status the lock handed to its window; the first window closes without the PIN
+        # (the loop shows it again), the second takes the PIN
+        n = os.path.join(self.tmp, "foot.n")
+        foot = ('#!/bin/sh\nn=$(cat "%s" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "%s"\n'
+                'echo "footenv $n [$OMK_LOCK_STATUS]" >> "%s"\n'
+                '[ $n -ge 2 ] && echo ok > "$OMK_UI_RESULT_FILE"\nexit 0\n' % (n, n, self.log))
+        r, guard, mark = self.run_lock(kind=kind, foot=foot, uptime="123.45 67.89\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [c for c in self.calls() if c.startswith("footenv ")]
+
+    def test_lock_hands_its_status_to_the_first_window_only(self):
+        # The UI's own second status call (sudo and the root helper's Python again) cost the lock screen
+        # about a second at every start (tablet 2026-12-29): the first window gets the lock's answer, stamped
+        # with the uptime after it came, and asks again itself only after its first frame. A window shown
+        # again asks the helper itself (a failed try since may have changed the wait).
+        self.assertEqual(self.footenv_lock("pin"), ["footenv 1 [kind=pin wait=0 at=123.45]", "footenv 2 []"])
+        self.assertEqual(sum(1 for c in self.calls() if c.endswith("omarkable-firstrun-root status")), 1, self.calls())
+
+    def test_lock_hands_no_status_but_a_pin_or_passphrase(self):
+        # a reset (the UI asks for a new PIN) or no answer: the UI asks the helper itself, as before
+        self.assertEqual(self.footenv_lock("passphrase")[0], "footenv 1 [kind=passphrase wait=0 at=123.45]")
+        for kind in ("reset", "error"):
+            os.remove(self.log)
+            os.remove(os.path.join(self.tmp, "foot.n"))
+            self.assertEqual(self.footenv_lock(kind)[0], "footenv 1 []", kind)
 
     def test_lock_without_a_pin_shows_nothing(self):
         r, guard, mark = self.run_lock(kind="none")

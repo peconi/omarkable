@@ -404,7 +404,7 @@ fi
     slot_files_install "$SRC" /usr/lib/omarkable/full
     [ -f /etc/sudoers.d/20-omarkable-full ] && chmod 0440 /etc/sudoers.d/20-omarkable-full
     if [ -f "$SRC/full/units.env" ]; then
-      OMK_ENABLE_IN_FULL='' OMK_MASK_IN_FULL='' OMK_MASK_GENERATORS='' OMK_USER_MASK_IN_FULL=''
+      OMK_ENABLE_IN_FULL='' OMK_MASK_IN_FULL='' OMK_MASK_GENERATORS='' OMK_USER_MASK_IN_FULL='' OMK_USER_UNMASK_IN_FULL=''
       # shellcheck disable=SC1091
       . "$SRC/full/units.env"
       systemctl daemon-reload
@@ -412,9 +412,14 @@ fi
         [ "$(readlink "/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || { systemctl mask "$u" >/dev/null 2>&1 && log "masked $u"; }
       done
       for g in $OMK_MASK_GENERATORS; do ln -sfn /dev/null "/etc/systemd/system-generators/$g"; done
-      # User units (xdg-document-portal: no FUSE in the kernel), from the next start of the user manager.
+      # User units, from the next start or reload of the user manager.
       for u in $OMK_USER_MASK_IN_FULL; do
         [ "$(readlink "/etc/systemd/user/$u" 2>/dev/null)" = /dev/null ] || { mkdir -p /etc/systemd/user && ln -sfn /dev/null "/etc/systemd/user/$u" && log "masked $u (user units)"; }
+      done
+      # Masks an earlier omarkable made (xdg-document-portal, now started only with FUSE by our drop-in,
+      # whose name is in the user-unit manifest, so step 4b reloads omk's manager): only links to /dev/null.
+      for u in $OMK_USER_UNMASK_IN_FULL; do
+        [ "$(readlink "/etc/systemd/user/$u" 2>/dev/null)" != /dev/null ] || { rm -f "/etc/systemd/user/$u" && log "unmasked $u (user units)"; }
       done
       for u in $OMK_ENABLE_IN_FULL; do
         systemctl is-enabled -q "$u" 2>/dev/null || { systemctl enable "$u" >/dev/null 2>&1 && log "enabled $u"; }

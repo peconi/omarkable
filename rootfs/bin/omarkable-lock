@@ -40,14 +40,24 @@ cd "${HOME:-/}" 2>/dev/null || cd /
 # starting the UI's Python for it: that cost about 1.5 s of the lock screen at every start (the UI's
 # status took 3.5 s while the session's programs start, tablet 2026-12-29). No answer: locked.
 helper=$bin/omarkable-firstrun-root
-if [ "$(id -u)" = 0 ]; then kind=$("$helper" status 2>/dev/null)
+if [ "$(id -u)" = 0 ]; then st=$("$helper" status 2>/dev/null)
 else
-  kind=$(sudo -n ${OMK_STATE_DIR:+"OMK_STATE_DIR=$OMK_STATE_DIR"} \
+  st=$(sudo -n ${OMK_STATE_DIR:+"OMK_STATE_DIR=$OMK_STATE_DIR"} \
     ${OMK_FIRSTRUN_SYSTEM:+"OMK_FIRSTRUN_SYSTEM=$OMK_FIRSTRUN_SYSTEM"} "$helper" status 2>/dev/null)
 fi
-kind=$(printf '%s\n' "$kind" | sed -n 's/^kind=//p' | sed -n 1p)
+# stamped with the uptime AFTER the answer: the window's aged wait is never shorter than the helper's
+{ read -r up _ < "${OMK_UPTIME:-/proc/uptime}"; } 2>/dev/null || up=""
+kind=$(printf '%s\n' "$st" | sed -n 's/^kind=//p' | sed -n 1p)
+wait_s=$(printf '%s\n' "$st" | sed -n 's/^wait=//p' | sed -n 1p)
 [ -n "$kind" ] || kind=error
 [ "$kind" = none ] && exit 0
+# The first window takes this answer (OMK_LOCK_STATUS) instead of asking the helper again before its first
+# frame: about a second of the lock screen at the session's start (tablet 2026-12-29). It asks once right
+# after that frame (a reset by root, the exact wait). Only a PIN or passphrase answer with a wait and a time.
+st=""
+case $kind in pin|passphrase)
+  case $wait_s in ''|*[!0-9]*) ;; *) [ -n "$up" ] && st="kind=$kind wait=$wait_s at=$up" ;; esac ;;
+esac
 
 exec 9>"$run/omarkable-lock.lock"
 if ! flock -n 9; then
@@ -94,6 +104,7 @@ termed=0
 gone() { termed=1; swaymsg -t get_version >/dev/null 2>&1 || exit 0; }
 trap 'gone' INT TERM HUP
 
+rm -f "$run/omarkable-lock-drawn"   # this lock's first frame is still to come (omarkable-bar waits for it)
 echo "$$" > "$guard"
 # Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
 # live lock; this covers a lock that comes up before the daemon).
@@ -155,8 +166,9 @@ tries=0
 while :; do
   rm -f "$result"
   cover_off
-  OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
+  OMK_LOCK_STATUS=$st OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
     -T "omarkable locked" -- "$ui" lock 9>&-
+  st=""   # a window shown again asks the helper itself: a try since may have changed the wait
   [ -s "$result" ] && { pin_ok=1; break; }
   [ "$termed" = 1 ] && ! swaymsg -t get_version >/dev/null 2>&1 && exit 0
   # The window closed or crashed without the PIN: show it again.

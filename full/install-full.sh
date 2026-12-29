@@ -193,10 +193,15 @@ OMK_MASK_IN_FULL="sleep.target suspend.target hibernate.target hybrid-sleep.targ
 OMK_DEFAULT_ZONE=${OMK_DEFAULT_ZONE:-America/New_York}
 OMK_MASK_GENERATORS="systemd-gpt-auto-generator systemd-hibernate-resume-generator"
 # User units masked for every user (links of our own in /etc/systemd/user; upstream's unit files stay
-# as they ship): xdg-document-portal needs FUSE (/dev/fuse), which neither reMarkable's kernel nor
-# omarkable's has, so it failed at every start. xdg-desktop-portal and the apps work without it (the
-# file chooser hands out real paths). Unmask it once the kernel has FUSE (docs/app-integration.md).
-OMK_USER_MASK_IN_FULL="xdg-document-portal.service"
+# as they ship). None today.
+OMK_USER_MASK_IN_FULL=""
+# User units an earlier omarkable masked that are no longer masked: our mask link (to /dev/null) goes,
+# an owner's own unit file of that name stays. xdg-document-portal needs FUSE (/dev/fuse), which
+# reMarkable's kernel and omarkable's before omk6 lack; our drop-in in the overlay
+# (etc/systemd/user/xdg-document-portal.service.d/omarkable-fuse.conf, ConditionPathExists=/dev/fuse)
+# lets D-Bus start it where the running kernel has FUSE and skips it, with no failed unit, where it has
+# none (docs/app-integration.md).
+OMK_USER_UNMASK_IN_FULL="xdg-document-portal.service"
 OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
 
 cmd=plan; execute=0; plan_id_given=${OMK_FULL_PLAN_ID:-}; confirm_given=${OMK_FULL_CONFIRM:-}; backup_arg=; auto_update_decision=
@@ -866,9 +871,13 @@ do_system_config_device() {   # target dev: machine-id, time zone, fstab
 }
 # The device-independent part: also what a base image holds (base-image, on a build host): an
 # empty machine-id (the tablet writes one), UTC until the tablet sets its zone, no fstab yet.
-do_user_masks() {   # target: each of OMK_USER_MASK_IN_FULL linked to /dev/null in /etc/systemd/user
+do_user_masks() {   # target: each of OMK_USER_MASK_IN_FULL linked to /dev/null in /etc/systemd/user,
+  # the mask links of OMK_USER_UNMASK_IN_FULL removed (only links to /dev/null: never an owner's file)
   mkdir -p "$1/etc/systemd/user" || return 1
   for _um in $OMK_USER_MASK_IN_FULL; do ln -sfn /dev/null "$1/etc/systemd/user/$_um" || return 1; done
+  for _um in ${OMK_USER_UNMASK_IN_FULL:-}; do
+    [ "$(readlink "$1/etc/systemd/user/$_um" 2>/dev/null)" != /dev/null ] || rm -f "$1/etc/systemd/user/$_um" || return 1
+  done
 }
 
 do_system_config_base() {   # target

@@ -1200,6 +1200,38 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("Traceback", p.stderr)
         self.assertEqual(p.returncode, 141)
 
+    def test_session_start_waits_before_loading(self):
+        """background --session (the session's start) waits OMK_RMSYNC_SESSION_DELAY seconds before it
+        loads its modules (urllib.request among them) and the venv's Python: about 2 s of CPU that came
+        at the session's busiest moment, while the lock screen comes up. It still waits once, logs and
+        skips as before."""
+        t = Path(tempfile.mkdtemp(prefix="omk-rmsync-test-"))
+        try:
+            env = dict(os.environ, HOME=str(t), XDG_CONFIG_HOME=str(t / ".config"), XDG_CACHE_HOME=str(t / ".cache"),
+                       XDG_STATE_HOME=str(t / ".local/state"), XDG_DATA_HOME=str(t / ".local/share"),
+                       OMK_RMSYNC_DIR=str(t / "reMarkable"), OMK_RMSYNC_VENV="/nonexistent", OMK_RMSYNC_NICE="0",
+                       OMK_RMSYNC_AUTOSYNC="0", OMK_RMSYNC_SESSION_DELAY="3")
+            env.pop("OMK_RMSYNC_IN_VENV", None)
+            t0 = time.monotonic()
+            p = subprocess.Popen([sys.executable, "-X", "importtime", str(CLI), "background", "--session"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            first = None
+            for line in p.stderr:
+                if first is None and "urllib.request" in line:
+                    first = time.monotonic() - t0
+            out = p.stdout.read()
+            rc = p.wait(timeout=60)
+            total = time.monotonic() - t0
+            self.assertEqual((rc, out), (0, ""))
+            self.assertIsNotNone(first, "no import of urllib.request seen: the check would pass on nothing")
+            self.assertGreaterEqual(first, 2.7, "the modules were loaded before the wait")
+            self.assertLess(total, 5.5, "waited twice")
+            log = (t / ".local/state/omarkable/rmsync/background.log").read_text()
+            self.assertIn("background --session", log)
+            self.assertIn("skipped: not paired", log)
+        finally:
+            shutil.rmtree(t, ignore_errors=True)
+
     def test_desktop_entry(self):
         text = (HERE.parent / "org.omarkable.rmsync.desktop").read_text()
         self.assertIn("Exec=omarkable-rmsync open", text)

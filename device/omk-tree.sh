@@ -75,7 +75,7 @@ if [ "$FULL" = 1 ]; then
   cp "$REPO"/full/lib/* "$STAGE/full/lib/"
   cp "$REPO/full/install-full.sh" "$REPO/full/kernel-pin.env" "$STAGE/full/"
   # The installer's unit lists, so the running root gets the same enables and masks as a new slot.
-  grep -E '^OMK_(ENABLE_IN_FULL|MASK_IN_FULL|MASK_GENERATORS|USER_MASK_IN_FULL)="' "$REPO/full/install-full.sh" > "$STAGE/full/units.env"
+  grep -E '^OMK_(ENABLE_IN_FULL|MASK_IN_FULL|MASK_GENERATORS|USER_MASK_IN_FULL|USER_UNMASK_IN_FULL)="' "$REPO/full/install-full.sh" > "$STAGE/full/units.env"
 fi
 # The version this tree builds (tools/version.sh: vTRAIN.N-SHA7, -dirty with uncommitted changes) as
 # the root's VERSION file, the one source fastfetch, omarkable-version and /etc/os-release read.

@@ -715,8 +715,17 @@ eq "omk-tree.sh prints the version it wrote" "$out" "v1.0.9-abcdef0"
 for f in share/setup-chroot.sh share/VERSION share/bin/omarkable-update share/apps device/omk-apply.sh full/overlay full/install-full.sh full/kernel-pin.env full/units.env share/.omk-sync; do
   [ -e "$W/tree/$f" ] && ok "omk-tree.sh lays out $f" || bad "omk-tree.sh lays out $f"
 done
-infile "the tree's unit lists carry the user masks (xdg-document-portal: no FUSE)" 'OMK_USER_MASK_IN_FULL="xdg-document-portal.service"' "$W/tree/full/units.env"
+infile "the tree's unit lists carry the user masks" 'OMK_USER_MASK_IN_FULL="' "$W/tree/full/units.env"
 infile "omk-apply masks the user units of the tree's lists" 'ln -sfn /dev/null "/etc/systemd/user/$u"' "$REPO/device/omk-apply.sh"
+# xdg-document-portal: no longer masked for every kernel (our drop-in needs /dev/fuse); the apply takes an
+# earlier omarkable's mask link away, and the drop-in's name is in the user-unit manifest, so omk's manager reloads.
+infile "the tree's unit lists name the user units to unmask (xdg-document-portal)" 'OMK_USER_UNMASK_IN_FULL="xdg-document-portal.service"' "$W/tree/full/units.env"
+hasnt "the tree's unit lists no longer mask xdg-document-portal" "$(grep '^OMK_USER_MASK_IN_FULL=' "$W/tree/full/units.env")" "xdg-document-portal"
+infile "omk-apply removes only a mask link (to /dev/null) of the unmask list" '[ "$(readlink "/etc/systemd/user/$u" 2>/dev/null)" != /dev/null ] || { rm -f "/etc/systemd/user/$u" && log "unmasked $u (user units)"; }' "$REPO/device/omk-apply.sh"
+[ -f "$W/tree/full/overlay/etc/systemd/user/xdg-document-portal.service.d/omarkable-fuse.conf" ] && ok "the tree carries the document portal's FUSE drop-in" || bad "the tree carries the document portal's FUSE drop-in"
+DPR=$W/dproot; rm -rf "$DPR"; mkdir -p "$DPR/etc/systemd/user/xdg-document-portal.service.d"
+cp "$REPO/full/overlay/etc/systemd/user/xdg-document-portal.service.d/omarkable-fuse.conf" "$DPR/etc/systemd/user/xdg-document-portal.service.d/" 2>/dev/null
+infile "the drop-in is in the user-unit manifest (a changed manifest reloads omk's manager)" "etc/systemd/user/xdg-document-portal.service.d/omarkable-fuse.conf " <(bash "$REPO/device/omk-apply.sh" _units-manifest "$DPR")
 bash "$REPO/device/omk-tree.sh" "$SRC" "$W/tree" >/dev/null 2>&1; rc=$?
 eq "omk-tree.sh refuses a stage that is not empty" "$rc" 1
 rm -rf "$W/tree2"; bash "$REPO/device/omk-tree.sh" "$SRC" "$W/tree2" --version v1.0.9-abcdef0 >/dev/null

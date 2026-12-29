@@ -447,15 +447,42 @@ def brand_role(role):
     return _ROLES[role]
 
 
+_BRAND = []
+
+
+def brand_module():
+    """omarkable-brand's own code (HERE/omarkable-brand), loaded once into this process with
+    OMK_BRANDING_DIR=BRAND: the answers of running it, without a Python start per question (about
+    0.2 s each on the tablet; every session start's `install` asked five times while the lock screen
+    came up). Compiled from the file, so no __pycache__ is written next to it."""
+    if not _BRAND:
+        import types
+        path = os.path.join(HERE, "omarkable-brand")
+        with open(path, encoding="utf-8") as f:
+            code = compile(f.read(), path, "exec")
+        mod = types.ModuleType("omarkable_brand")
+        mod.__file__ = path
+        exec(code, mod.__dict__)
+        mod.B = BRAND
+        _BRAND.append(mod)
+    return _BRAND[0]
+
+
 def _brand_role(role):
-    env = dict(os.environ, OMK_BRANDING_DIR=BRAND, OMK_BRAND_PLAIN="1")
+    """`omarkable-brand file ROLE` with OMK_BRAND_PLAIN=1 (the branding file itself, never a theme's
+    drawn copy), in this process."""
+    plain = os.environ.get("OMK_BRAND_PLAIN")
+    os.environ["OMK_BRAND_PLAIN"] = "1"
     try:
-        r = subprocess.run([os.path.join(HERE, "omarkable-brand"), "file", role], capture_output=True,
-                           text=True, timeout=10, env=env)
-        p = r.stdout.strip()
-        return p if r.returncode == 0 and os.path.isfile(p) else None
-    except (OSError, subprocess.SubprocessError):
+        p = brand_module().role_path(role)
+        return p if p and os.path.isfile(p) else None
+    except Exception:   # what the old subprocess turned into a failed run: no file
         return None
+    finally:
+        if plain is None:
+            os.environ.pop("OMK_BRAND_PLAIN", None)
+        else:
+            os.environ["OMK_BRAND_PLAIN"] = plain
 
 
 def data_uri(path):
@@ -509,10 +536,9 @@ def brand_style():
     """The branding style id (omarkable-brand style): the art is drawn from that style's files."""
     if not _STYLE:
         try:
-            r = subprocess.run([os.path.join(HERE, "omarkable-brand"), "style"], capture_output=True, text=True,
-                               timeout=10, env=dict(os.environ, OMK_BRANDING_DIR=BRAND))
-            _STYLE.append(re.sub(r"[^a-z0-9_-]", "", r.stdout.strip()) or "default")
-        except (OSError, subprocess.SubprocessError):
+            m = brand_module()   # `omarkable-brand style`, in this process
+            _STYLE.append(re.sub(r"[^a-z0-9_-]", "", str(m.chosen(*m.load()))) or "default")
+        except Exception:
             _STYLE.append("default")
     return _STYLE[0]
 

@@ -54,6 +54,21 @@ rmapi's tree cache and downloaded .rmdoc files in ~/.cache/omarkable/rmsync/, th
 """
 from __future__ import annotations
 
+import os
+import sys
+import time
+
+# background --session (the session's start, autostart.conf) waits first for Wi-Fi and the session to
+# settle. That wait comes before the imports below and the venv's Python, which cost about 2 s of CPU
+# on the tablet at the session's busiest moment (the lock screen coming up); then background_run
+# finds the delay used up (0), so the run waits once. A bad value is left for background_run to report.
+if sys.argv[1:] == ["background", "--session"] and os.environ.get("OMK_RMSYNC_IN_VENV") != "1":
+    try:
+        time.sleep(int(os.environ.get("OMK_RMSYNC_SESSION_DELAY", "90")))
+        os.environ["OMK_RMSYNC_SESSION_DELAY"] = "0"
+    except ValueError:
+        pass
+
 import argparse
 import base64
 import contextlib
@@ -63,14 +78,11 @@ import gzip
 import hashlib
 import io
 import json
-import os
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request

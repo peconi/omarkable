@@ -70,12 +70,34 @@ shell_kind() {
   echo "$want"
 }
 
+# The PIN lock screen first. At the session's start the lock comes up while this starts Omarchy Shell,
+# whose start (Qt Quick loading its QML on the CPU) right before the lock's first frame held that frame
+# back by about 3 s (tablet, 2026-12-29: quickshell at 15.2 s after the kernel, the frame at 18.3 s
+# instead of about 15.5). While a live lock (its guard file names a running process) has not drawn its
+# first frame yet (omarkable-firstrun-ui leaves omarkable-lock-drawn), wait for that frame: at most
+# OMK_BAR_LOCK_WAIT seconds (10).
+wait_lock_frame() {
+  local guard=$RUN/omarkable-locked mark=$RUN/omarkable-lock-drawn n=0 max=${OMK_BAR_LOCK_WAIT:-10} pid
+  case $max in '' | *[!0-9]*) max=10 ;; esac
+  max=$((max * 5))
+  while [ "$n" -lt "$max" ] && [ ! -e "$mark" ] && [ -s "$guard" ]; do
+    pid=; read -r pid < "$guard"
+    case $pid in '' | *[!0-9]*) break ;; esac
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+    n=$((n + 1))
+  done
+  [ "$n" = 0 ] || log "Omarchy Shell waited $((n / 5)) s for the lock screen's first frame"
+  return 0
+}
+
 # Omarchy Shell the way upstream's omarchy-launch-shell starts it (same environment: jemalloc limits,
 # no file watcher, no reload popup, no crash dialog), minus its Hyprland-only parts (startup cover,
 # hyprctl liveness check): this supervisor restarts it instead. Qt Quick draws on the CPU (no GPU in
 # light mode), with Omamobile's frame-callback timeout (Qt Wayland's 100 ms default wakes the renderer).
 run_omarchy() {
   omarkable-shell-profile --quiet >> "$(logdir)/bar.log" 2>&1 || log "tablet profile not applied"
+  wait_lock_frame
   export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
   export QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_WAYLAND_FRAME_CALLBACK_TIMEOUT=5000
   unset QSG_RHI_BACKEND

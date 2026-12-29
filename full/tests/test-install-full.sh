@@ -933,11 +933,31 @@ shas_ok=1
 for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MODULES_SHA256 OMK_KERNEL_SHA256SUMS_SHA256; do
   pv "$k" | grep -Eqx '[0-9a-f]{64}' || shas_ok=0
 done
-if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_TAG)" = v6.12.49-omk5 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
+if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_TAG)" = v6.12.49-omk6 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
    && [ "$(pv OMK_KERNEL_RELEASE)" = "$KREL" ] && [ "$(pv OMK_KERNEL_STOCK_RELEASE)" = "$SREL" ] && [ "$(pv OMK_KERNEL_FITIMAGE_BYTES)" -gt 1000000 ] \
    && ! (cd "$full/.." && git ls-files 2>/dev/null | grep -Eq '(^|/)fitImage[^/]*$|\.ko(\.zst|\.xz|\.gz)?$|modules-.*\.tar\.gz$'); then
-  ok "kernel pin: v6.12.49-omk5 of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
+  ok "kernel pin: v6.12.49-omk6 of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
 else bad "kernel pin or tracked kernel files"; fi
+
+# 63b. the pin's sums are the release of omarkable-kernel docs/build-log.md build 7: omk6 built on the native
+#      arm64 build host with GCC 16.1.1 (the owner's choice: the newer compiler; the GCC-13 build is the tested
+#      alternative), the release's SHA256SUMS by its own sha256; docs/full-mode.md names the pinned files by the same prefixes
+rc_ok=1
+for kv in OMK_KERNEL_COMMIT=f207a3e33d09f6e4863082f5571a38d0897735e6 \
+  OMK_KERNEL_FITIMAGE_SHA256=686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6 OMK_KERNEL_FITIMAGE_BYTES=14001632 \
+  OMK_KERNEL_GPU_FITIMAGE_SHA256=fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090 OMK_KERNEL_GPU_FITIMAGE_BYTES=14000280 \
+  OMK_KERNEL_MODULES_SHA256=4f3ec0f389b0c954f1d9049b69c806581a6766853a096a12b118934f1f5983f6 OMK_KERNEL_MODULES_BYTES=3895350 \
+  OMK_KERNEL_SHA256SUMS_SHA256=63e83dfe9778e9e58be262d45c5654ac87a2ebe8e2e4d974fb9fe6bfcb376867; do
+  [ "$(pv "${kv%%=*}")" = "${kv#*=}" ] || { rc_ok=0; echo "     | pin ${kv%%=*}=$(pv "${kv%%=*}"), want ${kv#*=}"; }
+done
+fm=$full/../docs/full-mode.md
+for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MODULES_SHA256; do
+  pre=$(pv "$k" | cut -c1-8)
+  grep -q "\`$pre\.\.\.\`" "$fm" || { rc_ok=0; echo "     | docs/full-mode.md does not name $k by its prefix $pre..."; }
+done
+if [ "$rc_ok" = 1 ]; then
+  ok "kernel pin: the sums of the GCC-16 omk6 release (SHA256SUMS 63e83dfe...), named the same in docs/full-mode.md"
+else bad "kernel pin sums are not the omk6 release's, or docs/full-mode.md names other files"; fi
 
 # ---------------------------------------------------------------- the GPU kernel (omarkable-gpu)
 # The same kernel and modules as omarkable, started with the device trees that enable the Vivante
@@ -1397,15 +1417,33 @@ else printf 'calls:\n%s\n' "$(cat "$ot.calls" 2>/dev/null)" >> "$ot.out"; bad "d
 printf 'broken' > "$ot/var/lib/pacman/local/util-1/mtree"; rm -f "$ot.calls"; ro; r1=$?
 if [ "$r1" = 1 ] && grep -q 'could not be read' "$ot.out"; then ok "do_restore_owners: an unreadable package record stops prepare"; else bad "do_restore_owners with a broken mtree (rc=$r1)" "$ot.out"; fi
 
-# xdg-document-portal fails at every start without FUSE (no /dev/fuse in either kernel): full mode masks it
-# for every user with a link of its own in /etc/systemd/user, never by changing upstream's unit file.
-ut=$work/usermask; rm -rf "$ut"; mkdir -p "$ut/usr/lib/systemd/user"
+# xdg-document-portal needs FUSE (/dev/fuse): reMarkable's kernel and omarkable's before omk6 have none, so it
+# failed at every start. It is no longer masked for every user: our own drop-in starts it only where /dev/fuse
+# exists (omk6 and later), so D-Bus activation works there and is refused at once, with no failed unit, on
+# omk5. A root an earlier omarkable masked loses that mask link (ours: a link to /dev/null); an owner's own
+# unit file of that name stays. Upstream's unit file is never changed.
+ut=$work/usermask; rm -rf "$ut"; mkdir -p "$ut/usr/lib/systemd/user" "$ut/etc/systemd/user"
 echo upstream > "$ut/usr/lib/systemd/user/xdg-document-portal.service"
-( eval "$(sed -n '/^OMK_USER_MASK_IN_FULL=/p; /^do_user_masks()/,/^}/p' "$full/install-full.sh")"; do_user_masks "$ut" && do_user_masks "$ut" ) > "$ut.out" 2>&1; r0=$?
-if [ "$r0" = 0 ] && [ "$(readlink "$ut/etc/systemd/user/xdg-document-portal.service")" = /dev/null ] &&
+ln -s /dev/null "$ut/etc/systemd/user/xdg-document-portal.service"
+( eval "$(sed -n '/^OMK_USER_MASK_IN_FULL=/p; /^OMK_USER_UNMASK_IN_FULL=/p; /^do_user_masks()/,/^}/p' "$full/install-full.sh")"; do_user_masks "$ut" && do_user_masks "$ut" ) > "$ut.out" 2>&1; r0=$?
+if [ "$r0" = 0 ] && [ ! -e "$ut/etc/systemd/user/xdg-document-portal.service" ] && [ ! -L "$ut/etc/systemd/user/xdg-document-portal.service" ] &&
   [ "$(cat "$ut/usr/lib/systemd/user/xdg-document-portal.service")" = upstream ]; then
-  ok "do_user_masks: xdg-document-portal masked for users (a link in /etc/systemd/user, upstream's unit untouched, a rerun changes nothing)"
-else bad "do_user_masks (rc=$r0)" "$ut.out"; fi
+  ok "do_user_masks: an earlier omarkable's mask link of xdg-document-portal goes (upstream's unit untouched, a rerun changes nothing)"
+else bad "do_user_masks leaves xdg-document-portal masked (rc=$r0)" "$ut.out"; fi
+echo '[Service]' > "$ut/etc/systemd/user/xdg-document-portal.service"
+( eval "$(sed -n '/^OMK_USER_MASK_IN_FULL=/p; /^OMK_USER_UNMASK_IN_FULL=/p; /^do_user_masks()/,/^}/p' "$full/install-full.sh")"; do_user_masks "$ut" ) > "$ut.out" 2>&1; r0=$?
+if [ "$r0" = 0 ] && [ "$(cat "$ut/etc/systemd/user/xdg-document-portal.service")" = '[Service]' ]; then
+  ok "do_user_masks: an owner's own xdg-document-portal.service in /etc/systemd/user stays"
+else bad "do_user_masks removed an owner's own unit file (rc=$r0)" "$ut.out"; fi
+case " $(sed -n 's/^OMK_USER_MASK_IN_FULL="\(.*\)"$/\1/p' "$full/install-full.sh") " in
+  *" xdg-document-portal.service "*) bad "OMK_USER_MASK_IN_FULL still masks xdg-document-portal.service for every kernel" ;;
+  *) ok "xdg-document-portal.service is not masked for every kernel" ;;
+esac
+dp=$full/overlay/etc/systemd/user/xdg-document-portal.service.d/omarkable-fuse.conf
+if [ -f "$dp" ] && sed -n '/^\[Unit\]$/,/^\[/p' "$dp" | grep -qx 'ConditionPathExists=/dev/fuse' &&
+  [ "$(grep -Ecv '^(#.*|\[Unit\]|ConditionPathExists=/dev/fuse)?$' "$dp")" = 0 ]; then
+  ok "our drop-in starts xdg-document-portal only with FUSE (ConditionPathExists=/dev/fuse in [Unit], nothing else)"
+else bad "no drop-in with ConditionPathExists=/dev/fuse for xdg-document-portal ($dp)"; fi
 if sed -n '/^do_system_config_base()/,/^}/p' "$full/install-full.sh" | grep -q 'do_user_masks "$t"'; then ok "the system config (slot and base image) runs do_user_masks"
 else bad "the system config never runs do_user_masks"; fi
 

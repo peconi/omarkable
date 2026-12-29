@@ -15,6 +15,8 @@ on the 2160x1620 scale-2 output, measured on the tablet) and a smaller one, and 
     PIN first, no secret drawn; the root helper's pin command itself (crypt stubbed)
   - the lock screen's Forgot PIN? button and its two lines; a PIN reset by root (omarkable pin reset):
     the lock asks for a new PIN at once and that is the unlock; the root helper's reset and restore
+  - the lock logo's cache: an update that installs the same artwork anew (new mtime) keeps it, new
+    artwork is decoded again
 Host only (python3 3.9+ with zoneinfo and a tz database). Exit 0 when every check passed.
   device/tests/test-firstrun-screens.py [--show STEP]   (--show prints that screen as text)
 """
@@ -327,6 +329,7 @@ def look(a):
 
 
 real_helper = fui.root_helper
+real_boottime = getattr(fui, "boottime", None)
 # Change: current PIN, new one twice, saved alone; no other step on the way
 a, fake = pin_app("pin", "pin")
 steps = [a.step]
@@ -519,6 +522,81 @@ class ResetRoot(FakeRoot):
             self.calls.append((cmd, data))
             return 5, {"result": "reset"}, ""
         return FakeRoot.__call__(self, cmd, data)
+
+
+# The lock screen's first window takes omarkable-lock's own status (OMK_LOCK_STATUS: kind, wait, the uptime it
+# came at) instead of a second helper call before its first frame (tablet 2026-12-29: about a second of every
+# lock screen at the session's start). The wait stays exact: aged by the time since the lock asked, never
+# shorter. Right after the first frame the UI asks the helper once (a reset by root, the exact wait); anything
+# but a fresh pin or passphrase answer makes it ask at the start, as before.
+class WaitRoot(FakeRoot):
+    def __init__(self, kind, wait="0"):
+        FakeRoot.__init__(self, kind)
+        self.wait = wait
+
+    def __call__(self, cmd, data=""):
+        if cmd == "status":
+            self.calls.append((cmd, data))
+            return 0, {"kind": self.kind, "wait": self.wait}, ""
+        return FakeRoot.__call__(self, cmd, data)
+
+
+def passed_app(status, kind="pin", wait="0", now=100.0):
+    fake = WaitRoot(kind, wait)
+    fui.root_helper = fake
+    fui.boottime = lambda: now
+    if status is None:
+        os.environ.pop("OMK_LOCK_STATUS", None)
+    else:
+        os.environ["OMK_LOCK_STATUS"] = status
+    a = fui.App("lock")
+    a.render = lambda *_a, **_k: None
+    a.start()
+    return a, fake
+
+
+ps_bad = []
+a, fake = passed_app("kind=pin wait=0 at=99.0")
+if fake.calls or a.step != "lock" or a.kind != "pin" or a.wait_until or "OMK_LOCK_STATUS" in os.environ:
+    ps_bad.append("fresh pin status: calls %s step %s kind %s wait %s" % (fake.calls, a.step, a.kind, a.wait_until))
+a, fake = passed_app("kind=passphrase wait=30 at=95.0")
+left = a.wait_until - fui.time.monotonic() if a.wait_until else 0
+if fake.calls or a.kind != "passphrase" or not 24.5 <= left <= 25.5:
+    ps_bad.append("wait 30 asked 5 s ago: calls %s kind %s left %.1f (want 25)" % (fake.calls, a.kind, left))
+a, fake = passed_app("kind=pin wait=30 at=99.4")
+left = a.wait_until - fui.time.monotonic() if a.wait_until else 0
+if not 29.5 <= left <= 30.5:
+    ps_bad.append("wait 30 asked 0.6 s ago: left %.1f (want 30: rounded up, never shorter)" % left)
+for st in (None, "", "kind=pin wait=0 at=60.0", "kind=pin wait=0 at=101.0", "kind=pin wait=x at=99.0",
+           "kind=pin at=99.0", "kind=pin wait=0", "kind=reset wait=0 at=99.0", "kind=none wait=0 at=99.0",
+           "kind=error wait=0 at=99.0", "kind=pin wait=-3 at=99.0"):
+    a, fake = passed_app(st, wait="12")
+    left = a.wait_until - fui.time.monotonic() if a.wait_until else 0
+    if [c[0] for c in fake.calls] != ["status"] or not 11.5 <= left <= 12.5:
+        ps_bad.append("%r: calls %s left %.1f (want the helper's status at the start, wait 12)" % (st, fake.calls, left))
+# after the first frame: one status call, which takes a reset by root and the exact wait
+a, fake = passed_app("kind=pin wait=0 at=99.0", kind="reset")
+a.poll()
+if [c[0] for c in fake.calls] != ["status"] or not a.reset or a.step != "pin":
+    ps_bad.append("reset after the lock asked: calls %s reset %s step %s" % (fake.calls, a.reset, a.step))
+a, fake = passed_app("kind=pin wait=0 at=99.0", wait="40")
+a.poll()
+left = a.wait_until - fui.time.monotonic() if a.wait_until else 0
+if [c[0] for c in fake.calls] != ["status"] or not 39.5 <= left <= 40.5:
+    ps_bad.append("exact wait after the first frame: calls %s left %.1f (want 40)" % (fake.calls, left))
+a, fake = passed_app("kind=pin wait=5 at=99.0", wait="0")
+a.poll()
+if a.wait_until or a.msg:
+    ps_bad.append("wait over by the recheck: wait_until %s msg %r" % (a.wait_until, a.msg))
+a.poll()
+if len(fake.calls) != 1:
+    ps_bad.append("the recheck runs once: %d status calls" % len(fake.calls))
+os.environ.pop("OMK_LOCK_STATUS", None)
+fui.boottime = real_boottime
+if ps_bad:
+    bad("lock's first window and the lock's own status: " + "; ".join(ps_bad))
+else:
+    ok("lock: the first window takes the lock's status (aged wait, never shorter), asks once after its first frame")
 
 
 def reset_app(kind):
@@ -733,4 +811,52 @@ if row and 'button("Tour"' in gen and ("Settings, General, %s, Tour" % row) in l
     ok("the last tour page names Settings, General, %s, Tour (where the button is)" % row)
 else:
     bad("the last tour page's way back to the tour: row %r, in General: %s, page text %r" % (row, 'button("Tour"' in gen, last[-160:]))
+
+# The lock screen's logo cache outlives an update that leaves the artwork as it was. Every update
+# (omk-apply, omarkable update, omk-sync) installs the branding anew, so the PNG gets a new mtime and
+# inode with the same bytes; a cache keyed on the mtime decoded the logo again at the first lock
+# after every update, about 2.6 s on the tablet before the lock screen's first frame (2026-12-29).
+# New bytes still decode again. ink_rows is stubbed (no libpng needed here) and counts the decodes.
+lt = tempfile.mkdtemp(prefix="omk-fr-logo.")
+atexit.register(shutil.rmtree, lt, True)
+png = os.path.join(lt, "branding", "lockscreen-2160x1620.png")
+os.makedirs(os.path.dirname(png))
+decodes = []
+
+
+def fake_ink(path, accent=False):
+    with open(path, "rb") as f:
+        decodes.append(f.read())
+    return [b"\x01\x00" * 8, b"\x00\x01" * 8] * 8
+
+
+def install(data, mtime):  # as an update installs it: a new file renamed over the old one
+    with open(png + ".new", "wb") as f:
+        f.write(data)
+    os.utime(png + ".new", (mtime, mtime))
+    os.rename(png + ".new", png)
+
+
+def fit_logo():
+    lg = fui.Logo()
+    lg.cache = os.path.join(lt, "cache")
+    return lg.fit(64, 32)
+
+
+logo_saved = (fui.logo_path, fui.theme_accent, fui.ink_rows)
+fui.logo_path, fui.theme_accent, fui.ink_rows = (lambda **_: png), (lambda: None), fake_ink
+try:
+    install(b"artwork one", 1798548389)
+    first = fit_logo()
+    install(b"artwork one", 1798548803)   # the same artwork, installed again by an update
+    again = fit_logo()
+    install(b"artwork two", 1798548803)   # new artwork, same mtime as before
+    other = fit_logo()
+finally:
+    fui.logo_path, fui.theme_accent, fui.ink_rows = logo_saved
+if first and again == first and len(decodes) == 2 and decodes[1] == b"artwork two" and other:
+    ok("lock logo: an update that installs the same artwork anew keeps the cached image (decoded once); "
+       "new artwork is decoded again")
+else:
+    bad("lock logo cache: %d decodes %r, same image after the update %s" % (len(decodes), decodes, again == first))
 sys.exit(failed)

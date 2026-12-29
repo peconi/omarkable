@@ -20,7 +20,8 @@ E-ink rules: no animation, black on white, and only the cells that change are wr
 whole-screen redraw happens only when the layout changes). Touch and the pen arrive as mouse clicks
 (SGR mouse reporting), so every key on screen is a large box. The logo is the branding style's
 landscape lock screen (styles.json role lockscreen_landscape) as a sixel image, decoded with the system
-libpng and cached per size.
+libpng and cached per size and per artwork (its bytes, so an update that installs the same artwork
+keeps the cache).
 
 Preselected answers: what session.conf already says, else the reMarkable's own keyboard settings
 (state/remarkable.env: RM_INPUT_FLAVOR=Apple means Mac style, RM_INPUT_LOCALE picks the layout; the
@@ -29,6 +30,7 @@ The time zone starts at the system's (/etc/localtime, OMK_TIMEZONE), America/New
 """
 import ctypes
 import fcntl
+import hashlib
 import os
 import re
 import select
@@ -246,6 +248,31 @@ def root_helper(cmd, data=""):
         return None, {}, str(e)
     kv = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
     return p.returncode, kv, p.stderr.strip()
+
+
+def boottime():
+    """The uptime omarkable-lock stamps its status with (/proc/uptime, CLOCK_BOOTTIME); None where missing."""
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def passed_status():
+    """omarkable-lock's own status for its first window (OMK_LOCK_STATUS: kind, wait, the uptime after the
+    answer): (kind, wait now) or None (then the UI asks the helper itself). The wait is aged by the time
+    since and rounded up, so never shorter than the helper's; only a fresh pin or passphrase answer counts."""
+    kv = dict(p.split("=", 1) for p in os.environ.pop("OMK_LOCK_STATUS", "").split() if "=" in p)
+    now = boottime()
+    try:
+        wait, at = int(kv["wait"]), float(kv["at"])
+    except (KeyError, ValueError):
+        return None
+    if kv.get("kind") not in ("pin", "passphrase") or wait < 0 or now is None or not 0.0 <= now - at <= 30.0:
+        return None
+    left = wait - (now - at)
+    return kv["kind"], max(0, int(left) + (1 if left > int(left) else 0))
 
 
 def read_conf():
@@ -500,9 +527,18 @@ class Logo:
         """(sixel bytes, width px, height px) for the largest copy that fits, or None."""
         if self.failed or max_w < 16 or max_h < 16:
             return None
-        st = os.stat(self.path)
+        # Keyed on the artwork's bytes, not its mtime: every update installs the branding anew (a new
+        # mtime, the same bytes), and an mtime key decoded the logo again at the first lock after each
+        # one, about 2.6 s before the lock screen's first frame on the tablet. Hashing it takes ~1 ms.
+        try:
+            with open(self.path, "rb") as f:
+                art = f.read()
+        except OSError as e:
+            print("omarkable-firstrun-ui: logo: %s" % e, file=sys.stderr)
+            self.failed = True
+            return None
         tag = re.sub(r"[^A-Za-z0-9]+", "_", os.path.relpath(self.path, "/"))[-48:]
-        key = "logo-%s-%d-%d-%dx%d%s.six" % (tag, int(st.st_mtime), st.st_size, max_w, max_h,
+        key = "logo-%s-%s-%d-%dx%d%s.six" % (tag, hashlib.sha256(art).hexdigest()[:16], len(art), max_w, max_h,
                                              "-" + self.accent[1:] if self.accent else "")
         cached = os.path.join(self.cache, key)
         try:
@@ -818,6 +854,7 @@ class App:
         self.usb = False           # and whether the cable's address is up
         self.reset = False         # root reset the PIN: the lock screen asks for a new one
         self.poll_at = 0.0
+        self.recheck = False  # the first frame came from omarkable-lock's status: ask the helper once after it
         self.mark = None
 
     # ------------------------------------------------------------------ flow
@@ -851,7 +888,12 @@ class App:
 
     def start(self):
         if self.mode == "lock":
-            rc, kv, err = root_helper("status")
+            passed = passed_status()
+            if passed:  # the lock's own answer: the helper once more right after the first frame (poll)
+                rc, kv, err = 0, {"kind": passed[0], "wait": str(passed[1])}, ""
+                self.recheck = True
+            else:
+                rc, kv, err = root_helper("status")
             kind = kv.get("kind")
             if kind == "none":
                 self.rc, self.finished = 0, True
@@ -915,14 +957,23 @@ class App:
         """The lock screen, every few seconds: a reset (or its undo) by root takes effect at once,
         without a session restart; the Forgot PIN? lines follow the Wi-Fi addresses."""
         now = time.monotonic()
-        if self.mode != "lock" or now < self.poll_at:
+        recheck, self.recheck = self.recheck, False
+        if self.mode != "lock" or (now < self.poll_at and not recheck):
             return
         self.poll_at = now + 2.0
         mark = self.mark_state()
-        if mark != self.mark:
+        if mark != self.mark or recheck:
             self.mark = mark
             rc, kv, err = root_helper("status")
             kind = kv.get("kind")
+            if recheck and kind in ("pin", "passphrase") and not self.reset and self.step == "lock":
+                # the first frame came from the lock's answer: the helper's own kind and exact wait
+                self.kind = kind
+                w = int(kv.get("wait", "0") or 0)
+                if w > 0 or self.wait_until:
+                    self.set_wait(w)
+                    if w == 0:
+                        self.msg = ""
             if kind == "reset" and not self.reset and self.step in ("lock",):
                 self.begin_reset()
             elif kind in ("pin", "passphrase") and self.reset and self.step in ("pin", "pin2", "error"):
@@ -1713,6 +1764,15 @@ class App:
             out.append(SGR[NORMAL])
         self.term.write("".join(x if isinstance(x, str) else x.decode("latin-1") for x in out))
         self.prev, self.layout = cv, layout
+        if self.mode == "lock" and not getattr(self, "lock_drawn", False):
+            # The lock's first frame is out: omarkable-bar starts Omarchy Shell only now (the shell's start
+            # held this frame back by about 3 s when both ran at the session's start). omarkable-lock
+            # removes the mark before each lock.
+            self.lock_drawn = True
+            try:
+                open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "omarkable-lock-drawn"), "w").close()
+            except OSError:
+                pass
         debug = os.environ.get("OMK_UI_DEBUG")
         if debug:  # tests: where every button is, to tap it with synthetic input
             import json
@@ -1752,6 +1812,9 @@ class App:
             self.settle(wake_r)
             buf, pending_since = b"", None
             self.render(force=True)
+            if self.recheck:
+                self.poll()
+                self.render()
             while not self.finished:
                 timeout = None
                 if buf:

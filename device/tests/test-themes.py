@@ -186,6 +186,67 @@ class Art(unittest.TestCase):
             shutil.rmtree(home)
 
 
+class BrandRoles(unittest.TestCase):
+    """brand_role and brand_style give what running omarkable-brand gives (`file ROLE` with
+    OMK_BRAND_PLAIN=1, `style`), without starting it: every session start's `install` asked it five
+    times, about 0.2 s of Python start each on the tablet while the lock screen comes up."""
+    BRAND = os.path.join(REPO, "rootfs", "bin", "omarkable-brand")
+
+    def ask(self, conf, *args, plain=False):
+        import subprocess
+        env = dict(os.environ, OMK_STATE_CONF=conf, OMK_BRANDING_DIR=T.BRAND)
+        env.pop("OMK_BRAND_PLAIN", None)
+        if plain:
+            env["OMK_BRAND_PLAIN"] = "1"
+        return subprocess.run([sys.executable, self.BRAND] + list(args), capture_output=True, text=True, env=env)
+
+    def test_same_answers_and_no_process(self):
+        from unittest import mock
+        with open(os.path.join(T.BRAND, "styles.json"), encoding="utf-8") as f:
+            styles = json.load(f)["styles"]
+        roles = sorted({r for s in styles for r in s["files"]}) + ["wallpaper_portrait", "no_such_role"]
+        real = T.subprocess.run
+        calls = []
+
+        def spy(argv, *a, **k):
+            if any("omarkable-brand" in str(x) for x in argv):
+                calls.append(list(argv))
+            return real(argv, *a, **k)
+        d = tempfile.mkdtemp()
+        old = os.environ.get("OMK_STATE_CONF")
+        try:
+            for sid in [s["id"] for s in styles] + ["no-such-style"]:
+                conf = os.path.join(d, "session.conf")
+                with open(conf, "w") as f:
+                    f.write("OMK_BRAND_STYLE=%s\n" % sid)
+                os.environ["OMK_STATE_CONF"] = conf
+                for cache in ("_ROLES", "_STYLE", "_BRAND"):
+                    c = getattr(T, cache, None)
+                    if c is not None:
+                        c.clear()
+                with mock.patch.object(T.subprocess, "run", spy):
+                    got = {r: T.brand_role(r) for r in roles}
+                    got_style = T.brand_style()
+                for r in roles:
+                    p = self.ask(conf, "file", r, plain=True)
+                    want = p.stdout.strip() if p.returncode == 0 and os.path.isfile(p.stdout.strip()) else None
+                    self.assertEqual(got[r], want, (sid, r))
+                want_style = re.sub(r"[^a-z0-9_-]", "", self.ask(conf, "style").stdout.strip()) or "default"
+                self.assertEqual(got_style, want_style, sid)
+            self.assertTrue(any(v for v in got.values()), "no role resolved: the check would pass on nothing")
+        finally:
+            if old is None:
+                os.environ.pop("OMK_STATE_CONF", None)
+            else:
+                os.environ["OMK_STATE_CONF"] = old
+            shutil.rmtree(d)
+            for cache in ("_ROLES", "_STYLE", "_BRAND"):
+                c = getattr(T, cache, None)
+                if c is not None:
+                    c.clear()
+        self.assertEqual(calls, [], "omarkable-brand was started as a process")
+
+
 class SwayBorders(unittest.TestCase):
     """Tiled windows show a thin line between them on every theme (rootfs/config/sway/config)."""
 
