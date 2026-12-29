@@ -6,7 +6,7 @@
 #   omarkable-kernel set stock|omarkable|omarkable-gpu   the plan (writes nothing)
 #   omarkable-kernel set omarkable --execute --plan-id ID --confirm "KERNEL root_b"
 #     changes /boot/fitImage and the module tree, records them in the slot's manifests, arms one
-#     attempt and restarts: a kernel that does not come up falls back to the reMarkable software.
+#     attempt and restarts: a kernel that does not come up falls back to the reMarkable OS.
 # omarkable-gpu is omarkable's kernel started with the device trees that switch the GPU on
 # (fitImage-gpu of the same release, the same modules); omarkable-gpu switches between it and
 # the plain kernel from Settings > Graphics acceleration.

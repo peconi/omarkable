@@ -9,9 +9,9 @@ Full mode's system lives in a 4 GiB root slot (`root_b`). Its session user's hom
 ## 2. What it does
 
 - At every start, `omarkable-storage.service` (beside `omarkable-session.service`, which waits for it before it reads the home or starts any app and stops before it; [full-mode.md](full-mode.md) section 4a) opens the data partition with the reMarkable's own key, mounts it at `/run/omarkable/data` (`rw,nosuid,nodev,noatime`) and binds `omarkable/full-home/omk` to `/home/omk`, `omarkable/full-cache/pacman` to `/var/cache/pacman/pkg` and each large app in `omarkable/full-apps/` to its normal path (section 11). On the reMarkable side the same directory is `/home/omarkable/full-home/omk`. All of full mode's mounts are made by this one unit, so a later unlock step can be ordered before it.
-- At shutdown it unmounts both binds and the partition and closes the mapping, so the reMarkable software finds its home as it left it. A busy mount is left to systemd's final unmount, which kills what holds it first.
+- At shutdown it unmounts both binds and the partition and closes the mapping, so the reMarkable OS finds its home as it left it. A busy mount is left to systemd's final unmount, which kills what holds it first.
 - `/etc/omarkable/storage.env` in the slot (`OMK_STORAGE=data`) switches it on; without the file the home stays in the slot (installs made before this feature).
-- Nothing else on the data partition is written: not xochitl's notebooks (`root/.local/share/remarkable`), not light mode's root (`root/omarkable`), not the partition itself (never formatted, resized or checked from full mode; the reMarkable software checks it with `fsck` at its next start, as it does at every start).
+- Nothing else on the data partition is written: not xochitl's notebooks (`root/.local/share/remarkable`), not light mode's root (`root/omarkable`), not the partition itself (never formatted, resized or checked from full mode; the reMarkable OS checks it with `fsck` at its next start, as it does at every start).
 
 | On the data partition | Mode | Seen in full mode as |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Full mode's system lives in a 4 GiB root slot (`root_b`). Its session user's hom
 
 ## 3. How full mode opens the data partition (VERIFIED)
 
-The reMarkable software opens it at every start with four units (`data.mount`, `tee-supplicant.service`, `keystore.service`, `homecryptor.service`, read on root_a): p1 is mounted at `/data` (`rw,sync,data=journal,journal_checksum`), `tee-supplicant` serves OP-TEE's secure storage from `/data/tee`, `homekey load` logs in to the OP-TEE PKCS#11 token `device-token`, reads the wrapped home key and loads it into the kernel keyring as the CAAM trusted key `homekey`, and `dmsetup create` maps p5 with `capi:xts(aes)-plain64 :32:trusted:homekey` (`homekey unload` then drops it from the keyring; dm-crypt keeps its own copy).
+The reMarkable OS opens it at every start with four units (`data.mount`, `tee-supplicant.service`, `keystore.service`, `homecryptor.service`, read on root_a): p1 is mounted at `/data` (`rw,sync,data=journal,journal_checksum`), `tee-supplicant` serves OP-TEE's secure storage from `/data/tee`, `homekey load` logs in to the OP-TEE PKCS#11 token `device-token`, reads the wrapped home key and loads it into the kernel keyring as the CAAM trusted key `homekey`, and `dmsetup create` maps p5 with `capi:xts(aes)-plain64 :32:trusted:homekey` (`homekey unload` then drops it from the keyring; dm-crypt keeps its own copy).
 
 Full mode does exactly that, from the reMarkable slot mounted read-only, inside a private mount namespace (`unshare -m`, so every mount of the unlock vanishes with it):
 
@@ -34,7 +34,7 @@ Full mode does exactly that, from the reMarkable slot mounted read-only, inside 
 
 What it never runs: `keystore init` (it can initialize a token) and `homecryptor` (it encrypts a plain ext4 partition in place and can provision a new key). It refuses to touch p5 when `blkid` sees a plain filesystem on it (the reMarkable would encrypt that in place), and it mounts the mapping only when `blkid` reads `TYPE=ext4 LABEL=home` and `dumpe2fs` records no errors.
 
-Each failed key login counts against the token (OP-TEE's PKCS#11 TA saves the counter before it checks the PIN and locks the token after 7 failures; `docs/encryption.md` section 4.2). So a failed unlock is recorded in `/var/lib/omarkable/storage/unlock-failed` and not tried again at the next start until `omarkable-storage retry`; every start of the reMarkable software logs in successfully and resets the counter.
+Each failed key login counts against the token (OP-TEE's PKCS#11 TA saves the counter before it checks the PIN and locks the token after 7 failures; `docs/encryption.md` section 4.2). So a failed unlock is recorded in `/var/lib/omarkable/storage/unlock-failed` and not tried again at the next start until `omarkable-storage retry`; every start of the reMarkable OS logs in successfully and resets the counter.
 
 Read-only probe on the tablet in full mode (2026-12-25, before anything was written; p1 imaged to the computer first, sha256 `7d414b66...`):
 
@@ -94,7 +94,7 @@ Light mode's root is a directory on the same data partition (`/home/root/omarkab
 
 ## 9. Verified on the tablet (2026-12-25)
 
-The operator's Paper Pro in full mode (omarkable's kernel, release omk3), files installed by hand from `wip/storage` (other lanes had newer files on the tablet, so no full dev-loop sync), then a round trip to the reMarkable software and back. All VERIFIED.
+The operator's Paper Pro in full mode (omarkable's kernel, release omk3), files installed by hand from `wip/storage` (other lanes had newer files on the tablet, so no full dev-loop sync), then a round trip to the reMarkable OS and back. All VERIFIED.
 
 | Step | Result |
 | --- | --- |

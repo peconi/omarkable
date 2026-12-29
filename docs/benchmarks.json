@@ -190,7 +190,7 @@
     {
       "id": "start_to_os_from_remarkable",
       "group": "Start to OS",
-      "metric": "From the reMarkable software to the usable omarkable desktop",
+      "metric": "From the reMarkable OS to the usable omarkable desktop",
       "value": 57.68,
       "unit": "s",
       "runs": [
@@ -200,7 +200,7 @@
       ],
       "stat": "median of 3",
       "headline": true,
-      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier.",
+      "method": "From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier.",
       "date": "2026-12-25",
       "conditions": {
         "mode": "full mode (root_b)",
@@ -228,7 +228,7 @@
       ],
       "stat": "median of 3",
       "headline": false,
-      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
+      "method": "From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
       "date": "2026-12-25",
       "conditions": {
         "mode": "full mode (root_b)",
@@ -256,7 +256,7 @@
       ],
       "stat": "median of 3",
       "headline": false,
-      "method": "From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
+      "method": "From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above.",
       "date": "2026-12-25",
       "conditions": {
         "mode": "full mode (root_b)",
@@ -302,7 +302,7 @@
     {
       "id": "to_remarkable",
       "group": "Start to OS",
-      "metric": "Restart into the reMarkable software (until xochitl runs)",
+      "metric": "Restart into the reMarkable OS (until xochitl runs)",
       "value": 21.65,
       "unit": "s",
       "runs": [

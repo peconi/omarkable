@@ -159,6 +159,14 @@ bindcode --release 134 exec omarkable-display palm next
 ### sees the key before its own modifier counts, so the chord is Mod1+134 on the press, and the lone tap
 ### above (no modifiers on release) does not fire while Alt is held.
 bindcode Mod1+134 exec omarkable-refresh
+### Ctrl + Alt + the reMarkable key, twice within 5 s: go to the reMarkable OS (the owner, 2026-12-28), the
+### mirror of the reMarkable-side launcher's chord, through Go to reMarkable's own path and checks
+### (omarkable-remarkable-chord; the front light dims once when armed, twice when it switches, four
+### times when refused). Right Alt is Mod1 in every style; Left Alt is Mod1 in PC style and Mod4 in Mac
+### style or with Left Alt as Super, hence two lines. --no-repeat: a held chord counts once. Ctrl and
+### Alt are held, so the lone tap's --release binding never fires; the locked mode has no such binding.
+bindcode --no-repeat Ctrl+Mod1+134 exec omarkable-remarkable-chord press
+bindcode --no-repeat Ctrl+Mod4+134 exec omarkable-remarkable-chord press
 # Front light
 bindsym XF86MonBrightnessUp exec omarkable-status light-up
 bindsym XF86MonBrightnessDown exec omarkable-status light-down

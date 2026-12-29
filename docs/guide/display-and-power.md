@@ -26,7 +26,7 @@ The Paper Pro's panel shows color, but a color redraw takes longer than a black-
 
 | Tick | What is in color |
 | --- | --- |
-| Status bar | The bar's icons and clock, and the Omarchy menu or a bar panel while it is open. Leave it unticked and the bar's changes (the clock, the battery) redraw faster. |
+| Status bar | The bar's icons and clock, and the Omarchy menu or a bar panel while it is open. Leave it unticked and the bar's changes (the clock, the battery) redraw faster. Applies to a Solid bar: while the bar is Transparent the wallpaper shows through it, so the bar follows the Wallpaper tick and this switch shows "Follows Wallpaper while the bar is transparent". |
 | Wallpaper | The wallpaper wherever no window covers it. A key typed in a window over it stays a fast black-and-white update; when a window closes or moves, only the part of the photo it uncovered is redrawn in color, once. |
 | Apps | The windows of the color apps: drawing, photo and PDF apps, the browser and About this tablet, whenever they are on the screen. |
 
@@ -59,7 +59,11 @@ Settings > Display & power > **Interface size**: Compact, Medium (default) or La
 
 Settings > Display & power > **Status bar**: Transparent (default) or Solid. Transparent lets the wallpaper show through the bar, as Omarchy ships it; Solid puts the theme's background color behind the bar, so a busy picture never runs into the bar's items. The choice applies at once, is kept across theme changes, restarts and updates, and is Omarchy's own bar background setting (`omarchy bar background none` or `opaque`). Tested on a tablet on 2026-12-27: Solid drew a white bar on the paper theme, Transparent brought the wallpaper back, one bar redraw each.
 
+A double tap on an empty part of the bar switches between Transparent and Solid, and Settings shows the new choice. Omarchy's own double tap also has a third, glassy look (a light tint of the theme's color behind the bar); omarkable leaves it out, so Transparent always shows the wallpaper exactly as it is.
+
 On a Transparent bar the icons, text, workspace marks, clock and logo turn white when the strip of wallpaper behind the bar is mostly dark (Tokyo Night's rocket in space) and stay black over a light one, so you can keep the default and still read the bar. omarkable looks at the picture that is actually shown (its paper or color version) once and remembers the answer next to it, so a theme or wallpaper switch only reads a number; a picture right at the line keeps the color the bar already had. Solid always uses the theme's own text color.
+
+In color, a Transparent bar is drawn like the wallpaper behind it: in color while Color > Wallpaper is ticked, in black and white while it is not, so the strip never looks different from the rest of the picture. The Status bar color tick applies to a Solid bar.
 
 ## Power profile
 
@@ -92,10 +96,10 @@ To wake a sleeping tablet from another computer over Wi-Fi, turn on Settings > N
 
 ## Graphics acceleration (full mode)
 
-The tablet's graphics chip is switched off in reMarkable's software. omarkable's own kernel can switch it on, and Settings > Display & power > **Graphics acceleration** (Off, On) does that. It is **Off** by default and you do not need it: on this tablet the screen is faster without it. Measured, a typed key reached the screen in about 79 ms with the graphics chip and about 31 ms without it, and typing drew more power with it. The Performance profile leaves it off too.
+The tablet's graphics chip is switched off in the reMarkable OS. omarkable's own kernel can switch it on, and Settings > Display & power > **Graphics acceleration** (Off, On) does that. It is **Off** by default and you do not need it: on this tablet the screen is faster without it. Measured, a typed key reached the screen in about 79 ms with the graphics chip and about 31 ms without it, and typing drew more power with it. The Performance profile leaves it off too.
 
 - The row works only in full mode on omarkable's own kernel; otherwise it is grayed out ("Full mode with omarkable's kernel only").
-- Switching changes the kernel, so it restarts the tablet. A terminal opens, shows the plan and asks you to type `KERNEL root_b`; nothing changes until you do. If the tablet does not start properly on the other kernel, it goes back to the reMarkable software by itself.
+- Switching changes the kernel, so it restarts the tablet. A terminal opens, shows the plan and asks you to type `KERNEL root_b`; nothing changes until you do. If the tablet does not start properly on the other kernel, it goes back to the reMarkable OS by itself.
 
 The numbers: [hardware notes, section 2.3](../hardware.md#23-can-we-use-the-graphics-hardware).
 
@@ -105,11 +109,11 @@ Settings > Display & power > Front light: minus, plus, off and maximum. Super+Ct
 
 ## In light mode
 
-Light mode runs beside the reMarkable software, which keeps a few jobs for itself:
+Light mode runs beside the reMarkable OS, which keeps a few jobs for itself:
 
-- **No Auto-sleep row.** The reMarkable software owns sleep, and omarkable keeps the tablet awake while it runs. In its place Settings says: "Light mode keeps the tablet awake; the power key locks. Go to reMarkable to let it sleep." Leave omarkable (Settings > reMarkable) and the reMarkable software sleeps as usual.
+- **No Auto-sleep row.** The reMarkable OS owns sleep, and omarkable keeps the tablet awake while it runs. In its place Settings says: "Light mode keeps the tablet awake; the power key locks. Go to reMarkable to let it sleep." Leave omarkable (Settings > reMarkable) and the reMarkable OS sleeps as usual.
 - **No Graphics acceleration row.** reMarkable's kernel has no driver for the graphics chip.
-- **The power profile lasts only while omarkable runs.** A profile changes the reMarkable software's own CPU, Wi-Fi and Bluetooth settings, so omarkable puts them back the way they were when you leave.
+- **The power profile lasts only while omarkable runs.** A profile changes the reMarkable OS's own CPU, Wi-Fi and Bluetooth settings, so omarkable puts them back the way they were when you leave.
 
 These light-mode rules are covered by tests on a computer; on the panel the settings were tested in full mode.
 

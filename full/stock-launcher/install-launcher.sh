@@ -7,7 +7,7 @@
 #   status            read-only: files, units (the runtime one and the startup unit on the
 #                     reMarkable's system partition), keyboard, the launcher's last journal lines
 #   install           copy the launcher to /home/root/omarkable/full/launcher, put its unit in
-#                     /run/systemd/system (a runtime unit: it lasts until the reMarkable software
+#                     /run/systemd/system (a runtime unit: it lasts until the reMarkable OS
 #                     restarts) and start it
 #   install --persist the same, plus the startup unit on the running reMarkable slot (root_a), so
 #                     the chord works after every reMarkable start: one unit file and its wants link
@@ -130,7 +130,7 @@ rmnt_open() {   # bind / at $RMNT, read-only (the bind keeps the root's read-onl
   "$MOUNT" -o bind "$ROOT_SRC" "$RMNT" || return 1
   "$MOUNT" -o remount,bind,ro "$RMNT" || { "$UMOUNT" "$RMNT"; return 1; }
   grep -q '^NAME="Codex Linux"' "$RMNT/etc/os-release" 2>/dev/null && [ -d "$RMNT/$P_DIR" ] \
-    || { echo "$RMNT does not show the reMarkable software's root" >&2; rmnt_close; return 1; }
+    || { echo "$RMNT does not show the reMarkable OS's root" >&2; rmnt_close; return 1; }
 }
 newer_list() { (cd "$RMNT" && find . -xdev -newer "$MARK" 2>/dev/null) | sort; }
 rmnt_rw() {   # the filesystem writable through $RMNT only: / keeps its own read-only flag
@@ -187,7 +187,7 @@ inventory() {
   echo "device_model=$model"
   [ "$model" = "reMarkable Ferrari" ] || block "not a reMarkable Paper Pro (model: $model)"
   if ! grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null; then
-    block "run this on the reMarkable software (the stock OS): the launcher lives on the reMarkable side; in omarkable the power menu's Reboot into reMarkable is the way back"
+    block "run this on the reMarkable OS (the stock OS): the launcher lives on the reMarkable side; in omarkable the power menu's Reboot into reMarkable is the way back"
     return 0
   fi
   if omk_identify_slots; then
@@ -228,7 +228,7 @@ inventory() {
     if [ "$persist" = 1 ]; then
       echo "lasts=across reMarkable restarts (the startup unit on root_$OMK_RUN_SLOT), until launcher remove, the uninstaller or a reMarkable update"
     else
-      echo "lasts=until the reMarkable software restarts (a runtime unit in /run/systemd/system; the stock root is not written)"
+      echo "lasts=until the reMarkable OS restarts (a runtime unit in /run/systemd/system; the stock root is not written)"
     fi
   fi
   return 0
@@ -345,7 +345,7 @@ startup_remove_steps() {
 install_steps() {
   omk_write "copy the launcher to $LDIR/omarkable-stock-launcher (mode 0755), sha256 read back" put_file "$SRC_BIN" "$LDIR/omarkable-stock-launcher" 0755 || return 1
   omk_write "record the automatic-update decision in $LDIR/launcher.env" write_env || return 1
-  omk_write "put the runtime unit $UNIT (mode 0644; gone when the reMarkable software restarts), sha256 read back" put_file "$SRC_UNIT" "$UNIT" 0644 || return 1
+  omk_write "put the runtime unit $UNIT (mode 0644; gone when the reMarkable OS restarts), sha256 read back" put_file "$SRC_UNIT" "$UNIT" 0644 || return 1
   omk_write "systemctl daemon-reload, then start $UNIT_NAME" start_unit || return 1
   omk_check "$UNIT_NAME is active and still running a moment later" check_running || return 1
   if [ "$persist" = 1 ]; then startup_install_steps || return 1; fi
@@ -373,10 +373,10 @@ make_plan() {
 }
 
 if [ "$cmd" = status ]; then
-  if grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null; then echo "side=stock"; else echo "side=not the reMarkable software"; fi
+  if grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null; then echo "side=stock"; else echo "side=not the reMarkable OS"; fi
   [ -f "$LDIR/omarkable-stock-launcher" ] && echo "launcher=$LDIR/omarkable-stock-launcher $(sha_of "$LDIR/omarkable-stock-launcher")" || echo "launcher=not installed"
   [ -f "$SRC_BIN" ] && echo "payload_launcher=$(sha_of "$SRC_BIN")"
-  [ -f "$UNIT" ] && echo "runtime_unit=$UNIT" || echo "runtime_unit=absent (not installed, or the reMarkable software restarted since)"
+  [ -f "$UNIT" ] && echo "runtime_unit=$UNIT" || echo "runtime_unit=absent (not installed, or the reMarkable OS restarted since)"
   echo "unit_state=$(unit_state || true)"
   startup_state
   case $ST_UNIT in
@@ -458,7 +458,7 @@ case $cmd in
     if [ "$persist" = 1 ]; then
       echo "OMK_LAUNCHER_INSTALLED: hold Ctrl + Alt + the reMarkable key twice within 5 s to switch to omarkable (now and after every reMarkable start: the startup unit is on root_$OMK_RUN_SLOT)"
     else
-      echo "OMK_LAUNCHER_INSTALLED: hold Ctrl + Alt + the reMarkable key twice within 5 s to switch to omarkable (until the reMarkable software restarts)"
+      echo "OMK_LAUNCHER_INSTALLED: hold Ctrl + Alt + the reMarkable key twice within 5 s to switch to omarkable (until the reMarkable OS restarts)"
     fi
     ;;
   remove)

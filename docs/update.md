@@ -95,7 +95,7 @@ tools/push-update.sh --list          # the tablets this computer remembers
 2. The Wi-Fi address remembered from the last push (read on the tablet with `ip -4 addr show wlan0`).
 3. mDNS: the remembered `omarkable-XXXX.local`, then `omarkable.local`.
 
-Every route logs in with omarkable's key (`--key`, default `~/.ssh/omarkable_ed25519`) and checks the tablet's SSH identity against the host keys the installer pinned over the cable (`~/.ssh/omarkable_known_hosts`: the reMarkable software's under `10.11.99.1`, full mode's under `omarkable-full`). A network address is never trusted on first use: a different device at a remembered address is not used. It prints the route it took (USB or Wi-Fi), the tablet's version before and after.
+Every route logs in with omarkable's key (`--key`, default `~/.ssh/omarkable_ed25519`) and checks the tablet's SSH identity against the host keys the installer pinned over the cable (`~/.ssh/omarkable_known_hosts`: the reMarkable OS's under `10.11.99.1`, full mode's under `omarkable-full`). A network address is never trusted on first use: a different device at a remembered address is not used. It prints the route it took (USB or Wi-Fi), the tablet's version before and after.
 
 **What it remembers.** `~/.config/omarkable/tablets.conf` (mode 600, never in a repository), one block per tablet named `omarkable-XXXX` (the last four characters of a hash of the device's serial number; the serial itself never leaves the tablet): `id`, `mode`, `usb`, `wifi`, `mdns`, `hostkey_full` or `hostkey_light` (the fingerprint of the pinned key that answered), `version` (installed), `route`, `seen`. The next push needs no address.
 
@@ -105,7 +105,7 @@ Every route logs in with omarkable's key (`--key`, default `~/.ssh/omarkable_ed2
 
 **Verified on the tablet** (full mode, [testing.md](testing.md)): the push over Wi-Fi with the pinned identity, the first update through the payload's copy, `tablets.conf`, and the rollback round trip. Light mode is not tablet-tested yet.
 
-**mDNS on the tablet (UNKNOWN).** The host tries the names; whether the tablet answers them depends on its side publishing them (full mode runs systemd-resolved, light mode the reMarkable software's network stack). Until a tablet is seen answering, USB and the remembered address are the routes that work.
+**mDNS on the tablet (UNKNOWN).** The host tries the names; whether the tablet answers them depends on its side publishing them (full mode runs systemd-resolved, light mode the reMarkable OS's network stack). Until a tablet is seen answering, USB and the remembered address are the routes that work.
 
 ## 4. Light and full mode
 
@@ -150,7 +150,7 @@ The files come from upstream's templates (`default/pacman/aarch64/pacman-<channe
 
 ## 7. The kernel (full mode)
 
-An update can pin a new omarkable kernel (`full/kernel-pin.env`). That is never applied silently: the update prints that a new kernel is pinned, and `omarkable update --kernel` (or the menu's row) is the separate step. It downloads the pinned files from the kernel's GitHub release into `/var/lib/omarkable/kernel/<tag>` and checks each against the pin's sha256 and size (refusing a mismatch), then runs the existing kernel choice: `omarkable-kernel set <the slot's choice>` shows the plan, you type `KERNEL root_b`, and `--execute` arms one attempt and restarts. A kernel that does not come up falls back to the reMarkable software. If the release cannot be downloaded (no network, or GitHub asks for a login), the download fails with that explanation; copy the files with `./install-omarchy-full.sh` instead.
+An update can pin a new omarkable kernel (`full/kernel-pin.env`). That is never applied silently: the update prints that a new kernel is pinned, and `omarkable update --kernel` (or the menu's row) is the separate step. It downloads the pinned files from the kernel's GitHub release into `/var/lib/omarkable/kernel/<tag>` and checks each against the pin's sha256 and size (refusing a mismatch), then runs the existing kernel choice: `omarkable-kernel set <the slot's choice>` shows the plan, you type `KERNEL root_b`, and `--execute` arms one attempt and restarts. A kernel that does not come up falls back to the reMarkable OS. If the release cannot be downloaded (no network, or GitHub asks for a login), the download fails with that explanation; copy the files with `./install-omarchy-full.sh` instead.
 
 ## 8. The automatic check
 

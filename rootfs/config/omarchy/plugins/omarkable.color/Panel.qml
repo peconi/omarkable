@@ -24,7 +24,11 @@ Panel {
 
   property var st: ({})
   property var pending: ({})             // part -> "on"/"off" just tapped, until the daemon's file says so
+  // A Transparent bar shows the wallpaper through its strip, which the panel draws like the wallpaper
+  // (omarkable-display zone_ticks): the Status bar switch then shows the Wallpaper's and is disabled.
+  readonly property bool barFollows: root.st.bar !== "solid"
   function partOn(part) {
+    if (part === "bar" && root.barFollows) return root.partOn("wallpaper")
     if (root.pending[part] !== undefined) return root.pending[part] === "on"
     if (part === "apps") return (root.st.color_apps || "auto") !== "off"
     return (part === "bar" ? root.st.color_bar : root.st.color_wallpaper) === "on"
@@ -54,6 +58,7 @@ Panel {
   }
 
   function setPart(part, on) {
+    if (part === "bar" && root.barFollows) return
     var p = Object.assign({}, root.pending)
     p[part] = on ? "on" : "off"
     root.pending = p
@@ -207,7 +212,7 @@ Panel {
                 elide: Text.ElideRight
               }
               Text {
-                text: modelData.text
+                text: modelData.value === "bar" && root.barFollows ? "Follows Wallpaper while the bar is transparent." : modelData.text
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 color: root.bar.foreground
@@ -220,6 +225,8 @@ Panel {
             ToggleSwitch {
               id: partSwitch
               checked: root.partOn(modelData.value)
+              enabled: !(modelData.value === "bar" && root.barFollows)
+              opacity: enabled ? 1 : 0.5
               trackHeight: Math.round(Style.font.body * 1.6)
               foreground: root.bar.foreground
               anchors.right: parent.right

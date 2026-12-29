@@ -1,10 +1,10 @@
 #!/bin/sh
-# omarkable-stock-launcher: go from the reMarkable software to omarkable full mode with the Type
+# omarkable-stock-launcher: go from the reMarkable OS to omarkable full mode with the Type
 # Folio alone, no computer.
 #
 # Runs ON THE TABLET, on the stock reMarkable OS, as root, under the unit
 # omarkable-stock-launcher.service that `install-full.sh launcher install` puts in place.
-# It reads the Type Folio's key events without grabbing the keyboard (the reMarkable software
+# It reads the Type Folio's key events without grabbing the keyboard (the reMarkable OS
 # still gets every key) and waits for the omarkable chord:
 #
 #   hold Ctrl + Alt + the reMarkable key together, let go, and hold them together again within
@@ -13,9 +13,9 @@
 # Then it runs what a computer would run: `install-full.sh switch` as a dry run, and the plan it
 # printed with that plan's id and the confirmation phrase the installer asks for. The switch arms
 # one attempt (the omarkable slot's error counter at 2, swu_applied=1, the 90 s watchdog), so an
-# omarkable start that fails returns to the reMarkable software by itself.
+# omarkable start that fails returns to the reMarkable OS by itself.
 #
-# Feedback, since the reMarkable software owns the screen: the front light dims once when the
+# Feedback, since the reMarkable OS owns the screen: the front light dims once when the
 # first chord is seen (armed), twice when the switch starts, four times when the installer
 # refused (the reason: journalctl -u omarkable-stock-launcher).
 #
@@ -91,7 +91,7 @@ blink() {   # count: dim (or light up) the front light COUNT times, then put the
   echo "$_cur" > "$BACKLIGHT/brightness" 2>/dev/null || true
 }
 
-# A kernel wake lock with a timeout (nanoseconds): the reMarkable software suspends an idle tablet,
+# A kernel wake lock with a timeout (nanoseconds): the reMarkable OS suspends an idle tablet,
 # and an active wakeup source makes a suspend attempt fail, so the switch is not frozen halfway.
 hold_awake() { echo "$WAKE_LOCK_NAME $(($1 * 1000000000))" > "$S/sys/power/wake_lock" 2>/dev/null || true; }
 let_sleep() { echo "$WAKE_LOCK_NAME" > "$S/sys/power/wake_unlock" 2>/dev/null || true; }
@@ -103,7 +103,7 @@ do_switch() {
   blink 2
   up=$(uptime_s)
   if [ "$up" -lt "$MIN_UPTIME" ] 2>/dev/null; then
-    log "the reMarkable software started $up s ago; waiting $((MIN_UPTIME - up)) s for its start checks"
+    log "the reMarkable OS started $up s ago; waiting $((MIN_UPTIME - up)) s for its start checks"
     sleep $((MIN_UPTIME - up))
   fi
   au=$(auto_update_opt)
@@ -125,7 +125,7 @@ do_switch() {
   { sh "$INSTALLER" switch $au --execute --plan-id "$id" --confirm "$phrase" 2>&1 3<&-; echo "exit=$?"; } \
     | while IFS= read -r l; do log "switch: $l" >&2; printf '%s\n' "$l"; done > "$last"
   if grep -qx 'exit=0' "$last" && grep -qx 'OMK_FULL_REBOOT_QUEUED' "$last"; then
-    log "the tablet restarts into omarkable now; if that start fails, the reMarkable software comes back"
+    log "the tablet restarts into omarkable now; if that start fails, the reMarkable OS comes back"
     return 0
   fi
   log "refused: the switch did not complete; the installer rolled the boot selection back"
@@ -190,7 +190,7 @@ watch_device() {   # device: read events until the device goes away (or, in a te
 }
 
 run() {
-  on_stock || { log "not the reMarkable software (this runs on the stock OS only); exiting"; exit 0; }
+  on_stock || { log "not the reMarkable OS (this runs on the stock OS only); exiting"; exit 0; }
   missing=0
   while :; do
     if kbd=$(find_keyboard); then
@@ -209,7 +209,7 @@ run() {
 }
 
 status() {
-  on_stock && echo "side=stock" || echo "side=not the reMarkable software (the launcher does nothing here)"
+  on_stock && echo "side=stock" || echo "side=not the reMarkable OS (the launcher does nothing here)"
   if kbd=$(find_keyboard); then echo "keyboard=$kbd ($KEYBOARD_NAME)"; else echo "keyboard=none (attach the Type Folio)"; fi
   echo "installer=$INSTALLER$( [ -f "$INSTALLER" ] || echo ' (missing)')"
   echo "auto_update_option=$(auto_update_opt)"

@@ -52,7 +52,7 @@ Puts reMarkable's own software back on a reMarkable Paper Pro connected with a U
      reMarkable, checks reMarkable's signature, the hardware and every part, and writes the spare slot;
   3. the tablet restarts into it.
 reMarkable offers only a release newer than the one the tablet runs. When it offers none, nothing
-changes (the spare slot keeps the reMarkable software the uninstall put back); for a release you
+changes (the spare slot keeps the reMarkable OS the uninstall put back); for a release you
 already have as a file from reMarkable, use --image FILE: this computer checks reMarkable's signature
 with the tablet's own update key and every part, then reMarkable's own installer on the tablet
 (swupdate-from-image-file) writes it, and --both does the other slot too.
@@ -318,7 +318,7 @@ omk_cw_remove_omarkable() {
   omk_info "------------------------------------------------------------ end of uninstall-omarchy.sh"
   if [ "$rc" != 0 ]; then
     omk_die "$OMK_E_UNINSTALL" "omarkable could not be removed (uninstall-omarchy.sh exit $rc; its message is above)." \
-      "Nothing of the reMarkable software was changed by this script. Fix what it says and run this again."
+      "Nothing of the reMarkable OS was changed by this script. Fix what it says and run this again."
   fi
   if [ "$OMK_DRY_RUN" = 1 ] && [ "$OMK_TABLET_OS" = full ]; then
     omk_say ""
@@ -333,14 +333,14 @@ omk_cw_remove_omarkable() {
 
 # --- step: the reMarkable side as it is now ---
 omk_cw_read_tablet() {
-  omk_step "Reading the reMarkable software"
+  omk_step "Reading the reMarkable OS"
   omk_cw_status
   case $OMK_ST_MODEL in
     *"reMarkable Ferrari"*) omk_ok "model: reMarkable Paper Pro ($OMK_ST_MODEL)" ;;
     *) omk_die "$OMK_E_MODEL" "this is not a reMarkable Paper Pro (model: ${OMK_ST_MODEL:-unknown})." "reMarkable-clean-wipe.sh is only for the Paper Pro." ;;
   esac
   if [ "$OMK_ST_OS_NAME" != "Codex Linux" ]; then
-    omk_die "$OMK_E_DEVICE" "the tablet does not run the reMarkable software (${OMK_ST_OS_NAME:-unknown})."
+    omk_die "$OMK_E_DEVICE" "the tablet does not run the reMarkable OS (${OMK_ST_OS_NAME:-unknown})."
   fi
   case $OMK_ST_SLOT in a | b) ;; *) omk_die "$OMK_E_DEVICE" "the tablet's running slot is unclear; nothing was changed." ;; esac
   omk_cw_slots_line
@@ -492,7 +492,7 @@ omk_cw_service_pass() {
     omk_rmr cleanup >/dev/null 2>&1 || true
     omk_keep_awake_cw off
     omk_die "$OMK_E_OSVERSION" "reMarkable's update service offers this tablet no release newer than ${OMK_ST_VERSION:-?} now; nothing was changed." \
-      "root_$target keeps the reMarkable software it holds (${OMK_ST_OTHER_VERSION:-?}). To reinstall a release you have as a file" \
+      "root_$target keeps the reMarkable OS it holds (${OMK_ST_OTHER_VERSION:-?}). To reinstall a release you have as a file" \
       "from reMarkable, run this again with --image FILE; docs/recovery.md, section 13 lists reMarkable's own ways."
   fi
   if [ "$rc" != 0 ] || ! grep -q '^OMK_RMR_INSTALLED' "$OMK_TMP/rmr.out"; then
@@ -506,14 +506,14 @@ omk_cw_service_pass() {
   omk_cw_restart "$target"
 }
 
-# omk_cw_restart SLOT: restart, wait for the reMarkable software on SLOT (a new boot id), wait until
+# omk_cw_restart SLOT: restart, wait for the reMarkable OS on SLOT (a new boot id), wait until
 # reMarkable's own start check has run (swu_applied back to 0).
 omk_cw_restart() {
   local target=$1 old_boot start now
   omk_step "Restart into root_$target"
   old_boot=$OMK_ST_BOOT_ID
   omk_rmr reboot >/dev/null 2>&1 || true
-  omk_info "restarting; waiting up to $OMK_BOOT_WAIT_SECS seconds for the reMarkable software (reMarkable's rm-apply-ota switches to root_$target)"
+  omk_info "restarting; waiting up to $OMK_BOOT_WAIT_SECS seconds for the reMarkable OS (reMarkable's rm-apply-ota switches to root_$target)"
   start=$(date +%s)
   sleep "$OMK_CW_POLL"
   while :; do
@@ -532,7 +532,7 @@ omk_cw_restart() {
   done
   if [ "$OMK_ST_SLOT" != "$target" ]; then
     omk_die "$OMK_E_FULL_BOOT" "the tablet came back on root_$OMK_ST_SLOT, not root_$target: reMarkable's slot switch did not run at the restart, or root_$target did not start and the tablet fell back." \
-      "The reMarkable software on root_$OMK_ST_SLOT works as before. docs/recovery.md, section 13 says what to try."
+      "The reMarkable OS on root_$OMK_ST_SLOT works as before. docs/recovery.md, section 13 says what to try."
   fi
   if [ "$OMK_ST_VERSION" != "$OMK_RM_VERSION" ]; then
     omk_die "$OMK_E_FULL_BOOT" "root_$target runs release ${OMK_ST_VERSION:-?}, not $OMK_RM_VERSION."
@@ -561,7 +561,7 @@ omk_cw_notebooks() {
       omk_warn "a real run would refuse the notebook wipe now (above)"
       return 0
     fi
-    omk_die "$OMK_E_DEVICE" "the notebook wipe is refused (above). The reMarkable software is installed; only the notebooks stay."
+    omk_die "$OMK_E_DEVICE" "the notebook wipe is refused (above). The reMarkable OS is installed; only the notebooks stay."
   fi
   local plan_id
   plan_id=$(omk_rmr_value PLAN_ID)

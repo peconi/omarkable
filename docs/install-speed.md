@@ -51,7 +51,7 @@ Expected new totals (estimate: the measured 2265 s minus the savings above): a f
 
 ### 4.1 The root_b backup is a question (implemented)
 
-A backup of the spare slot is not strictly needed: the reMarkable software stays on the running slot, and the uninstaller rebuilds the spare slot from it (`install-full.sh uninstall --from running`: a copy of the running slot, compared by sha256, then the vendor's os-release and kernel checked read-only), which is also what reMarkable's own updater writes there. The installer explains this and offers an exact copy for users who want precisely the old release back.
+A backup of the spare slot is not strictly needed: the reMarkable OS stays on the running slot, and the uninstaller rebuilds the spare slot from it (`install-full.sh uninstall --from running`: a copy of the running slot, compared by sha256, then the vendor's os-release and kernel checked read-only), which is also what reMarkable's own updater writes there. The installer explains this and offers an exact copy for users who want precisely the old release back.
 
 - Host (`host/full.sh`, `omk_full_backup_choice`): after the plan, when it says `target_holds=stock`, the installer explains and asks "Keep an exact copy of root_b first? [y/N]". No, an empty answer and `--yes` skip. `OMK_BACKUP=keep|skip` answers for scripts. Any other content (an earlier omarkable, unknown) is backed up without a question.
 - Tablet (`full/install-full.sh install --backup keep|skip`, default keep): the choice is in the plan text, so it is bound into the plan id. At install time `backup_skippable` mounts the slot read-only (ro,noload) and skips only when it holds a reMarkable release; anything else is backed up although skip was asked, with a line saying so.

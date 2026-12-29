@@ -6,7 +6,7 @@
 # host/common.sh, host/ssh.sh, host/device.sh, host/download.sh and host/payload.sh.
 
 OMK_FULL_SCRIPT=$OMK_DEV_HOME/payload/full/install-full.sh
-# How long to wait for a restart (full mode starting, or the reMarkable software coming back).
+# How long to wait for a restart (full mode starting, or the reMarkable OS coming back).
 # --wait overrides it.
 OMK_BOOT_WAIT_SECS=${OMK_BOOT_WAIT_SECS:-420}
 # The kernel full mode starts: omarkable (the pinned release in full/kernel-pin.env, the default) or
@@ -219,22 +219,22 @@ omk_full_logs_hint() {
 
 # omk_full_wait_boot: after the switch, wait for full mode with its pinned key, then for its boot
 # acknowledgement (omarkable-boot-ok clears the slot's error counter once SSH, the USB network and
-# the panel work; without it the tablet goes back to the reMarkable software by itself).
+# the panel work; without it the tablet goes back to the reMarkable OS by itself).
 omk_full_wait_boot() {
   local secs=$OMK_BOOT_WAIT_SECS start now
   omk_info "waiting up to $secs seconds for full mode to answer over USB with its own SSH identity ($OMK_FULL_ALIAS)"
   if ! omk_wait_for_system full "$secs"; then
     if omk_alive stock; then
       omk_ssh_target stock
-      omk_die "$OMK_E_FULL_BOOT" "full mode did not start: the tablet runs the reMarkable software again." \
+      omk_die "$OMK_E_FULL_BOOT" "full mode did not start: the tablet runs the reMarkable OS again." \
         "Either the restart did not happen (the switch's 90-second watchdog then put the reMarkable slot back)," \
-        "or full mode failed to start and the bootloader's automatic fallback returned to the reMarkable software." \
+        "or full mode failed to start and the bootloader's automatic fallback returned to the reMarkable OS." \
         "Nothing is lost: omarkable stays installed on its slot. Read the state with:" \
         "  ssh root@$OMK_HOST sh $OMK_FULL_SCRIPT status" \
         "and see docs/recovery.md (\"Full mode does not start\")."
     fi
     omk_die "$OMK_E_FULL_BOOT" "the tablet does not answer at $OMK_HOST after the restart." \
-      "If the screen stays dark: the bootloader returns to the reMarkable software by itself after a failed start;" \
+      "If the screen stays dark: the bootloader returns to the reMarkable OS by itself after a failed start;" \
       "a start that hangs is restarted by the watchdog or after 10 minutes. Wait, then connect again." \
       "If it never comes back: hold the power button for 10 seconds. Every case: docs/recovery.md."
   fi
@@ -249,7 +249,7 @@ omk_full_wait_boot() {
     if [ $((now - start)) -ge "$secs" ]; then
       omk_full_logs_hint
       omk_die "$OMK_E_FULL_BOOT" "full mode started but did not acknowledge the start within $secs seconds (panel ready: $OMK_FULL_PANEL, error counter: ${OMK_FULL_ERRCNT:-?})." \
-        "Without the acknowledgement it restarts after 10 minutes and the tablet returns to the reMarkable software."
+        "Without the acknowledgement it restarts after 10 minutes and the tablet returns to the reMarkable OS."
     fi
     sleep 5
   done
@@ -368,7 +368,7 @@ omk_full_left_out() {
 }
 
 # omk_full_backup_choice HOLDS SLOT: sets OMK_BACKUP_ARG to keep or skip. A backup of the spare slot
-# is not needed when it holds a reMarkable release: the reMarkable software stays on the other slot,
+# is not needed when it holds a reMarkable release: the reMarkable OS stays on the other slot,
 # and the uninstaller rebuilds the spare slot from it. It is offered for an exact copy back, and
 # skipped by default (--yes skips it); anything else in the slot is always backed up (the tablet
 # enforces that too). OMK_BACKUP=keep|skip answers it for scripts.
@@ -380,7 +380,7 @@ omk_full_backup_choice() {
     return 0
   fi
   omk_say ""
-  omk_say "root_$2 holds a reMarkable software release. A backup of it is not needed: the reMarkable software"
+  omk_say "root_$2 holds a reMarkable OS release. A backup of it is not needed: the reMarkable OS"
   omk_say "stays on the other slot, and the uninstaller rebuilds root_$2 from it. Keep an exact copy only if you"
   omk_say "want precisely this release back in root_$2 later (about 2 more minutes, a few hundred MB in /home)."
   case ${OMK_BACKUP:-} in
@@ -411,7 +411,7 @@ omk_full_install_light() {
   omk_write_device_state
   if ! omk_run_device_script device/install-light.sh; then
     omk_die "$OMK_E_DEVICE" "the light-mode installer on the tablet reported a failure (its message is above)." \
-      "The stock reMarkable software is unchanged. Fix what it reported and run this installer again."
+      "The stock reMarkable OS is unchanged. Fix what it reported and run this installer again."
   fi
   omk_run_probe
   [ "$OMK_DEV_INSTALLED" = 1 ] || omk_die "$OMK_E_DEVICE" "light mode did not finish installing; run ./install-omarchy-light.sh first."
@@ -439,7 +439,7 @@ omk_full_storage() {
   fi
 }
 
-# omk_full_launcher: the way back from the reMarkable software without a computer (Ctrl + Alt + the
+# omk_full_launcher: the way back from the reMarkable OS without a computer (Ctrl + Alt + the
 # reMarkable key twice on the Type Folio runs the switch, docs/stock-launcher.md), installed with its
 # startup unit on the running reMarkable root so it lasts across reMarkable starts: install-full.sh
 # launcher install --persist, its plan, then the plan id and the phrase STARTUP root_<running slot>
@@ -462,7 +462,7 @@ omk_full_launcher() {
   run=$(sed -n 's/^running_slot=\([ab]\) target_slot=[ab]$/\1/p' "$OMK_TMP/full.out" | tail -n 1)
   case $run in a | b) ;; *) omk_warn "the launcher's plan names no running slot; it was not installed"; return 0 ;; esac
   if omk_full_run "$@" --execute --plan-id "$plan_id" --confirm "STARTUP root_$run" && grep -q '^OMK_LAUNCHER_INSTALLED' "$OMK_TMP/full.out"; then
-    omk_ok "in the reMarkable software, Ctrl + Alt + the reMarkable key held twice within 5 s starts omarkable (the startup unit is on root_$run)"
+    omk_ok "in the reMarkable OS, Ctrl + Alt + the reMarkable key held twice within 5 s starts omarkable (the startup unit is on root_$run)"
   else
     omk_warn "the launcher was not installed (the message is above; what it wrote was taken back); full mode works without it"
   fi
@@ -548,10 +548,10 @@ omk_main_full() {
   fi
   omk_say "  - write omarkable to the tablet's spare system slot (the inactive A/B slot only; you choose whether"
   omk_say "    to keep a copy of what it holds now);"
-  omk_say "  - keep the reMarkable software on the other slot as the way back, and restart into omarkable"
+  omk_say "  - keep the reMarkable OS on the other slot as the way back, and restart into omarkable"
   if [ "$OMK_KERNEL" = omarkable ]; then
     omk_say "    with omarkable's own kernel $OMK_KERNEL_TAG (reMarkable's stays in the slot as the way back to it;"
-    omk_say "    a start that fails falls back to the reMarkable software)."
+    omk_say "    a start that fails falls back to the reMarkable OS)."
   else
     omk_say "    with reMarkable's own kernel (--kernel stock; leave it out for omarkable's)."
   fi
@@ -585,7 +585,7 @@ omk_main_full() {
   omk_keep_awake on
   if ! omk_full_run "${prep[@]}" --execute; then
     omk_die "$OMK_E_DEVICE" "building full mode's image failed on the tablet (its message is above)." \
-      "Nothing outside $OMK_DEV_HOME/full was changed; the tablet still runs the reMarkable software. Fix it and rerun."
+      "Nothing outside $OMK_DEV_HOME/full was changed; the tablet still runs the reMarkable OS. Fix it and rerun."
   fi
 
   omk_step "The plan for the spare slot"
@@ -607,7 +607,7 @@ omk_main_full() {
     plan_id=$(omk_full_value PLAN_ID)
   fi
   omk_say ""
-  omk_say "The plan above writes omarkable to root_$slot (the spare slot); the reMarkable software stays on the other one."
+  omk_say "The plan above writes omarkable to root_$slot (the spare slot); the reMarkable OS stays on the other one."
   if [ "$OMK_BACKUP_ARG" = skip ]; then
     omk_say "This replaces what root_$slot holds now (no copy is kept, as chosen). --yes does not answer this question."
   else
@@ -623,7 +623,7 @@ omk_main_full() {
     omk_step "Writing omarkable to root_$slot (backup, write, read-back check: about 4 minutes)"
   fi
   if ! omk_full_run "$@" --execute --plan-id "$plan_id" --confirm "ERASE root_$slot"; then
-    omk_die "$OMK_E_DEVICE" "writing the slot failed (the message is above); the tablet still starts the reMarkable software." \
+    omk_die "$OMK_E_DEVICE" "writing the slot failed (the message is above); the tablet still starts the reMarkable OS." \
       "root_$slot may be incomplete; running this installer again rewrites it. docs/recovery.md has the details."
   fi
   local hostkey
@@ -633,14 +633,14 @@ omk_main_full() {
   omk_step "Your files on the reMarkable's data partition (full mode's home in /home/omarkable)"
   omk_full_storage "$slot"
 
-  omk_step "The way back from the reMarkable software (Ctrl + Alt + the reMarkable key twice)"
+  omk_step "The way back from the reMarkable OS (Ctrl + Alt + the reMarkable key twice)"
   omk_full_launcher
 
   omk_step "Starting full mode (the tablet restarts)"
   set -- switch
   [ -n "$OMK_AU_ARG" ] && set -- "$@" --auto-update "$OMK_AU_ARG"
   if ! omk_full_run "$@"; then
-    omk_die "$OMK_E_DEVICE" "the tablet refused the switch (the BLOCKED lines above say why); it still starts the reMarkable software." \
+    omk_die "$OMK_E_DEVICE" "the tablet refused the switch (the BLOCKED lines above say why); it still starts the reMarkable OS." \
       "omarkable is installed on root_$slot; run this installer again once the reason is fixed."
   fi
   plan_id=$(omk_full_value PLAN_ID)
@@ -648,7 +648,7 @@ omk_main_full() {
   omk_full_run "$@" --execute --plan-id "$plan_id" --confirm "BOOT root_$slot" || true
   if ! grep -q '^OMK_FULL_REBOOT_QUEUED' "$OMK_TMP/full.out"; then
     omk_die "$OMK_E_DEVICE" "the switch did not complete (the message is above); the boot selection was rolled back." \
-      "The tablet keeps starting the reMarkable software. omarkable stays installed on root_$slot."
+      "The tablet keeps starting the reMarkable OS. omarkable stays installed on root_$slot."
   fi
   omk_ok "the tablet restarts into omarkable full mode (root_$slot)"
 
@@ -661,6 +661,6 @@ omk_main_full() {
   omk_say "omarkable full mode is running on root_$slot."
   omk_say "Log in over USB with full mode's own SSH identity:"
   omk_say "  ssh -i $(omk_tilde "$OMK_KEY") -o HostKeyAlias=$OMK_FULL_ALIAS -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@$OMK_HOST"
-  omk_say "Back to the reMarkable software: Reboot into reMarkable in the power menu. For good: ./uninstall-omarchy.sh --full"
+  omk_say "Back to the reMarkable OS: Reboot into reMarkable in the power menu. For good: ./uninstall-omarchy.sh --full"
   omk_print_key_note
 }

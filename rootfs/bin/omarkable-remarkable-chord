@@ -1,0 +1,173 @@
+#!/usr/bin/bash
+# omarkable-remarkable-chord: hold Ctrl + Alt and press the reMarkable key, twice within 5 seconds,
+# to go to the reMarkable OS. The same path as Go to reMarkable in the power menu
+# (omarkable-power remarkable) with its checks; the mirror of the reMarkable-side launcher's chord.
+#
+#   omarkable-remarkable-chord press    what the sway binding runs for each chord
+#   omarkable-remarkable-chord status   armed, switching or idle (read-only)
+#   omarkable-remarkable-chord reset    forget a first press
+#
+# Feedback, as on the reMarkable side: the front light dims once on the first chord (armed), twice
+# when the switch starts, with the notification "Switching to the reMarkable OS"; four times when
+# it is refused (what Go to reMarkable refuses, such as a staged reMarkable update), with a
+# notification saying why. One chord and nothing for 5 s: nothing happens. Never from the lock
+# screen: the locked sway mode has no such binding, and a press while the lock is up is refused.
+# Dry run: OMK_CHORD_DRY_RUN=1 or the file $XDG_RUNTIME_DIR/omarkable-remarkable-chord.dry-run:
+# the checks and the feedback, and the switch only logged. Docs: docs/guide/keyboard.md.
+#
+# The sway config binds Ctrl+Mod1+134 and Ctrl+Mod4+134 with --no-repeat (a held chord counts once):
+# the reMarkable key is xkb keycode 134 in every shortcut style, Right Alt is Mod1 in every style,
+# Left Alt is Mod1 in PC style and Mod4 (Super) in Mac style or with Left Alt as Super.
+# Log: /var/lib/omarkable/state/logs/user/remarkable-chord.log (else $XDG_RUNTIME_DIR).
+# Test hooks: OMK_CHORD_NOW_CS (the clock in centiseconds), OMK_CHORD_POWER (omarkable-power),
+# OMK_CHORD_BACKLIGHT (the front light's sysfs folder), OMK_CHORD_LOG, OMK_CHORD_NAP.
+set -u
+WINDOW_CS=500        # the second chord within 5 s of the first
+SWITCH_HOLD_CS=6000  # presses during the minute after a switch started are ignored
+POWER=${OMK_CHORD_POWER:-omarkable-power}
+BACKLIGHT=${OMK_CHORD_BACKLIGHT:-/sys/class/backlight/rm_frontlight}
+RUNTIME=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+STATE_FILE=$RUNTIME/omarkable-remarkable-chord.state
+DRY_FILE=$RUNTIME/omarkable-remarkable-chord.dry-run
+LOCK_MARKER=$RUNTIME/omarkable-locked
+
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+
+log() {
+  local f=${OMK_CHORD_LOG:-}
+  if [ -z "$f" ]; then
+    f=/var/lib/omarkable/state/logs/user
+    [ -w "$f" ] || f=$RUNTIME
+    f=$f/remarkable-chord.log
+  fi
+  printf '%s omarkable-remarkable-chord: %s\n' "$(date '+%F %T')" "$*" >> "$f" 2>/dev/null || true
+}
+
+now_cs() { # monotonic: /proc/uptime in centiseconds
+  if [ -n "${OMK_CHORD_NOW_CS:-}" ]; then echo "$OMK_CHORD_NOW_CS"; return; fi
+  local u r
+  if read -r u r < /proc/uptime 2>/dev/null; then
+    case $u in *.*) echo $(( ${u%%.*} * 100 + 10#${u#*.} )) ;; *) echo $(( u * 100 )) ;; esac
+  else
+    echo $(( $(date +%s) * 100 ))
+  fi
+}
+
+nap() { if [ -n "${OMK_CHORD_NAP:-}" ]; then "$OMK_CHORD_NAP"; else sleep 0.3; fi; }
+
+blink() { # COUNT: dim the front light COUNT times (light it up when it is low), then put it back
+  log "front light: $1 dim(s)"
+  local f=$BACKLIGHT/brightness cur max alt i=0
+  [ -w "$f" ] || { log "front light: $f is not writable"; return 0; }
+  cur=$(cat "$f" 2>/dev/null) || return 0
+  max=$(cat "$BACKLIGHT/max_brightness" 2>/dev/null) || max=2047
+  case "$cur$max" in '' | *[!0-9]*) return 0 ;; esac
+  if [ "$cur" -gt $(( max / 4 )) ]; then alt=$(( cur / 8 )); else alt=$(( max / 2 )); fi
+  while [ "$i" -lt "$1" ]; do
+    echo "$alt" > "$f" 2>/dev/null; nap
+    echo "$cur" > "$f" 2>/dev/null; nap
+    i=$(( i + 1 ))
+  done
+  echo "$cur" > "$f" 2>/dev/null || true
+}
+
+notify() { notify-send -a omarkable -t 5000 "$1" "$2" >/dev/null 2>&1 || true; }
+
+dry_run() { [ "${OMK_CHORD_DRY_RUN:-0}" = 1 ] || [ -e "$DRY_FILE" ]; }
+
+screen_locked() { # the lock's guard file names a live lock process (as the omarchy-shell shim reads it)
+  local pid=""
+  [ -f "$LOCK_MARKER" ] || return 1
+  read -r pid < "$LOCK_MARKER" 2>/dev/null
+  case $pid in '' | *[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+reason_of() { # OUTPUT RC: the refused line without its prefix, else the last line
+  local r
+  r=$(printf '%s\n' "$1" | sed -n 's/^refused: //p' | sed -n '1p')
+  [ -n "$r" ] || r=$(printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' | tail -n 1)
+  [ -n "$r" ] || r="exit status $2"
+  printf '%s' "$r"
+}
+
+refuse() { # REASON
+  rm -f "$STATE_FILE"
+  log "refused: $1"
+  notify "Not switching to the reMarkable OS" "$1"
+  blink 4
+}
+
+switch() { # NOW
+  local out rc body
+  out=$("$POWER" remarkable-check 2>&1); rc=$?
+  log "omarkable-power remarkable-check: exit $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"
+  if [ "$rc" != 0 ]; then refuse "$(reason_of "$out" "$rc")"; return 1; fi
+  body=$(printf '%s\n' "$out" | sed -n 's/^Next start: \(reMarkable [^ ]*\) on .*/The tablet restarts into \1./p' | sed -n '1p')
+  [ -n "$body" ] || body="omarkable closes and the reMarkable OS comes back."
+  printf 'switching %s\n' "$1" > "$STATE_FILE"
+  notify "Switching to the reMarkable OS" "$body"
+  blink 2
+  if dry_run; then
+    log "dry run: would run: $POWER remarkable (Go to reMarkable)"
+    rm -f "$STATE_FILE"
+    return 0
+  fi
+  log "switching: $POWER remarkable (Go to reMarkable)"
+  out=$("$POWER" remarkable 2>&1); rc=$?
+  log "omarkable-power remarkable: exit $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"
+  [ "$rc" = 0 ] && return 0
+  refuse "$(reason_of "$out" "$rc")"
+  return 1
+}
+
+read_state() { # sets kind and at
+  kind=idle at=0
+  [ -f "$STATE_FILE" ] || return 0
+  read -r kind at < "$STATE_FILE" 2>/dev/null || true
+  case $kind in armed | switching) ;; *) kind=idle ;; esac
+  case $at in '' | *[!0-9]*) kind=idle at=0 ;; esac
+}
+
+press() {
+  local now d
+  now=$(now_cs)   # taken before the lock, so a quick second press keeps its own time
+  { exec 9> "$RUNTIME/omarkable-remarkable-chord.lock"; } 2>/dev/null
+  if command -v flock > /dev/null 2>&1; then flock -w 10 9 2>/dev/null; fi
+  if screen_locked; then
+    rm -f "$STATE_FILE"
+    log "refused: the screen is locked (unlock first; no switching from the lock screen)"
+    blink 4
+    return 1
+  fi
+  read_state
+  d=$(( now - at ))
+  if [ "$kind" = switching ] && [ "$d" -ge 0 ] && [ "$d" -le "$SWITCH_HOLD_CS" ]; then
+    log "ignored: the switch to the reMarkable OS is already running"
+    return 0
+  fi
+  if [ "$kind" = armed ] && [ "$d" -ge 0 ] && [ "$d" -le "$WINDOW_CS" ]; then
+    rm -f "$STATE_FILE"
+    log "second chord after $d cs: going to the reMarkable OS$(dry_run && echo ' (dry run)')"
+    switch "$now"
+    return
+  fi
+  printf 'armed %s\n' "$now" > "$STATE_FILE"
+  log "armed: the chord once more within 5 s goes to the reMarkable OS"
+  blink 1
+  return 0
+}
+
+case "${1:-}" in
+  press) press ;;
+  status)
+    read_state
+    d=$(( $(now_cs) - at ))
+    if [ "$kind" = armed ] && [ "$d" -ge 0 ] && [ "$d" -le "$WINDOW_CS" ]; then echo "armed ($d cs ago)"
+    elif [ "$kind" = switching ] && [ "$d" -ge 0 ] && [ "$d" -le "$SWITCH_HOLD_CS" ]; then echo "switching"
+    else echo idle; fi
+    if dry_run; then echo "dry run: on"; fi ;;
+  reset) rm -f "$STATE_FILE"; echo idle ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -119,7 +119,7 @@ omk_wait_for_system() {
     fi
     if [ "$OMK_SSH_STATE" = hostkey ] && omk_known_host_present "$OMK_FULL_ALIAS" && omk_known_host_present &&
       ! omk_alive "$other" && [ "$OMK_SSH_STATE" = hostkey ]; then
-      omk_die "$OMK_E_AUTH" "the device at $OMK_HOST answers with an SSH identity that is neither the reMarkable software's nor full mode's (both pinned in ~/.ssh/omarkable_known_hosts)." \
+      omk_die "$OMK_E_AUTH" "the device at $OMK_HOST answers with an SSH identity that is neither the reMarkable OS's nor full mode's (both pinned in ~/.ssh/omarkable_known_hosts)." \
         "If nothing else can answer at $OMK_HOST, see docs/recovery.md (\"SSH identity\")."
     fi
     omk_verbose "waiting for $sys: $OMK_SSH_STATE"
@@ -379,8 +379,8 @@ omk_ensure_ssh_key() {
     *) omk_die "$OMK_E_UNREACHABLE" "the tablet stopped answering at $OMK_HOST." "Check the cable and rerun." ;;
   esac
   if [ "$OMK_TABLET_OS" = full ]; then
-    omk_die "$OMK_E_AUTH" "full mode accepts only the SSH keys the reMarkable software had when full mode was installed." \
-      "Use that key (--key FILE), or go back to the reMarkable software (docs/recovery.md) and install again."
+    omk_die "$OMK_E_AUTH" "full mode accepts only the SSH keys the reMarkable OS had when full mode was installed." \
+      "Use that key (--key FILE), or go back to the reMarkable OS (docs/recovery.md) and install again."
   fi
   if [ "$OMK_DRY_RUN" = 1 ]; then
     omk_info "[dry-run] would ask for the tablet's root password once and add $(omk_tilde "$OMK_KEY.pub") to /home/root/.ssh/authorized_keys"
@@ -400,9 +400,9 @@ omk_ensure_ssh_key() {
 # The `ssh omarkable` alias: a marked Host block at the top of ~/.ssh/config that the installer offers
 # (asked, default yes; --yes adds it only with --ssh-alias) and the uninstaller removes. It reaches the
 # tablet over the cable with the tablet key and checks the identity the installer pinned in
-# ~/.ssh/omarkable_known_hosts (full mode's under OMK_FULL_ALIAS, the reMarkable software's under
+# ~/.ssh/omarkable_known_hosts (full mode's under OMK_FULL_ALIAS, the reMarkable OS's under
 # 10.11.99.1), never the entry ~/.ssh/known_hosts may hold for 10.11.99.1 from an earlier SSH login to
-# the reMarkable software: the same address with another host key, which stops a plain
+# the reMarkable OS: the same address with another host key, which stops a plain
 # `ssh root@10.11.99.1` with "REMOTE HOST IDENTIFICATION HAS CHANGED". The block comes first because
 # ssh takes the first value it finds for an option; its closing `Host *` hands the lines below it back
 # to every host, so the rest of the file means what it meant before.

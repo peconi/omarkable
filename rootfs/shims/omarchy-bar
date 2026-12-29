@@ -1,0 +1,58 @@
+#!/bin/bash
+# omarchy-bar (omarkable shim): upstream's omarchy-bar, unchanged, except for the bar background, which
+# omarkable's own setting owns (Settings > Display & power > Status bar, OMK_BAR_BACKGROUND: Transparent
+# or Solid). Linked into /usr/local/bin, which comes before /usr/bin on the shell's PATH, so upstream's
+# bar runs this one when a double tap on empty bar space asks for the next background (Bar.qml
+# cycleBackground: `omarchy-bar background cycle`).
+#
+# Why: upstream steps clear, glassy, opaque and around, and glassy is the theme's background at up to 35%
+# behind the bar. sway has no blur behind it, so on the tablet glassy is a faint tint of the strip: the
+# owner (2026-12-28) saw the bar over a dark wallpaper look partly opaque while Settings still said
+# Transparent, and asked that Transparent mean 100% see-through. Here a double tap switches omarkable's
+# setting between Transparent and Solid through `omarkable-display bar transparent|solid`, which saves
+# it, keeps Settings in step and rewrites shell.json (omarkable-shell-profile --bar); glassy never comes.
+#
+#   background cycle            Transparent <-> Solid (the setting as the display daemon reports it)
+#   background none|glassy      Transparent (glassy: the see-through one, without the tint)
+#   background opaque           Solid
+#   transparent true|false|toggle   upstream's older on/off form, the same way
+#   anything else               upstream's omarchy-bar with the same arguments (`background` alone
+#                               prints the current one, position, put, move, set, get, sync-glass ...)
+#
+# OMK_REAL_OMARCHY_BAR (default /usr/bin/omarchy-bar) names upstream's and OMK_DISPLAY_BIN (default:
+# omarkable-display next to this shim's folder, else on PATH) the setting's command (tests).
+real=${OMK_REAL_OMARCHY_BAR:-/usr/bin/omarchy-bar}
+here=$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)
+disp=${OMK_DISPLAY_BIN:-$here/../bin/omarkable-display}
+[ -x "$disp" ] || disp=omarkable-display
+
+# The setting now: the display daemon's state file (it counts a choice still being saved), else
+# session.conf, else omarkable's default, transparent.
+current() {
+  local v=""
+  v=$(sed -n 's/.*"bar": *"\([a-z]*\)".*/\1/p' "${XDG_RUNTIME_DIR:-/run/user/$UID}/omarkable-display.json" 2>/dev/null)
+  case $v in transparent | solid) echo "$v"; return ;; esac
+  v=$(sed -n 's/^[[:space:]]*OMK_BAR_BACKGROUND=["'\'']\{0,1\}\([a-z]*\).*/\1/p' \
+    "${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}" 2>/dev/null | tail -n 1)
+  [ "$v" = solid ] && echo solid || echo transparent
+}
+
+set_bar() {  # transparent|solid: through omarkable-display, answering as upstream does
+  "$disp" bar "$1" || exit
+  [ "$1" = solid ] && echo "Bar background set to opaque" || echo "Bar background set to none"
+}
+
+if [ $# -eq 2 ] && [ "$1" = background ]; then
+  case $2 in
+    cycle) [ "$(current)" = solid ] && set_bar transparent || set_bar solid; exit ;;
+    none | glassy) set_bar transparent; exit ;;
+    opaque) set_bar solid; exit ;;
+  esac
+elif [ $# -eq 2 ] && [ "$1" = transparent ]; then
+  case $2 in
+    true) set_bar transparent; exit ;;
+    false) set_bar solid; exit ;;
+    toggle) [ "$(current)" = solid ] && set_bar transparent || set_bar solid; exit ;;
+  esac
+fi
+exec "$real" "$@"

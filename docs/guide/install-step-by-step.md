@@ -60,7 +60,7 @@ The installer prints numbered steps, `[1/14]` to `[14/14]`. Lines that start wit
 | Question | What it means | Type |
 | --- | --- | --- |
 | `Type the tablet's root password (hidden) and press Enter:` (the first time only) | Just before, the installer created its own SSH key on your computer, `~/.ssh/omarkable_ed25519` (`ok: created ~/.ssh/omarkable_ed25519`); the password adds that key to the tablet, so it is never needed again. The letters do not show while you type, and the password is not stored. If the tablet already trusts a key of yours, run the installer with `--key FILE` and this question does not come. | the password from step 2 |
-| `Install light mode now? [y/N]` | Full mode is built from light mode's system, so light mode comes first (4 GB in the tablet's home; the reMarkable software is not changed). | `y` |
+| `Install light mode now? [y/N]` | Full mode is built from light mode's system, so light mode comes first (4 GB in the tablet's home; the reMarkable OS is not changed). | `y` |
 | `Type OFF to switch them off, or KEEP to leave them on:` | reMarkable's automatic updates write into the slot full mode uses and would erase omarkable. `OFF` is recommended; the uninstaller puts the old setting back. | `OFF` |
 | `Build it now? [y/N]` | Builds full mode's system on the tablet. Nothing on the slots changes yet. | `y` |
 | `Type FULL (in capitals) and press Enter to continue:` | The plan for the spare system slot is shown above it. From here the installer backs up the spare slot, writes omarkable to it and restarts the tablet into it. | `FULL` |
@@ -76,7 +76,7 @@ What each part does and how long it took (the download depends on your connectio
 | `[9/14]` the plan | what the slot write will do, then the FULL question | |
 | `[10/14]` writing the slot | the backup of the spare slot (about 8 minutes), the write and its read-back check (about 3 minutes) | about 11 minutes |
 | `[11/14]` your files | full mode's home and its large apps go to the tablet's 48 GB data partition | about 2 minutes |
-| `[12/14]` the way back | the Type Folio chord back to omarkable from the reMarkable software | seconds |
+| `[12/14]` the way back | the Type Folio chord back to omarkable from the reMarkable OS | seconds |
 | `[13/14]` and `[14/14]` | the tablet restarts; `ok: full mode answers at 10.11.99.1`, `ok: boot acknowledged`, `ok: full mode runs omarkable's kernel` | under 30 s |
 
 It ends with:
@@ -142,12 +142,12 @@ After a restart or a wake the PIN screen comes first:
 What you have now:
 
 - omarkable starts by itself at every start of the tablet (about 25 seconds to the desktop).
-- The reMarkable software is still on the other slot. To go there: Go to reMarkable in the power menu (Omarchy menu > System) or in Settings; the tablet restarts into it. To come back from the reMarkable software: hold Ctrl + Alt + the reMarkable key on the Type Folio, twice within 5 seconds.
-- Wi-Fi is the network the reMarkable software used. Interface size Medium, auto-sleep after 30 minutes, color in the bar and the wallpaper: change them in Settings > Display & power.
+- The reMarkable OS is still on the other slot. To go there: Go to reMarkable in the power menu (Omarchy menu > System) or in Settings; the tablet restarts into it. To come back from the reMarkable OS: hold Ctrl + Alt + the reMarkable key on the Type Folio, twice within 5 seconds.
+- Wi-Fi is the network the reMarkable OS used. Interface size Medium, auto-sleep after 30 minutes, color in the bar and the wallpaper: change them in Settings > Display & power.
 
 ## If something goes wrong
 
-Nothing in the steps above can leave the tablet without a working system: the reMarkable software stays on its own slot the whole time. Read the message the installer printed: it says what to do, and the exit code at the end points to a row of the table in [Installing omarkable](../install.md#exit-codes).
+Nothing in the steps above can leave the tablet without a working system: the reMarkable OS stays on its own slot the whole time. Read the message the installer printed: it says what to do, and the exit code at the end points to a row of the table in [Installing omarkable](../install.md#exit-codes).
 
 | You see | Do this |
 | --- | --- |
@@ -158,9 +158,9 @@ Nothing in the steps above can leave the tablet without a working system: the re
 | The Wi-Fi check fails (exit code 16) | Join Wi-Fi on the tablet, press Enter to check again. |
 | `the light-mode installer on the tablet reported a failure` (exit code 12) | Read the lines above it; the full log is on the tablet in `/home/root/omarkable/state/logs/install.log`. Fix what it names (usually the tablet's internet) and run the installer again: what is done is skipped. |
 | The cable came out, the computer slept, or you pressed Ctrl-C | Run the same command again. Every step checks what is already done. |
-| `warning: the launcher was not installed` | Full mode works; only the Type Folio chord back from the reMarkable software is missing. From the reMarkable software: `ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 sh /home/root/omarkable/payload/full/install-full.sh launcher install --persist`, then the same with `--execute --plan-id ID --confirm "STARTUP root_a"` ([The stock launcher](../stock-launcher.md)). |
-| Exit code 17, `full mode did not start` | The tablet went back to the reMarkable software by itself. Nothing is lost: [Recovery](../recovery.md), section 3. |
-| The screen stays dark after the restart | Wait 10 minutes: a start that does not finish falls back to the reMarkable software by itself ([Recovery](../recovery.md), section 4). |
+| `warning: the launcher was not installed` | Full mode works; only the Type Folio chord back from the reMarkable OS is missing. From the reMarkable OS: `ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 sh /home/root/omarkable/payload/full/install-full.sh launcher install --persist`, then the same with `--execute --plan-id ID --confirm "STARTUP root_a"` ([The stock launcher](../stock-launcher.md)). |
+| Exit code 17, `full mode did not start` | The tablet went back to the reMarkable OS by itself. Nothing is lost: [Recovery](../recovery.md), section 3. |
+| The screen stays dark after the restart | Wait 10 minutes: a start that does not finish falls back to the reMarkable OS by itself ([Recovery](../recovery.md), section 4). |
 
 ## Removing omarkable
 
@@ -171,4 +171,4 @@ From the omarkable folder on your computer, with the tablet on the cable:
 ./uninstall-omarchy.sh --all
 ```
 
-It asks you to type `reMarkable` (if full mode runs, to restart into the reMarkable software), `RESTORE root_b` (puts the reMarkable release the slot held before back, checked by sha256), then whether to delete full mode's files on the data partition (`REMOVE DATA`, or Enter to keep them), then `REMOVE` for light mode. On the test tablet it took under 5 minutes; the reMarkable software then ran on both slots with its automatic-update setting as before, and every notebook was untouched. Developer Mode stays on. Details: [Recovery](../recovery.md), section 2.
+It asks you to type `reMarkable` (if full mode runs, to restart into the reMarkable OS), `RESTORE root_b` (puts the reMarkable release the slot held before back, checked by sha256), then whether to delete full mode's files on the data partition (`REMOVE DATA`, or Enter to keep them), then `REMOVE` for light mode. On the test tablet it took under 5 minutes; the reMarkable OS then ran on both slots with its automatic-update setting as before, and every notebook was untouched. Developer Mode stays on. Details: [Recovery](../recovery.md), section 2.

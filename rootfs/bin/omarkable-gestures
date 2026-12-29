@@ -23,16 +23,35 @@ every tap, scroll and stroke still reaches the apps through libinput) and acts o
                                    a right-click at that spot (a virtual pointer; after the lift,
                                    because sway gives a pointer button no target while a touch or the
                                    pen tip is down)
+  Super + finger drag              moves the window under the finger (floating) or drags it to
+                                   another place in the layout (tiled), as Super + pen does
 
 Edge swipes work with a finger or the pen; the pen does nothing in the pen apps (Xournal++ and
 KOReader draw and select with it), a finger long press does nothing in apps that have their own
 (browsers, Xournal++, KOReader), and no gesture acts while the lock screen or the first-run wizard
 is up. The edges follow the current rotation (the bridge's status file).
 
+Super + finger: sway 1.12 checks the floating modifier for the pen's tip but hands a touch
+straight to any app that takes touch, so Super + finger never reached its window move. While a key
+that is Super (the keyboard settings' choice, read from the keyboards' evdev nodes, read-only) is
+held and no finger is down, the daemon takes the touch screen for itself (EVIOCGRAB, the only time
+it does), and the first finger drives its virtual pointer's left button: sway's own floating_modifier
+move and tiling drag run exactly as for the pen, and the app gets no touch. The screen is given back
+once Super is up and every finger lifted. Not while palm rejection is On, the pen is near (the touch
+is a palm), or the lock screen or the first-run screens are up. The chord is marked in
+$XDG_RUNTIME_DIR/omarkable-super.chord, so the reMarkable key's lone-tap switch (palm rejection)
+ignores the release that ends a Super + finger or Super + pen move.
+
 On-screen keyboard: the daemon is also the session's input method (zwp_input_method_v2, it never
 grabs the keyboard and never types), so it learns when a text field gains or loses focus: while the
 Type Folio is detached, a focused text field shows wvkbd (omarkable-osk show) and leaving it hides
 the keyboard again; attaching the folio hides it.
+
+Palms: the digitizer marks a resting hand as a palm (ABS_MT_TOOL_TYPE MT_TOOL_PALM, which the
+kernel keeps per slot until the next value), and libinput gives the apps nothing for it. The daemon
+does the same with the node it reads: a palm contact is no gesture, no second finger and never the
+Super + finger pointer, and a contact that turns palm ends its gesture with no action (a live Super +
+finger move lets go of the button where it is); it stays ignored until it lifts.
 
 Settings in state/session.conf: OMK_GESTURES=off turns the gestures off, OMK_OSK_AUTO=off keeps
 the keyboard from showing by itself. Log: state/logs/user/gestures.log. docs/pen.md "Gestures".
@@ -83,6 +102,13 @@ DISPLAY_STATE = os.path.join(RUN, "omarkable-display.json")
 # The app grid and Settings (omarkable-grid) keep this file while they are on screen: they scroll by
 # themselves and have their scroll column at the right edge, under the close button.
 GRID_SHOWN = os.path.join(RUN, "omarkable-grid.shown")
+# Super + finger moves: the chord marker omarkable-display's lone-key palm switch reads, and the lock screen's
+# and first-run screens' guard files (no grab while they are up: they need the finger as a touch).
+CHORD = os.path.join(RUN, "omarkable-super.chord")
+LOCK_GUARD = os.path.join(RUN, "omarkable-locked")
+FIRSTRUN_TOUCH = os.path.join(RUN, "omarkable-firstrun.touch")
+KEY_LEFTALT, KEY_CAPSLOCK, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA = 56, 58, 100, 125, 126
+SUPER_CANDIDATES = frozenset((KEY_LEFTALT, KEY_CAPSLOCK, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA))
 
 
 def bar_mm(scale):
@@ -120,6 +146,28 @@ COMMANDS = {
     ("edge", "bottom"): ["omarkable-grid", "apps"],
     ("twotap",): ["omarkable-bar", "menu", "window"],
 }
+
+
+def super_keys(conf):
+    """The evdev keys that are Super ($mod, Mod4) for the keyboard settings, mapped as
+    omarkable-keyboard maps them: pc + meta needs no option, mac and pc + alt swap Left Alt and Left
+    Win (altwin:swap_lalt_lwin; the reMarkable key stays Super_R), pc + capslock adds caps:super;
+    OMK_XKB_OPTIONS may add more."""
+    opts = set(o for o in conf.get("OMK_XKB_OPTIONS", "").split(",") if o)
+    if conf.get("OMK_CMD_STYLE", "pc") == "mac" or conf.get("OMK_MOD_KEY", "meta") == "alt":
+        opts.add("altwin:swap_lalt_lwin")
+    elif conf.get("OMK_MOD_KEY") in ("capslock", "caps"):
+        opts.add("caps:super")
+    keys = {KEY_LEFTMETA, KEY_RIGHTMETA}
+    if "altwin:swap_lalt_lwin" in opts:
+        keys = (keys - {KEY_LEFTMETA}) | {KEY_LEFTALT}
+    if "altwin:swap_alt_win" in opts:
+        keys = (keys - {KEY_LEFTMETA, KEY_RIGHTMETA}) | {KEY_LEFTALT, KEY_RIGHTALT}
+    if "altwin:alt_win" in opts:
+        keys |= {KEY_LEFTALT, KEY_RIGHTALT}
+    if "caps:super" in opts:
+        keys.add(KEY_CAPSLOCK)
+    return keys
 
 
 def log(msg):
@@ -193,7 +241,7 @@ class Recognizer:
             c["x"], c["y"] = x, y
             c["moved"] = max(c["moved"], self.mm(c["x0"], c["y0"], x, y))
             s = self.sess
-            if s and s["edge"] == "right" and s["max_n"] == 1 and len(self.contacts) == 1:
+            if s and not s.get("cancelled") and s["edge"] == "right" and s["max_n"] == 1 and len(self.contacts) == 1:
                 return self.strip(s, c, x, y, "touch")
         return []
 
@@ -223,7 +271,7 @@ class Recognizer:
         if self.contacts:
             return []
         self.sess = None
-        if s.get("scrolled"):
+        if s.get("scrolled") or s.get("cancelled"):
             return []
         if s["fired"]:
             return [("longpress", c["x0"], c["y0"], "touch")] if s.get("held") and c["moved"] < HOLD_MOVE_MM else []
@@ -233,6 +281,16 @@ class Recognizer:
                 and all(d["moved"] < TAP2_MOVE_MM for d in s["done"])):
             first = min(s["done"], key=lambda d: (d["t0"], d["seq"]))
             return [("twotap", first["x0"], first["y0"])]
+        return []
+
+    def cancel(self, slot):
+        """A contact that turned out to be a palm: it leaves, and the gesture it was part of ends
+        with no action (the other contacts of that touch give nothing either)."""
+        if self.contacts.pop(slot, None) is None or self.sess is None:
+            return []
+        self.sess["cancelled"] = True
+        if not self.contacts:
+            self.sess = None
         return []
 
     # --- pen
@@ -271,7 +329,8 @@ class Recognizer:
     def _hold_candidate(self):
         out = []
         s = self.sess
-        if s and not s["fired"] and s["max_n"] == 1 and not s["edge"] and len(self.contacts) == 1:
+        if s and not s["fired"] and not s.get("cancelled") and s["max_n"] == 1 and not s["edge"] \
+                and len(self.contacts) == 1:
             c = next(iter(self.contacts.values()))
             if c["moved"] < HOLD_MOVE_MM:
                 out.append(("touch", c, c["t0"] + HOLD_S))
@@ -531,6 +590,16 @@ class Pointer:
         wl.send(o, 2, struct.pack("<III", ms + 30, button, 0))
         wl.send(o, 4)
 
+    def motion(self, x, y, w, h):
+        """The pointer to an output position (a Super + finger move follows the finger)."""
+        ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        self.wl.send(self.obj, 1, struct.pack("<IIIII", ms, max(0, min(w - 1, int(x))), max(0, min(h - 1, int(y))), w, h))
+        self.wl.send(self.obj, 4)                           # frame
+
+    def button(self, button, pressed):
+        ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        self.wl.send(self.obj, 2, struct.pack("<III", ms, button, 1 if pressed else 0))
+        self.wl.send(self.obj, 4)
 
     def scroll(self, x, y, w, h, notches):
         """Wheel notches (positive: down) at an output position: the pointer moves there first, so
@@ -575,8 +644,12 @@ class InputMethod:
 
 # ---------------------------------------------------------------- evdev
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
-ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_X, ABS_MT_Y, ABS_MT_ID = 0x00, 0x01, 0x2f, 0x35, 0x36, 0x39
+ABS_X, ABS_Y, ABS_MT_SLOT, ABS_MT_X, ABS_MT_Y, ABS_MT_TOOL_TYPE, ABS_MT_ID = 0x00, 0x01, 0x2f, 0x35, 0x36, 0x37, 0x39
+MT_TOOL_PALM = 2
 BTN_TOUCH = 0x14a
+BTN_LEFT, BTN_TOOL_PEN, BTN_TOOL_RUBBER = 0x110, 0x140, 0x141
+SYN_DROPPED = 3
+EVIOCGRAB = (1 << 30) | (4 << 16) | (ord("E") << 8) | 0x90
 EVENT = struct.Struct("llHHi")
 
 
@@ -629,6 +702,14 @@ def mt_slots(fd, code, n=10):
     return list(struct.unpack_from("%di" % n, bytes(buf), 4))
 
 
+def key_bits(fd, nr, keys):
+    """Which of `keys` a device has (nr 0x21, EVIOCGBIT for EV_KEY) or holds down now (nr 0x18,
+    EVIOCGKEY)."""
+    buf = bytearray(96)  # KEY_MAX 0x2ff: 768 bits
+    fcntl.ioctl(fd, (2 << 30) | (len(buf) << 16) | (ord("E") << 8) | nr, buf)
+    return {k for k in keys if buf[k >> 3] >> (k & 7) & 1}
+
+
 def read_events(fd):
     try:
         data = os.read(fd, EVENT.size * 256)
@@ -667,6 +748,20 @@ def panel_rotate():
 
 
 class Daemon:
+    # Super + finger moves (see the module's help): Super held, the touch screen taken, the slot whose
+    # finger drives the virtual pointer, a chord to mark at Super's release, the pen near the screen.
+    super_held = False
+    grabbed = False
+    drag = None
+    drag_size = (1080, 810)
+    chorded = False
+    pen_near = False
+    # Palms: each slot's last ABS_MT_TOOL_TYPE (the kernel keeps it until the next value) and the slots
+    # whose contact was a palm at some frame (ignored until it lifts). Made on first use, so a test's
+    # daemon built without __init__ has them too.
+    tools = None
+    palms = None
+
     def __init__(self, dry_run=False, assume_detached=False):
         conf = read_conf()
         self.dry = dry_run
@@ -686,6 +781,12 @@ class Daemon:
                 self.slot = absinfo(self.touch, ABS_MT_SLOT)[0]
                 ids, xs, ys = (mt_slots(self.touch, c) for c in (ABS_MT_ID, ABS_MT_X, ABS_MT_Y))
                 self.slots = {i: [ids[i], xs[i], ys[i], False, ids[i]] for i in range(len(ids))}
+                try:
+                    self.tools = dict(enumerate(mt_slots(self.touch, ABS_MT_TOOL_TYPE)))
+                except OSError:
+                    self.tools = {}
+                # A palm already resting stays a palm until it lifts.
+                self.palms = {i for i in range(len(ids)) if ids[i] >= 0 and self.tools.get(i) == MT_TOOL_PALM}
             if self.pen is not None:
                 self.pen_state = [0, absinfo(self.pen, ABS_X)[0], absinfo(self.pen, ABS_Y)[0], False]
         except OSError as e:
@@ -709,9 +810,22 @@ class Daemon:
         except OSError as e:
             log("sway events: %s" % e)
             self.events = None
-        log("start (touch %s, pen %s, right-click %s, keyboard on text fields %s)" % (
+        self.kbd = {}        # keyboard fd -> the Super candidates held down on it
+        try:
+            os.unlink(CHORD)  # a marker an earlier daemon left
+        except OSError:
+            pass
+        try:
+            if self.pen is not None:
+                self.pen_near = bool(key_bits(self.pen, 0x18, (BTN_TOOL_PEN, BTN_TOOL_RUBBER)))
+        except OSError:
+            pass
+        if self.touch is not None and self.pointer:
+            self.scan_keyboards()
+        log("start (touch %s, pen %s, right-click %s, keyboard on text fields %s, Super + finger moves %s)" % (
             "yes" if self.touch is not None else "no", "yes" if self.pen is not None else "no",
-            "yes" if self.pointer else "no", "yes" if self.im else "no"))
+            "yes" if self.pointer else "no", "yes" if self.im else "no",
+            "yes (%d keyboards)" % len(self.kbd) if self.touch is not None and self.pointer else "no"))
 
     # --- sway queries, one short connection each
     def sway_state(self):
@@ -804,6 +918,146 @@ class Daemon:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    # --- Super + finger moves
+    def scan_keyboards(self):
+        """Opens every evdev device with a key that can be Super (the Type Folio, a Bluetooth or USB
+        keyboard, a test's uinput keyboard), read-only and never grabbed, with the keys it holds now."""
+        for fd in list(self.kbd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.kbd = {}
+        try:
+            names = sorted(n for n in os.listdir("/sys/class/input") if n.startswith("event"))
+        except OSError:
+            names = []
+        for n in names:
+            try:
+                with open("/sys/class/input/%s/device/name" % n) as f:
+                    if f.read().strip() in (TOUCH_NAME, PEN_NAME):
+                        continue
+                fd = os.open("/dev/input/" + n, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                if key_bits(fd, 0x21, SUPER_CANDIDATES):
+                    self.kbd[fd] = key_bits(fd, 0x18, SUPER_CANDIDATES)
+                    continue
+            except OSError:
+                pass
+            os.close(fd)
+        self.super_changed()
+
+    def keyboard_events(self, fd):
+        down = self.kbd.setdefault(fd, set())
+        changed = False
+        for typ, code, val in read_events(fd):
+            if typ == EV_KEY and code in SUPER_CANDIDATES and val in (0, 1):
+                (down.add if val else down.discard)(code)
+                changed = True
+            elif typ == EV_SYN and code == SYN_DROPPED:
+                try:
+                    down.clear()
+                    down.update(key_bits(fd, 0x18, SUPER_CANDIDATES))
+                except OSError:
+                    pass
+                changed = True
+        if changed:
+            self.super_changed()
+
+    def drop_keyboard(self, fd):
+        self.kbd.pop(fd, None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        self.super_changed()
+
+    def super_changed(self):
+        held = bool(super_keys(read_conf()) & set().union(*self.kbd.values()))
+        if held == self.super_held:
+            return
+        self.super_held = held
+        if not held and self.chorded:
+            self.chorded = False
+            self.mark_chord("released %.3f" % time.monotonic())
+        self.update_grab()
+
+    def mark_chord(self, word):
+        """omarkable-display's palm switch (the reMarkable key's lone-tap binding) ignores the release
+        that ends a Super chord: sway runs that --release binding after a pointer or pen button too."""
+        try:
+            tmp = CHORD + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(word + "\n")
+            os.replace(tmp, CHORD)
+        except OSError:
+            pass
+
+    def update_grab(self):
+        """Takes the touch screen while Super is held, never under a finger the apps already have,
+        and gives it back once Super is up and every finger lifted."""
+        if self.touch is None or self.drag is not None or any(s[0] >= 0 for s in self.slots.values()):
+            return
+        want = (self.super_held and display_palm() != "on"
+                and not os.path.exists(LOCK_GUARD) and not os.path.exists(FIRSTRUN_TOUCH))
+        if want != self.grabbed and self.grab_touch(want):
+            self.grabbed = want
+
+    def grab_touch(self, on):
+        if self.dry:
+            return False
+        try:
+            fcntl.ioctl(self.touch, EVIOCGRAB, 1 if on else 0)
+            return True
+        except OSError as e:
+            log("touch screen %s: %s" % ("grab" if on else "release", e))
+            return not on  # a release that fails: the grab is gone already
+
+    def super_contact(self, slot, s, tid, prev):
+        """A contact while the touch screen is taken: the first finger is the pointer, with the left
+        button held; others, and a finger while the pen is near (a palm), do nothing."""
+        if tid >= 0 and prev < 0:
+            if self.drag is not None or self.pen_near:
+                return
+            self.drag = slot
+            self.drag_size = self.output_size()
+            self.chorded = True
+            self.mark_chord("held")
+            w, h = self.drag_size
+            x, y = self.norm(s[1], s[2], self.trange)
+            self.drag_from = (round(x * w), round(y * h))
+            if self.pointer and not self.dry:
+                self.pointer.motion(x * w, y * h, w, h)
+                self.pointer.button(BTN_LEFT, 1)
+        elif slot == self.drag:
+            w, h = self.drag_size
+            if tid < 0:
+                self.drag = None
+                if self.pointer and not self.dry:
+                    self.pointer.button(BTN_LEFT, 0)
+                x, y = self.norm(s[1], s[2], self.trange)
+                log("Super + finger: drag from %d,%d to %d,%d" % (self.drag_from + (round(x * w), round(y * h))))
+            elif s[3] and self.pointer and not self.dry:
+                x, y = self.norm(s[1], s[2], self.trange)
+                self.pointer.motion(x * w, y * h, w, h)
+
+    def palm_cancel(self, slot, s):
+        """A contact turned palm: a Super + finger move it drove lets go of the button where it is,
+        a gesture it was part of ends with no action."""
+        if slot == self.drag:
+            self.drag = None
+            if self.pointer and not self.dry:
+                self.pointer.button(BTN_LEFT, 0)
+            w, h = self.drag_size
+            x, y = self.norm(s[1], s[2], self.trange)
+            log("Super + finger: the contact turned palm; the move from %d,%d ends at %d,%d" % (
+                self.drag_from + (round(x * w), round(y * h))))
+        elif slot in self.rec.contacts:
+            self.rec.cancel(slot)
+            log("the contact turned palm; its gesture is cancelled")
+
     # --- input
     def norm(self, x, y, rng):
         return to_output(self.rotate, x / rng[0], y / rng[1])
@@ -818,10 +1072,17 @@ class Daemon:
     def touch_events(self):
         acts = []
         t = time.monotonic()
+        if self.tools is None:
+            self.tools = {}
+        if self.palms is None:
+            self.palms = set()
         for typ, code, val in read_events(self.touch):
             if typ == EV_ABS:
                 if code == ABS_MT_SLOT:
                     self.slot = val
+                    continue
+                if code == ABS_MT_TOOL_TYPE:
+                    self.tools[self.slot] = val
                     continue
                 s = self.slots.setdefault(self.slot, [-1, 0, 0, False, -1])
                 if code == ABS_MT_ID:
@@ -835,7 +1096,19 @@ class Daemon:
             elif typ == EV_SYN and code == 0:
                 for slot, s in self.slots.items():
                     tid, prev = s[0], s[4]
-                    if tid >= 0 and prev < 0:
+                    if tid >= 0 and slot not in self.palms and self.tools.get(slot) == MT_TOOL_PALM:
+                        self.palms.add(slot)
+                        if prev >= 0:  # a finger that turned palm
+                            self.palm_cancel(slot, s)
+                    if slot in self.palms:  # never a gesture, never the pointer, until it lifts
+                        if tid < 0:
+                            self.palms.discard(slot)
+                        s[3] = False
+                        s[4] = tid
+                        continue
+                    if self.grabbed:
+                        self.super_contact(slot, s, tid, prev)
+                    elif tid >= 0 and prev < 0:
                         if not self.rec.contacts:
                             self.check_rotation()
                             # Palm rejection On (touch off in sway): the fingers of this touch rest too.
@@ -850,6 +1123,8 @@ class Daemon:
                         acts += self.rec.move(t, slot, *self.norm(s[1], s[2], self.trange))
                     s[3] = False
                     s[4] = tid
+                if self.super_held != self.grabbed:
+                    self.update_grab()
         return acts
 
     def pen_events(self):
@@ -857,8 +1132,13 @@ class Daemon:
         t = time.monotonic()
         p = self.pen_state
         for typ, code, val in read_events(self.pen):
-            if typ == EV_KEY and code == BTN_TOUCH:
+            if typ == EV_KEY and code in (BTN_TOOL_PEN, BTN_TOOL_RUBBER):
+                self.pen_near = bool(val)
+            elif typ == EV_KEY and code == BTN_TOUCH:
                 if val and not p[0]:
+                    if self.super_held:  # a Super + pen move: its release is no lone tap either
+                        self.chorded = True
+                        self.mark_chord("held")
                     self.check_rotation()
                     p[0] = 2  # down, reported at the next SYN with its position
                 elif not val and p[0]:
@@ -881,7 +1161,7 @@ class Daemon:
 
     def loop(self):
         while True:
-            fds = [fd for fd in (self.touch, self.pen) if fd is not None]
+            fds = [fd for fd in (self.touch, self.pen) if fd is not None] + list(self.kbd)
             if self.wl:
                 fds.append(self.wl.fileno())
             if self.events:
@@ -895,6 +1175,8 @@ class Daemon:
                         acts += self.touch_events()
                     elif fd == self.pen:
                         acts += self.pen_events()
+                    elif fd in self.kbd:
+                        self.keyboard_events(fd)
                     elif self.wl and fd == self.wl.fileno():
                         self.wl.dispatch()
                     elif self.events and fd == self.events.s.fileno():
@@ -902,7 +1184,13 @@ class Daemon:
                         inp = (ev or {}).get("input") or {}
                         if inp.get("identifier") == KEYBOARD_ID and ev.get("change") == "added":
                             self.osk_do(self.osk.keyboard_attached())
+                        if inp.get("type") == "keyboard" and ev.get("change") in ("added", "removed") \
+                                and self.touch is not None and self.pointer:
+                            self.scan_keyboards()
                 except OSError as e:
+                    if fd in self.kbd:  # a keyboard went away (the Folio detached, Bluetooth off)
+                        self.drop_keyboard(fd)
+                        continue
                     log("input: %s" % e)
                     if fd == self.touch:
                         self.touch = None

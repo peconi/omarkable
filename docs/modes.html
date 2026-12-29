@@ -141,8 +141,8 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 <h3>Full</h3>
 <p class="headline">The product: a dual boot, omarkable as the whole system.</p>
 <ul>
-<li>Boots straight into omarkable (about 26 s from a restart to the usable desktop on the test tablet), with no reMarkable software running underneath.</li>
-<li>reMarkable stays installed on the other slot: Go to reMarkable in the power menu takes you back, and Ctrl + Alt + the reMarkable key twice on the Type Folio brings you here again (that launcher starts with every reMarkable start), or one command from a computer.</li>
+<li>Boots straight into omarkable (about 26 s from a restart to the usable desktop on the test tablet), with no reMarkable OS running underneath.</li>
+<li>reMarkable stays installed on the other slot: Go to reMarkable in the power menu (or Ctrl + Alt + the reMarkable key twice) takes you back, and Ctrl + Alt + the reMarkable key twice on the Type Folio brings you here again (that launcher starts with every reMarkable start), or one command from a computer.</li>
 <li>Sleeps on its own (auto-sleep, the power button, the folio cover) and can run omarkable's own kernel, built from reMarkable's source (TUN and WireGuard, loop devices, USB storage, the GPU): both verified on 2026-12-25.</li>
 <li>Costs: the system lives in one 4 GiB slot (about 1.5 GB free on the test tablet; your home and the large apps live on the reMarkable's encrypted data partition, so full has the same apps as light), the system slot itself is not encrypted, a restart to reach your notebooks, and a reMarkable auto-update erases it (the installer asks you to turn auto-update off).</li>
 <li>Built and verified on 2026-12-25: <code>./install-omarchy-full.sh</code> installs it end to end, and <code class="multi"><span class="w">./uninstall-omarchy.sh</span> <span class="w">--full</span></code> puts the spare slot back exactly as it was.</li>
@@ -156,7 +156,7 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 <li>Never touches the system partitions: two taps or a reboot bring back the reMarkable UI, and your notebooks stay one tap away.</li>
 <li>More disk: it lives in the 46 GiB encrypted home, so the whole app set fits and your files are encrypted at rest.</li>
 <li>Same RAM and the same speed as full, within a few tens of MiB.</li>
-<li>What light mode leaves to the reMarkable software: sleep (the tablet stays awake while omarkable runs) and the GPU (reMarkable's kernel has no driver for it). A light-mode session with the current desktop ran on the panel on 2026-12-25; the night's new features were checked on the panel in full mode.</li>
+<li>What light mode leaves to the reMarkable OS: sleep (the tablet stays awake while omarkable runs) and the GPU (reMarkable's kernel has no driver for it). A light-mode session with the current desktop ran on the panel on 2026-12-25; the night's new features were checked on the panel in full mode.</li>
 </ul>
 </article>
 </div>
@@ -255,7 +255,7 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 <tr class="row">
 <th scope="row" class="topic">Back to reMarkable</th>
 <td class="side" data-label="Light"><div><span class="lbl verified inl">Verified</span>Settings &gt; reMarkable &gt; Go to reMarkable (two taps), <code class="multi"><span class="w">omarkable</span> <span class="w">stop</span></code>, or a reboot.</div></td>
-<td class="side" data-label="Full"><div><span class="lbl verified inl">Verified</span><code>omarkable-reboot-to-remarkable</code> (type <code>reMarkable</code>), the command behind Go to reMarkable in the power menu: the reMarkable UI about a minute later. A start that fails falls back to reMarkable by itself (covered by tests; not yet forced on the tablet).</div></td>
+<td class="side" data-label="Full"><div><span class="lbl verified inl">Verified</span><code>omarkable-reboot-to-remarkable</code> (type <code>reMarkable</code>), the command behind Go to reMarkable in the power menu, also run by Ctrl + Alt + the reMarkable key twice within 5 s on the Type Folio (its checks first; the front light dims once, then twice, four times when refused; not from the lock screen): the reMarkable UI about a minute later. A start that fails falls back to reMarkable by itself (covered by tests; not yet forced on the tablet).</div></td>
 <td class="status"><span class="both"><span class="lbl verified">Verified</span></span></td>
 <td class="src"><span class="s">docs/rootfs.md</span><span class="s">docs/full-mode.md sections 11 and 13</span><span class="s">docs/install.md (Verified)</span><span class="s">docs/recovery.md section 3</span></td>
 </tr>
@@ -520,7 +520,7 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 </tr>
 <tr class="row">
 <th scope="row" class="topic">Wake on LAN</th>
-<td class="side" data-label="Light"><div><span class="lbl verified inl">Verified</span>None: the reMarkable software puts the tablet to sleep, and omarkable cannot ask it to stay on the network; Settings shows the row grayed out.</div></td>
+<td class="side" data-label="Light"><div><span class="lbl verified inl">Verified</span>None: the reMarkable OS puts the tablet to sleep, and omarkable cannot ask it to stay on the network; Settings shows the row grayed out.</div></td>
 <td class="side" data-label="Full"><div><span class="lbl verified inl">Verified</span>Settings &gt; Network &gt; Wake on LAN, off by default: Wake-on-WLAN armed before each sleep, so a magic packet or a network connection from another computer (<code>tools/wake-tablet.sh</code>, an SSH attempt) wakes the tablet. Verified on omarkable's kernel v6.12.49-omk4 (2026-12-26): a magic packet woke it 3 times out of 3, SSH answered 5.6 s later; a TCP connection woke it too (SSH 5.8 s). On reMarkable's kernel only a network connection wakes it.</div></td>
 <td class="status"><span class="both"><span class="lbl verified">Verified</span></span></td>
 <td class="src"><span class="s">docs/guide/network.md (Wake on LAN)</span><span class="s">docs/hardware.md section 7</span><span class="s">QA pass 2026-12-26</span><span class="s">omk4 device test 2026-12-26</span></td>

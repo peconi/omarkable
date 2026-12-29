@@ -62,7 +62,7 @@ The rules that keep your notebooks safe:
 - omarkable only adds: a new page, or a new layer of strokes. It never erases or changes strokes that are already there.
 - Before every write it saves a full copy of the notebook on omarkable.
 - If the notebook changed in the cloud since you opened the page (you wrote on it in the reMarkable software meanwhile), the write stops with "nothing was overwritten". Your page stays saved on omarkable: when the page opened, omarkable printed a line `omarkable-rmsync write-back <folder>`; run that line with `--rebase` added to put your strokes on top of the newer version.
-- Notebooks only: not the pages of PDFs or EPUBs, and not pages last written before reMarkable software 3.0.
+- Notebooks only: not the pages of PDFs or EPUBs, and not pages last written before reMarkable OS 3.0.
 
 Rename, move and folders work from a terminal: `omarkable-rmsync rename "/Folder/Name" "New name"`, `move "/Folder/Name" /Other`, `mkdir /New`.
 

@@ -18,6 +18,10 @@
   two-finger tap opens;
 - the evdev readers: multi-touch protocol B slots and the pen's tip, turned into output positions
   with the bridge's rotation (raw bytes through a pipe);
+- Super + finger drag: the touch screen taken (EVIOCGRAB) only while a Super key is held and no
+  finger is down, the first finger driving the virtual pointer's left button (sway's floating move and
+  tiling drag, as for Super + pen) and no gesture; without Super, with the pen near, with palm
+  rejection On or a finger already down, nothing changes; the chord marker for `palm next`;
 - auto-rotation waits while the bridge's pen flag ($XDG_RUNTIME_DIR/omarkable-pen.active) is there
   (omarkable-display's decide, the three lines it has for this).
 """
@@ -455,6 +459,374 @@ class RotationHold(unittest.TestCase):
                 self.assertEqual(calls, [("turn", "portrait")], "pen gone: the turn happens")
             finally:
                 D.RUN = saved
+
+
+class FakePointer:
+    """Records what the daemon sends through its wlr virtual pointer."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def motion(self, x, y, w, h):
+        self.calls.append(("motion", round(x), round(y), w, h))
+
+    def button(self, button, pressed):
+        self.calls.append(("button", button, pressed))
+
+    def click(self, *a, **k):
+        self.calls.append(("click",))
+
+    def scroll(self, *a, **k):
+        self.calls.append(("scroll",))
+
+
+class FakeDevices:
+    """Fake evdev streams for the keyboard, touch screen and pen, through a daemon built without
+    devices (pipes for the nodes, a recording virtual pointer, a recorded grab)."""
+
+    W, H = 1000, 750
+    KEY_LEFTALT, KEY_CAPSLOCK, KEY_LEFTMETA, KEY_RIGHTMETA = 56, 58, 125, 126
+    BTN_LEFT = 0x110
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.mkdtemp(prefix="omk-supermove-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name, val in (("STATE_CONF", "session.conf"), ("DISPLAY_STATE", "display.json"),
+                          ("CHORD", "omarkable-super.chord"), ("LOG", "gestures.log")):
+            self.addCleanup(setattr, G, name, getattr(G, name))
+            setattr(G, name, os.path.join(self.tmp, val))
+
+    def daemon(self, conf="", palm="auto"):
+        with open(G.STATE_CONF, "w") as f:
+            f.write(conf)
+        with open(G.DISPLAY_STATE, "w") as f:
+            json.dump({"palm": palm}, f)
+        d = G.Daemon.__new__(G.Daemon)
+        d.rotate = 90
+        d.rec = G.Recognizer(G.output_mm(90))
+        d.slot, d.slots = 0, {}
+        d.pen_state = [0, 0, 0, False]
+        d.trange, d.prange = [2064, 2832], [11180, 15340]
+        d.check_rotation = lambda: None
+        d.dry = False
+        self.calls = []
+        d.grab_touch = lambda on: self.calls.append(("grab", on)) or True
+        d.pointer = FakePointer(self.calls)
+        d.output_size = lambda: (self.W, self.H)
+        self.fds = {}
+        for name in ("touch", "pen", "kbd"):
+            r, w = os.pipe()
+            os.set_blocking(r, False)
+            self.addCleanup(os.close, r)
+            self.addCleanup(os.close, w)
+            self.fds[name] = (r, w)
+        d.touch, d.pen = self.fds["touch"][0], self.fds["pen"][0]
+        d.kbd = {self.fds["kbd"][0]: set()}
+        return d
+
+    def put(self, name, events):
+        os.write(self.fds[name][1], b"".join(G.EVENT.pack(0, 0, t, c, v) for t, c, v in events))
+
+    def key(self, d, code, val):
+        self.put("kbd", [(1, code, val), (0, 0, 0)])
+        d.keyboard_events(self.fds["kbd"][0])
+
+    def finger(self, d, pts, slot=0, tid=5, down=True, lift=True):
+        """A contact through the touch reader: device (x, y) points; returns the gesture actions."""
+        ev = [(3, G.ABS_MT_SLOT, slot)]
+        if down:
+            ev += [(3, G.ABS_MT_ID, tid), (3, G.ABS_MT_X, pts[0][0]), (3, G.ABS_MT_Y, pts[0][1]), (0, 0, 0)]
+            pts = pts[1:]
+        for x, y in pts:
+            ev += [(3, G.ABS_MT_X, x), (3, G.ABS_MT_Y, y), (0, 0, 0)]
+        if lift:
+            ev += [(3, G.ABS_MT_ID, -1), (0, 0, 0)]
+        self.put("touch", ev)
+        return d.touch_events()
+
+    def pointer_calls(self):
+        return [c for c in self.calls if c[0] != "grab"]
+
+    def chord(self):
+        try:
+            with open(G.CHORD) as f:
+                return f.read().split()[0]
+        except (OSError, IndexError):
+            return None
+
+    # A drag from the output's bottom edge upward (device x grows = output y shrinks), mid-width.
+    EDGE_DRAG = [(4, 1416)] + [(x, 1416) for x in range(100, 900, 100)]
+
+
+class SuperMove(FakeDevices, unittest.TestCase):
+    """Super + finger drag moves a window like Super + pen (the owner, 2026-12-28: "is there a reason
+    why I can't hold super key and move a window with my finger, but can hold super and move it with a
+    pen?"). sway 1.12 checks the floating modifier for the pen's tip (seatop_default.c,
+    handle_tablet_tool_tip) but hands a touch straight to any app that takes touch (handle_touch_down,
+    no modifier check), so the daemon takes the touch screen (EVIOCGRAB) while Super is held and drives
+    its virtual pointer's left button with the finger: sway's own floating_modifier move and tiling
+    drag run, and the app gets no touch. Fake evdev streams for the keyboard, touch screen and pen."""
+
+    def test_super_keys_follow_the_keyboard_settings(self):
+        # omarkable-keyboard's mapping: pc + meta needs no option, mac and pc + alt swap Left Alt
+        # and Left Win (the reMarkable key stays Super_R), pc + capslock adds caps:super.
+        self.assertEqual(G.super_keys({}), {self.KEY_LEFTMETA, self.KEY_RIGHTMETA})
+        self.assertEqual(G.super_keys({"OMK_CMD_STYLE": "mac"}), {self.KEY_LEFTALT, self.KEY_RIGHTMETA})
+        self.assertEqual(G.super_keys({"OMK_CMD_STYLE": "pc", "OMK_MOD_KEY": "alt"}), {self.KEY_LEFTALT, self.KEY_RIGHTMETA})
+        self.assertEqual(G.super_keys({"OMK_MOD_KEY": "capslock"}), {self.KEY_LEFTMETA, self.KEY_RIGHTMETA, self.KEY_CAPSLOCK})
+        self.assertEqual(G.super_keys({"OMK_CMD_STYLE": "mac", "OMK_MOD_KEY": "capslock"}), {self.KEY_LEFTALT, self.KEY_RIGHTMETA})
+
+    def test_without_super_a_finger_stays_exactly_as_today(self):
+        d = self.daemon()
+        self.assertEqual(self.finger(d, self.EDGE_DRAG), [("edge", "bottom", "touch")])
+        self.assertEqual(self.calls, [], "no grab, no pointer")
+        self.assertIsNone(self.chord())
+
+    def test_super_finger_drag_drives_the_pointer_and_the_app_gets_no_touch(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.calls, [("grab", True)], "Super held: the touch screen is taken before any finger")
+        acts = self.finger(d, [(1032, 1416), (1032, 1700), (1032, 2000)])
+        self.assertEqual(acts, [], "the finger is the pointer's, not a gesture's")
+        W, H = self.W, self.H
+        self.assertEqual(self.pointer_calls(), [
+            ("motion", 500, 375, W, H), ("button", self.BTN_LEFT, 1),
+            ("motion", 600, 375, W, H), ("motion", 706, 375, W, H),
+            ("button", self.BTN_LEFT, 0)])
+        self.assertEqual(self.chord(), "held")
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls[-1], ("grab", False), "Super up and no finger: the touch screen is given back")
+        self.assertEqual(self.chord(), "released")
+        # Back to today's behavior once Super is up.
+        del self.calls[:]
+        self.assertEqual(self.finger(d, self.EDGE_DRAG), [("edge", "bottom", "touch")])
+        self.assertEqual(self.calls, [])
+
+    def test_the_same_edge_drag_with_super_is_a_move_not_a_gesture(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.finger(d, self.EDGE_DRAG), [])
+        self.assertEqual([c[:2] for c in self.pointer_calls() if c[0] == "button"],
+                         [("button", self.BTN_LEFT), ("button", self.BTN_LEFT)])
+
+    def test_super_alone_marks_no_chord_and_repeats_change_nothing(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.key(d, self.KEY_RIGHTMETA, 2)   # auto-repeat
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls, [("grab", True), ("grab", False)])
+        self.assertIsNone(self.chord(), "a lone Super tap stays the palm rejection switch")
+
+    def test_mac_style_left_alt_is_super(self):
+        d = self.daemon("OMK_CMD_STYLE=mac\n")
+        self.key(d, self.KEY_LEFTMETA, 1)    # Alt in mac style
+        self.assertEqual(self.calls, [])
+        self.key(d, self.KEY_LEFTMETA, 0)
+        self.key(d, self.KEY_LEFTALT, 1)
+        self.assertEqual(self.calls, [("grab", True)])
+
+    def test_pen_near_is_a_palm(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.put("pen", [(1, 0x140, 1), (0, 0, 0)])   # BTN_TOOL_PEN: the pen hovers
+        d.pen_events()
+        self.assertEqual(self.finger(d, [(1032, 1416), (1032, 1700)]), [])
+        self.assertEqual(self.pointer_calls(), [], "a touch while the pen is near stays rejected")
+        self.put("pen", [(1, 0x140, 0), (0, 0, 0)])
+        d.pen_events()
+        self.finger(d, [(1032, 1416), (1032, 1700)])
+        self.assertEqual(len([c for c in self.pointer_calls() if c[0] == "button"]), 2)
+
+    def test_palm_rejection_on_takes_nothing(self):
+        d = self.daemon(palm="on")
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.finger(d, [(1032, 1416), (1032, 1700)]), [])
+        self.assertEqual(self.calls, [], "touch is off: no grab, no pointer")
+
+    def test_a_finger_already_down_keeps_its_touch(self):
+        d = self.daemon()
+        self.finger(d, [(1032, 1416)], tid=3, lift=False)
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.calls, [], "never grab under a finger the apps already have")
+        self.finger(d, [(1032, 1500)], tid=3, down=False)
+        self.assertEqual(self.calls, [("grab", True)], "taken once the screen is free")
+
+    def test_second_finger_and_super_released_mid_drag(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.finger(d, [(1032, 1416), (1032, 1700)], lift=False)
+        self.finger(d, [(500, 500), (600, 600)], slot=1, tid=6)       # a second finger: ignored
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertNotIn(("grab", False), self.calls, "the drag goes on until the finger lifts")
+        self.assertEqual(self.finger(d, [(1032, 2000)], slot=0, down=False), [])
+        W, H = self.W, self.H
+        self.assertEqual(self.pointer_calls(), [
+            ("motion", 500, 375, W, H), ("button", self.BTN_LEFT, 1), ("motion", 600, 375, W, H),
+            ("motion", 706, 375, W, H), ("button", self.BTN_LEFT, 0)])
+        self.assertEqual(self.calls[-1], ("grab", False))
+        self.assertEqual(self.chord(), "released")
+
+    def test_super_pen_tip_is_a_chord_too(self):
+        # sway runs the lone reMarkable key's --release binding (palm next) after Super + pen too: a
+        # pointer or tool button between the press and the release does not cancel it.
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.put("pen", [(1, 0x140, 1), (3, G.ABS_X, 5590), (3, G.ABS_Y, 7000), (0, 0, 0), (1, G.BTN_TOUCH, 1), (0, 0, 0)])
+        d.pen_events()
+        self.assertEqual(self.chord(), "held")
+        self.assertEqual(self.pointer_calls(), [], "the pen goes through sway as it does today")
+
+    def test_pointer_wire_format(self):
+        sent = []
+        p = G.Pointer.__new__(G.Pointer)
+        p.wl = types.SimpleNamespace(send=lambda obj, op, payload=b"": sent.append((obj, op, payload)))
+        p.obj = 9
+        p.motion(500, 375, 1000, 750)
+        p.button(self.BTN_LEFT, 1)
+        p.button(self.BTN_LEFT, 0)
+        self.assertEqual([(o, op) for o, op, _ in sent], [(9, 1), (9, 4), (9, 2), (9, 4), (9, 2), (9, 4)])
+        self.assertEqual(G.struct.unpack("<IIIII", sent[0][2])[1:], (500, 375, 1000, 750))
+        self.assertEqual(G.struct.unpack("<III", sent[2][2])[1:], (self.BTN_LEFT, 1))
+        self.assertEqual(G.struct.unpack("<III", sent[4][2])[1:], (self.BTN_LEFT, 0))
+
+    def test_sway_moves_windows_with_super(self):
+        with open(os.path.join(REPO, "rootfs/config/sway/config")) as f:
+            cfg = f.read()
+        self.assertRegex(cfg, r"(?m)^floating_modifier \$mod normal$")
+        self.assertNotRegex(cfg, r"(?m)^tiling_drag disable")
+
+
+class PalmContacts(FakeDevices, unittest.TestCase):
+    """The Paper Pro digitizer reports a resting hand as ABS_MT_TOOL_TYPE MT_TOOL_PALM (2), and the
+    kernel keeps each slot's last tool type until a new value arrives. libinput drops such contacts
+    for the apps; the daemon reads the node itself, so it must drop them too: a palm never swipes,
+    scrolls, taps or long-presses and never becomes the Super + finger pointer, and a contact that
+    turns palm ends its gesture (a live Super move lets go of the button)."""
+
+    TOOL_TYPE, FINGER, PALM = 0x37, 0, 2
+
+    def touch(self, d, pts, slot=0, tid=5, tool=None, lift=True):
+        """A new contact whose first frame carries a tool type (as the digitizer sends one)."""
+        ev = [(3, G.ABS_MT_SLOT, slot)]
+        if tool is not None:
+            ev.append((3, self.TOOL_TYPE, tool))
+        ev += [(3, G.ABS_MT_ID, tid), (3, G.ABS_MT_X, pts[0][0]), (3, G.ABS_MT_Y, pts[0][1]), (0, 0, 0)]
+        for x, y in pts[1:]:
+            ev += [(3, G.ABS_MT_X, x), (3, G.ABS_MT_Y, y), (0, 0, 0)]
+        if lift:
+            ev += [(3, G.ABS_MT_ID, -1), (0, 0, 0)]
+        self.put("touch", ev)
+        return d.touch_events()
+
+    def turn_palm(self, d, slot=0, at=None):
+        ev = [(3, G.ABS_MT_SLOT, slot), (3, self.TOOL_TYPE, self.PALM)]
+        if at:
+            ev += [(3, G.ABS_MT_X, at[0]), (3, G.ABS_MT_Y, at[1])]
+        self.put("touch", ev + [(0, 0, 0)])
+        return d.touch_events()
+
+    def buttons(self):
+        return [c[2] for c in self.pointer_calls() if c[0] == "button"]
+
+    def test_a_palm_does_not_swipe_and_a_finger_still_does(self):
+        d = self.daemon()
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, tool=self.PALM), [], "a palm-typed edge drag is no swipe")
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, tool=self.FINGER), [("edge", "bottom", "touch")],
+                         "a finger in the same slot (the digitizer says finger) still swipes")
+        self.assertEqual(self.calls, [])
+
+    def test_the_tool_type_stays_with_the_slot(self):
+        # The kernel sends a tool type only when it changes: a contact with no tool type event in a
+        # slot that last said palm is a palm still.
+        d = self.daemon()
+        self.touch(d, [(1032, 1416)], tool=self.PALM)
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, tid=6), [], "the slot still says palm")
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, slot=1, tid=7), [("edge", "bottom", "touch")],
+                         "another slot never said palm")
+
+    def test_a_resting_palm_is_no_second_finger(self):
+        d = self.daemon()
+        self.touch(d, [(500, 2600)], slot=1, tid=4, tool=self.PALM, lift=False)  # the hand rests
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, tool=self.FINGER), [("edge", "bottom", "touch")])
+        self.put("touch", [(3, G.ABS_MT_SLOT, 1), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [], "the palm's lift is nothing either")
+
+    def test_two_palms_are_no_two_finger_tap(self):
+        d = self.daemon()
+        self.put("touch", [(3, G.ABS_MT_SLOT, 0), (3, self.TOOL_TYPE, self.PALM), (3, G.ABS_MT_ID, 1),
+                           (3, G.ABS_MT_X, 1000), (3, G.ABS_MT_Y, 1000), (0, 0, 0),
+                           (3, G.ABS_MT_SLOT, 1), (3, self.TOOL_TYPE, self.PALM), (3, G.ABS_MT_ID, 2),
+                           (3, G.ABS_MT_X, 1200), (3, G.ABS_MT_Y, 1300), (0, 0, 0),
+                           (3, G.ABS_MT_ID, -1), (0, 0, 0), (3, G.ABS_MT_SLOT, 0), (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+
+    def test_a_finger_that_turns_palm_mid_swipe_cancels_it(self):
+        d = self.daemon()
+        self.touch(d, self.EDGE_DRAG[:4], tool=self.FINGER, lift=False)
+        self.turn_palm(d, at=(500, 1416))
+        self.put("touch", [(3, G.ABS_MT_X, 700), (0, 0, 0), (3, G.ABS_MT_X, 900), (0, 0, 0),
+                           (3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [], "the swipe ended when the contact turned palm")
+        self.assertEqual(self.touch(d, self.EDGE_DRAG, tool=self.FINGER), [("edge", "bottom", "touch")],
+                         "the next finger swipes again")
+
+    def test_a_palm_long_press_and_scroll_do_nothing(self):
+        d = self.daemon()
+        self.touch(d, [(1000, 1400)], tool=self.PALM, lift=False)
+        d.rec.tick(1e9)
+        self.put("touch", [(3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [], "no right-click for a resting palm")
+        # Right-edge strip (output right edge = device y near the maximum), dragged up = device x up.
+        strip = [(1000, 2830)] + [(1000 + 120 * i, 2828) for i in range(1, 6)]
+        self.assertEqual(self.touch(d, strip, tool=self.PALM), [], "no scroll steps for a palm")
+        self.assertTrue(any(a[0] == "scroll" for a in self.touch(d, strip, tool=self.FINGER)),
+                        "the same drag with a finger scrolls")
+
+    def test_a_palm_does_not_start_a_super_move_and_a_finger_still_does(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.assertEqual(self.touch(d, [(1032, 1416), (1032, 1700), (1032, 2000)], tool=self.PALM), [])
+        self.assertEqual(self.pointer_calls(), [], "a palm never becomes the Super + finger pointer")
+        self.assertIsNone(self.chord(), "and marks no chord")
+        self.touch(d, [(1032, 1416), (1032, 1700)], tool=self.FINGER)
+        self.assertEqual(self.buttons(), [1, 0], "a finger still moves the window")
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertEqual(self.calls[-1], ("grab", False))
+
+    def test_a_palm_first_then_a_finger_the_finger_is_the_pointer(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.touch(d, [(500, 2600)], slot=0, tid=4, tool=self.PALM, lift=False)
+        self.touch(d, [(1032, 1416), (1032, 1700)], slot=1, tid=5, tool=self.FINGER)
+        W, H = self.W, self.H
+        self.assertEqual(self.pointer_calls(), [
+            ("motion", 500, 375, W, H), ("button", self.BTN_LEFT, 1), ("motion", 600, 375, W, H),
+            ("button", self.BTN_LEFT, 0)])
+
+    def test_a_finger_that_turns_palm_mid_drag_cancels_the_move(self):
+        d = self.daemon()
+        self.key(d, self.KEY_RIGHTMETA, 1)
+        self.touch(d, [(1032, 1416), (1032, 1700)], tool=self.FINGER, lift=False)
+        self.assertEqual(self.buttons(), [1])
+        self.turn_palm(d, at=(1032, 1800))
+        self.assertEqual(self.buttons(), [1, 0], "the button comes up as soon as the contact turns palm")
+        n = len(self.pointer_calls())
+        self.put("touch", [(3, G.ABS_MT_X, 1032), (3, G.ABS_MT_Y, 2200), (0, 0, 0)])
+        d.touch_events()
+        self.assertEqual(len(self.pointer_calls()), n, "the palm drives the pointer no further")
+        self.key(d, self.KEY_RIGHTMETA, 0)
+        self.assertNotIn(("grab", False), self.calls, "the screen stays taken while the palm is down")
+        self.put("touch", [(3, G.ABS_MT_ID, -1), (0, 0, 0)])
+        self.assertEqual(d.touch_events(), [])
+        self.assertEqual(self.buttons(), [1, 0], "no second button up at the lift")
+        self.assertEqual(self.calls[-1], ("grab", False), "given back once the palm lifts")
+
+    def test_the_daemon_starts_from_the_slots_tool_types(self):
+        with open(SRC) as f:
+            src = f.read()
+        init = src.split("    def __init__(self, dry_run=False", 1)[1].split("\n    def ", 1)[0]
+        self.assertRegex(init, r"mt_slots\(self\.touch, ABS_MT_TOOL_TYPE\)")
 
 
 if __name__ == "__main__":

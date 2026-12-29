@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # omarkable uninstaller: takes omarkable off a reMarkable Paper Pro over USB-C and leaves the stock
-# reMarkable software as it was. Runs on macOS (bash 3.2, BSD tools) and Linux (bash 4+, GNU tools).
+# reMarkable OS as it was. Runs on macOS (bash 3.2, BSD tools) and Linux (bash 4+, GNU tools).
 # Usage and exit codes: ./uninstall-omarchy.sh --help (details in docs/install.md and docs/recovery.md).
 set -u
 set -o pipefail
@@ -41,8 +41,8 @@ Modes:
                  light-mode session runs). Full mode's backup and state stay there when full mode
                  is installed, because --full needs them.
   --full         leave full mode for good. If the tablet runs full mode, it first restarts into the
-                 reMarkable software (type reMarkable). Then, on the reMarkable side: the spare slot
-                 gets the reMarkable software back (from the backup made before full mode was
+                 reMarkable OS (type reMarkable). Then, on the reMarkable side: the spare slot
+                 gets the reMarkable OS back (from the backup made before full mode was
                  written, or a copy of the running reMarkable slot when there is none), checked;
                  the reMarkable's automatic updates go back to the value they had; full mode's
                  files (/home/root/omarkable/full) are removed (type RESTORE root_b).
@@ -182,24 +182,24 @@ omk_check_host_tools() {
   omk_ok "ssh and the basic tools are here; this copy has the uninstallers"
 }
 
-# omk_un_back_to_remarkable: the tablet runs full mode; restart it into the reMarkable software.
+# omk_un_back_to_remarkable: the tablet runs full mode; restart it into the reMarkable OS.
 omk_un_back_to_remarkable() {
-  omk_step "Back to the reMarkable software"
+  omk_step "Back to the reMarkable OS"
   if [ "$OMK_UN_FULL" != 1 ]; then
     omk_die "$OMK_E_OTHER_SYSTEM" "the tablet runs omarkable full mode; light mode lives on the reMarkable side." \
-      "Use --full or --all (they restart into the reMarkable software first), or go back by hand:" \
+      "Use --full or --all (they restart into the reMarkable OS first), or go back by hand:" \
       "Reboot into reMarkable in omarkable's power menu, then run --light again."
   fi
-  omk_info "The tablet runs omarkable full mode. It restarts into the reMarkable software (the other slot) first;"
-  omk_info "omarkable stays on its slot until the next step puts the reMarkable software back there."
+  omk_info "The tablet runs omarkable full mode. It restarts into the reMarkable OS (the other slot) first;"
+  omk_info "omarkable stays on its slot until the next step puts the reMarkable OS back there."
   if [ "$OMK_DRY_RUN" = 1 ]; then
-    omk_info "[dry-run] would run on the tablet: omarkable-reboot-to-remarkable --yes, then wait for the reMarkable software"
+    omk_info "[dry-run] would run on the tablet: omarkable-reboot-to-remarkable --yes, then wait for the reMarkable OS"
     omk_info "[dry-run] the rest of the plan is read from the reMarkable side; run --dry-run again from there to see it"
     omk_say ""
     omk_say "Dry run finished. Nothing was changed."
     exit "$OMK_E_OK"
   fi
-  if ! omk_typed reMarkable OMK_CONFIRM_REMARKABLE "Type reMarkable to restart into the reMarkable software:"; then
+  if ! omk_typed reMarkable OMK_CONFIRM_REMARKABLE "Type reMarkable to restart into the reMarkable OS:"; then
     omk_die "$OMK_E_DECLINED" "stopped: reMarkable was not typed. Nothing was changed."
   fi
   omk_ssh_target full
@@ -214,20 +214,20 @@ omk_un_back_to_remarkable() {
     grep '^Next start:' "$OMK_TMP/back.out" | sed 's/^/    /'
   fi
   if ! grep -q 'next start: root_' "$OMK_TMP/back.out"; then
-    omk_die "$OMK_E_UNINSTALL" "full mode did not switch to the reMarkable software (its message is above)." \
+    omk_die "$OMK_E_UNINSTALL" "full mode did not switch to the reMarkable OS (its message is above)." \
       "Nothing was changed. On the tablet, Reboot into reMarkable in the power menu does the same."
   fi
-  omk_info "waiting up to $OMK_BOOT_WAIT_SECS seconds for the reMarkable software"
+  omk_info "waiting up to $OMK_BOOT_WAIT_SECS seconds for the reMarkable OS"
   if ! omk_wait_for_system stock "$OMK_BOOT_WAIT_SECS"; then
-    omk_die "$OMK_E_FULL_BOOT" "the reMarkable software did not answer after the restart." \
+    omk_die "$OMK_E_FULL_BOOT" "the reMarkable OS did not answer after the restart." \
       "Wait a minute and run this again; if the tablet stays dark, see docs/recovery.md."
   fi
-  omk_ok "the tablet runs the reMarkable software again"
+  omk_ok "the tablet runs the reMarkable OS again"
 }
 
 # omk_un_full: on the reMarkable side, run install-full.sh uninstall (plan, typed phrase, execute).
 omk_un_full() {
-  omk_step "Full mode: the reMarkable software back on its spare slot"
+  omk_step "Full mode: the reMarkable OS back on its spare slot"
   # The uninstaller is install-full.sh from this copy: push the payload when the tablet's differs.
   omk_payload_dirs full
   omk_push_payload
@@ -239,7 +239,7 @@ omk_un_full() {
     omk_die "$OMK_E_UNINSTALL" "the tablet refused the full-mode uninstall (the BLOCKED lines above say why). Nothing was changed."
   fi
   if grep -q '^NOTHING_TO_DO:' "$OMK_TMP/full.out"; then
-    omk_ok "full mode is not installed (its slot holds the reMarkable software, no full-mode files)"
+    omk_ok "full mode is not installed (its slot holds the reMarkable OS, no full-mode files)"
     [ "$OMK_DRY_RUN" = 1 ] || omk_do "forget full mode's SSH identity in ~/.ssh/omarkable_known_hosts" omk_unpin_full_key_now || true
     omk_un_storage
     return 0
@@ -253,7 +253,7 @@ omk_un_full() {
     return 0
   fi
   omk_say ""
-  omk_say "The plan above puts the reMarkable software back on root_$slot and removes full mode's files."
+  omk_say "The plan above puts the reMarkable OS back on root_$slot and removes full mode's files."
   omk_say "omarkable full mode is gone after this (reinstall with ./install-omarchy-full.sh)."
   if ! omk_typed "RESTORE root_$slot" OMK_CONFIRM_RESTORE "Type RESTORE root_$slot to continue:"; then
     omk_die "$OMK_E_DECLINED" "stopped: RESTORE root_$slot was not typed. Nothing was changed."
@@ -263,12 +263,12 @@ omk_un_full() {
   omk_keep_awake off
   if ! grep -q '^OMK_FULL_UNINSTALLED' "$OMK_TMP/full.out"; then
     omk_die "$OMK_E_UNINSTALL" "the full-mode uninstall did not finish (the message is above)." \
-      "The reMarkable software keeps running and its boot selection was not touched; full mode's backup is kept." \
+      "The reMarkable OS keeps running and its boot selection was not touched; full mode's backup is kept." \
       "Run this again to finish; docs/recovery.md explains each message."
   fi
   omk_do "forget full mode's SSH identity in ~/.ssh/omarkable_known_hosts" omk_unpin_full_key_now ||
     omk_warn "could not update $(omk_tilde "$OMK_KNOWN_HOSTS")"
-  omk_ok "root_$slot holds the reMarkable software again; full mode's files are removed"
+  omk_ok "root_$slot holds the reMarkable OS again; full mode's files are removed"
   omk_un_storage
 }
 
@@ -334,7 +334,7 @@ omk_un_light() {
   fi
   if ! omk_run_device_script device/uninstall-light.sh "$extra"; then
     omk_die "$OMK_E_UNINSTALL" "the light-mode uninstaller on the tablet reported a failure; omarkable may be only partly removed." \
-      "Its message is above. The stock reMarkable software is not affected; rerun to finish."
+      "Its message is above. The stock reMarkable OS is not affected; rerun to finish."
   fi
   [ "$OMK_DRY_RUN" = 1 ] || omk_ok "light mode removed"
 }
@@ -344,7 +344,7 @@ omk_un_result() {
   omk_step "Checking the result"
   omk_run_probe
   local au=${OMK_DEV_AUTO_UPDATE:-absent (factory default: on)} partial=0
-  omk_info "reMarkable software: $OMK_DEV_OS_NAME ($OMK_DEV_OS)"
+  omk_info "reMarkable OS: $OMK_DEV_OS_NAME ($OMK_DEV_OS)"
   omk_info "reMarkable automatic updates: AutoUpdate=$au"
   if [ "$OMK_DEV_DIR" = 1 ]; then
     omk_info "$OMK_DEV_HOME: still there$( [ "$OMK_DEV_FULL_DIR" = 1 ] && echo " (with full-mode files)")"
@@ -367,7 +367,7 @@ omk_main() {
   }
   trap omk_cleanup EXIT
   trap omk_interrupted INT TERM
-  # --full and --all count the way back to the reMarkable software as a step from the start (it is
+  # --full and --all count the way back to the reMarkable OS as a step from the start (it is
   # skipped when the tablet already runs it), so the count never changes on the way.
   OMK_STEP_TOTAL=4
   [ "$OMK_UN_FULL" = 1 ] && OMK_STEP_TOTAL=$((OMK_STEP_TOTAL + 2))
@@ -392,8 +392,8 @@ omk_main() {
   if [ "$OMK_TABLET_OS" = full ]; then
     omk_un_back_to_remarkable
   elif [ "$OMK_UN_FULL" = 1 ]; then
-    omk_step "Back to the reMarkable software"
-    omk_ok "the tablet already runs the reMarkable software"
+    omk_step "Back to the reMarkable OS"
+    omk_ok "the tablet already runs the reMarkable OS"
   fi
   omk_run_probe
   omk_check_model
@@ -423,9 +423,9 @@ omk_main() {
   omk_ssh_alias_remove "$OMK_MODE"
   omk_say ""
   case $OMK_MODE in
-    light) omk_say "omarkable light mode is removed. The reMarkable software was not changed." ;;
-    full) omk_say "omarkable full mode is removed: the reMarkable software is on both slots, AutoUpdate is back as it was." ;;
-    all) omk_say "omarkable is removed from the tablet: the reMarkable software is on both slots, AutoUpdate is back as it was, $OMK_DEV_HOME is gone." ;;
+    light) omk_say "omarkable light mode is removed. The reMarkable OS was not changed." ;;
+    full) omk_say "omarkable full mode is removed: the reMarkable OS is on both slots, AutoUpdate is back as it was." ;;
+    all) omk_say "omarkable is removed from the tablet: the reMarkable OS is on both slots, AutoUpdate is back as it was, $OMK_DEV_HOME is gone." ;;
   esac
   [ -n "$OMK_UN_DATA_KEPT" ] && omk_say "Full mode's own files were kept on the tablet in /home/omarkable (sh $OMK_FULL_SCRIPT storage remove deletes them)."
   omk_say "Your SSH key stays in /home/root/.ssh/authorized_keys; this computer keeps $(omk_tilde "$OMK_KEY") and the"

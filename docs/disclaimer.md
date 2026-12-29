@@ -12,19 +12,19 @@ You are responsible for your tablet and the data on it.
 
 ## Why most problems can be undone
 
-- Light mode leaves the reMarkable system unchanged. Its files live in `/home/root/omarkable`. A restart returns you to the reMarkable software.
-- Full mode writes to the spare system slot after making and verifying a backup of that slot. The reMarkable software stays on the other slot.
-- If full mode does not confirm a successful first start, the tablet automatically returns to the reMarkable software at the next restart. After a successful start, three failed starts in a row trigger the same fallback.
+- Light mode leaves the reMarkable system unchanged. Its files live in `/home/root/omarkable`. A restart returns you to the reMarkable OS.
+- Full mode writes to the spare system slot after making and verifying a backup of that slot. The reMarkable OS stays on the other slot.
+- If full mode does not confirm a successful first start, the tablet automatically returns to the reMarkable OS at the next restart. After a successful start, three failed starts in a row trigger the same fallback.
 
 ## Uninstall and recovery
 
-The uninstaller, `./uninstall-omarchy.sh`, can remove either mode or both. For full mode, it puts the reMarkable software back on the spare slot and puts the automatic-update setting back as it was. It also removes the one startup file the full installer adds to the reMarkable system for the Type Folio shortcut, and checks that the reMarkable system is back as it was.
+The uninstaller, `./uninstall-omarchy.sh`, can remove either mode or both. For full mode, it puts the reMarkable OS back on the spare slot and puts the automatic-update setting back as it was. It also removes the one startup file the full installer adds to the reMarkable system for the Type Folio shortcut, and checks that the reMarkable system is back as it was.
 
 Uninstalling leaves Developer Mode on and the installer's SSH key on the tablet. It also keeps full mode's home folder unless you explicitly ask to delete it.
 
 If an install or uninstall is interrupted, rerun the same command. Each step checks what is already done.
 
-If neither system starts, reMarkable's USB recovery tool is the last resort. It reinstalls the reMarkable software and turns Developer Mode off. Its `restore` option keeps notebooks where possible. Its `reset` option erases the tablet.
+If neither system starts, reMarkable's USB recovery tool is the last resort. It reinstalls the reMarkable OS and turns Developer Mode off. Its `restore` option keeps notebooks where possible. Its `reset` option erases the tablet.
 
 See [Recovery](recovery.md) for instructions.
 
@@ -32,15 +32,15 @@ See [Recovery](recovery.md) for instructions.
 
 - omarkable is early software. A bug or a hardware fault can leave your tablet unable to start.
 - A dead battery or a pulled cable can cut a write off halfway.
-- A reMarkable update may change how the tablet works internally. The installer refuses versions of the reMarkable software it has not been tested on unless you pass `--allow-untested-os`.
+- A reMarkable update may change how the tablet works internally. The installer refuses versions of the reMarkable OS it has not been tested on unless you pass `--allow-untested-os`.
 - With automatic updates on, a reMarkable update replaces full mode's system. Your notebooks are unaffected by that replacement.
 - The recovery steps may not cover changes you make beyond these instructions, such as editing system files, running undocumented commands or overriding an installer refusal.
-- Restoring the reMarkable software does not guarantee that you can recover lost data.
+- Restoring the reMarkable OS does not guarantee that you can recover lost data.
 
 ## Before you install
 
 1. **Turning on Developer Mode erases the tablet once.** Before you turn it on, make sure your notebooks have synced to the reMarkable cloud or that you have exported them to your computer.
-2. Read [Recovery](recovery.md) so you know how to get back to the reMarkable software.
+2. Read [Recovery](recovery.md) so you know how to get back to the reMarkable OS.
 3. Charge your tablet to at least 30% or connect it to a charger.
 4. Start with light mode. Run the installer with `--dry-run` first to see what it would do without making changes.
 

@@ -39,6 +39,7 @@ refuses an address that is not a GitHub no-reply address.
    `tools/publish-public.sh --changelog FILE --execute`. The push is a plain fast-forward
    (`git push public <commit>:refs/heads/main`). When the public `main` moved in between, the push is
    refused and a rerun builds on the new `main`.
+4. Rebuild and redeploy the website (omarkable.org) after the release, so its hero names the new version.
 
 The same source, changelog and public `main` always give the same commit id, so the dry run names the
 commit that `--execute` pushes. The kernel repository is published the same way:

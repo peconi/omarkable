@@ -2,7 +2,7 @@
 # frontlight restore|save: the front light level across restarts in full mode
 # (omarkable-frontlight.service: restore at start, save at shutdown).
 # The panel's front light driver starts at a level of its own (20 of 2047, under 1 %), and the
-# reMarkable software keeps the user's level in its encrypted home, which full mode does not open.
+# reMarkable OS keeps the user's level in its encrypted home, which full mode does not open.
 # So full mode keeps its own: saved at every shutdown and reboot to state/frontlight, restored at
 # every start. With nothing saved yet: OMK_FRONTLIGHT_DEFAULT percent from state/session.conf (40).
 # systemd-backlight@backlight:rm_frontlight is masked so the two never race (it also raises low

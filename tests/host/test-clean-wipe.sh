@@ -807,7 +807,7 @@ helper_cases() {
   helper_case wrong_sha;   GSHA=0000000000000000000000000000000000000000000000000000000000000000; plan_blocked "wrong sha256" "does not match its sha256"
   helper_case wrong_ver;   plan_blocked "the image names another release" "the image says it is release '3.29.1.0', not 3.29.0.153" 3.29.0.153
   helper_case lock;        : >"$D/run/omarkable-full.lock"; plan_blocked "a full-mode step runs" "an omarkable full-mode step is running"
-  helper_case not_stock;   printf '%s\n' 'NAME="omarkable"' 'ID=omarkable' >"$D/etc/os-release"; plan_blocked "not the reMarkable software" "does not run the reMarkable software"
+  helper_case not_stock;   printf '%s\n' 'NAME="omarkable"' 'ID=omarkable' >"$D/etc/os-release"; plan_blocked "not the reMarkable OS" "does not run the reMarkable OS"
   helper_case no_installer
   mv "$DEVBIN/swupdate-from-image-file" "$WORK/swupdate-from-image-file.away"
   plan_blocked "no installer on the tablet" "swupdate-from-image-file is missing"

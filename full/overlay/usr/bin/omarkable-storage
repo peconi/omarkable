@@ -4,7 +4,7 @@
 # The 4 GiB slot holds the system; the home of the session user (omk), with the reMarkable sync's
 # token and mirror, the browser's profile and every cache, lives on the reMarkable's own 48 GB data
 # partition (the stock /home, encrypted with a key only this tablet's CAAM unseals). Full mode opens
-# it the way the reMarkable software does at every start: the stock tee-supplicant and homekey,
+# it the way the reMarkable OS does at every start: the stock tee-supplicant and homekey,
 # run from the reMarkable slot mounted read-only, load the stock key, and dm-crypt maps the
 # partition with it (never `keystore init` or `homecryptor`, which can provision keys or encrypt).
 # Only omarkable/ on that partition is written: full-home/omk is bound to /home/omk,
@@ -75,7 +75,7 @@ env_value() { omk_storage_env_value "$R/"; }
 slot_free_kb() { df -Pk "$R/" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 mb() { echo $(( ${1:-0} / 1024 )); }
 
-# The partition of the reMarkable software: the root slot this system did not start from.
+# The partition of the reMarkable OS: the root slot this system did not start from.
 stock_dev() {
   case $(grep -o 'root=[^ ]*' "$R/proc/cmdline" 2>/dev/null) in
     root=/dev/mmcblk0p3) echo /dev/mmcblk0p2 ;;
@@ -144,7 +144,7 @@ reap_unlock() {
 }
 
 # Map the partition (once per start), check it is the reMarkable's home, mount it at DATA_MNT
-# (rw, nosuid, nodev, noatime: the reMarkable software checks it with fsck and mounts it again at its
+# (rw, nosuid, nodev, noatime: the reMarkable OS checks it with fsck and mounts it again at its
 # next start). Sets $reason on failure.
 open_data() {
   reason=
@@ -170,7 +170,7 @@ open_data() {
     fi
     if dumpe2fs -h "$MAPPER" 2>/dev/null | grep -q '^Filesystem state:.*error'; then
       dmsetup remove "$MAPPER_NAME" 2>/dev/null
-      reason="the reMarkable's data partition has errors recorded; start the reMarkable software once (it checks it), then come back"; return 1
+      reason="the reMarkable's data partition has errors recorded; start the reMarkable OS once (it checks it), then come back"; return 1
     fi
     mkdir -p "$DATA_MNT"
     local opts=rw,nosuid,nodev,noatime

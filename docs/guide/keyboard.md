@@ -105,6 +105,7 @@ In Mac style these are simply Cmd+C, Cmd+V and Cmd+X. In the terminal, Ctrl+C st
 | --- | --- |
 | Super+Ctrl+R | Full screen refresh: clears ghosting on the e-ink screen |
 | Right Alt + reMarkable key | Full screen refresh too (the reMarkable key tapped alone still switches palm rejection) |
+| Ctrl + Alt + reMarkable key, twice within 5 s | Go to reMarkable, the power menu's own command with its checks (see below) |
 | Super+Ctrl+Alt+R | Cycle the refresh mode: auto, fast, quality |
 | Super+Ctrl+K | On-screen keyboard on or off |
 | The reMarkable key, tapped alone | Palm rejection Auto or On (touch off), with a notification; in chords it is Super as before |
@@ -115,6 +116,20 @@ In Mac style these are simply Cmd+C, Cmd+V and Cmd+X. In the terminal, Ctrl+C st
 | Super+Shift+Ctrl+Escape | Leave the desktop: back to reMarkable in light mode; restarts the desktop in full mode |
 
 While the screen is locked, only Super+Ctrl+R works.
+
+### Go to reMarkable from the keyboard
+
+The same chord as on the reMarkable side, the other way (full mode):
+
+1. Hold Ctrl and Alt, then press the reMarkable key, and let go. The front light dims once: armed.
+2. Within 5 seconds, do it again. A notification says "Switching to the reMarkable OS", the front light dims twice, and the tablet restarts into the reMarkable OS, as Go to reMarkable in the power menu does.
+
+- Either Alt works, in both shortcut styles (PC and Mac) and whichever key is Super. Press the reMarkable key last.
+- One chord and nothing within 5 seconds: nothing happens.
+- Four dims and a notification with the reason: nothing changed, because Go to reMarkable refuses right now (for example, a reMarkable update is waiting to install).
+- Not from the lock screen: unlock first. The chord does nothing while the screen is locked.
+- It never switches palm rejection: the reMarkable key only does that when tapped alone.
+- Light mode: the chord ends the session, as Go to reMarkable does there (in progress: tested in full mode).
 
 ## The Omarchy menu
 

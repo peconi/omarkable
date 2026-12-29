@@ -339,6 +339,28 @@ PY
   rm -f "$M/.config_omarchy_shell.json.sha256" "$C/shell.json"
   say "bar layout reset to omarkable's"
 fi
+# A glassy bar background in the live file (upstream's double tap before the omarchy-bar shim, or
+# upstream's own omarchy-bar run by path): Settings has no glassy (the theme's background at up to 35%,
+# a tint over the wallpaper strip on sway, which blurs nothing), so it becomes the saved choice again,
+# none or opaque, and the file stays managed instead of counting as the user's edit.
+if [ -f "$C/shell.json" ] && python3 - "$C/shell.json" "$barbg" <<'PY'; then
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(1)
+bar = d.get("bar") if isinstance(d, dict) else None
+if not isinstance(bar, dict) or bar.get("background") != "glassy":
+    sys.exit(1)
+bar["background"] = "opaque" if sys.argv[2] == "solid" else "none"
+with open(p + ".omk-new", "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+os.replace(p + ".omk-new", p)
+PY
+  say "status bar: glassy back to ${barbg:-transparent}"
+fi
 managed "$shell_json" "$C/shell.json" "$OP/config/omarchy/shell.json"
 [ "$baronly" = 1 ] && exit 0
 # omarkable's bar plugins (front light, refresh, color, pen, LocalSend): upstream's shell finds

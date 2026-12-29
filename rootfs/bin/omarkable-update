@@ -807,7 +807,7 @@ cmd_kernel() {
   [ -n "$pid" ] || die 1 "the kernel choice made no plan (see above)"
   echo
   echo "Changing the kernel restarts the tablet with one armed attempt: a kernel that does not come up"
-  echo "falls back to the reMarkable software. Type KERNEL root_b to go ahead, anything else to stop."
+  echo "falls back to the reMarkable OS. Type KERNEL root_b to go ahead, anything else to stop."
   printf 'Confirm: '
   IFS= read -r phrase || phrase=""
   [ "$phrase" = "KERNEL root_b" ] || { echo "Not changed."; return 0; }

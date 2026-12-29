@@ -41,7 +41,7 @@ M_FIRMWARE = ("The time from the restart command to the kernel's clock starting 
 M_POWERON = ("Firmware and kernel loading plus the kernel start to the usable desktop, per restart: what a start from "
              "power-off takes once the power key is pressed (the key's own hold time not counted). An estimate "
              "because a cold start was not timed (nobody at the tablet to press the key).")
-M_SWITCH = ("From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: "
+M_SWITCH = ("From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: "
             "`install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and "
             "the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like "
             "the restart above.")
@@ -114,14 +114,14 @@ METRICS = [
      "The previous boot's last journal entry (`journalctl -b -1`), on the computer's clock through SYNC lines "
      "taken before the restart, minus the restart command's time (systemd's last steps after journald stops "
      "are not in it).", ["cable"], False),
-    ("start_to_os_from_remarkable", "Start to OS", "From the reMarkable software to the usable omarkable desktop",
+    ("start_to_os_from_remarkable", "Start to OS", "From the reMarkable OS to the usable omarkable desktop",
      "switch", "start_to_bar_complete_s", "s", 1, M_SWITCH + M_COMPLETE, ["cable"], True),
     ("switch_plan", "Start to OS", "Switch: the dry run (plan)", "switch", "plan_s", "s", 1, M_SWITCH, ["cable"], False),
     ("switch_execute", "Start to OS", "Switch: performing the plan until the reMarkable side goes down", "switch",
      "execute_s", "s", 1, M_SWITCH, ["cable"], False),
     ("switch_kernel_to_desktop", "Start to OS", "Switch: kernel start to the usable desktop", "switch",
      "kernel_to_bar_complete_s", "s", 1, M_KBAR, ["cable"], False),
-    ("to_remarkable", "Start to OS", "Restart into the reMarkable software (until xochitl runs)", "switch",
+    ("to_remarkable", "Start to OS", "Restart into the reMarkable OS (until xochitl runs)", "switch",
      "rm_side_xochitl_after_cmd_s", "s", 1,
      "`omarkable-reboot-to-remarkable --yes` in full mode, timed on the computer until `systemctl is-active xochitl` "
      "answers active on the reMarkable side (polled once a second; xochitl then still draws its own first screen).",

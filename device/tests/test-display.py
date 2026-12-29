@@ -19,7 +19,10 @@
   OMK_COLOR line = the bar and the wallpaper), OMK_COLOR stays their summary; the user's color-apps
   additions and removals over omarkable's list; the bridge's sets (zones, wallpaper, covers): a
   terminal over the wallpaper is a cover, a floating color app cuts its covers, a hidden tab is never
-  color, too many windows leave the wallpaper gray; the root helper takes the new keys.
+  color, too many windows leave the wallpaper gray; the root helper takes the new keys;
+- a Transparent bar's strip is drawn like the wallpaper (every combination of bar background, Status
+  bar tick and Wallpaper tick), the Status bar tick follows the Wallpaper's in the daemon, Settings
+  and the bar's Color card while the bar is transparent.
 """
 import importlib.machinery
 import importlib.util
@@ -259,6 +262,71 @@ class ColorTicks(unittest.TestCase):
         sets = D.bridge_sets(self.HIS, OUT, WS, wins, 1)
         self.assertEqual(sets["wallpaper"], "none")
         self.assertEqual(len(sets["covers"].split()), 32)
+
+    @staticmethod
+    def in_color(sets, x, y):
+        """Is buffer pixel (x, y) in the zones or the wallpaper set (the bridge treats both alike)?"""
+        for k in ("zones", "wallpaper"):
+            for w in sets[k].split() if sets[k] != "none" else []:
+                rx, ry, rw, rh = (int(v) for v in w.split(","))
+                if rx <= x < rx + rw and ry <= y < ry + rh:
+                    return True
+        return False
+
+    def test_transparent_bar_strip_is_drawn_like_the_wallpaper(self):
+        # The owner (2026-12-28): over a dark wallpaper the strip behind a Transparent bar looked
+        # different from the rest; the bar's strip followed the Status bar tick, the wallpaper the
+        # Wallpaper tick. While the bar is transparent the strip follows the Wallpaper tick; the
+        # Status bar tick applies to a Solid bar only.
+        for bar in ("transparent", "solid"):
+            for bar_tick in (False, True):
+                for wall_tick in (False, True):
+                    parts = {"bar": bar_tick, "wallpaper": wall_tick, "apps": "auto"}
+                    sets = D.bridge_sets(parts, OUT, WS, [], 2, bar=bar)
+                    case = (bar, bar_tick, wall_tick)
+                    if bar == "transparent":
+                        self.assertEqual(sets, {"zones": "none", "covers": "none",
+                                                "wallpaper": "0,0,2160,1620" if wall_tick else "none"}, case)
+                        self.assertEqual(self.in_color(sets, 10, 10), self.in_color(sets, 10, 500), case)
+                    else:
+                        self.assertEqual(sets, {"zones": "0,0,2160,104" if bar_tick else "none", "covers": "none",
+                                                "wallpaper": "0,104,2160,1516" if wall_tick else "none"}, case)
+                        self.assertEqual(self.in_color(sets, 10, 10), bar_tick, case)
+                    self.assertEqual(self.in_color(sets, 10, 500), wall_tick, case)
+        # too many windows: the wallpaper and the strip behind a transparent bar stay gray together
+        wins = [{"rect": D.rect(10 * i, 60, 8, 8), "color": False, "floating": True} for i in range(40)]
+        sets = D.bridge_sets(self.HIS, OUT, WS, wins, 1, bar="transparent")
+        self.assertEqual((sets["zones"], sets["wallpaper"]), ("none", "none"))
+        # a color app's window stays a zone behind a transparent bar too
+        names = D.app_list({"OMK_COLOR_APP_LIST": D.COLOR_APP_LIST})
+        t = self.tree(win("omaview", 0, 52, 1080, 758))
+        sets = D.bridge_sets(self.HIS, OUT, WS, D.screen_windows(t, "9", names), 1, bar="transparent")
+        self.assertEqual(sets, {"zones": "0,52,1080,758", "wallpaper": "0,0,1080,810", "covers": "none"})
+
+    def test_status_bar_tick_follows_the_wallpaper_while_transparent(self):
+        for bar_tick in (False, True):
+            for wall_tick in (False, True):
+                parts = {"bar": bar_tick, "wallpaper": wall_tick, "apps": "off"}
+                self.assertEqual(D.zone_ticks(parts, "transparent"), dict(parts, bar=wall_tick))
+                self.assertEqual(D.zone_ticks(parts, "solid"), parts)
+                self.assertEqual(parts["bar"], bar_tick)                      # the saved tick is untouched
+        self.assertEqual(D.zone_ticks({"bar": True, "wallpaper": False, "apps": "off"}, None)["bar"], False)
+        with open(SRC) as f:
+            src = f.read()
+        # the lock screen, the old bridge's level and the menu's overlay use the same ticks
+        self.assertGreaterEqual(src.count("zone_ticks(self.parts(), self.bar_background())"), 2)
+        self.assertIn("bar=self.bar_background()", src)
+        # a change of the bar's background sends the color sets again (the strip changes set)
+        block = src[src.index('if cmd == "bar":'):src.index('if cmd == "autosleep":')]
+        self.assertIn("apply_zones(force=True)", block)
+        self.assertIn("check_overlay", block)
+        # Settings and the bar's Color card show the Status bar tick as the Wallpaper's while transparent
+        note = "Follows Wallpaper while the bar is transparent"
+        self.assertIn(note, grid_source())
+        with open(os.path.join(REPO, "rootfs", "config", "omarchy", "plugins", "omarkable.color", "Panel.qml")) as f:
+            card = f.read()
+        self.assertIn(note, card)
+        self.assertIn('root.st.bar !== "solid"', card)
 
     def test_root_helper_takes_the_new_keys(self):
         src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"), encoding="utf-8").read()
@@ -3274,6 +3342,36 @@ class PalmRejection(unittest.TestCase):
         self.assertIn("root set OMK_PALM auto", got)
         self.assertTrue(any("Palm rejection: Auto" in c for c in got), got)
 
+    def test_a_super_chord_is_not_a_lone_tap(self):
+        """sway runs the lone reMarkable key's --release binding after a Super + finger or Super + pen
+        window move too (a pointer button between the press and the release does not cancel it: sway
+        1.12 keyboard.c, held_binding), so omarkable-gestures marks the chord and `palm next` leaves
+        palm rejection alone; a lone tap, and an explicit choice, still switch it."""
+        import time
+        self.addCleanup(setattr, D, "CHORD", D.CHORD)
+        D.CHORD = os.path.join(self.d, "omarkable-super.chord")
+        dm = self.daemon("OMK_PALM=auto\n")
+
+        def mark(text):
+            with open(D.CHORD, "w") as f:
+                f.write(text + "\n")
+        mark("held")
+        self.assertIsNone(dm.command("palm next"))
+        self.assertEqual(dm.conf["OMK_PALM"], "auto", "Super is still held for a window move")
+        mark("released %.3f" % time.monotonic())
+        self.assertIsNone(dm.command("palm next"))
+        self.assertEqual(dm.conf["OMK_PALM"], "auto", "the release that ended the move")
+        self.assertEqual(self.calls(0), [], "nothing saved, nothing announced")
+        mark("released %.3f" % (time.monotonic() - 5))
+        self.assertIsNone(dm.command("palm next"))
+        self.assertEqual(dm.conf["OMK_PALM"], "on", "a later lone tap switches again")
+        os.unlink(D.CHORD)
+        self.assertIsNone(dm.command("palm next"))
+        self.assertEqual(dm.conf["OMK_PALM"], "auto")
+        mark("held")
+        self.assertIsNone(dm.command("palm on"))
+        self.assertEqual(dm.conf["OMK_PALM"], "on", "Settings' explicit choice is never a chord")
+
     def test_key_and_cli_changes_reach_an_open_settings_page(self):
         """The owner's pass (2026-12-28): with Settings open, the reMarkable key tapped alone (or
         `omarkable-display palm` on the command line) switched palm rejection but the Settings row kept
@@ -4133,6 +4231,356 @@ class SettingsLibraryRowTests(unittest.TestCase):
         self.assertEqual(self.ns["RMSYNC_SYNC_ARGV"], ["omarkable-rmsync", "open", "--sync"])
         self.assertIn("spawn(RMSYNC_SYNC_ARGV)", grid_method(self.src, "rmsync_sync_now"))
         self.assertIn('["omarkable-rmsync", "auto", "on" if v == "daily" else "off"]', grid_method(self.src, "rmsync_auto"))
+
+
+class BarDoubleTap(unittest.TestCase):
+    """Transparent means 100% see-through. The owner (2026-12-28) saw the strip behind a Transparent bar
+    over a dark wallpaper look partly opaque: upstream's bar steps its background clear, glassy, opaque
+    on a double tap on empty bar space (Bar.qml cycleBackground: `omarchy-bar background cycle`), and
+    glassy is the theme's background at up to 35%, a tint on sway, while Settings still said Transparent.
+    The omarchy-bar shim turns that double tap (and every background change) into omarkable's own
+    setting, Transparent or Solid, and a stray glassy in shell.json goes back to the saved choice."""
+
+    SHIM = os.path.join(REPO, "rootfs", "shims", "omarchy-bar")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="omk-bardt-")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.run_dir = os.path.join(self.tmp, "run")
+        os.makedirs(self.run_dir)
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.conf = os.path.join(self.tmp, "session.conf")
+        self.real = self.fake("real-omarchy-bar", '#!/bin/sh\necho "real $*" >> "%s"\nexit ${REAL_RC:-0}\n' % self.log)
+        self.disp = self.fake("omarkable-display", '#!/bin/sh\necho "display $*" >> "%s"\nexit ${DISP_RC:-0}\n' % self.log)
+
+    def fake(self, name, body):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            f.write(body)
+        os.chmod(p, 0o755)
+        return p
+
+    def calls(self):
+        try:
+            with open(self.log) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def shim(self, *args, state=None, conf=None, env_extra=None):
+        for p in (self.log, os.path.join(self.run_dir, "omarkable-display.json")):
+            if os.path.exists(p):
+                os.remove(p)
+        if state is not None:  # the display daemon's state file, one line of JSON as it writes it
+            with open(os.path.join(self.run_dir, "omarkable-display.json"), "w") as f:
+                json.dump({"refresh": "fast", "zones": "0,0,2160,104", "bar": state, "palm": "auto"}, f)
+        with open(self.conf, "w") as f:
+            f.write(conf or "")
+        env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": self.run_dir, "OMK_STATE_CONF": self.conf,
+               "OMK_REAL_OMARCHY_BAR": self.real, "OMK_DISPLAY_BIN": self.disp}
+        env.update(env_extra or {})
+        return subprocess.run(["bash", self.SHIM] + list(args), env=env, capture_output=True, text=True, timeout=30)
+
+    def test_double_tap_toggles_transparent_and_solid_never_glassy(self):
+        r = self.shim("background", "cycle", state="transparent")
+        self.assertEqual((r.returncode, self.calls()), (0, ["display bar solid"]), r.stderr)
+        self.assertEqual(r.stdout, "Bar background set to opaque\n")   # upstream's answer, for its callers
+        r = self.shim("background", "cycle", state="solid")
+        self.assertEqual((r.returncode, self.calls()), (0, ["display bar transparent"]), r.stderr)
+        self.assertEqual(r.stdout, "Bar background set to none\n")
+        # without a daemon: the saved choice, else omarkable's default (transparent)
+        self.shim("background", "cycle", conf="OMK_BAR_BACKGROUND=solid\n")
+        self.assertEqual(self.calls(), ["display bar transparent"])
+        self.shim("background", "cycle", conf='OMK_BAR_BACKGROUND="transparent"\n')
+        self.assertEqual(self.calls(), ["display bar solid"])
+        self.shim("background", "cycle")
+        self.assertEqual(self.calls(), ["display bar solid"])
+        # the daemon's state counts over a file it is still saving
+        self.shim("background", "cycle", state="solid", conf="OMK_BAR_BACKGROUND=transparent\n")
+        self.assertEqual(self.calls(), ["display bar transparent"])
+
+    def test_every_background_change_goes_through_the_setting(self):
+        for args, want in ((("background", "glassy"), "transparent"), (("background", "none"), "transparent"),
+                           (("background", "opaque"), "solid"), (("transparent", "true"), "transparent"),
+                           (("transparent", "false"), "solid")):
+            r = self.shim(*args, state="solid" if want == "transparent" else "transparent")
+            self.assertEqual((r.returncode, self.calls()), (0, ["display bar %s" % want]), args)
+        self.shim("transparent", "toggle", state="transparent")
+        self.assertEqual(self.calls(), ["display bar solid"])
+        self.shim("transparent", "toggle", state="solid")
+        self.assertEqual(self.calls(), ["display bar transparent"])
+        # a setting that cannot be saved fails the call; upstream is not asked instead
+        r = self.shim("background", "cycle", state="transparent", env_extra={"DISP_RC": "3"})
+        self.assertEqual((r.returncode, self.calls(), r.stdout), (3, ["display bar solid"], ""))
+
+    def test_everything_else_is_upstreams(self):
+        for args in (["background"], ["sync-glass"], ["position", "top"], ["put", "omarchy.clock", "--section", "left"],
+                     ["set", "omarchy.clock", "format", "HH:mm"], ["get", "omarchy.clock", "format"], ["reset"],
+                     ["background", "cycle", "extra"], ["background", "sparkly"], ["transparent", "maybe"], []):
+            r = self.shim(*args, state="transparent")
+            self.assertEqual((r.returncode, self.calls()), (0, ["real %s" % " ".join(args)]), args)
+        r = self.shim("position", "sideways", env_extra={"REAL_RC": "1"})
+        self.assertEqual((r.returncode, self.calls()), (1, ["real position sideways"]))
+
+    def test_installed_ahead_of_upstreams_and_reached_by_the_bar(self):
+        self.assertTrue(os.access(self.SHIM, os.X_OK))
+        with open(os.path.join(REPO, "rootfs", "setup-chroot.sh")) as f:
+            self.assertIn('for f in "$S"/shims/*; do [ -f "$f" ] && ln -sfn "$f" "/usr/local/bin/$(basename "$f")"; done',
+                          f.read())
+        with open(self.SHIM) as f:
+            self.assertIn("real=${OMK_REAL_OMARCHY_BAR:-/usr/bin/omarchy-bar}", f.read())
+        # upstream's bar runs it by name (PATH, /usr/local/bin first), so the shim is what a double tap reaches
+        bar = upstream_file(os.path.join("shell", "plugins", "bar", "Bar.qml"))
+        if bar is None:
+            self.skipTest("upstream/omarchy submodule not checked out")
+        with open(bar, encoding="utf-8") as f:
+            q = f.read()
+        self.assertIn('Util.execDetached("omarchy-bar background cycle")', q)
+        self.assertRegex(q, r"onDoubleClicked: function\(mouse\) \{[^}]*\}[^}]*root\.cycleBackground\(\)")
+
+    def run_profile(self, home, conf):
+        with open(self.conf, "w") as f:
+            f.write(conf)
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "TMPDIR": self.tmp, "OMK_STATE_CONF": self.conf,
+               "OMK_SHELL_PROFILE_SRC": os.path.join(REPO, "rootfs", "config", "omarchy"),
+               "OMARCHY_PATH": os.path.join(self.tmp, "op"), "OMK_SKEL": os.path.join(self.tmp, "skel"),
+               "OMK_BAR_SERVICES": BarPanels.ALL}
+        p = subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-shell-profile"), "--quiet", "--bar"],
+                           capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(home, ".config", "omarchy", "shell.json")) as f:
+            return json.load(f)
+
+    def glassy(self, home, other=None):
+        sj = os.path.join(home, ".config", "omarchy", "shell.json")
+        with open(sj) as f:
+            d = json.load(f)
+        d["bar"]["background"] = "glassy"     # what upstream's cycle writes (jq -S: its own key order)
+        if other:
+            d["bar"].update(other)
+        with open(sj, "w") as f:
+            json.dump(d, f, sort_keys=True, indent=2)
+
+    def test_a_stray_glassy_goes_back_to_the_saved_choice(self):
+        for saved, want in (("transparent", "none"), ("solid", "opaque")):
+            home = os.path.join(self.tmp, "home-" + saved)
+            os.makedirs(os.path.join(home, ".config", "omarchy"))
+            self.assertEqual(self.run_profile(home, "OMK_BAR_BACKGROUND=%s\n" % saved)["bar"]["background"], want)
+            self.glassy(home)
+            self.assertEqual(self.run_profile(home, "OMK_BAR_BACKGROUND=%s\n" % saved)["bar"]["background"], want)
+            # still managed: the next Settings change lands (a file kept as the user's edit would not change)
+            other = "solid" if saved == "transparent" else "transparent"
+            self.assertEqual(self.run_profile(home, "OMK_BAR_BACKGROUND=%s\n" % other)["bar"]["background"],
+                             "opaque" if other == "solid" else "none")
+        # a real edit beside it is kept as the user's, with the glassy gone all the same
+        home = os.path.join(self.tmp, "home-edit")
+        os.makedirs(os.path.join(home, ".config", "omarchy"))
+        self.run_profile(home, "")
+        self.glassy(home, {"position": "bottom"})
+        cfg = self.run_profile(home, "OMK_BAR_BACKGROUND=solid\n")
+        self.assertEqual((cfg["bar"]["background"], cfg["bar"]["position"]), ("opaque", "bottom"))
+
+
+CHORD = os.path.join(REPO, "rootfs", "bin", "omarkable-remarkable-chord")
+
+
+class RemarkableChord(unittest.TestCase):
+    """The owner (2026-12-28): Ctrl + Alt + the reMarkable key, twice within 5 s, goes to the reMarkable
+    OS from inside omarkable, the mirror of the reMarkable-side launcher, through Go to reMarkable's own
+    path (omarkable-power remarkable) and its checks; the front light dims once when armed, twice when
+    the switch starts, four times when refused; never from the lock screen."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="omk-chord-")
+        t = self.tmp
+        self.run_dir = os.path.join(t, "run")
+        self.bl = os.path.join(t, "backlight")
+        self.bin = os.path.join(t, "bin")
+        for d in (self.run_dir, self.bl, self.bin):
+            os.makedirs(d)
+        self.calls = os.path.join(t, "power.calls")
+        self.notes = os.path.join(t, "notify.calls")
+        self.trace = os.path.join(t, "light.trace")
+        self.log = os.path.join(t, "chord.log")
+        with open(os.path.join(self.bl, "brightness"), "w") as f:
+            f.write("1200\n")
+        with open(os.path.join(self.bl, "max_brightness"), "w") as f:
+            f.write("2047\n")
+        # The fake power helper: omarkable-power's words, the check refused while t/refuse exists.
+        self.power = os.path.join(self.bin, "fake-power")
+        self.script(self.power, f"""#!/bin/sh
+echo "$*" >> {self.calls}
+case $1 in
+  mode) echo full ;;
+  remarkable-check)
+    if [ -f {t}/refuse ]; then
+      echo "Next start: reMarkable 3.29.1.0 on root_a. omarkable stays on root_b."
+      echo "refused: a stock OS update is staged (swu_status=1); starting stock now would install it over omarkable" >&2
+      exit 3
+    fi
+    echo "Next start: reMarkable 3.29.1.0 on root_a. omarkable stays on root_b." ;;
+  remarkable)
+    if [ -f {t}/fail ]; then echo "refused: /dev/mmcblk0p2 is in use" >&2; exit 3; fi ;;
+esac
+exit 0
+""")
+        self.script(os.path.join(self.bin, "notify-send"), f'#!/bin/sh\necho "$*" >> {self.notes}\n')
+        self.nap = os.path.join(self.bin, "fake-nap")   # records the front light at every step of a dim
+        self.script(self.nap, f'#!/bin/sh\ncat {self.bl}/brightness >> {self.trace}\n')
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def script(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def press(self, now_cs, *args, **env):
+        e = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], XDG_RUNTIME_DIR=self.run_dir,
+                 OMK_CHORD_NOW_CS=str(now_cs), OMK_CHORD_POWER=self.power, OMK_CHORD_BACKLIGHT=self.bl,
+                 OMK_CHORD_LOG=self.log, OMK_CHORD_NAP=self.nap)
+        e.pop("OMK_CHORD_DRY_RUN", None)
+        e.update(env)
+        open(self.trace, "a").close()
+        os.remove(self.trace)
+        r = subprocess.run(["bash", CHORD] + (list(args) or ["press"]), env=e, capture_output=True, text=True,
+                           timeout=30)
+        return r
+
+    def read(self, path):
+        try:
+            with open(path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def dims(self):
+        steps = self.read(self.trace).split()
+        return sum(1 for v in steps if v != "1200")   # each dim: one step away from the level, one back
+
+    def power_words(self):
+        return [l.split()[0] for l in self.read(self.calls).splitlines() if l.strip()]
+
+    def test_help(self):
+        r = self.press(0, "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("twice within 5 seconds", r.stdout + r.stderr)
+
+    def test_one_press_only_arms_with_one_dim(self):
+        r = self.press(1000)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.dims(), 1)
+        self.assertNotIn("remarkable", self.power_words())
+        self.assertNotIn("remarkable-check", self.power_words())
+        self.assertEqual(self.read(self.notes), "")                     # no notification for the first press
+        self.assertEqual(self.read(os.path.join(self.bl, "brightness")).strip(), "1200")   # level put back
+        self.assertIn("armed", self.press(1001, "status").stdout)
+
+    def test_a_second_press_after_5_s_arms_again(self):
+        self.press(1000)
+        self.press(1000 + 501)                                        # 5.01 s later
+        self.assertEqual(self.dims(), 1)
+        self.assertNotIn("remarkable", self.power_words())
+        self.assertEqual(self.read(self.notes), "")
+
+    def test_two_presses_within_5_s_go_to_remarkable_through_go_to_remarkable(self):
+        self.press(1000)
+        r = self.press(1000 + 450)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.power_words(), ["remarkable-check", "remarkable"])   # Go to reMarkable's path
+        self.assertEqual(self.dims(), 2)
+        self.assertIn("Switching to the reMarkable OS", self.read(self.notes))
+        self.assertEqual(self.read(os.path.join(self.bl, "brightness")).strip(), "1200")
+        # a press while the switch runs does nothing
+        self.press(1000 + 600)
+        self.assertEqual(self.dims(), 0)
+        self.assertEqual(self.power_words(), ["remarkable-check", "remarkable"])
+
+    def test_refused_is_four_dims_and_says_why(self):
+        open(os.path.join(self.tmp, "refuse"), "w").close()
+        self.press(1000)
+        r = self.press(1200)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.dims(), 4)
+        self.assertEqual(self.power_words(), ["remarkable-check"])    # never the switch itself
+        notes = self.read(self.notes)
+        self.assertIn("a stock OS update is staged", notes)
+        self.assertNotIn("Switching to the reMarkable OS", notes)
+        self.assertNotIn("armed", self.press(1300, "status").stdout)  # nothing left armed
+
+    def test_refused_by_the_switch_itself_is_four_dims_too(self):
+        open(os.path.join(self.tmp, "fail"), "w").close()
+        self.press(1000)
+        self.press(1100)
+        self.assertEqual(self.power_words(), ["remarkable-check", "remarkable"])
+        self.assertEqual(self.dims(), 2 + 4)
+        self.assertIn("is in use", self.read(self.notes))
+
+    def test_dry_run_logs_the_switch_and_never_runs_it(self):
+        for how in ("env", "file"):
+            with self.subTest(how=how):
+                for p in (self.calls, self.notes):
+                    if os.path.exists(p):
+                        os.remove(p)
+                env = {"OMK_CHORD_DRY_RUN": "1"} if how == "env" else {}
+                marker = os.path.join(self.run_dir, "omarkable-remarkable-chord.dry-run")
+                if how == "file":
+                    open(marker, "w").close()
+                self.press(1000, **env)
+                self.press(1300, **env)
+                self.assertEqual(self.power_words(), ["remarkable-check"])
+                self.assertEqual(self.dims(), 2)
+                self.assertIn("dry run: would run", self.read(self.log))
+                self.assertIn("Switching to the reMarkable OS", self.read(self.notes))
+                if how == "file":
+                    os.remove(marker)
+
+    def test_never_from_the_lock_screen(self):
+        with open(os.path.join(self.run_dir, "omarkable-locked"), "w") as f:
+            f.write(f"{os.getpid()}\n")                               # a live lock process
+        self.press(1000)
+        r = self.press(1100)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.power_words(), [])
+        self.assertEqual(self.dims(), 4)
+        self.assertIn("locked", self.read(self.log))
+        os.remove(os.path.join(self.run_dir, "omarkable-locked"))
+        self.press(1200)                                              # unlocked: the first press only arms
+        self.assertEqual(self.power_words(), [])
+        self.assertEqual(self.dims(), 1)
+
+    def bindings(self):
+        with open(os.path.join(REPO, "rootfs", "config", "sway", "config"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_chord_is_bound_in_every_shortcut_style(self):
+        cfg = self.bindings()
+        kbd = os.path.join(REPO, "rootfs", "bin", "omarkable-keyboard")
+        for style, mod in (("pc", "meta"), ("pc", "alt"), ("pc", "capslock"), ("mac", "meta")):
+            with self.subTest(style=style, mod=mod):
+                conf = os.path.join(self.tmp, "session.conf")
+                with open(conf, "w") as f:
+                    f.write(f"OMK_CMD_STYLE={style}\nOMK_MOD_KEY={mod}\n")
+                opts = subprocess.run(["bash", kbd, "options"], env=dict(os.environ, OMK_STATE_CONF=conf),
+                                      capture_output=True, text=True).stdout
+                left_alt = "Mod4" if "altwin:swap_lalt_lwin" in opts else "Mod1"   # Left Alt is Super then
+                for alt in (left_alt, "Mod1"):                                      # Right Alt is always Alt
+                    # the reMarkable key is keycode 134 in every style; --no-repeat: a held chord counts once
+                    self.assertRegex(cfg, rf"(?m)^bindcode --no-repeat Ctrl\+{alt}\+134 exec omarkable-remarkable-chord press$")
+
+    def test_the_chord_collides_with_nothing_and_leaves_the_palm_key_alone(self):
+        cfg = self.bindings()
+        lines = [l.split()[1:] for l in cfg.splitlines() if l.startswith(("bindsym", "bindcode"))]
+        combos = [next(w for w in l if not w.startswith("--")) for l in lines]
+        for c in ("Ctrl+Mod1+134", "Ctrl+Mod4+134"):
+            self.assertEqual(combos.count(c), 1, c)
+        self.assertRegex(cfg, r"(?m)^bindcode --release 134 exec omarkable-display palm next$")   # a chord never toggles it
+        self.assertRegex(cfg, r"(?m)^bindsym Ctrl\+Alt\+Delete \[all\] kill$")
+        with open(os.path.join(REPO, "rootfs", "config", "firstrun", "sway.conf"), encoding="utf-8") as f:
+            self.assertNotIn("omarkable-remarkable-chord", f.read())                      # not in the locked mode
+        kb = open(os.path.join(REPO, "rootfs", "bin", "omarkable-keybindings"), encoding="utf-8").read()
+        self.assertIn('("S+Esc", "Power menu; Ctrl+Alt+rM x2: rM", "$mod+Escape")', kb)    # on the Super+K sheet
 
 
 if __name__ == "__main__":

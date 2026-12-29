@@ -835,7 +835,7 @@ FULL
 FULL
 " --full --yes --wait 0
   expect_rc 17
-  has "full mode did not start: the tablet runs the reMarkable software again"
+  has "full mode did not start: the tablet runs the reMarkable OS again"
   has "docs/recovery.md"
   absent "$C/config/omarkable/tablet.env"
   finish_case
@@ -849,7 +849,7 @@ FULL
 FULL
 " --full --yes --wait 0
   expect_rc 5
-  has "neither the reMarkable software's nor full mode's"
+  has "neither the reMarkable OS's nor full mode's"
   file_lacks "$C/home/.ssh/omarkable_known_hosts" "AAAAC3NzaMITMKEY"
   finish_case
 
@@ -1087,9 +1087,9 @@ RESTORE root_b
 REMOVE
 " --all --wait 0
   expect_rc 0
-  # One step count from the start: the way back to the reMarkable software is one of the seven.
+  # One step count from the start: the way back to the reMarkable OS is one of the seven.
   has "[3/7] Checking the SSH key"
-  has "[4/7] Back to the reMarkable software"
+  has "[4/7] Back to the reMarkable OS"
   has "[7/7] Checking the result"
   lacks "/6] "
   # Its own automatic-update notice belongs to Reboot into reMarkable, not to an uninstall that puts
@@ -1103,8 +1103,8 @@ REMOVE
   file_has "$LOG/device-scripts.log" "omarkable-reboot-to-remarkable --yes"
   file_has "$LOG/device-scripts.log" "install-full uninstall execute=1 plan-id=fake-uninstall confirm=RESTORE root_b"
   file_has "$LOG/device-scripts.log" "uninstall-light OMK_YES= OMK_DRY_RUN= ALL=1"
-  [ "$(cat "$C/devcfg/os")" = stock ] || bad "the tablet is not on the reMarkable software"
-  [ "$(cat "$C/devcfg/slot_b")" = stock ] || bad "root_b does not hold the reMarkable software"
+  [ "$(cat "$C/devcfg/os")" = stock ] || bad "the tablet is not on the reMarkable OS"
+  [ "$(cat "$C/devcfg/slot_b")" = stock ] || bad "root_b does not hold the reMarkable OS"
   absent "$C/dev/home/root/omarkable"
   file_lacks "$C/dev/home/root/.config/remarkable/xochitl.conf" "AutoUpdate"
   file_has "$C/dev/home/root/.config/remarkable/xochitl.conf" "InputLocale=en_US"
@@ -1126,7 +1126,7 @@ REMOVE
   light_installed
   EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off" inst "" --full --yes --wait 0
   expect_rc 0
-  echo stock >"$C/devcfg/os" # back to the reMarkable software by hand (the power menu)
+  echo stock >"$C/devcfg/os" # back to the reMarkable OS by hand (the power menu)
   exists "$C/dev/stock-root/etc/systemd/system/omarkable-stock-launcher.service"
   uninst "" --full --yes --wait 0
   expect_rc 13
@@ -1134,8 +1134,8 @@ REMOVE
   EXTRA_ONE="OMK_CONFIRM_RESTORE=RESTORE root_b" uninst "" --full --wait 0
   expect_rc 0
   has "(from OMK_CONFIRM_RESTORE)"
-  has "[4/6] Back to the reMarkable software"
-  has "the tablet already runs the reMarkable software"
+  has "[4/6] Back to the reMarkable OS"
+  has "the tablet already runs the reMarkable OS"
   has "[6/6] Checking the result"
   absent "$C/dev/home/root/omarkable/full"
   absent "$C/dev/stock-root/etc/systemd/system/omarkable-stock-launcher.service"
@@ -1412,7 +1412,7 @@ y
 }
 
 # The `ssh omarkable` alias (host/ssh.sh): a plain `ssh root@10.11.99.1` fails with "REMOTE HOST
-# IDENTIFICATION HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable software's key for
+# IDENTIFICATION HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable OS's key for
 # that address. An install offers a marked Host block at the top of ~/.ssh/config (asked, Enter = yes, no
 # answer = no; --yes only with --ssh-alias): the cable's address, root, the tablet key, the pinned
 # identity (full mode's alias in full mode), strict checking. The record on the tablet says so, a rerun

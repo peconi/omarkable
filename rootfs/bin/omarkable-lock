@@ -18,7 +18,7 @@
 #   2 s closes what took the keyboard anyway (sway's seat focus is 0 while a layer surface holds it),
 #   and cancels Omarchy Shell's authentication dialog with Escape when it is what holds it.
 # - Never a way to lose the tablet: the lock lives inside the omarkable session only, and restarting
-#   the tablet always returns to the stock reMarkable software (the screen says so in small print).
+#   the tablet always returns to the stock reMarkable OS (the screen says so in small print).
 set -u
 case ${1:-} in -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
 self=$(readlink -f "$0")

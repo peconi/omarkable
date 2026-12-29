@@ -70,11 +70,12 @@ control FIFO (docs/bridge.md). Without a running daemon a command only saves the
 How each part works (docs/rootfs.md "Display and power settings"):
 - Refresh level: the bridge's idle-ms, max-age-ms and full-after (docs/hardware.md 8.5).
 - Color: sets of rectangles for the bridge in compositor pixels (docs/bridge.md, bridge 0.5.0):
-  zones (always color: the bar's strip when ticked, the color apps' windows), wallpaper (the
-  workspace when ticked) and covers (every other window). The bridge decides per change: a key typed
-  in a terminal stays black and white even over a color wallpaper, and what a closed window uncovers
-  gets one color pass. It draws color only where the image really holds color. An older bridge gets
-  the visible wallpaper as zones (zones_for).
+  zones (always color: a Solid bar's strip when ticked, the color apps' windows), wallpaper (the
+  workspace when ticked; with a Transparent bar the whole screen, since the wallpaper shows through
+  the bar's strip, and the Status bar tick then follows the Wallpaper tick) and covers (every other
+  window). The bridge decides per change: a key typed in a terminal stays black and white even over
+  a color wallpaper, and what a closed window uncovers gets one color pass. It draws color only
+  where the image really holds color. An older bridge gets the visible wallpaper as zones (zones_for).
 - Rotation: the motion sensor's orientation events (a root helper reads them), the Type Folio's
   presence from sway's input list; a change switches the headless output between 2160x1620 and
   1620x2160, the touch and pen matrices and the bridge's rotation together, behind the bridge's
@@ -109,6 +110,9 @@ RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
 SOCK = os.path.join(RUN, "omarkable-display.sock")
 STATEF = os.path.join(RUN, "omarkable-display.json")
 CTL = os.path.join(RUN, "omarkable-panel.ctl")
+# omarkable-gestures marks a Super + finger or Super + pen window move here ("held", then
+# "released <CLOCK_MONOTONIC>"): sway runs the reMarkable key's lone-tap --release binding after it too.
+CHORD = os.path.join(RUN, "omarkable-super.chord")
 PANEL_STATUS = os.path.join(RUN, "omarkable-panel.status")
 # The Omarchy menu card's column in buffer pixels, written by the shell's bar module
 # rootfs/config/omarchy/bar/ShellOverlay.qml (only the shell knows its layer surfaces' geometry).
@@ -281,6 +285,13 @@ def decode_parts(word, conf=None):
 
 def any_color(parts):
     return parts["bar"] or parts["wallpaper"] or parts["apps"] != "off"
+
+
+def zone_ticks(parts, bar):
+    """The ticks the color sets follow: while the bar is transparent (bar: OMK_BAR_BACKGROUND, anything
+    but solid) the wallpaper shows through its strip, so the strip, the open menu and panel follow the
+    Wallpaper tick and the Status bar tick applies to a Solid bar only. The saved ticks stay as they are."""
+    return dict(parts) if bar == "solid" else dict(parts, bar=parts["wallpaper"])
 
 
 # ---------------------------------------------------------------- geometry (pure, tested on the host)
@@ -479,11 +490,13 @@ def screen_windows(tree, ws_name, names, all_apps=False):
     return out
 
 
-def bridge_sets(parts, out, ws, wins, scale):
-    """The bridge's color sets (bridge 0.5.0, src/colorzone.c) as its words, in buffer pixels: zones (the
-    bar's strip when ticked, the color apps' windows), wallpaper (the workspace when ticked) and covers
-    (every other window; a tiled one minus the floating color apps above it). More than 32 covers: the
-    wallpaper stays gray rather than a key typed in a window being drawn in color."""
+def bridge_sets(parts, out, ws, wins, scale, bar="solid"):
+    """The bridge's color sets (bridge 0.5.0, src/colorzone.c) as its words, in buffer pixels: zones (a
+    Solid bar's strip when ticked, the color apps' windows), wallpaper (the workspace when ticked; the
+    whole output while the bar is transparent, bar = OMK_BAR_BACKGROUND, so the wallpaper behind the
+    bar is drawn like the rest of it) and covers (every other window; a tiled one minus the floating
+    color apps above it). More than 32 covers: the wallpaper stays gray rather than a key typed in a
+    window being drawn in color."""
     def rel(r):
         return rect(r["x"] - out["x"], r["y"] - out["y"], r["width"], r["height"])
 
@@ -491,10 +504,11 @@ def bridge_sets(parts, out, ws, wins, scale):
         rs = [r for r in rs if r["width"] > 0 and r["height"] > 0]
         return " ".join("%d,%d,%d,%d" % (round(r["x"] * scale), round(r["y"] * scale), round(r["width"] * scale),
                                          round(r["height"] * scale)) for r in rs) or "none"
-    zs = bar_strips(out, ws) if parts["bar"] else []
+    clear = bar != "solid"
+    zs = bar_strips(out, ws) if parts["bar"] and not clear else []
     color = [w for w in wins if w["color"]] if parts["apps"] != "off" else []
     zs = (zs + [rel(w["rect"]) for w in color])[:16]
-    wall = [rel(ws)] if parts["wallpaper"] else []
+    wall = ([rect(0, 0, out["width"], out["height"])] if clear else [rel(ws)]) if parts["wallpaper"] else []
     floats = [rel(w["rect"]) for w in color if w["floating"]]
     covers = []
     for w in wins:
@@ -584,6 +598,27 @@ def wanted_orientation(conf, keyboard, sensor, current):
         lk = conf.get("OMK_ROTATION_LOCKED", "landscape")
         return lk if lk in ORIENT else current
     return sensor if sensor in ORIENT else current
+
+
+def super_chord():
+    """True while Super is held for a Super + finger or Super + pen window move, and for 1.5 s after
+    the release that ended it. sway 1.12 runs a --release binding of a lone key when no other KEY came
+    between its press and release (keyboard.c, held_binding), so a window move with the reMarkable key
+    held would otherwise switch palm rejection as the key comes up."""
+    try:
+        st = os.stat(CHORD)
+        with open(CHORD) as f:
+            words = f.read().split()
+    except OSError:
+        return False
+    if words[:1] == ["held"]:
+        return time.time() - st.st_mtime < 600  # a marker its daemon left behind never blocks for long
+    if words[:1] == ["released"] and len(words) > 1:
+        try:
+            return -1.0 < time.monotonic() - float(words[1]) < 1.5  # written with 3 decimals
+        except ValueError:
+            return False
+    return False
 
 
 def next_in(seq, cur):
@@ -1054,6 +1089,10 @@ class Daemon:
     def parts(self):
         return color_parts(self.conf)
 
+    def bar_background(self):
+        b = self.conf.get("OMK_BAR_BACKGROUND")
+        return b if b in BAR_BACKGROUND else "transparent"
+
     def bridge_new(self):
         """Does the running bridge take the wallpaper and covers sets (0.5.0 and newer)?"""
         try:
@@ -1064,7 +1103,7 @@ class Daemon:
     def compute_zones(self):
         """The color sets for the bridge (bridge_sets), or the visible wallpaper as zones for an older
         bridge (zones_for)."""
-        parts = self.parts()
+        parts = zone_ticks(self.parts(), self.bar_background())
         new = self.bridge_new()
         nothing = {"covers": "none", "wallpaper": "none", "zones": "none"} if new else {"zones": "none"}
         if not any_color(parts):
@@ -1083,7 +1122,7 @@ class Daemon:
         names = app_list(self.conf)
         if new:
             wins = screen_windows(tree, ws["name"], names, parts["apps"] == "all")
-            return bridge_sets(parts, out["rect"], ws["rect"], wins, scale)
+            return bridge_sets(parts, out["rect"], ws["rect"], wins, scale, bar=self.bar_background())
         level = "all" if parts["apps"] == "all" else "wallpaper" if parts["wallpaper"] else "bar" if parts["bar"] else "off"
         windows = visible_windows(tree, ws["name"]) if level == "wallpaper" else []
         apps = color_app_windows(tree, ws["name"], names) if parts["apps"] == "auto" else []
@@ -1105,7 +1144,7 @@ class Daemon:
         gives back the keyboard, so its seat is asked once a second, only while the level is bar or
         wallpaper (nothing runs at the default, color off). The bridge's idle cleanup, which draws
         the color, comes later than that anyway (1.5 s at the balanced level)."""
-        parts = self.parts()
+        parts = zone_ticks(self.parts(), self.bar_background())
         level = "bar" if parts["bar"] or parts["wallpaper"] else "off"
         want = "none"
         if level == "bar":
@@ -1516,6 +1555,10 @@ class Daemon:
                 return "bar: transparent or solid"
             self.save(OMK_BAR_BACKGROUND=arg)
             log("status bar %s" % arg)
+            # the strip behind the bar changes set (a Solid bar's own tick, a Transparent bar's the
+            # wallpaper's): the color sets and the menu's overlay again, the state for Settings
+            self.later("zones", 0.3, lambda: (self.apply_zones(force=True), self.check_overlay()))
+            self.write_state()
             return self.apply_bar(arg)
         if cmd == "autosleep":
             if arg not in AUTOSLEEP:
@@ -1527,6 +1570,9 @@ class Daemon:
             cur = c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto"
             if arg == "restore":   # the lock or the first run closed: the saved choice again, silently
                 self.apply_palm(cur)
+                return None
+            if arg == "next" and super_chord():
+                log("palm rejection stays %s: the key came up after a Super window move" % cur)
                 return None
             v = next_in(PALM_ORDER, cur) if arg == "next" else arg
             if v not in PALM:

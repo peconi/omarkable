@@ -8,7 +8,7 @@
 #                        (the host's --all, after full mode was uninstalled)
 # Without OMK_UNINSTALL_ALL, full mode's backup of the slot it replaced and its state
 # (full/backup, full/state) are kept when they exist: ./uninstall-omarchy.sh --full needs them to
-# put the reMarkable software back on that slot. Full mode's stage and image are removed.
+# put the reMarkable OS back on that slot. Full mode's stage and image are removed.
 # Refuses while a light-mode session runs (stop it first: omarkable stop).
 # Exit codes: 0 removed (or nothing to remove), 1 could not remove everything, 3 refused.
 set -eu
@@ -31,7 +31,7 @@ if omk_session_active; then
 fi
 
 # Full mode's backup and state stay unless OMK_UNINSTALL_ALL=1: they are the way to put the
-# reMarkable software back on the slot full mode uses.
+# reMarkable OS back on the slot full mode uses.
 keep_full=0
 if [ "$ALL" != 1 ]; then
   for _f in "$OMK_HOME"/full/state/installed-root_*.env "$OMK_HOME"/full/backup/*.img.gz "$OMK_HOME"/full/state/auto-update.env; do

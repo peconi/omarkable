@@ -4,7 +4,7 @@ This guide takes you from a fresh install to working on the tablet. It assumes o
 
 ## 1. Start the desktop
 
-Light mode starts on top of the reMarkable software, with one command from your computer:
+Light mode starts on top of the reMarkable OS, with one command from your computer:
 
 1. Connect the tablet with the USB-C cable and wake it.
 2. Run:
@@ -40,8 +40,8 @@ Expected: an All set screen with your answers. Tap **Show me around ›** for a 
 Once you have a PIN, every later start shows the lock screen. Type your PIN on the pad or on the keyboard. Without a PIN the desktop comes straight up.
 
 - 4 wrong tries are free. After that you wait 30 seconds, and the wait doubles with each wrong try, up to 15 minutes.
-- The power button puts the tablet to sleep in full mode, and the lock screen comes after the wake (when a PIN is set). Beside the reMarkable software (light mode) it locks the screen.
-- Forgot your PIN? In light mode, restart the tablet: you are back in the reMarkable software and nothing is lost. To set a new PIN, see [Troubleshooting](troubleshooting.md).
+- The power button puts the tablet to sleep in full mode, and the lock screen comes after the wake (when a PIN is set). Beside the reMarkable OS (light mode) it locks the screen.
+- Forgot your PIN? In light mode, restart the tablet: you are back in the reMarkable OS and nothing is lost. To set a new PIN, see [Troubleshooting](troubleshooting.md).
 
 The lock keeps people out of your desktop. It is not encryption: anyone with root access over USB can get past it.
 
@@ -67,7 +67,7 @@ The bar floats at the top of the white page. Like Omarchy's own bar, a tap on an
 | Pen | the Marker's charge, only while a pen is connected or charging in its holder | see its charge and where it charges |
 | Gear | | open Settings |
 
-The battery, clock and weather panels are Omarchy's own, unchanged; the Wi-Fi, front light, refresh, color, LocalSend and pen panels are omarkable's, built the same way (the Wi-Fi panel is Omarchy's own network panel on full mode's Wi-Fi service, iwd). On the tablet in full mode the battery, calendar, weather, LocalSend, front light, refresh and color panels each opened with a finger tap and with a pen tap, and their choices took effect. The Wi-Fi panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi. Light mode has no battery or Wi-Fi panel (the reMarkable software owns both there), so those items open Settings.
+The battery, clock and weather panels are Omarchy's own, unchanged; the Wi-Fi, front light, refresh, color, LocalSend and pen panels are omarkable's, built the same way (the Wi-Fi panel is Omarchy's own network panel on full mode's Wi-Fi service, iwd). On the tablet in full mode the battery, calendar, weather, LocalSend, front light, refresh and color panels each opened with a finger tap and with a pen tap, and their choices took effect. The Wi-Fi panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi. Light mode has no battery or Wi-Fi panel (the reMarkable OS owns both there), so those items open Settings.
 
 The bar changes at most once a minute (the clock), so the e-ink screen stays calm. With Status bar ticked, an open panel is drawn in color too.
 
@@ -86,7 +86,7 @@ The first tiles are Terminal, Omawrite, KOReader, Xournal++, Brave, Files, Mail,
 
 Open Settings by tapping the gear in the bar and then System Settings, with Super+Ctrl+Escape, or from Omarchy menu > Setup > Tablet Settings.
 
-Settings has six tabs, General, Display & power, Network, Bluetooth, USB and Update, and opens on **General** (its rows are in the table below). **Display & power**: refresh level and Full refresh now, color, rotation, the folio keyboard rule, interface size (Compact, Medium or Large; Medium by default) and menu text, the status bar (Transparent or Solid), power profile, auto-sleep, front light, and in full mode Graphics acceleration ([Display and power](display-and-power.md)). In light mode the reMarkable software owns sleep, so a short Sleep note takes the place of auto-sleep, and there is no Graphics acceleration row. **Network** has Wi-Fi (status, On and Off, the list of networks, passwords with the on-screen keyboard; light mode uses the reMarkable's own Wi-Fi, full mode its own) and under it Wake on LAN, which lets another computer wake the sleeping tablet over Wi-Fi (full mode, off by default; grayed out in light mode) ([Network](network.md)), and Printers: how many printers the tablet sees on your network, and Open for Print Settings (full mode, [Printing](printing.md)). **USB** chooses what a computer on the cable sees: Network, Drive (the tablet appears on the computer as a USB drive, so you can copy files onto it) or reMarkable files, the drive's size, and Keep; the network link comes back by itself after 120 seconds unless you tap Keep (full mode; light mode shows why it is not available there; [USB modes](usb.md)). **General** holds the rest:
+Settings has six tabs, General, Display & power, Network, Bluetooth, USB and Update, and opens on **General** (its rows are in the table below). **Display & power**: refresh level and Full refresh now, color, rotation, the folio keyboard rule, interface size (Compact, Medium or Large; Medium by default) and menu text, the status bar (Transparent or Solid), power profile, auto-sleep, front light, and in full mode Graphics acceleration ([Display and power](display-and-power.md)). In light mode the reMarkable OS owns sleep, so a short Sleep note takes the place of auto-sleep, and there is no Graphics acceleration row. **Network** has Wi-Fi (status, On and Off, the list of networks, passwords with the on-screen keyboard; light mode uses the reMarkable's own Wi-Fi, full mode its own) and under it Wake on LAN, which lets another computer wake the sleeping tablet over Wi-Fi (full mode, off by default; grayed out in light mode) ([Network](network.md)), and Printers: how many printers the tablet sees on your network, and Open for Print Settings (full mode, [Printing](printing.md)). **USB** chooses what a computer on the cable sees: Network, Drive (the tablet appears on the computer as a USB drive, so you can copy files onto it) or reMarkable files, the drive's size, and Keep; the network link comes back by itself after 120 seconds unless you tap Keep (full mode; light mode shows why it is not available there; [USB modes](usb.md)). **General** holds the rest:
 
 | Row | What it does |
 | --- | --- |
@@ -120,9 +120,10 @@ Your notebooks stay on the tablet the whole time. omarkable never opens them.
 
 In light mode, use any of these:
 
-- Settings > reMarkable > Go to reMarkable, then tap again to confirm. Expected: the desktop ends and the reMarkable software comes back within seconds, without a restart.
+- Settings > reMarkable > Go to reMarkable, then tap again to confirm. Expected: the desktop ends and the reMarkable OS comes back within seconds, without a restart.
 - Omarchy menu > System > Go to reMarkable > Yes, go.
 - Super+Shift+Ctrl+Escape.
+- Hold Ctrl + Alt and press the reMarkable key, twice within 5 seconds (in progress: tested in full mode).
 - From your computer: the start command from step 1 with `stop` instead of `start`.
 - Restart the tablet.
 
@@ -130,8 +131,9 @@ To come back to omarkable, run the start command from step 1 again.
 
 In full mode:
 
-- Settings > reMarkable, or Omarchy menu > System > Go to reMarkable. A warning comes first: a reMarkable software update would erase omarkable's slot, so keep reMarkable's automatic updates off ([Full mode](../full-mode.md), section 6). Then the tablet restarts into the reMarkable software, about a minute later.
-- Coming back to omarkable: hold Ctrl + Alt + the reMarkable key twice on the Type Folio (next section). Without the Type Folio it takes one command from your computer while the reMarkable software runs (wait 2 minutes after it started). Log in with `ssh -i ~/.ssh/omarkable_ed25519 -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1`, then run:
+- Settings > reMarkable, or Omarchy menu > System > Go to reMarkable. A warning comes first: a reMarkable OS update would erase omarkable's slot, so keep reMarkable's automatic updates off ([Full mode](../full-mode.md), section 6). Then the tablet restarts into the reMarkable OS, about a minute later.
+- On the Type Folio: hold Ctrl + Alt and press the reMarkable key, twice within 5 seconds (next section).
+- Coming back to omarkable: hold Ctrl + Alt + the reMarkable key twice on the Type Folio (next section). Without the Type Folio it takes one command from your computer while the reMarkable OS runs (wait 2 minutes after it started). Log in with `ssh -i ~/.ssh/omarkable_ed25519 -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1`, then run:
 
    ```
    sh /home/root/omarkable/payload/full/install-full.sh switch
@@ -139,22 +141,31 @@ In full mode:
 
    Expected: the plan, with a line `PLAN_ID=...`. Run the same command again with `--execute --plan-id` and that id, plus `--confirm "BOOT root_b"`. If you kept reMarkable's automatic updates on, add `--auto-update keep` to both commands. Expected: the tablet restarts into omarkable within about a minute.
 
-### From the reMarkable software to omarkable with the Type Folio (full mode)
+### Between omarkable and the reMarkable OS with the Type Folio (full mode)
 
-The full installer sets up a launcher on the reMarkable side, so the way back to full mode needs no computer:
+One chord works both ways: hold **Ctrl + Alt + the reMarkable key** twice within 5 seconds.
 
-1. In the reMarkable software, hold **Ctrl + Alt + the reMarkable key** together, then let go. The front light dims once.
+From omarkable to the reMarkable OS:
+
+1. Hold Ctrl and Alt, press the reMarkable key, let go. The front light dims once.
+2. Within 5 seconds, do it again. A notification says "Switching to the reMarkable OS", the front light dims twice, and the tablet restarts into the reMarkable OS, about a minute later. It is Go to reMarkable from the power menu, with the same checks.
+
+Four dims and a notification with the reason mean nothing changed (for example, a reMarkable update is waiting). It does not work from the lock screen: unlock first.
+
+From the reMarkable OS to omarkable: the full installer sets up a launcher on the reMarkable side, so the way back to full mode needs no computer:
+
+1. In the reMarkable OS, hold **Ctrl + Alt + the reMarkable key** together, then let go. The front light dims once.
 2. Within 5 seconds, hold the three keys again. The front light dims twice, and about a minute later omarkable is on the screen.
 
-It works after every start of the reMarkable software, including each time you come back from omarkable. If the reMarkable software started less than 2 minutes ago, the switch waits until it has.
+It works after every start of the reMarkable OS, including each time you come back from omarkable. If the reMarkable OS started less than 2 minutes ago, the switch waits until it has.
 
 If the front light dims four times, nothing changed: omarkable refused to switch (for example, omarkable is not installed, or a reMarkable update is waiting).
 
-The switch is the same one the computer runs, with the same safety net: if omarkable does not start properly, the tablet goes back to the reMarkable software by itself.
+The switch is the same one the computer runs, with the same safety net: if omarkable does not start properly, the tablet goes back to the reMarkable OS by itself.
 
-To make the launcher start with the reMarkable software, the installer adds one small startup file to the reMarkable's system partition (the project owner approved this one exception; nothing else there is changed). A reMarkable software update removes it; run the full installer again afterwards to put it back. `./uninstall-omarchy.sh --full` removes it. To install without it: `OMK_STOCK_LAUNCHER=0 ./install-omarchy-full.sh`.
+To make the launcher start with the reMarkable OS, the installer adds one small startup file to the reMarkable's system partition (the project owner approved this one exception; nothing else there is changed). A reMarkable OS update removes it; run the full installer again afterwards to put it back. `./uninstall-omarchy.sh --full` removes it. To install without it: `OMK_STOCK_LAUNCHER=0 ./install-omarchy-full.sh`.
 
-By hand, from your computer while the reMarkable software runs (log in as above):
+By hand, from your computer while the reMarkable OS runs (log in as above):
 
 ```
 sh /home/root/omarkable/payload/full/install-full.sh launcher install --persist

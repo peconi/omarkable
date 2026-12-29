@@ -4,7 +4,8 @@
 #
 #   omarkable-power lock         lock the session (omarkable-lock: the PIN screen)
 #   omarkable-power reboot       restart the tablet
-#   omarkable-power remarkable   go to the reMarkable software
+#   omarkable-power remarkable   go to the reMarkable OS
+#   omarkable-power remarkable-check   only the checks remarkable runs first; nothing changes
 #   omarkable-power poweroff     power the tablet off
 #   omarkable-power mode         print light or full
 #
@@ -12,7 +13,7 @@
 # launcher (state/requests/, written by omarkable-settings-root) and end the session, and the launcher
 # reboots or powers off once the session has stopped; remarkable ends the session, after which the
 # launcher starts the reMarkable UI again (what `omarkable stop` does). Light mode never needs a
-# reboot to get back to the reMarkable software.
+# reboot to get back to the reMarkable OS.
 # Full mode (omarkable booted from its own slot): the full-mode commands below through sudo
 # (/etc/sudoers.d/20-omarkable-full allows exactly these for the session user).
 set -u
@@ -59,5 +60,10 @@ case "$act" in
     log "remarkable ($(mode) mode)"
     if [ "$(mode)" = full ]; then exec sudo -n "$OMK_FULL_RETURN_CMD" --yes; fi
     leave ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  remarkable-check)
+    # Full mode: every check of omarkable-reboot-to-remarkable, nothing switched (exit 3 and a
+    # "refused: ..." line when it would refuse). Light mode ends the session, which needs no check.
+    if [ "$(mode)" = full ]; then exec sudo -n "$OMK_FULL_RETURN_CMD" --check; fi
+    echo "light mode: ending the session brings the reMarkable OS back" ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

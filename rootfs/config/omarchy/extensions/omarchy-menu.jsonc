@@ -31,7 +31,7 @@
   "system.omk-reboot": {"icon":"󰜉","label":"Reboot","title":"Restart the tablet?"},
   "system.omk-reboot.yes": {"icon":"󰜉","label":"Reboot now","action":"omarkable-power reboot"},
   "system.omk-reboot.cancel": {"icon":"󰜺","label":"Cancel","action":"true"},
-  "system.omk-remarkable": {"icon":"󰗼","label":"Go to reMarkable","title":"Go to the reMarkable software?"},
+  "system.omk-remarkable": {"icon":"󰗼","label":"Go to reMarkable","title":"Go to the reMarkable OS?"},
   "system.omk-remarkable.yes": {"icon":"󰗼","label":"Yes, go","action":"omarkable-power remarkable"},
   "system.omk-remarkable.cancel": {"icon":"󰜺","label":"Cancel","action":"true"},
   "system.omk-poweroff": {"icon":"󰐥","label":"Power off","title":"Power off the tablet?"},

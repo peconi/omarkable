@@ -57,7 +57,7 @@ BRANDING = os.path.join(SHARE, "branding")  # branding/dist/ as installed, with 
 # `ssh omarkable` alias for this mode (OMK_SSH_ALIAS, OMK_SSH_ALIAS_MODE) and no owner's key is named,
 # the command is `ssh omarkable ...`: the alias checks the identity the installer pinned, so an old
 # ~/.ssh/known_hosts entry for 10.11.99.1 cannot stop it. Light mode also says that a restart brings
-# back the reMarkable software when there is room.
+# back the reMarkable OS when there is room.
 FULL_MODE = os.path.exists("/usr/lib/omarkable/full/boot-ok")
 USB_ADDR = "10.11.99.1"
 DEFAULT_KEY_HINT = "~/.ssh/omarkable_ed25519"
@@ -155,8 +155,8 @@ def hint_lines(width, addrs=None, key=None, full=None, usb=None, rec=None):
         shown.append(a)
     line1 = head + ", ".join(shown) if shown else \
         "SSH as root to this tablet: no address yet (plug in the USB cable or join Wi-Fi)"
-    if not full and len(line1 + ". A restart brings back the reMarkable software.") <= width:
-        line1 += ". A restart brings back the reMarkable software."
+    if not full and len(line1 + ". A restart brings back the reMarkable OS.") <= width:
+        line1 += ". A restart brings back the reMarkable OS."
     line2 = ""
     if alias and (usb or not addrs):
         line2 = "ssh %s %s" % (alias, cmd)
@@ -1633,7 +1633,8 @@ class App:
                 ("text", "The power button locks the screen once a PIN is set (Settings, PIN)."),
                 ("text", "The power menu (Lock, Reboot, Go to reMarkable, Power off) is on"),
                 ("keys", self.chord("S", "Esc")),
-                ("text", "or in the Omarchy menu at the left of the bar, under System. Each asks first.")]),
+                ("text", "or in the Omarchy menu at the left of the bar, under System. Each asks first."),
+                ("text", "Go to reMarkable from the Type Folio: Ctrl + Alt + the reMarkable key, twice within 5 s.")]),
             ("Help is one key away", [
                 ("text", "Every shortcut, grouped, on one screen:"), ("keys", self.chord("S", "K")),
                 ("text", "The Omarchy menu, from the keyboard:"), ("keys", self.chord("S", "Alt", "Space")),

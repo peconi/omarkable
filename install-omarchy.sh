@@ -41,7 +41,7 @@ Installs omarkable on a reMarkable Paper Pro connected to this computer with a U
 The tablet must be in Developer Mode. Without a MODE you are asked (light is the default).
 
 Modes:
-  --light              install beside the stock reMarkable software; a reboot returns to it
+  --light              install beside the stock reMarkable OS; a reboot returns to it
   --full               install on the tablet's spare A/B system slot (installs light mode first
                        when needed); asks you to type FULL before a slot is written
   --uninstall          the same as ./uninstall-omarchy.sh --light (see ./uninstall-omarchy.sh --help)
@@ -63,7 +63,7 @@ Options:
                        full mode only: the kernel it starts. omarkable (the default) is omarkable's
                        kernel (full/kernel-pin.env), downloaded once from its GitHub release over
                        https, or from OMK_KERNEL_DIR; a start that fails falls back to the reMarkable
-                       software. stock is reMarkable's own kernel, byte for byte
+                       OS. stock is reMarkable's own kernel, byte for byte
   -n, --dry-run        show what would happen; change nothing here or on the tablet
                        (read-only checks of the tablet still run when key login works)
   -y, --yes            answer yes to confirmations (never to the typed ones: FULL, OFF/KEEP); leaves
@@ -211,8 +211,8 @@ omk_choose_mode() {
     return 0
   fi
   omk_say "Which mode?"
-  omk_say "  1) light: runs beside the stock reMarkable software; a reboot returns to it (recommended)"
-  omk_say "  2) full: replaces the tablet's spare system slot; the reMarkable software stays on the other one"
+  omk_say "  1) light: runs beside the stock reMarkable OS; a reboot returns to it (recommended)"
+  omk_say "  2) full: replaces the tablet's spare system slot; the reMarkable OS stays on the other one"
   if ! omk_ask "Choose 1 or 2 [1]:"; then
     OMK_MODE=light
     return 0
@@ -279,7 +279,7 @@ omk_connect_and_check() {
 
   if [ "$OMK_TABLET_OS" = full ]; then
     [ "$1" = full ] && return 0
-    omk_die "$OMK_E_OTHER_SYSTEM" "the tablet runs omarkable full mode; light mode installs from the reMarkable software." \
+    omk_die "$OMK_E_OTHER_SYSTEM" "the tablet runs omarkable full mode; light mode installs from the reMarkable OS." \
       "Go back first: Reboot into reMarkable in omarkable's power menu (or omarkable-reboot-to-remarkable over SSH)," \
       "then run this again. Leaving full mode for good: ./uninstall-omarchy.sh --full"
   fi
@@ -348,7 +348,7 @@ omk_main_light() {
   omk_keys_step
   if ! omk_run_device_script device/install-light.sh; then
     omk_die "$OMK_E_DEVICE" "the installer on the tablet reported a failure (its message is above)." \
-      "Nothing is left half-enabled: the stock reMarkable software is unchanged." \
+      "Nothing is left half-enabled: the stock reMarkable OS is unchanged." \
       "Fix what it reported and run this installer again."
   fi
   if [ "$OMK_DRY_RUN" = 1 ]; then
@@ -361,7 +361,7 @@ omk_main_light() {
   omk_say "omarkable light mode is installed."
   omk_say "Start it on the tablet with:"
   omk_say "  ssh -i $(omk_tilde "$OMK_KEY") root@$OMK_HOST $OMK_DEV_HOME/bin/omarkable start"
-  omk_say "A reboot, or '$OMK_DEV_HOME/bin/omarkable stop', returns to the stock reMarkable software."
+  omk_say "A reboot, or '$OMK_DEV_HOME/bin/omarkable stop', returns to the stock reMarkable OS."
   omk_print_key_note
 }
 

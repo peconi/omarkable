@@ -15,7 +15,7 @@ Open Settings (the gear in the bar), tab **USB**. A short note at the top says w
 | Drive | a USB drive named `PAPERPRO` it can read and write (exFAT) | the same files are in `~/Drive` once you are back in Network mode |
 | reMarkable files | a read-only USB drive with your reMarkable library | a copy of `~/reMarkable` (what the [reMarkable sync](remarkable-sync.md) app keeps), made when you switch and dropped when you switch back |
 
-Light mode has no USB modes: there the cable belongs to the reMarkable software's own network link, and the row shows why.
+Light mode has no USB modes: there the cable belongs to the reMarkable OS's own network link, and the row shows why.
 
 ## Copy files onto the tablet
 

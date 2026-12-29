@@ -1397,11 +1397,19 @@ class Grid:
         # Color: three ticks (each a toggle), what each costs in the note under them.
         ticks = {"bar": d.get("color_bar") == "on", "wallpaper": d.get("color_wallpaper") == "on",
                  "apps": d.get("color_apps", "auto") != "off"}
-        self.row(box, "Color", [self.button(lab, lambda _b, k=k: self.display_set("color", k, "off" if ticks[k] else "on"),
-                                            "seg", on=ticks[k])
-                                for k, lab in (("bar", "Status bar"), ("wallpaper", "Wallpaper"), ("apps", "Apps"))])
+        # A Transparent bar shows the wallpaper through its strip, which the panel then draws like the
+        # wallpaper (omarkable-display zone_ticks): the Status bar tick shows the Wallpaper's, greyed out.
+        clear = d.get("bar", "transparent") != "solid"
+        if clear:
+            ticks["bar"] = ticks["wallpaper"]
+        cbuttons = [self.button(lab, lambda _b, k=k: self.display_set("color", k, "off" if ticks[k] else "on"),
+                                "seg", on=ticks[k])
+                    for k, lab in (("bar", "Status bar"), ("wallpaper", "Wallpaper"), ("apps", "Apps"))]
+        cbuttons[0].set_sensitive(not clear)
+        self.row(box, "Color", cbuttons)
         self.row(box, "", [], note=note("Ticked parts are in color; color redraws more slowly there. Wallpaper: "
-                                        "wherever no window covers it, typing stays fast"))
+                                        "wherever no window covers it, typing stays fast"
+                                        + (". Status bar: Follows Wallpaper while the bar is transparent" if clear else "")))
         if "color-apps" in display_rows(full_mode()):
             mode = d.get("color_apps", "auto")
             n = len(d.get("color_apps_list") or [])

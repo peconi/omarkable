@@ -99,7 +99,7 @@ switch() {   # on|off
     return 0
   fi
   echo "Graphics acceleration $1: the tablet starts the $want kernel. This needs a restart."
-  echo "The new kernel gets one attempt; if it does not come up, the tablet starts the reMarkable software"
+  echo "The new kernel gets one attempt; if it does not come up, the tablet starts the reMarkable OS"
   echo "and you can come back from there (docs/recovery.md). Here is the plan; nothing is written yet."
   echo
   plan=$(sudo "$KERNEL_CMD" set "$want" 2>&1); prc=$?

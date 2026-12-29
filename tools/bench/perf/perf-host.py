@@ -216,7 +216,7 @@ def cmd_boot(args):
 
 def cmd_switch(args):
     n = int(args[0]) if args and args[0].isdigit() else 3
-    from_stock = "--from-stock" in args  # the tablet already runs the reMarkable software
+    from_stock = "--from-stock" in args  # the tablet already runs the reMarkable OS
     for run in range(1, n + 1):
         t_rm = t_up = None
         if not (from_stock and run == 1):
@@ -238,7 +238,7 @@ def cmd_switch(args):
                 record({"test": "switch", "run": run, "error": "reMarkable side not up within 240 s"})
                 return
             log("switch run %d: reMarkable side up (xochitl active %.1f s after the command)" % (run, t_up - t_rm))
-        # the switch refuses until the reMarkable software has run for 2 minutes (its own start check,
+        # the switch refuses until the reMarkable OS has run for 2 minutes (its own start check,
         # rm-sanity, clears roota_errcnt at 60 s): a user would have used it for a while anyway
         while True:
             r = ssh(STOCK, "cut -d. -f1 /proc/uptime; cat /sys/devices/platform/lpgpr/roota_errcnt", timeout=20)

@@ -463,7 +463,7 @@ ok("no install record: the help names ~/.ssh/omarkable_ed25519") \
     else bad("default key hint %r" % (fui.hint_lines(98, [], usb=True),))
 
 # The `ssh omarkable` alias (v1.0.1): a plain `ssh root@10.11.99.1` fails with "REMOTE HOST IDENTIFICATION
-# HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable software's key for that address.
+# HAS CHANGED" for anyone whose ~/.ssh/known_hosts holds the reMarkable OS's key for that address.
 # When the record says the installing computer has the alias for this mode, the second line is
 # `ssh omarkable CMD` (with only Wi-Fi up: `ssh -o HostName=<IP> omarkable CMD`); for the other mode, a
 # bad alias name or with the owner's own key recorded (`--add-key FILE`), the long form, naming that key.

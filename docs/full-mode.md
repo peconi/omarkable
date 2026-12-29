@@ -107,7 +107,7 @@ Expected effect (an estimate, not measured yet; the tablet was not available): t
 
 Measured on the tablet (2026-12-25, full mode, the integration branch wip/rc1 against v1.0.322, 3 restarts each with `perf-host.py boot`, medians; VERIFIED): restart command to the complete bar 34.64 s before, 34.21 s after; kernel start to the complete bar 25.21 s and 24.50 s; to the first bar 21.26 s and 20.86 s; the desktop service active at 9.38 s and 4.47 s; `omarkable-boot-ok` done at 19.66 s and 16.06 s (`systemd-analyze` userspace 19.36 s and 15.73 s). Every restart: `root_b acknowledged`, `rootb_errcnt` 0, the desktop and Omarchy Shell up, storage.log without an error, Wi-Fi associated again (iwd), Firefox and Brave run from their binds. So the acknowledgement moved by about 3.6 s as expected, while the desktop itself moved by under half a second: `session.log` shows the home ready at about 10 s of uptime, and sway, the theme and Omarchy Shell still wait for it, so the unlock is now the whole critical path. The comparison is slightly in the old order's favor: the tablet's `omarkable-storage` before the change bound no app directories, the new one binds the 17 of `data-apps.txt` in the same step.
 
-Measuring it (3 restarts before and 3 after, with the tablet's owner's go and the tablet free): `python3 tools/bench/perf/perf-host.py boot 3` (`OMK_PERF_OUT=` a new results file) on the old files, then copy the changed files into the running slot (`full/overlay/etc/systemd/system/omarkable-{session,storage,boot-ok,session-ready}.service`, `omarkable-session-home.target` to `/etc/systemd/system/`; `full/overlay/usr/lib/omarkable/full/{session,session-ready,boot-ok}` to `/usr/lib/omarkable/full/`, mode 0755; `rootfs/bin/omarkable-session-init` to `/usr/local/share/omarkable/bin/`), `systemctl daemon-reload`, `systemd-analyze verify` on the five units, then `perf-host.py boot 3` again. Compare the medians of `kernel_to_bar_complete_s`, `start_to_bar_complete_s`, `kernel_to_bridge_s`, `kernel_to_panel_first_s` and `boot_ok_s`; `session.log` now stamps the uptime at the session's start, the home, sway, the bridge and the panel. After each restart: `journalctl -b -u omarkable-boot-ok` says acknowledged, `systemctl is-system-running` says running, and `/var/log/omarkable/storage.log` has no `busy` line from the shutdown before (the stop order). A broken copy can only cost the start's one attempt: the tablet falls back to the reMarkable software, and `install-full.sh switch` comes back.
+Measuring it (3 restarts before and 3 after, with the tablet's owner's go and the tablet free): `python3 tools/bench/perf/perf-host.py boot 3` (`OMK_PERF_OUT=` a new results file) on the old files, then copy the changed files into the running slot (`full/overlay/etc/systemd/system/omarkable-{session,storage,boot-ok,session-ready}.service`, `omarkable-session-home.target` to `/etc/systemd/system/`; `full/overlay/usr/lib/omarkable/full/{session,session-ready,boot-ok}` to `/usr/lib/omarkable/full/`, mode 0755; `rootfs/bin/omarkable-session-init` to `/usr/local/share/omarkable/bin/`), `systemctl daemon-reload`, `systemd-analyze verify` on the five units, then `perf-host.py boot 3` again. Compare the medians of `kernel_to_bar_complete_s`, `start_to_bar_complete_s`, `kernel_to_bridge_s`, `kernel_to_panel_first_s` and `boot_ok_s`; `session.log` now stamps the uptime at the session's start, the home, sway, the bridge and the panel. After each restart: `journalctl -b -u omarkable-boot-ok` says acknowledged, `systemctl is-system-running` says running, and `/var/log/omarkable/storage.log` has no `busy` line from the shutdown before (the stop order). A broken copy can only cost the start's one attempt: the tablet falls back to the reMarkable OS, and `install-full.sh switch` comes back.
 
 ## 4b. Logins as the session user (SSH, runuser, su)
 
@@ -146,7 +146,7 @@ The user's portals (`xdg-desktop-portal`, `-gtk`, upstream's `-hyprland`) run in
 
 ## 6. Stock OS updates and omarkable's slot
 
-In full mode the reMarkable software is not running, so no stock update can arrive while omarkable runs. The risk is only when the user goes back to the reMarkable (root_a): its updater installs every new release into the slot it is not running from, which is omarkable's.
+In full mode the reMarkable OS is not running, so no stock update can arrive while omarkable runs. The risk is only when the user goes back to the reMarkable (root_a): its updater installs every new release into the slot it is not running from, which is omarkable's.
 
 How the stock updater decides (VERIFIED, read-only, 3.29.1.0):
 
@@ -157,7 +157,7 @@ How the stock updater decides (VERIFIED, read-only, 3.29.1.0):
 What omarkable does about it:
 
 - `install-full.sh switch` reads the setting. While automatic updates are on it refuses until the user decides: `--auto-update off` (recommended: sets `[General] AutoUpdate=false`, keeps every other setting, records the old value in `full/state/auto-update.env`) or `--auto-update keep` (stays on, with the warning in the plan).
-- `install-full.sh auto-update off|on|restore` changes it at any time from the reMarkable side (`restore` puts back the recorded old value; `uninstall` does that by itself). It takes effect the next time the reMarkable software starts.
+- `install-full.sh auto-update off|on|restore` changes it at any time from the reMarkable side (`restore` puts back the recorded old value; `uninstall` does that by itself). It takes effect the next time the reMarkable OS starts.
 - `omarkable-return-to-remarkable` cannot change it (the setting is in the reMarkable's encrypted home, which full mode does not open), so it warns every time: what an update would erase, how to switch automatic updates off on the reMarkable side, and how to reinstall.
 - It refuses to return while a stock update is already staged (`swu_status` not 0): the next stock reboot would install it over omarkable.
 
@@ -174,14 +174,15 @@ The rootfs owner wires these into omarkable's power menu; the menu shows its own
 | Reboot | `sudo -n /usr/bin/omarkable-reboot --yes` | asks to type `reboot` on a terminal; refuses without one |
 | Reboot into reMarkable OS | `sudo -n /usr/bin/omarkable-reboot-to-remarkable --yes` | prints the warning, asks to type `reMarkable`; refuses without a terminal |
 | (text for the confirmation dialog) | `/usr/bin/omarkable-reboot-to-remarkable --warning` | prints what an automatic reMarkable update would erase and how to keep omarkable; changes nothing |
+| (the Ctrl + Alt + reMarkable key chord, before its feedback) | `sudo -n /usr/bin/omarkable-reboot-to-remarkable --check` | every check of the switch, nothing written: exit 0 when it would switch, 3 with a `refused:` line |
 
 `omarkable-return-to-remarkable` is the same command under its earlier name. Exit codes: 0 reboot queued, 2 usage, 3 refused by a check (not root, not omarkable's slot, stock slot unreadable, a stock update staged), 5 cancelled.
 
 ## 6b. Booting omarkable from the reMarkable's own UI (design; build after the first full boot works)
 
-Built differently since (2026-12-25): a Type Folio chord in the reMarkable software runs this switch, with no third-party code; its startup unit is the one file omarkable writes to the stock root (owner-approved, `launcher install --persist`, installed by the full installer), so it works after every reMarkable start. See [stock-launcher.md](stock-launcher.md). The design below stays for reference.
+Built differently since (2026-12-25): a Type Folio chord in the reMarkable OS runs this switch, with no third-party code; its startup unit is the one file omarkable writes to the stock root (owner-approved, `launcher install --persist`, installed by the full installer), so it works after every reMarkable start. See [stock-launcher.md](stock-launcher.md). The design below stays for reference.
 
-Goal: a "Boot omarkable" entry inside the reMarkable software that runs the same switch as `install-full.sh switch` (same checks, counters, read-back, watchdog) after a confirmation, installed under `/home` so it survives reboots.
+Goal: a "Boot omarkable" entry inside the reMarkable OS that runs the same switch as `install-full.sh switch` (same checks, counters, read-back, watchdog) after a confirmation, installed under `/home` so it survives reboots.
 
 What exists (VERIFIED from the projects' own files, 2026-12-24):
 
@@ -200,7 +201,7 @@ Design:
 
 - File: `/home/root/.config/remarkable/xochitl.conf` on the tablet (the reMarkable side), INI group `[General]`, key `AutoUpdate`. `false` means off; absent (the factory state) or anything else means on.
 - Read: `awk -F= '/^\[/ { g = $0; next } g == "[General]" && $1 == "AutoUpdate" { print $2 }' /home/root/.config/remarkable/xochitl.conf` (prints `false` when off).
-- Change, with the user's consent: `sh /home/root/omarkable/payload/full/install-full.sh auto-update off --execute` (or `on`); it needs only `full/install-full.sh` and `full/lib/omk-slot.sh` in the payload, keeps every other setting and records the old value in `/home/root/omarkable/full/state/auto-update.env`. It takes effect when the reMarkable software next starts (a reboot, or `systemctl reset-failed xochitl` then `systemctl restart xochitl`).
+- Change, with the user's consent: `sh /home/root/omarkable/payload/full/install-full.sh auto-update off --execute` (or `on`); it needs only `full/install-full.sh` and `full/lib/omk-slot.sh` in the payload, keeps every other setting and records the old value in `/home/root/omarkable/full/state/auto-update.env`. It takes effect when the reMarkable OS next starts (a reboot, or `systemctl reset-failed xochitl` then `systemctl restart xochitl`).
 - `install-full.sh install` and `switch` refuse while the setting is on until the user passes `--auto-update off` or `--auto-update keep`.
 - If it cannot be changed (no payload): tell the user to switch automatic updates off in the reMarkable's settings before installing full mode.
 - Light mode is affected differently: an update does not touch light mode's files, but it replaces the stock release, and a new release can change the display library the panel bridge loads (its swap call changed once already between OS 3.27 and 3.29, docs/bridge.md).
@@ -304,7 +305,7 @@ Everything below reached the running full-mode root through `device/omk-sync.sh`
 | Lock at start | session start with `state/firstrun.done` and a PIN | PIN pad with the logo, sway mode `omarkable-locked`, the full-mode note (`full-lock-at-start.png`) |
 | Desktop | after unlocking | Omarchy Shell bar: Omarchy menu, Apps, workspaces 1 to 5 with a dot on 1, clock in local time, weather, LocalSend, Wi-Fi, front light 39 %, battery 100 %, Settings; the `omarchy` style's logo wallpaper (`full-desktop-omarchy-shell.png`) |
 | App grid | `omarkable-grid apps` against the resident grid | full-screen grid: Terminal, Omawrite, KOReader, Xournal++, Brave, Files, Mail, LocalSend, Settings, About, btop++, Neovim, Zathura (`full-app-grid.png`); the client call returns in 360 ms |
-| Power menu | `omarkable-bar menu system` (Super+Escape) | About, Lock, Reboot, Reboot into reMarkable, Power off (`full-power-menu.png`); a pen tap on Reboot into reMarkable opened its confirmation ("Go to the reMarkable software?", Yes / Cancel, `full-power-confirm-remarkable.png`); a pen tap on Cancel closed it. The commands behind Yes: `sudo -n -l` as `omk` lists exactly `omarkable-reboot --yes`, `omarkable-reboot-to-remarkable --yes` and `--warning` |
+| Power menu | `omarkable-bar menu system` (Super+Escape) | About, Lock, Reboot, Reboot into reMarkable, Power off (`full-power-menu.png`); a pen tap on Reboot into reMarkable opened its confirmation ("Go to the reMarkable OS?", Yes / Cancel, `full-power-confirm-remarkable.png`); a pen tap on Cancel closed it. The commands behind Yes: `sudo -n -l` as `omk` lists exactly `omarkable-reboot --yes`, `omarkable-reboot-to-remarkable --yes` and `--warning` |
 | Power key | `KEY_POWER` written into `snvs-powerkey`'s event node | the lock screen, sway mode `omarkable-locked` (`full-lock-power-key.png`) |
 | First run | `OMK_STATE_DIR=<empty dir> omarkable-firstrun` in the session | the welcome screen (`full-firstrun-wizard.png`); closed before any answer, the real state untouched |
 | Identity | `/etc/os-release`; `pacman -S omarchy-settings` | `NAME="omarkable"`, `ID=omarkable`, `ID_LIKE=arch`; the reinstall ran Omarchy's etc-overrides and the hook put omarkable's file back; `/usr/lib/os-release` Arch Linux ARM's |
@@ -318,7 +319,7 @@ Found and fixed on the way:
 - The full-mode kernel has no `/proc/net/wireless`: the bar showed Wi-Fi off while iwd was connected. `omarkable-status` falls back to iwd's RSSI.
 - The session user could not change the front light in full mode (`brightness` was root's 0644; on the stock OS a udev rule gives xochitl's group 500 write access): `70-omarkable-backlight.rules` gives the same group (`frontlight`, gid 500) write access to the front light and the keyboard light; `omk-apply.sh` reloads udev rules when one changed.
 - `cmp` (diffutils) is not in the slot: the os-release step and its hook compare sha256 sums.
-- The lock screen promised that a restart brings back the reMarkable software, which is light mode's behavior; full mode now says the owner can reset the PIN as root over USB.
+- The lock screen promised that a restart brings back the reMarkable OS, which is light mode's behavior; full mode now says the owner can reset the PIN as root over USB.
 
 Not verified yet:
 
@@ -328,7 +329,7 @@ Not verified yet:
 
 ## 14. The kernel: reMarkable's or omarkable's own
 
-Status: VERIFIED on the tablet on 2026-12-25 (product `main` 8ab21e0 plus `wip/kernelverify`): the hand-copied kernel recorded with `omarkable-kernel set omarkable`, the way back to the reMarkable software, `install-full.sh switch` planned without a BLOCKED line and performed, full mode back on omarkable's kernel; then the stock kernel from full mode and omarkable's again from the reMarkable side. Steps, timings and output: [testing.md](testing.md), "Results 2026-12-25 kernel choice". Offline: `full/tests/test-install-full.sh`, `tests/host/run.sh`. omarkable's kernel itself was first booted twice in full mode earlier that night, copied in by hand (kernel repository `docs/testing.md`, "Results 2026-12-25"); this section makes that a first-class, recorded choice.
+Status: VERIFIED on the tablet on 2026-12-25 (product `main` 8ab21e0 plus `wip/kernelverify`): the hand-copied kernel recorded with `omarkable-kernel set omarkable`, the way back to the reMarkable OS, `install-full.sh switch` planned without a BLOCKED line and performed, full mode back on omarkable's kernel; then the stock kernel from full mode and omarkable's again from the reMarkable side. Steps, timings and output: [testing.md](testing.md), "Results 2026-12-25 kernel choice". Offline: `full/tests/test-install-full.sh`, `tests/host/run.sh`. omarkable's kernel itself was first booted twice in full mode earlier that night, copied in by hand (kernel repository `docs/testing.md`, "Results 2026-12-25"); this section makes that a first-class, recorded choice.
 
 A full-mode slot starts `/boot/fitImage`. Two kernels can be there:
 
@@ -369,7 +370,7 @@ A slot prepared before the kernel choice has no `kernel.env`; it counts as the s
 
 - Plan first, then the plan id and the typed `KERNEL root_b`, as for every write.
 - From the reMarkable side: refused with a staged stock update or a slot that is not an installed omarkable slot; the stock updater is runtime-masked, the slot is checked idle, mounted read-write at `/run/omarkable-full/kernel`, changed, unmounted, and checked again on a read-only mount. A failed-start counter left by the kernel that is being replaced is reset. The boot selection is not touched: the next `switch` gives the new kernel its one attempt, as every switch does.
-- From full mode: refused unless this start was acknowledged (`root_b`'s counter is 0), the reMarkable slot reads as the reMarkable software (the way back), `boot_flow` is `regular` (a falcon start would reuse the previous device tree) and no stock update is staged. The single attempt is armed first (`rootb_errcnt=2`, `swu_applied=1`, each read back), then the files change, then the tablet restarts. Without `omarkable-boot-ok` the next start is the reMarkable software. On a failure the counter stays armed: one attempt is always the safe side.
+- From full mode: refused unless this start was acknowledged (`root_b`'s counter is 0), the reMarkable slot reads as the reMarkable OS (the way back), `boot_flow` is `regular` (a falcon start would reuse the previous device tree) and no stock update is staged. The single attempt is armed first (`rootb_errcnt=2`, `swu_applied=1`, each read back), then the files change, then the tablet restarts. Without `omarkable-boot-ok` the next start is the reMarkable OS. On a failure the counter stays armed: one attempt is always the safe side.
 - The change itself: the stock kernel copy is made first and verified; the new fitImage is written as `fitImage.new` and checked; the modules tarball is checked against the pin, must hold only `lib/modules/<release>/` (never `tar -C /`, which would replace the merged-usr `/lib` link), is unpacked into a staging folder and only that release folder is moved in; `kernel-pending.env` is written; the old fitImage and records stay as hard links (`.prev`) while each new piece is renamed into place; the result must pass the manifest rule, or the previous kernel comes back byte for byte. Omarkable module trees the new kernel does not use are removed last (only names matching `*-omarkable-*`, never the stock release).
 
 ### Where the kernel files come from

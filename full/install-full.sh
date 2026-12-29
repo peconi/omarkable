@@ -27,13 +27,13 @@
 #                    startup unit to the running reMarkable root (docs/stock-launcher.md)
 #   restore BACKUP   write a backup made by install back to the inactive slot
 #   uninstall        leave full mode for good, from the reMarkable side: put the reMarkable
-#                    software back on the inactive slot (the oldest backup install made, which is
+#                    OS back on the inactive slot (the oldest backup install made, which is
 #                    the slot as it was before omarkable; without one, a copy of the running stock
 #                    slot, the same image the vendor's updater writes to either slot), check it,
 #                    put AutoUpdate back as it was, remove /home/root/omarkable/full; first of all
 #                    the launcher's startup unit comes off the running reMarkable root.
 #                    --from running|backup chooses the source (default: backup when one exists)
-#   auto-update off|on|restore   switch the reMarkable software's automatic updates off (or
+#   auto-update off|on|restore   switch the reMarkable OS's automatic updates off (or
 #                    back on, or back to the value recorded when omarkable switched them off):
 #                    its updater writes new releases into the inactive slot, which is omarkable's
 #   status           read-only: slots, counters, flags, automatic updates, what is installed
@@ -52,7 +52,7 @@
 #   --kernel omarkable  omarkable's kernel from the pinned release in full/kernel-pin.env, with its
 #                       modules next to the stock ones (the default for prepare; install follows the
 #                       image); the stock kernel stays in the slot as /boot/fitImage.stock. A start
-#                       that fails falls back to the reMarkable software.
+#                       that fails falls back to the reMarkable OS.
 #   --kernel stock      reMarkable's own kernel, byte for byte
 #   --kernel omarkable-gpu  the same kernel and modules, started with the release's fitImage-gpu
 #                       (device trees that switch the Vivante GPU on for etnaviv; pinned by its own
@@ -67,7 +67,7 @@
 #
 # install backs up the inactive slot first (--backup keep, the default). --backup skip leaves the
 # backup out when the slot holds a reMarkable release (checked read-only when the install runs): the
-# reMarkable software stays on the running slot and the uninstaller rebuilds the spare slot from it
+# reMarkable OS stays on the running slot and the uninstaller rebuilds the spare slot from it
 # (uninstall --from running). Anything else in the slot is still backed up (docs/install-speed.md).
 #
 # A dry run writes nothing (the plan is held in memory). The switch dry run mounts the
@@ -1456,7 +1456,7 @@ do_backup_if_needed() {   # dev file
     echo "backup: skipped, $dev holds a partial write from an interrupted install"; return 0
   fi
   if backup_skippable; then
-    echo "backup: skipped as chosen: $dev holds a reMarkable release; the reMarkable software stays on root_$OMK_RUN_SLOT, and the uninstaller rebuilds root_$OMK_TGT_SLOT from it (uninstall --from running)"
+    echo "backup: skipped as chosen: $dev holds a reMarkable release; the reMarkable OS stays on root_$OMK_RUN_SLOT, and the uninstaller rebuilds root_$OMK_TGT_SLOT from it (uninstall --from running)"
     return 0
   fi
   [ "$backup_choice" = skip ] && echo "backup: $dev does not hold a reMarkable release ($(target_os)), so it is backed up although --backup skip was given"
@@ -1532,7 +1532,7 @@ install_steps() {
   omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
   omk_write "create $OMK_FULL_DIR/backup and state" mkdir -p "$OMK_FULL_DIR/backup" "$OMK_FULL_DIR/state" || return 1
   omk_check "$OMK_IMAGE still has sha256 $img_sha" check_image || return 1
-  omk_write "back up all of $dev (root_$OMK_TGT_SLOT) to $bk (dd | gzip -1, verified by gunzip | sha256), unless its bytes are already saved, it holds exactly the image installed before, or a partial write of ours$( [ "$backup_choice" = skip ] && echo "; and (--backup skip) only if it does not hold the reMarkable software, which the uninstaller rebuilds from root_$OMK_RUN_SLOT")" \
+  omk_write "back up all of $dev (root_$OMK_TGT_SLOT) to $bk (dd | gzip -1, verified by gunzip | sha256), unless its bytes are already saved, it holds exactly the image installed before, or a partial write of ours$( [ "$backup_choice" = skip ] && echo "; and (--backup skip) only if it does not hold the reMarkable OS, which the uninstaller rebuilds from root_$OMK_RUN_SLOT")" \
     do_backup_if_needed "$dev" "$bk" || return 1
   omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
     check_target_idle "$OMK_TGT_DEV" || return 1
@@ -1575,7 +1575,7 @@ is_omk_kernel() { case $1 in omarkable | omarkable-gpu) return 0 ;; *) return 1 
 # The pin keys of the fitImage a kernel choice starts: OMK_KERNEL_FITIMAGE or OMK_KERNEL_GPU_FITIMAGE.
 fit_key() { if [ "$1" = omarkable-gpu ]; then echo OMK_KERNEL_GPU_FITIMAGE; else echo OMK_KERNEL_FITIMAGE; fi; }
 
-# Which side runs this: the reMarkable software (stock), or omarkable full mode (full).
+# Which side runs this: the reMarkable OS (stock), or omarkable full mode (full).
 detect_side() {
   if grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null; then echo stock
   elif grep -q '^ID=omarkable' "$S/etc/os-release" 2>/dev/null && [ -f "$(kdir "$S")/stock-pin.env" ]; then echo full
@@ -1907,11 +1907,11 @@ kernel_inventory_full() {
   echo "swu_applied=$(lp swu_applied)"
   [ "$(lp swu_status)" = 0 ] || block "swu_status is $(lp swu_status), expected 0"
   [ "$(lp boot_flow)" = regular ] || block "boot_flow is $(lp boot_flow): a falcon start would reuse the device tree of the previous start; expected regular"
-  # The way back: a failed start falls back to the other slot, which must hold the reMarkable software.
+  # The way back: a failed start falls back to the other slot, which must hold the reMarkable OS.
   _sdev=mmcblk0p$(omk_slot_partno "$ks_stock_slot" 2>/dev/null)
   _so=$(with_slot_ro "$_sdev" slot_os_in 2>/dev/null) || _so=unreadable
   echo "stock_slot=root_$ks_stock_slot holds $_so"
-  [ "$_so" = stock ] || block "root_$ks_stock_slot does not hold a readable reMarkable software (it holds: $_so); a failed start would have no way back"
+  [ "$_so" = stock ] || block "root_$ks_stock_slot does not hold a readable reMarkable OS (it holds: $_so); a failed start would have no way back"
   for t in tar gzip sha256sum sync systemctl df; do have "$t" || block "missing tool: $t"; done
   kernel_tree_inventory "$S"
   return 0
@@ -1940,11 +1940,11 @@ verify_slot_kernel() { with_slot_ro "$1" slot_kernel_check "$kernel_opt" >/dev/n
 kernel_steps_full() {
   rp=$OMK_RUN_SLOT
   # One attempt for the next start first: whatever happens below, an unacknowledged start of this
-  # slot falls back to the reMarkable software (a good start clears it, omarkable-boot-ok).
+  # slot falls back to the reMarkable OS (a good start clears it, omarkable-boot-ok).
   omk_lp_set "root${rp}_errcnt" 2 || return 1
   if [ "$(lp swu_applied)" != 1 ]; then omk_lp_set swu_applied 1 || return 1; fi   # a fallback then leaves stock clean
   omk_write "$(kernel_apply_text "/ (root_$rp, running)")" kernel_apply "$S" "$kernel_opt" || return 1
-  omk_write "sync and restart: the next start of root_$rp gets one attempt with the $kernel_opt kernel; unacknowledged, the tablet falls back to the reMarkable software on root_$ks_stock_slot" \
+  omk_write "sync and restart: the next start of root_$rp gets one attempt with the $kernel_opt kernel; unacknowledged, the tablet falls back to the reMarkable OS on root_$ks_stock_slot" \
     sh -c 'sync && systemctl reboot' || return 1
 }
 
@@ -1974,7 +1974,7 @@ kernel_status() {
       echo "running_kernel=$(omk_read "$S/proc/sys/kernel/osrelease" 2>/dev/null || echo "?")"
       echo "omarkable_slot=root_$(omk_root_part 2>/dev/null || echo "?") (running)"
       kernel_status_tree "$S" ;;
-    *) echo "run this on the reMarkable software or in omarkable full mode" >&2; return 3 ;;
+    *) echo "run this on the reMarkable OS or in omarkable full mode" >&2; return 3 ;;
   esac
 }
 
@@ -2014,7 +2014,7 @@ do_set_auto_update() {   # on|off: set [General] AutoUpdate, keep everything els
   mkdir -p "$OMK_FULL_DIR/state" && { echo "auto_update=$1"; echo "previous=${old:-absent}"; echo "changed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } \
     > "$OMK_FULL_DIR/state/auto-update.env"
   sync || true
-  echo "reMarkable automatic updates: $1 (AutoUpdate=$val in $f; takes effect when the reMarkable software next starts)"
+  echo "reMarkable automatic updates: $1 (AutoUpdate=$val in $f; takes effect when the reMarkable OS next starts)"
 }
 recorded_auto_update() { env_get "$OMK_FULL_DIR/state/auto-update.env" previous; }
 # Put AutoUpdate back to the value recorded when omarkable switched it off (absent = remove the
@@ -2029,7 +2029,7 @@ do_restore_auto_update() {
   esac
   write_auto_update_key "$want" || return 1
   rm -f "$OMK_FULL_DIR/state/auto-update.env"
-  echo "reMarkable automatic updates: back as they were (AutoUpdate ${want:-absent, the factory default: on}); takes effect when the reMarkable software next starts"
+  echo "reMarkable automatic updates: back as they were (AutoUpdate ${want:-absent, the factory default: on}); takes effect when the reMarkable OS next starts"
 }
 
 # install and switch: while the reMarkable's automatic updates are on, the user decides.
@@ -2073,7 +2073,7 @@ switch_preflight() {
 switch_slot_checks() {   # tree
   if _sk=$(slot_kernel_check "$1" 2>&1); then
     echo "slot_kernel=$_sk$( [ -f "$(kdir "$1")/kernel.env" ] && echo " $(env_get "$(kdir "$1")/kernel.env" kernel_release) (fitImage sha256 $(env_get "$(kdir "$1")/kernel.env" fitimage_sha256))")"
-    is_omk_kernel "$_sk" && echo "note: root_$OMK_TGT_SLOT starts omarkable's kernel ($_sk); like every switch, its start gets one attempt, then the reMarkable software"
+    is_omk_kernel "$_sk" && echo "note: root_$OMK_TGT_SLOT starts omarkable's kernel ($_sk); like every switch, its start gets one attempt, then the reMarkable OS"
   else
     block "root_$OMK_TGT_SLOT does not match its manifests: $_sk. Put a known kernel in place with: $0 kernel set stock (or omarkable), or reinstall"
   fi
@@ -2166,7 +2166,7 @@ do_restore() {
 }
 
 # ---------------------------------------------------------------- uninstall
-# Leave full mode for good, from the stock OS: the inactive slot gets the reMarkable software back,
+# Leave full mode for good, from the stock OS: the inactive slot gets the reMarkable OS back,
 # AutoUpdate goes back to the recorded value, and $OMK_FULL_DIR is removed. Never touches the boot
 # selection (the stock OS already runs) or the eMMC boot partitions: the slot's bootloader copy in
 # mmcblk0boot1 stays the one the vendor left there (it starts the 3.29.1.0 kernel; verified by
@@ -2207,7 +2207,7 @@ inventory_uninstall() {
   echo "device_model=$model"
   [ "$model" = "reMarkable Ferrari" ] || block "not a reMarkable Paper Pro (model: $model)"
   os_name=$(sed -n 's/^NAME=//p' "$S/etc/os-release" | tr -d '"')
-  [ "$os_name" = "Codex Linux" ] || { block "run this on the reMarkable software (the stock OS), not in omarkable (NAME=$os_name); from omarkable: omarkable-reboot-to-remarkable"; return 0; }
+  [ "$os_name" = "Codex Linux" ] || { block "run this on the reMarkable OS (the stock OS), not in omarkable (NAME=$os_name); from omarkable: omarkable-reboot-to-remarkable"; return 0; }
   if omk_identify_slots; then
     echo "running_slot=$OMK_RUN_SLOT (/dev/$OMK_RUN_DEV)"
     echo "target_slot=$OMK_TGT_SLOT (/dev/$OMK_TGT_DEV)"
@@ -2222,7 +2222,7 @@ inventory_uninstall() {
     bk=$(oldest_backup) || bk=
     if [ "$uninstall_from" = running ] || [ -z "$bk" ]; then
       [ "$uninstall_from" = backup ] && block "--from backup: no backup of root_$OMK_TGT_SLOT in $OMK_FULL_DIR/backup"
-      src=running; echo "source=running (/dev/$OMK_RUN_DEV, the reMarkable software now running)"
+      src=running; echo "source=running (/dev/$OMK_RUN_DEV, the reMarkable OS now running)"
     else
       src=backup; echo "source=backup $bk $(cut -d' ' -f1 "$bk.sha256")"
     fi
@@ -2238,7 +2238,7 @@ inventory_uninstall() {
   return 0
 }
 
-check_target_stock() { [ "$(target_os)" = stock ] || { echo "/dev/$OMK_TGT_DEV does not hold the reMarkable software after the restore" >&2; return 1; }; }
+check_target_stock() { [ "$(target_os)" = stock ] || { echo "/dev/$OMK_TGT_DEV does not hold the reMarkable OS after the restore" >&2; return 1; }; }
 
 # Copy the running stock slot (mounted read-only, so its bytes cannot change) into the inactive
 # one and compare both. The vendor's updater writes the same image to either slot, so this is what
@@ -2279,7 +2279,7 @@ uninstall_steps() {
       omk_write "copy the running reMarkable slot /dev/$OMK_RUN_DEV (root_$OMK_RUN_SLOT, mounted read-only) into $dev: dd bs=4M conv=fsync, then compare both sha256" \
         do_clone_running "$dev" || return 1
     fi
-    omk_check "$dev mounted read-only holds the reMarkable software (Codex Linux, /boot/fitImage)" check_target_stock || return 1
+    omk_check "$dev mounted read-only holds the reMarkable OS (Codex Linux, /boot/fitImage)" check_target_stock || return 1
     omk_write "restart the stock updater for this session" restore_updater || return 1
   fi
   if [ "$tgt_err" != 0 ]; then
@@ -2327,19 +2327,19 @@ make_plan() {   # prints inventory and the writes of $cmd, never writes
     case $kside in
       stock) kernel_inventory_stock; [ "$ks_ready" = 1 ] && kernel_steps_stock ;;
       full) kernel_inventory_full; [ "$ks_ready" = 1 ] && kernel_steps_full ;;
-      *) block "run this on the reMarkable software (install-full.sh) or in omarkable full mode (omarkable-kernel)" ;;
+      *) block "run this on the reMarkable OS (install-full.sh) or in omarkable full mode (omarkable-kernel)" ;;
     esac
     return 0
   fi
   if [ "$cmd" = auto-update ]; then   # a settings change on the stock OS: no slot checks needed
     model=$(tr -d '\000' < "$S/proc/device-tree/model" 2>/dev/null || echo "?")
     [ "$model" = "reMarkable Ferrari" ] || block "not a reMarkable Paper Pro (model: $model)"
-    grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null || block "run this on the reMarkable software (the stock OS), not in omarkable"
+    grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null || block "run this on the reMarkable OS (the stock OS), not in omarkable"
     auto_update_steps
     return 0
   fi
   if [ "$cmd" = storage ]; then   # the reMarkable side: /home is the data partition
-    grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null || { block "run this on the reMarkable software, or omarkable-storage setup in full mode"; return 0; }
+    grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null || { block "run this on the reMarkable OS, or omarkable-storage setup in full mode"; return 0; }
     if [ "$backup_arg" = remove ]; then storage_remove_inventory; return 0; fi
     storage_inventory_stock
     [ -z "$blockers" ] && [ -n "${OMK_TGT_DEV:-}" ] && storage_steps_stock
@@ -2349,7 +2349,7 @@ make_plan() {   # prints inventory and the writes of $cmd, never writes
     inventory_uninstall
     [ -n "${OMK_TGT_DEV:-}" ] && [ -n "${tos:-}" ] || return 0
     if [ "$tos" = stock ] && [ "$full_dir" = absent ] && [ "$tgt_err" = 0 ] && [ "$launcher_startup" = absent ]; then
-      echo "NOTHING_TO_DO: root_$OMK_TGT_SLOT holds the reMarkable software and $OMK_FULL_DIR does not exist; full mode is not installed"
+      echo "NOTHING_TO_DO: root_$OMK_TGT_SLOT holds the reMarkable OS and $OMK_FULL_DIR does not exist; full mode is not installed"
       return 0
     fi
     uninstall_steps
@@ -2498,8 +2498,8 @@ case $cmd in
     record_updater_state
     # shellcheck disable=SC2154
     trap 'rc=$?; verify_release || true; restore_updater || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
-    uninstall_steps || { echo "uninstall failed; the boot selection was not touched (the reMarkable software keeps running); $OMK_FULL_DIR is kept until the slot is restored" >&2; exit 6; }
-    echo "OMK_FULL_UNINSTALLED: root_$OMK_TGT_SLOT holds the reMarkable software, full mode's files are gone; the boot selection was not touched"
+    uninstall_steps || { echo "uninstall failed; the boot selection was not touched (the reMarkable OS keeps running); $OMK_FULL_DIR is kept until the slot is restored" >&2; exit 6; }
+    echo "OMK_FULL_UNINSTALLED: root_$OMK_TGT_SLOT holds the reMarkable OS, full mode's files are gone; the boot selection was not touched"
     ;;
   storage)
     if [ "$backup_arg" = remove ]; then

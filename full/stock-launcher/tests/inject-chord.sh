@@ -2,7 +2,7 @@
 # inject-chord.sh: on the tablet, on the reMarkable side, as root: press the omarkable chord (Ctrl +
 # Alt + the reMarkable key) on the Type Folio's event node, COUNT times, GAP seconds apart. The kernel
 # passes events written to an event node through the input core as if the keyboard had sent them, so
-# the launcher (and the reMarkable software) see real key presses. For device tests with nobody at
+# the launcher (and the reMarkable OS) see real key presses. For device tests with nobody at
 # the tablet; it needs the Type Folio attached.
 # Usage: sh inject-chord.sh [GAP seconds, default 1] [COUNT, default 2]
 set -eu

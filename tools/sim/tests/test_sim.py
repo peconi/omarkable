@@ -5,6 +5,7 @@
 
 - the simulated input devices carry the tablet's names, axes, ranges and keys (docs/pen.md, docs/hardware.md),
   and the injector aims output pixels exactly as device/tests/omk-touchtap.py does, in every rotation
+- omk-touchtap.py's finger frames name MT_TOOL_FINGER before their tracking id (docs/pen.md, written touches)
 - key chords and typed text map to the Type Folio's key codes
 - the VM script's unit lists stay in step with full mode's: every unit full mode enables is either started,
   masked as hardware-only, or known to be harmless in the simulator (so a new full-mode unit is classified
@@ -106,6 +107,59 @@ class Devices(unittest.TestCase):
 def shell_list(text, var):
     m = re.search(r'^%s="([^"]*)"' % var, text, re.M)
     return m.group(1).split() if m else []
+
+
+class TouchtapFinger(unittest.TestCase):
+    """omk-touchtap.py writes into the REAL touch node, whose kernel state keeps each slot's last ABS_MT_TOOL_TYPE.
+    The Paper Pro reports a resting hand as MT_TOOL_PALM (2), and libinput drops a new touch whose slot still reads
+    palm (evdev-fallback.c, ABS_MT_TRACKING_ID: PALM_WAS_PALM, nothing sent). So every finger frame must say
+    MT_TOOL_FINGER itself, before its tracking id, or a tap after the owner's palm reaches no client."""
+
+    def frames(self, run):
+        sent = []
+        saved = (tap.emit, tap.find, tap.absmax, os.open, os.close, tap.time.sleep)
+        try:
+            tap.emit = lambda fd, events: sent.append(list(events))
+            tap.find = lambda name: "/dev/null"
+            tap.absmax = lambda fd, code: {0x35: 2064, 0x36: 2832, 0x00: 11180, 0x01: 15340}[code]
+            os.open = lambda *a, **k: -1
+            os.close = lambda fd: None
+            tap.time.sleep = lambda s: None
+            run()
+        finally:
+            tap.emit, tap.find, tap.absmax, os.open, os.close, tap.time.sleep = saved
+        return sent
+
+    def main(self, *args):
+        argv = sys.argv
+        try:
+            sys.argv = ["omk-touchtap.py"] + [str(a) for a in args]
+            tap.main()
+        finally:
+            sys.argv = argv
+
+    def check_fingers(self, sent, n_down):
+        downs = [f for f in sent if any(e[:2] == (3, 0x39) and e[2] >= 0 for e in f)]
+        self.assertEqual(len(downs), n_down, sent)
+        for f in downs:
+            codes = [e[:2] for e in f]
+            self.assertIn((3, 0x37, 0), f, "no MT_TOOL_FINGER in the touch-down frame %r" % (f,))
+            self.assertLess(codes.index((3, 0x37)), codes.index((3, 0x39)), f)
+            self.assertEqual(f[-1], (0, 0, 0), f)
+
+    def test_taps_say_finger(self):
+        self.check_fingers(self.frames(lambda: self.main("touch", 100, 200, 1500, 900)), 2)
+        self.check_fingers(self.frames(lambda: self.main("rawtouch", 1000, 1400)), 1)
+
+    def test_swipe_says_finger(self):
+        sent = self.frames(lambda: self.main("swipe", 100, 200, 900, 800))
+        self.check_fingers(sent, 1)
+        self.assertEqual(sum(1 for f in sent if (3, 0x39, -1) in f), 1)
+
+    def test_pen_has_no_touch_slots(self):
+        for args in (("pen", 300, 300), ("penswipe", 100, 100, 400, 400)):
+            for f in self.frames(lambda: self.main(*args)):
+                self.assertFalse([e for e in f if e[0] == 3 and e[1] >= 0x2F], (args, f))
 
 
 class Units(unittest.TestCase):

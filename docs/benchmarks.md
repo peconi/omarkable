@@ -16,11 +16,11 @@ Conditions that apply to almost every number: the tablet sat on its USB-C cable 
 | Kernel start to the usable desktop | 24.71 s | 24.78, 24.71, 24.42 | [method](#method-kernel-to-desktop) |
 | Firmware and kernel loading (ESTIMATE) | 4.17 s | 4.17, 4.17, 4.17, 4.17, 4.21, 4.19 | [method](#method-firmware) |
 | Shutdown part of the restart | 3.88 s | 3.44, 4.6, 3.98, 4.83, 3.78, 3.67 | [method](#method-shutdown) |
-| From the reMarkable software to the usable omarkable desktop (headline) | 57.68 s | 57.68, 57.37, 58.1 | [method](#method-start-to-os-from-remarkable) |
+| From the reMarkable OS to the usable omarkable desktop (headline) | 57.68 s | 57.68, 57.37, 58.1 | [method](#method-start-to-os-from-remarkable) |
 | Switch: the dry run (plan) | 12.87 s | 12.85, 12.92, 12.87 | [method](#method-switch-plan) |
 | Switch: performing the plan until the reMarkable side goes down | 14.55 s | 14.55, 14.36, 14.7 | [method](#method-switch-execute) |
 | Switch: kernel start to the usable desktop | 24.86 s | 24.86, 24.64, 25.06 | [method](#method-switch-kernel-to-desktop) |
-| Restart into the reMarkable software (until xochitl runs) | 21.65 s | 21.9, 21.4 | [method](#method-to-remarkable) |
+| Restart into the reMarkable OS (until xochitl runs) | 21.65 s | 21.9, 21.4 | [method](#method-to-remarkable) |
 | systemd-analyze: kernel | 0.31 s | 0.31, 0.3, 0.33, 0.32, 0.31, 0.31 | [method](#method-systemd-kernel) |
 | systemd-analyze: userspace | 19.53 s | 19.42, 19.55, 19.61, 19.43, 19.62, 19.51 | [method](#method-systemd-userspace) |
 | systemd: the desktop service starts | 9.19 s | 9.14, 9.23, 9.29, 9.11, 9.29, 9.03 | [method](#method-sd-session-start) |
@@ -115,15 +115,15 @@ Conditions that apply to almost every number: the tablet sat on its USB-C cable 
 
 <a id="method-start-to-os-from-remarkable"></a>
 
-**From the reMarkable software to the usable omarkable desktop** (57.68 s, median of 3, 2026-12-25). From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier. Conditions: on cable: True.
+**From the reMarkable OS to the usable omarkable desktop** (57.68 s, median of 3, 2026-12-25). From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. The usable desktop is the bar complete: the first panel image whose bar has at least 95 % of the dark pixels it settles at (the dump is polled until the bar has not changed for 3 s); the first bar items come about 4 s earlier. Conditions: on cable: True.
 
 <a id="method-switch-plan"></a>
 
-**Switch: the dry run (plan)** (12.87 s, median of 3, 2026-12-25). From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. Conditions: on cable: True.
+**Switch: the dry run (plan)** (12.87 s, median of 3, 2026-12-25). From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. Conditions: on cable: True.
 
 <a id="method-switch-execute"></a>
 
-**Switch: performing the plan until the reMarkable side goes down** (14.55 s, median of 3, 2026-12-25). From the reMarkable software running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. Conditions: on cable: True.
+**Switch: performing the plan until the reMarkable side goes down** (14.55 s, median of 3, 2026-12-25). From the reMarkable OS running (xochitl up for 30 s) to the omarkable bar on the panel: `install-full.sh switch` (the dry run), then exactly the command it prints (the plan id and the phrase), which is what the Type Folio chord launcher runs; then the restart, timed like the restart above. Conditions: on cable: True.
 
 <a id="method-switch-kernel-to-desktop"></a>
 
@@ -131,7 +131,7 @@ Conditions that apply to almost every number: the tablet sat on its USB-C cable 
 
 <a id="method-to-remarkable"></a>
 
-**Restart into the reMarkable software (until xochitl runs)** (21.65 s, median of 2, 2026-12-25). `omarkable-reboot-to-remarkable --yes` in full mode, timed on the computer until `systemctl is-active xochitl` answers active on the reMarkable side (polled once a second; xochitl then still draws its own first screen). Conditions: on cable: True.
+**Restart into the reMarkable OS (until xochitl runs)** (21.65 s, median of 2, 2026-12-25). `omarkable-reboot-to-remarkable --yes` in full mode, timed on the computer until `systemctl is-active xochitl` answers active on the reMarkable side (polled once a second; xochitl then still draws its own first screen). Conditions: on cable: True.
 
 <a id="method-systemd-kernel"></a>
 

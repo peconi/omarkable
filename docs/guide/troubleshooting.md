@@ -21,8 +21,8 @@ Every stop prints a message and an exit code. The common ones:
 | 12 | The installer on the tablet failed | Read the message above the error. Nothing is left half-enabled. Rerun with `--verbose` and report the output. |
 | 13 | You said no, or did not type the word it asked for | Nothing changed. Rerun and answer when you are sure. |
 | 15 | The uninstaller could not remove everything | Rerun it; it skips what is already gone. See [Recovery](../recovery.md), section 7. |
-| 16 | The tablet has no internet | Join Wi-Fi on the tablet (Settings > Wi-Fi in the reMarkable software) and rerun. |
-| 17 | Full mode did not start, and the tablet went back to the reMarkable software | Nothing is lost. See [Recovery](../recovery.md), sections 3 and 4. |
+| 16 | The tablet has no internet | Join Wi-Fi on the tablet (Settings > Wi-Fi in the reMarkable OS) and rerun. |
+| 17 | Full mode did not start, and the tablet went back to the reMarkable OS | Nothing is lost. See [Recovery](../recovery.md), sections 3 and 4. |
 | 18 | The command needs the other system: light mode, or `--light`, while the tablet runs full mode | Choose Go to reMarkable in the power menu first, or use `--full` or `--all`. |
 
 Running the installer or the uninstaller again is always safe. The full list of codes is in [Installing omarkable](../install.md).
@@ -41,7 +41,7 @@ Running the installer or the uninstaller again is always safe. The full list of 
    ssh -i ~/.ssh/omarkable_ed25519 -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1 tail -n 30 /home/root/omarkable/state/logs/session.log
    ```
 
-3. Give the reMarkable software back:
+3. Give the reMarkable OS back:
 
    ```
    ssh -i ~/.ssh/omarkable_ed25519 -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1 /home/root/omarkable/bin/omarkable stop
@@ -49,11 +49,11 @@ Running the installer or the uninstaller again is always safe. The full list of 
 
    Expected: the reMarkable screen returns within a few seconds. A restart of the tablet does the same.
 
-If the desktop crashes, the reMarkable software comes back by itself.
+If the desktop crashes, the reMarkable OS comes back by itself.
 
 ## The tablet restarted by itself after many starts and stops
 
-The reMarkable software restarts the tablet when its app is started five times within 10 minutes. omarkable resets that counter each time, but do not stop and start the desktop over and over in a short time. Nothing is lost when it happens.
+The reMarkable OS restarts the tablet when its app is started five times within 10 minutes. omarkable resets that counter each time, but do not stop and start the desktop over and over in a short time. Nothing is lost when it happens.
 
 ## The screen shows ghosts or gray bands
 
@@ -99,7 +99,7 @@ If you said yes to `ssh omarkable` during the install (or installed with `--ssh-
 
 ### "REMOTE HOST IDENTIFICATION HAS CHANGED"
 
-The `ssh -i ... root@10.11.99.1` command can stop with `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` and `Host key verification failed.` when you used SSH on the reMarkable software before: your `~/.ssh/known_hosts` remembers the reMarkable software's identity for `10.11.99.1`, and full mode answers at the same address with its own identity (so does the reMarkable software after a factory reset or turning Developer Mode on again). Nobody is attacking you; the tablet just has two systems behind one address. Fix it one of these ways:
+The `ssh -i ... root@10.11.99.1` command can stop with `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` and `Host key verification failed.` when you used SSH on the reMarkable OS before: your `~/.ssh/known_hosts` remembers the reMarkable OS's identity for `10.11.99.1`, and full mode answers at the same address with its own identity (so does the reMarkable OS after a factory reset or turning Developer Mode on again). Nobody is attacking you; the tablet just has two systems behind one address. Fix it one of these ways:
 
 1. Use the alias the installer offers, which checks the identity the installer pinned in `~/.ssh/omarkable_known_hosts` and never looks at `~/.ssh/known_hosts`. With the tablet running the mode you use, on the computer you installed from: `./install-omarchy.sh --add-key --ssh-alias` (it adds the alias for that mode and tells the tablet; nothing is reinstalled; answer the key questions with Enter to skip them). Then `ssh omarkable omarkable pin reset`. A new install asks `Add it to ~/.ssh/config ...? [Y/n]`; Enter adds it.
 2. Or name the pinned identity on the command line, without changing any file: `ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1 omarkable pin reset` (full mode; light mode runs on the reMarkable side, so leave out `-o HostKeyAlias=omarkable-full`).
@@ -110,14 +110,14 @@ The Forgot PIN? lines list every address the tablet has right now (the cable's `
 
 Changed your mind before setting a new one: `omarkable pin restore` brings the old PIN back. `omarkable pin status` says which state the tablet is in.
 
-Full mode refuses root passwords: only the keys in root's `authorized_keys` get in. If your installer key is gone, a key you added with `./install-omarchy.sh --add-key` works the same way (`--add-key FILE` offers to make the Forgot PIN? lines name it); with no key left, light mode still gives the reMarkable software back on a restart, and full mode can be left from the reMarkable side ([recovery.md](../recovery.md)).
+Full mode refuses root passwords: only the keys in root's `authorized_keys` get in. If your installer key is gone, a key you added with `./install-omarchy.sh --add-key` works the same way (`--add-key FILE` offers to make the Forgot PIN? lines name it); with no key left, light mode still gives the reMarkable OS back on a restart, and full mode can be left from the reMarkable side ([recovery.md](../recovery.md)).
 
-In light mode a restart also gets you back to the reMarkable software, with nothing lost.
+In light mode a restart also gets you back to the reMarkable OS, with nothing lost.
 
 ## Wi-Fi is off or will not connect
 
-- Light mode: open Settings > Network, tap On, pick your network and type the password with the on-screen keyboard. The reMarkable software manages Wi-Fi underneath, so networks you saved there work in omarkable too.
-- Full mode: the networks saved in the reMarkable software are copied over when full mode is installed. Adding a new network from Settings in full mode is not tested yet.
+- Light mode: open Settings > Network, tap On, pick your network and type the password with the on-screen keyboard. The reMarkable OS manages Wi-Fi underneath, so networks you saved there work in omarkable too.
+- Full mode: the networks saved in the reMarkable OS are copied over when full mode is installed. Adding a new network from Settings in full mode is not tested yet.
 
 ## LocalSend does not see the tablet
 
@@ -125,12 +125,12 @@ See [LocalSend](localsend.md), "If the tablet does not show up". Sending by IP a
 
 ## The tablet never goes to sleep
 
-- Light mode: that is expected. omarkable keeps the tablet awake while it runs, and the reMarkable software owns sleep. Go back to reMarkable (Settings > reMarkable) and it sleeps as usual.
+- Light mode: that is expected. omarkable keeps the tablet awake while it runs, and the reMarkable OS owns sleep. Go back to reMarkable (Settings > reMarkable) and it sleeps as usual.
 - Full mode: check Settings > Display & power > Auto-sleep (5, 15, 30, 45 or 60 minutes, or Never; 30 by default). The tablet also does not sleep while a program holds a wake lock, for example while someone works on it over the USB cable. Sleeping takes about 30 seconds after the sleep picture appears, because the screen's power supply has to switch off first. See [Display and power](display-and-power.md).
 
 ## Settings has no Auto-sleep or Graphics acceleration row
 
-That is light mode: the reMarkable software owns sleep, and reMarkable's kernel has no driver for the graphics chip, so Settings leaves both rows out and shows a Sleep note instead. In full mode the Graphics acceleration row is grayed out unless the tablet runs omarkable's own kernel. See [Display and power](display-and-power.md).
+That is light mode: the reMarkable OS owns sleep, and reMarkable's kernel has no driver for the graphics chip, so Settings leaves both rows out and shows a Sleep note instead. In full mode the Graphics acceleration row is grayed out unless the tablet runs omarkable's own kernel. See [Display and power](display-and-power.md).
 
 ## The USB drive does not show up on the computer
 
@@ -148,19 +148,19 @@ Tailscale is the VPN that runs on the tablet: see [Tailscale](tailscale.md), sec
 
 ## Full mode
 
-**SSH says "REMOTE HOST IDENTIFICATION HAS CHANGED".** Full mode has its own SSH key, separate from the reMarkable software's, at the same address. The installer keeps both in `~/.ssh/omarkable_known_hosts`, full mode's under the name `omarkable-full`, so log in to full mode with:
+**SSH says "REMOTE HOST IDENTIFICATION HAS CHANGED".** Full mode has its own SSH key, separate from the reMarkable OS's, at the same address. The installer keeps both in `~/.ssh/omarkable_known_hosts`, full mode's under the name `omarkable-full`, so log in to full mode with:
 
 ```
 ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1
 ```
 
-Do not delete the reMarkable software's entry to get past the message. More: [Recovery](../recovery.md), section 6.
+Do not delete the reMarkable OS's entry to get past the message. More: [Recovery](../recovery.md), section 6.
 
 **Logging in as the desktop's user.** In full mode you can also log in over SSH as `omk`, the user the desktop runs as (add your public key to `/home/omk/.ssh/authorized_keys` first). It is safe: logging in and out leaves the running desktop as it is ([Full mode](../full-mode.md), section 4b).
 
-**omarkable is gone after a reMarkable update.** A reMarkable software update installs into the spare slot, which is omarkable's. Your notebooks are safe. Reinstall full mode, and keep reMarkable's automatic updates off: [Full mode](../full-mode.md), section 6, and [Recovery](../recovery.md), section 8.
+**omarkable is gone after a reMarkable update.** A reMarkable OS update installs into the spare slot, which is omarkable's. Your notebooks are safe. Reinstall full mode, and keep reMarkable's automatic updates off: [Full mode](../full-mode.md), section 6, and [Recovery](../recovery.md), section 8.
 
-**Full mode does not start.** A failed first start falls back to the reMarkable software by itself. After a good start, three failed starts in a row do the same. A start that does not reach a working screen and SSH within 10 minutes restarts and counts as failed. What to do next: [Recovery](../recovery.md), sections 3 and 4.
+**Full mode does not start.** A failed first start falls back to the reMarkable OS by itself. After a good start, three failed starts in a row do the same. A start that does not reach a working screen and SSH within 10 minutes restarts and counts as failed. What to do next: [Recovery](../recovery.md), sections 3 and 4.
 
 ## Report a problem
 

@@ -1,24 +1,27 @@
 #!/bin/sh
-# omarkable-reboot-to-remarkable: restart the tablet into the reMarkable software (the stock OS).
+# omarkable-reboot-to-remarkable: restart the tablet into the reMarkable OS (the stock OS).
 # Also installed as omarkable-return-to-remarkable.
 #
 #   omarkable-reboot-to-remarkable            explain, ask to type "reMarkable", switch, reboot
 #   omarkable-reboot-to-remarkable --yes      no question (for a menu that asked already)
 #   omarkable-reboot-to-remarkable --warning  print what the user should know, change nothing
 #   --no-reboot                               only change the boot selection
+#   --check                                   only the checks: exit 0 when it would switch, 3 when
+#                                             refused; nothing written (the keyboard chord asks first)
 #
 # Runs as root (the session's power menu calls it through sudo, see
 # /etc/sudoers.d/20-omarkable-full). omarkable stays installed on its own slot; from the
 # reMarkable side, the full installer's `switch` command brings it back.
 # Exit codes: 0 switched (and reboot queued), 2 usage, 3 refused by a check, 5 cancelled.
 set -eu
-yes=0; reboot=1; warn_only=0
+yes=0; reboot=1; warn_only=0; check=0
 for a in "$@"; do
   case $a in
     --yes) yes=1 ;;
     --no-reboot) reboot=0 ;;
     --warning) warn_only=1 ;;
-    *) echo "usage: $0 [--yes] [--no-reboot] [--warning]" >&2; exit 2 ;;
+    --check) check=1 ;;
+    *) echo "usage: $0 [--yes] [--no-reboot] [--warning] [--check]" >&2; exit 2 ;;
   esac
 done
 
@@ -31,7 +34,7 @@ stock_auto_update() {
   v=$(sed -n 's/^AutoUpdate=//p' "$XOCHITL_CONF" | tail -n 1)
   case $v in false | true) echo "$v" ;; '') echo absent ;; *) echo unknown ;; esac
 }
-warning() {   # what the user must know before the reMarkable software runs again
+warning() {   # what the user must know before the reMarkable OS runs again
   au=$(stock_auto_update)
   if [ "$au" = false ]; then
     cat <<EOT
@@ -47,7 +50,7 @@ EOT
   esac
   cat <<EOT
 The reMarkable's automatic updates $state.
-The reMarkable software installs every new release into its spare slot, which is omarkable's: with
+The reMarkable OS installs every new release into its spare slot, which is omarkable's: with
 automatic updates on, the next update erases omarkable's system (the installed apps and settings).
 omarkable's home on the reMarkable's data partition and your reMarkable notebooks are not affected.
   - To keep omarkable: switch automatic updates off in the reMarkable's settings, or over SSH
@@ -91,6 +94,7 @@ if [ "$(omk_lp_get swu_status)" != 0 ]; then
   echo "refused: a stock OS update is staged (swu_status=$(omk_lp_get swu_status)); starting stock now would install it over omarkable" >&2
   exit 3
 fi
+if [ "$check" = 1 ]; then echo "check: it would switch (nothing changed)"; exit 0; fi
 if [ "$yes" != 1 ]; then
   [ -t 0 ] || { echo "refused: no terminal to confirm on; a menu that asked the user passes --yes" >&2; exit 5; }
   printf 'Type "reMarkable" to continue: '

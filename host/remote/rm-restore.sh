@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# Runs ON the tablet, on the reMarkable software, as root (POSIX sh, BusyBox tools). The tablet side of
+# Runs ON the tablet, on the reMarkable OS, as root (POSIX sh, BusyBox tools). The tablet side of
 # reMarkable-clean-wipe.sh: it puts reMarkable's own release on the spare slot with reMarkable's own
 # updater, never by writing a partition itself. By default the tablet's own updater (reMarkable's
 # swupdate in hawkBit mode, set up by reMarkable's memfaultd with the tablet's own identity) asks
@@ -154,7 +154,7 @@ check_all() {
   name=$1 want_sha=$2 version=$3 with_image=$4
   BLOCKED=0 TARGET='' PLAN_ID=''
   blk() { echo "BLOCKED: $*"; BLOCKED=1; }
-  [ "$(osval "$R/etc/os-release" NAME)" = "Codex Linux" ] || blk "the tablet does not run the reMarkable software (os-release says $(osval "$R/etc/os-release" NAME))"
+  [ "$(osval "$R/etc/os-release" NAME)" = "Codex Linux" ] || blk "the tablet does not run the reMarkable OS (os-release says $(osval "$R/etc/os-release" NAME))"
   case $(rd "$R/proc/device-tree/model") in
     *"reMarkable Ferrari"*) ;;
     *) blk "this is not a reMarkable Paper Pro ($(rd "$R/proc/device-tree/model"))" ;;
@@ -174,7 +174,7 @@ check_all() {
     esac
   fi
   [ "$(rd "$LPGPR/swu_status")" = 0 ] || blk "a reMarkable update is already installed and waiting for a restart (swu_status=$(rd "$LPGPR/swu_status")); restart the tablet first"
-  [ "$(rd "$LPGPR/swu_applied")" = 0 ] || blk "the reMarkable software started less than a minute ago (swu_applied=1); wait a minute and run again"
+  [ "$(rd "$LPGPR/swu_applied")" = 0 ] || blk "the reMarkable OS started less than a minute ago (swu_applied=1); wait a minute and run again"
   rao=$(systemctl is-enabled rm-apply-ota.service 2>/dev/null | head -n 1)
   [ "$rao" = enabled ] || blk "reMarkable's slot switch (rm-apply-ota.service) is '$rao', not enabled; restart the tablet first"
   [ -e "$LOCK" ] && blk "an omarkable full-mode step is running ($LOCK)"
@@ -293,10 +293,10 @@ cmd_install() {
   fi
   slot_look "$TARGET"
   if [ "$SLOT_OS" != codex ] || [ "$SLOT_VERSION" != "$version" ] || [ "$SLOT_KERNEL" != yes ]; then
-    echo "FAILED: root_$TARGET reads as '$SLOT_OS ${SLOT_VERSION:-?}' (kernel: $SLOT_KERNEL), not the reMarkable software $version."
+    echo "FAILED: root_$TARGET reads as '$SLOT_OS ${SLOT_VERSION:-?}' (kernel: $SLOT_KERNEL), not the reMarkable OS $version."
     exit 5
   fi
-  echo "root_$TARGET holds the reMarkable software $version (read back read-only); marked to start at the next restart"
+  echo "root_$TARGET holds the reMarkable OS $version (read back read-only); marked to start at the next restart"
   echo "OMK_RMR_INSTALLED slot=$TARGET version=$version"
 }
 
@@ -392,7 +392,7 @@ cmd_service_update() {
     echo "FAILED: root_$TARGET reads as '$SLOT_OS ${SLOT_VERSION:-?}' (kernel: $SLOT_KERNEL), not a reMarkable release at least ${running:-?}."
     exit 5
   fi
-  echo "root_$TARGET holds the reMarkable software $SLOT_VERSION from reMarkable's update service (read back read-only); marked to start at the next restart"
+  echo "root_$TARGET holds the reMarkable OS $SLOT_VERSION from reMarkable's update service (read back read-only); marked to start at the next restart"
   echo "OMK_RMR_INSTALLED slot=$TARGET version=$SLOT_VERSION"
 }
 
@@ -414,7 +414,7 @@ notebooks_state() { printf '%s %s %s' "$(notebook_count)" "$(find "$XDATA/xochit
 
 cmd_notebooks_plan() {
   BLOCKED=0
-  [ "$(osval "$R/etc/os-release" NAME)" = "Codex Linux" ] || { echo "BLOCKED: the tablet does not run the reMarkable software"; BLOCKED=1; }
+  [ "$(osval "$R/etc/os-release" NAME)" = "Codex Linux" ] || { echo "BLOCKED: the tablet does not run the reMarkable OS"; BLOCKED=1; }
   if paired; then
     echo "BLOCKED: the tablet is signed in to the reMarkable cloud. Deleting notebooks now would let the next sync delete"
     echo "BLOCKED: them in the cloud too. Use reMarkable's own reset instead: Settings > General > Reset (it signs out first),"
@@ -423,7 +423,7 @@ cmd_notebooks_plan() {
   fi
   echo "notebooks=$(notebook_count) in $XDATA/xochitl ($(du -sk "$XDATA/xochitl" 2>/dev/null | cut -f1) KiB)"
   echo "would: stop the reMarkable app, delete everything in $XDATA/xochitl, start the app again"
-  echo "never: settings, the SSH key, Wi-Fi, the reMarkable software itself"
+  echo "never: settings, the SSH key, Wi-Fi, the reMarkable OS itself"
   PLAN_ID=$(notebooks_state | sha256sum | cut -c1-16)
   echo "PLAN_ID=$PLAN_ID"
   [ "$BLOCKED" = 0 ] || exit 3

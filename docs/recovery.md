@@ -2,21 +2,21 @@
 
 What to do in every state omarkable can leave a reMarkable Paper Pro in, from "I want it gone" to "the screen stays dark". Nothing here needs a password: the commands use the SSH key the installer set up. Every command runs on your computer in the omarkable folder unless it says "on the tablet".
 
-omarkable never writes the tablet's bootloaders, its partition table, its data partition or its encrypted home as a block device. The reMarkable software always stays on one of the two system slots, so the tablet can always start it again (sections 3 to 6), and reMarkable's own USB recovery (section 9) is the last resort for the case where neither slot starts. To make the tablet a plain reMarkable again with reMarkable's own software freshly installed on both slots, use `./reMarkable-clean-wipe.sh` (section 13).
+omarkable never writes the tablet's bootloaders, its partition table, its data partition or its encrypted home as a block device. The reMarkable OS always stays on one of the two system slots, so the tablet can always start it again (sections 3 to 6), and reMarkable's own USB recovery (section 9) is the last resort for the case where neither slot starts. To make the tablet a plain reMarkable again with reMarkable's own software freshly installed on both slots, use `./reMarkable-clean-wipe.sh` (section 13).
 
 ## 1. Which section do I need?
 
 | What you see | Section |
 | --- | --- |
 | You want omarkable off the tablet, light, full or both | 2 |
-| Full mode did not start after the install; the reMarkable software is back | 3 |
+| Full mode did not start after the install; the reMarkable OS is back | 3 |
 | The screen stays dark or frozen after a restart into full mode | 4 |
 | The tablet does not react at all (any mode) | 5 |
 | A light-mode session hangs | 5 |
 | `REMOTE HOST IDENTIFICATION HAS CHANGED`, or the installer says the SSH identity is not the one it pinned | 6 |
 | An install or uninstall was interrupted (cable, Ctrl-C, battery) | 7 |
 | A reMarkable update replaced omarkable | 8 |
-| Neither the reMarkable software nor omarkable starts | 9 |
+| Neither the reMarkable OS nor omarkable starts | 9 |
 | You need logs for a bug report | 10 |
 | You want reMarkable's kernel back in full mode (or omarkable's), or full mode stopped starting after a kernel change | 11 |
 | Full mode starts with a temporary home (the bar says "temp home"), or you want your full-mode files off the tablet | 12 |
@@ -37,28 +37,28 @@ Every step that removes or rewrites something asks you to type a word first. `--
 | Mode | What it does | You type |
 | --- | --- | --- |
 | `--light` | Removes `/home/root/omarkable` on the reMarkable side. Refused while a light-mode session runs (end it with `omarkable stop`, or restart the tablet). When full mode is installed, its backup and state (`/home/root/omarkable/full/backup`, `/home/root/omarkable/full/state`) stay, because `--full` needs them. Refused while the tablet runs full mode (light mode lives on the reMarkable side). | `REMOVE` |
-| `--full` | If the tablet runs full mode: restarts it into the reMarkable software first (the same command as Reboot into reMarkable in omarkable's power menu) and waits for it. Then, on the reMarkable side, `full/install-full.sh uninstall`: puts the reMarkable software back on the spare slot (from the backup the install made of that slot, which holds the reMarkable release that was there before; without a backup, a copy of the running reMarkable slot, which is what the reMarkable updater itself would write there), mounts the slot read-only to check that it holds the reMarkable software, resets the slot's failed-start counter if a failed start left one, puts the reMarkable's automatic updates back to the value they had before omarkable switched them off, removes `/home/root/omarkable/full` (image, stage, backups, state), and forgets full mode's SSH identity on this computer. It never changes which slot the tablet starts, and never writes the slot's bootloader copy. | `reMarkable` (only when full mode runs), then `RESTORE root_b` |
+| `--full` | If the tablet runs full mode: restarts it into the reMarkable OS first (the same command as Reboot into reMarkable in omarkable's power menu) and waits for it. Then, on the reMarkable side, `full/install-full.sh uninstall`: puts the reMarkable OS back on the spare slot (from the backup the install made of that slot, which holds the reMarkable release that was there before; without a backup, a copy of the running reMarkable slot, which is what the reMarkable updater itself would write there), mounts the slot read-only to check that it holds the reMarkable OS, resets the slot's failed-start counter if a failed start left one, puts the reMarkable's automatic updates back to the value they had before omarkable switched them off, removes `/home/root/omarkable/full` (image, stage, backups, state), and forgets full mode's SSH identity on this computer. It never changes which slot the tablet starts, and never writes the slot's bootloader copy. | `reMarkable` (only when full mode runs), then `RESTORE root_b` |
 | `--all` | `--full`, then `--light`, then removes `~/.config/omarkable/tablet.env` on this computer. | the words of both |
 
 It is safe to run again: what is already gone is skipped, and a second `--all` on a clean tablet says "nothing to remove". The last step reads the tablet again and reports what is left; anything left makes it exit with code 15.
 
 Left in place on purpose: your SSH key in the tablet's `/home/root/.ssh/authorized_keys` (delete its line ending in `omarkable` by hand), the key `~/.ssh/omarkable_ed25519` and the reMarkable's pinned SSH identity in `~/.ssh/omarkable_known_hosts` on this computer, and the Arch Linux ARM download in `~/.cache/omarkable/`. Developer Mode stays on; only reMarkable's USB recovery (section 9) turns it off.
 
-The reMarkable's automatic-update setting takes effect the next time the reMarkable software starts (restart the tablet, or wait for its next start).
+The reMarkable's automatic-update setting takes effect the next time the reMarkable OS starts (restart the tablet, or wait for its next start).
 
 For scripts without a terminal, the typed answers can come from `OMK_CONFIRM_REMARKABLE=reMarkable`, `OMK_CONFIRM_RESTORE="RESTORE root_b"` and `OMK_CONFIRM_REMOVE=REMOVE`. Only set them for a tablet you mean to uninstall.
 
-Without a computer: in full mode, Reboot into reMarkable in the power menu takes you back to the reMarkable software (omarkable stays installed on its slot); light mode is never started without you, so a restart is enough to leave it.
+Without a computer: in full mode, Reboot into reMarkable in the power menu takes you back to the reMarkable OS (omarkable stays installed on its slot); light mode is never started without you, so a restart is enough to leave it.
 
 ## 3. Full mode does not start (the automatic fallback)
 
-What happens: the installer arms exactly one attempt for the first start of full mode. If full mode does not acknowledge its start, the bootloader starts the reMarkable software again by itself at the next restart. The acknowledgement (`omarkable-boot-ok`) needs SSH over USB and a working screen, so a start that comes up without a usable panel never counts as good. Each kind of failure leads to a restart that counts: a kernel panic restarts after 2 seconds, a hung kernel is restarted by the hardware watchdog, emergency mode restarts after 15 seconds, and a start that never becomes usable is restarted after 10 minutes by `omarkable-boot-deadline.timer`. After a good start, three failed starts in a row return to the reMarkable software in the same way.
+What happens: the installer arms exactly one attempt for the first start of full mode. If full mode does not acknowledge its start, the bootloader starts the reMarkable OS again by itself at the next restart. The acknowledgement (`omarkable-boot-ok`) needs SSH over USB and a working screen, so a start that comes up without a usable panel never counts as good. Each kind of failure leads to a restart that counts: a kernel panic restarts after 2 seconds, a hung kernel is restarted by the hardware watchdog, emergency mode restarts after 15 seconds, and a start that never becomes usable is restarted after 10 minutes by `omarkable-boot-deadline.timer`. After a good start, three failed starts in a row return to the reMarkable OS in the same way.
 
-What you see: `./install-omarchy-full.sh` stops with exit code 17 and "full mode did not start: the tablet runs the reMarkable software again", or the tablet simply shows the reMarkable software after a restart.
+What you see: `./install-omarchy-full.sh` stops with exit code 17 and "full mode did not start: the tablet runs the reMarkable OS again", or the tablet simply shows the reMarkable OS after a restart.
 
 What to do:
 
-1. Nothing is lost. omarkable stays installed on its slot, and the reMarkable software runs as before. Read the state (on the tablet, or over SSH):
+1. Nothing is lost. omarkable stays installed on its slot, and the reMarkable OS runs as before. Read the state (on the tablet, or over SSH):
    ```
    ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 sh /home/root/omarkable/payload/full/install-full.sh status
    ```
@@ -72,15 +72,15 @@ If the switch itself never restarted the tablet, a 90-second watchdog (a transie
 
 ## 4. The screen stays dark or frozen after a restart into full mode
 
-1. Wait 10 minutes. A start that never acknowledges itself restarts by itself and falls back to the reMarkable software (section 3).
+1. Wait 10 minutes. A start that never acknowledges itself restarts by itself and falls back to the reMarkable OS (section 3).
 2. If the tablet answers over USB meanwhile (`ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1`), collect the logs first (section 10). To keep it from restarting while you look, create `/run/omarkable/hold-deadline` (and `/run/omarkable/hold-emergency` if it is in emergency mode). Both are in `/run` and vanish at the next restart.
-3. Go back to the reMarkable software from there: `omarkable-reboot-to-remarkable` (type `reMarkable`).
-4. If nothing answers and nothing changes after 10 minutes: hold the power button for 10 seconds (section 5). Each forced restart of an unacknowledged start counts as a failed start, so the tablet reaches the reMarkable software after at most three.
+3. Go back to the reMarkable OS from there: `omarkable-reboot-to-remarkable` (type `reMarkable`).
+4. If nothing answers and nothing changes after 10 minutes: hold the power button for 10 seconds (section 5). Each forced restart of an unacknowledged start counts as a failed start, so the tablet reaches the reMarkable OS after at most three.
 
 ## 5. The tablet does not react (frozen, or a hung session)
 
 - Hold the power button for 10 seconds: the tablet turns off (reMarkable: "Pressing the power button seven to ten seconds will turn the device off"). Press it briefly to turn it on again.
-- Light mode: a restart always returns to the reMarkable software, because light mode only runs while its session runs. Without a restart: `ssh root@10.11.99.1 /home/root/omarkable/bin/omarkable stop`; the session's unit restarts the reMarkable UI whenever the session ends, also when it crashes.
+- Light mode: a restart always returns to the reMarkable OS, because light mode only runs while its session runs. Without a restart: `ssh root@10.11.99.1 /home/root/omarkable/bin/omarkable stop`; the session's unit restarts the reMarkable UI whenever the session ends, also when it crashes.
 - Full mode: after a good start, a forced restart starts full mode again (one counted attempt; section 3 covers what happens if it then fails).
 - Keep the tablet charging while you recover it: a flat battery looks like a dead tablet.
 
@@ -88,30 +88,30 @@ Do not hold the button for 25 to 30 seconds and then press it again: that sequen
 
 ## 6. SSH identity messages
 
-The reMarkable software and full mode answer at the same address (10.11.99.1) with different SSH host keys. The installer keeps both in `~/.ssh/omarkable_known_hosts`: the reMarkable's under `10.11.99.1` (pinned at the first connection over the cable) and full mode's under the name `omarkable-full`. Full mode's key is made when its system is built and read from the tablet over the already pinned connection before the first start, so it is never trusted blindly.
+The reMarkable OS and full mode answer at the same address (10.11.99.1) with different SSH host keys. The installer keeps both in `~/.ssh/omarkable_known_hosts`: the reMarkable's under `10.11.99.1` (pinned at the first connection over the cable) and full mode's under the name `omarkable-full`. Full mode's key is made when its system is built and read from the tablet over the already pinned connection before the first start, so it is never trusted blindly.
 
-- `the tablet's SSH identity is not the one this computer pinned earlier` (exit 5) while the reMarkable software runs: expected after a factory reset, a reMarkable OS update or reinstall, or turning Developer Mode on again. Forget the old identity: `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts`, then run the installer again.
-- `answers with an SSH identity that is neither the reMarkable software's nor full mode's` (exit 5): stop and check that nothing else is connected at 10.11.99.1. After you reinstalled full mode by other means, `ssh-keygen -R omarkable-full -f ~/.ssh/omarkable_known_hosts` and install again with the installer.
+- `the tablet's SSH identity is not the one this computer pinned earlier` (exit 5) while the reMarkable OS runs: expected after a factory reset, a reMarkable OS update or reinstall, or turning Developer Mode on again. Forget the old identity: `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts`, then run the installer again.
+- `answers with an SSH identity that is neither the reMarkable OS's nor full mode's` (exit 5): stop and check that nothing else is connected at 10.11.99.1. After you reinstalled full mode by other means, `ssh-keygen -R omarkable-full -f ~/.ssh/omarkable_known_hosts` and install again with the installer.
 - Your own `ssh root@10.11.99.1` in a terminal (with `~/.ssh/known_hosts`) complains after switching modes: use the installer's file and the alias, as shown in section 4, instead of deleting the entry.
 
 ## 7. An install or uninstall was interrupted
 
 Rerun the same command. Every step checks what is already done.
 
-- Light install: nothing is enabled until it finished; the reMarkable software is unchanged.
+- Light install: nothing is enabled until it finished; the reMarkable OS is unchanged.
 - Full mode, `prepare` (building the image): writes only under `/home/root/omarkable/full`; a rerun rebuilds it.
-- Full mode, `install` (writing the slot): the slot is backed up and the backup verified before the slot is written; the boot selection is not touched, so the tablet keeps starting the reMarkable software. A write that stopped halfway leaves `full/state/installing-root_b.env`, and the slot is incomplete: run the installer again (it rewrites the slot), or `./uninstall-omarchy.sh --full` (it restores the backup).
+- Full mode, `install` (writing the slot): the slot is backed up and the backup verified before the slot is written; the boot selection is not touched, so the tablet keeps starting the reMarkable OS. A write that stopped halfway leaves `full/state/installing-root_b.env`, and the slot is incomplete: run the installer again (it rewrites the slot), or `./uninstall-omarchy.sh --full` (it restores the backup).
 - Full mode, `switch`: every change is read back and rolled back on failure; if the restart does not happen, the 90-second watchdog puts the reMarkable slot back.
 - Uninstall `--full`: the backup and full mode's files are removed only after the restored slot was read back and checked, and the boot selection is never touched. Interrupted, rerun it.
 - `another full-mode run holds /run/omarkable-full.lock`: if no `install-full.sh` runs on the tablet any more, delete the file as the message says.
 
 ## 8. A reMarkable update replaced omarkable
 
-With the reMarkable's automatic updates on, its updater writes each new release into its spare slot, which is full mode's. After such an update both slots hold reMarkable releases and omarkable's system is gone (your reMarkable notebooks are not affected). `./uninstall-omarchy.sh --full` then finds the reMarkable software on the slot, writes nothing to it, and only puts the automatic-update setting back and removes full mode's files. To use full mode again, install it again once omarkable supports the new release (the installer refuses an untested one).
+With the reMarkable's automatic updates on, its updater writes each new release into its spare slot, which is full mode's. After such an update both slots hold reMarkable releases and omarkable's system is gone (your reMarkable notebooks are not affected). `./uninstall-omarchy.sh --full` then finds the reMarkable OS on the slot, writes nothing to it, and only puts the automatic-update setting back and removes full mode's files. To use full mode again, install it again once omarkable supports the new release (the installer refuses an untested one).
 
 ## 9. Last resort: reMarkable's USB recovery (`rm_recover`)
 
-Only when neither the reMarkable software nor full mode starts after the steps above (a tablet that still starts gets reMarkable's software back with `./reMarkable-clean-wipe.sh`, section 13, and keeps Developer Mode). omarkable's tools never run it. It reinstalls the reMarkable software from reMarkable's servers, and it turns Developer Mode off (so omarkable can only be installed again after you turn Developer Mode on, which erases the tablet). From reMarkable's documentation (developer.remarkable.com "Recovery Mode" and "Recovery command line tool for Linux hosts", support.remarkable.com "How to recover your reMarkable software", read 2026-12-25):
+Only when neither the reMarkable OS nor full mode starts after the steps above (a tablet that still starts gets reMarkable's software back with `./reMarkable-clean-wipe.sh`, section 13, and keeps Developer Mode). omarkable's tools never run it. It reinstalls the reMarkable OS from reMarkable's servers, and it turns Developer Mode off (so omarkable can only be installed again after you turn Developer Mode on, which erases the tablet). From reMarkable's documentation (developer.remarkable.com "Recovery Mode" and "Recovery command line tool for Linux hosts", support.remarkable.com "How to recover your reMarkable software", read 2026-12-25):
 
 Enter recovery mode:
 
@@ -172,7 +172,7 @@ omarkable-kernel set stock          # the plan; nothing changes yet
 omarkable-kernel set stock --execute --plan-id ID --confirm "KERNEL root_b"
 ```
 
-It arms one attempt for the next start, changes the kernel and restarts. If that start does not come up, the tablet falls back to the reMarkable software by itself; continue below from the reMarkable side. `set omarkable` works the same way and needs omarkable's kernel files in `/var/lib/omarkable/kernel/<tag>` (copy them there from the release, or pass `--artifacts DIR`). A full mode installed before the kernel choice has no `omarkable-kernel`; use the reMarkable side below (or, from a checkout, `device/omk-sync.sh --host <full-mode alias>` brings it).
+It arms one attempt for the next start, changes the kernel and restarts. If that start does not come up, the tablet falls back to the reMarkable OS by itself; continue below from the reMarkable side. `set omarkable` works the same way and needs omarkable's kernel files in `/var/lib/omarkable/kernel/<tag>` (copy them there from the release, or pass `--artifacts DIR`). A full mode installed before the kernel choice has no `omarkable-kernel`; use the reMarkable side below (or, from a checkout, `device/omk-sync.sh --host <full-mode alias>` brings it).
 
 Both directions, from both sides, were run on a tablet on 2026-12-25; every start was acknowledged within 24 s ([testing.md](testing.md), "Results 2026-12-25 kernel choice").
 
@@ -199,8 +199,8 @@ omarkable-storage status          # state=fallback and the reason
 journalctl -b -u omarkable-storage; cat /var/log/omarkable/storage.log
 ```
 
-- `an earlier unlock failed ... not retried`: a key login failed once and full mode does not try again by itself (each failed login counts against the reMarkable's key store, which locks after 7). Start the reMarkable software once (Reboot into reMarkable; its own start logs in and resets the count), then come back and run `sudo omarkable-storage retry`, then restart the desktop (`sudo systemctl restart omarkable-session`).
-- `the reMarkable's data partition has errors recorded`: start the reMarkable software once; it checks the partition at every start.
+- `an earlier unlock failed ... not retried`: a key login failed once and full mode does not try again by itself (each failed login counts against the reMarkable's key store, which locks after 7). Start the reMarkable OS once (Reboot into reMarkable; its own start logs in and resets the count), then come back and run `sudo omarkable-storage retry`, then restart the desktop (`sudo systemctl restart omarkable-session`).
+- `the reMarkable's data partition has errors recorded`: start the reMarkable OS once; it checks the partition at every start.
 - `no verified home ... (omarkable-storage setup)`: `storage.env` says data but there is no home there; run `sudo omarkable-storage setup`.
 - To keep the home in the slot again: as root, `printf 'OMK_STORAGE=slot\n' > /etc/omarkable/storage.env` and restart; the slot's own `/home/omk` is used (empty after `free-old`).
 
@@ -210,7 +210,7 @@ journalctl -b -u omarkable-storage; cat /var/log/omarkable/storage.log
 
 ## 13. Back to a plain reMarkable: `./reMarkable-clean-wipe.sh`
 
-`./reMarkable-clean-wipe.sh` makes the tablet a plain reMarkable again, from a tablet that still starts the reMarkable software or omarkable full mode. It takes omarkable off first (`./uninstall-omarchy.sh --all`, with that script's own questions), then has the tablet's own updater ask reMarkable's own update service for the release reMarkable offers it and write it to the spare slot, and restarts into it. With `--image FILE` (an update file you obtained from reMarkable) reMarkable's own installer writes that file instead, and `--both` does the other slot too. Your notebooks, settings, Wi-Fi, SSH key and Developer Mode stay. A tablet that does not start at all needs reMarkable's USB recovery (section 9); section 13.3 explains why nothing else can help there.
+`./reMarkable-clean-wipe.sh` makes the tablet a plain reMarkable again, from a tablet that still starts the reMarkable OS or omarkable full mode. It takes omarkable off first (`./uninstall-omarchy.sh --all`, with that script's own questions), then has the tablet's own updater ask reMarkable's own update service for the release reMarkable offers it and write it to the spare slot, and restarts into it. With `--image FILE` (an update file you obtained from reMarkable) reMarkable's own installer writes that file instead, and `--both` does the other slot too. Your notebooks, settings, Wi-Fi, SSH key and Developer Mode stay. A tablet that does not start at all needs reMarkable's USB recovery (section 9); section 13.3 explains why nothing else can help there.
 
 reMarkable's software comes from reMarkable only. omarkable never downloads, stores, ships or mirrors it, and uses no third-party copy (13.2).
 
@@ -230,12 +230,12 @@ Options as the installer's: `--host`, `--key`, `--wait`, `--verbose`; `--yes` an
 
 What it does, in order (each step prints what it checks; `--dry-run` shows the same without changing anything):
 
-1. **omarkable off the tablet**, when it is there (light mode, full mode on a slot, the reMarkable-side launcher): `./uninstall-omarchy.sh --all` runs with your `--host`, `--key`, `--wait` and `--dry-run`, and asks its own questions (`reMarkable`, `RESTORE root_b`, `REMOVE`, `REMOVE DATA`). If it fails, nothing of the reMarkable software is touched (exit 15). The uninstall already puts the reMarkable software back on the spare slot (the slot as it was before omarkable, or a copy of the running reMarkable slot).
-2. **Where the release comes from.** By default from reMarkable's own update service, asked by the tablet itself (13.4): no file passes through the computer, and the tablet's id and reMarkable's token never leave the tablet. With `--image FILE`: the file is checked on the computer before anything goes to the tablet: the release its signed `sw-description` names (3.22 or newer; older releases use reMarkable's older A/B schema, which reMarkable's installer refuses on this tablet; with `--version`, exactly that release), reMarkable's RSA signature over `sw-description` with the update key read from the tablet's own reMarkable software (`/usr/share/swupdate/swupdate-payload-key-pub.pem`), the hardware it names (`ferrari`, hardware `1.0`), and the sha256 of every part it lists. Any mismatch stops here (exit 10 or 7); nothing was sent.
+1. **omarkable off the tablet**, when it is there (light mode, full mode on a slot, the reMarkable-side launcher): `./uninstall-omarchy.sh --all` runs with your `--host`, `--key`, `--wait` and `--dry-run`, and asks its own questions (`reMarkable`, `RESTORE root_b`, `REMOVE`, `REMOVE DATA`). If it fails, nothing of the reMarkable OS is touched (exit 15). The uninstall already puts the reMarkable OS back on the spare slot (the slot as it was before omarkable, or a copy of the running reMarkable slot).
+2. **Where the release comes from.** By default from reMarkable's own update service, asked by the tablet itself (13.4): no file passes through the computer, and the tablet's id and reMarkable's token never leave the tablet. With `--image FILE`: the file is checked on the computer before anything goes to the tablet: the release its signed `sw-description` names (3.22 or newer; older releases use reMarkable's older A/B schema, which reMarkable's installer refuses on this tablet; with `--version`, exactly that release), reMarkable's RSA signature over `sw-description` with the update key read from the tablet's own reMarkable OS (`/usr/share/swupdate/swupdate-payload-key-pub.pem`), the hardware it names (`ferrari`, hardware `1.0`), and the sha256 of every part it lists. Any mismatch stops here (exit 10 or 7); nothing was sent.
 3. **The reMarkable's automatic updates** go back to the value omarkable recorded when it switched them off (normally the uninstaller already did; recorded "absent" means the factory default, on). Without a record the setting is left as it is.
-4. **The plan on the tablet** (`host/remote/rm-restore.sh service-plan`, or `plan` for a file, which is first copied to `/home/root/.cache/omarkable-clean-wipe/`, removed at the end): the tablet checks it runs the reMarkable software on a Paper Pro, which slot it runs from (the boot state register and the kernel's `root=` must agree), that the spare slot holds no omarkable, that no reMarkable update is staged and its last start was acknowledged (`swu_status=0`, `swu_applied=0`), that reMarkable's slot switch `rm-apply-ota.service` is enabled, the battery (30 % or charging), and for the default source: that reMarkable's updater runs (`swupdate.service`), that its server settings (written by reMarkable's `memfaultd` at every start into `/tmp/swupdate.cfg`) point at a `remarkable.com` host, of which only the host name is printed, that its `swupdate-ipc` has the check-now command, and that the tablet is online (a default route); for a file: reMarkable's installer and key, the file's sha256 and release again, room in `/tmp`. Any BLOCKED line stops here (exit 12).
+4. **The plan on the tablet** (`host/remote/rm-restore.sh service-plan`, or `plan` for a file, which is first copied to `/home/root/.cache/omarkable-clean-wipe/`, removed at the end): the tablet checks it runs the reMarkable OS on a Paper Pro, which slot it runs from (the boot state register and the kernel's `root=` must agree), that the spare slot holds no omarkable, that no reMarkable update is staged and its last start was acknowledged (`swu_status=0`, `swu_applied=0`), that reMarkable's slot switch `rm-apply-ota.service` is enabled, the battery (30 % or charging), and for the default source: that reMarkable's updater runs (`swupdate.service`), that its server settings (written by reMarkable's `memfaultd` at every start into `/tmp/swupdate.cfg`) point at a `remarkable.com` host, of which only the host name is printed, that its `swupdate-ipc` has the check-now command, and that the tablet is online (a default route); for a file: reMarkable's installer and key, the file's sha256 and release again, room in `/tmp`. Any BLOCKED line stops here (exit 12).
 5. **You type `REINSTALL root_b`** (or `root_a`). Default source: with the plan id of that plan, the tablet's own updater is asked to check now (`swupdate-ipc hawkbitcfg -t`). When reMarkable offers a release, reMarkable's updater downloads it from reMarkable, checks reMarkable's signature, the hardware and every part, and writes the slot's root partition and its bootloader copy, exactly as every reMarkable update does; its polling is switched off again afterwards (`-d`, as reMarkable starts it). When it does not start a download within 240 seconds, reMarkable offers this tablet nothing newer than it runs: nothing was written (exit 7), and `--image FILE` is the way to reinstall a release you have as a file. With a file: reMarkable's update service is stopped until the restart (so no automatic update runs beside this one; it is never masked), and reMarkable's own installer `swupdate-from-image-file` checks and writes the slot. Either way the slot is then read back read-only: it must hold a reMarkable release, a kernel, and be marked to start (`swu_status=1`). A failure leaves the tablet on the slot it runs; nothing switches at the next restart (exit 15).
-6. **The restart**: reMarkable's `rm-apply-ota.service` switches to the new slot on the way down; the script waits for the reMarkable software to answer with a new boot id from that slot and the release, then for reMarkable's start check (`rm-sanity`, about a minute). If the tablet comes back on the old slot, it says so (exit 17): the old slot works as before. The stock SSH identity is kept across slots (it lives in `/home/root/.dropbear`), so no identity message is expected. The other slot keeps the release it had as the fallback, as after every reMarkable update.
+6. **The restart**: reMarkable's `rm-apply-ota.service` switches to the new slot on the way down; the script waits for the reMarkable OS to answer with a new boot id from that slot and the release, then for reMarkable's start check (`rm-sanity`, about a minute). If the tablet comes back on the old slot, it says so (exit 17): the old slot works as before. The stock SSH identity is kept across slots (it lives in `/home/root/.dropbear`), so no identity message is expected. The other slot keeps the release it had as the fallback, as after every reMarkable update.
 7. **`--both`** (with `--image`): steps 4 to 6 again for the other slot, with `REINSTALL root_a` (or `root_b`). Afterwards both slots hold the release, each written by reMarkable's installer. Without `--image` it is refused: reMarkable's service offers a release once.
 8. **Notebooks**: kept. With `--wipe-notebooks` the script deletes everything in `/home/root/.local/share/remarkable/xochitl` (notebooks, PDFs, ebooks) after you type `WIPE NOTEBOOKS` (Enter keeps them), stopping and restarting the reMarkable app once. It refuses before changing anything while the tablet is signed in to the reMarkable cloud: a later sync could then delete them in the cloud as well. Sign out first, or use reMarkable's own reset (section 13.3).
 
@@ -251,7 +251,7 @@ Only from reMarkable, in one of reMarkable's own ways: the tablet's own update (
 
 Labels: VERIFIED means read on the operator's tablet (stock 3.29.1.0, read-only), read in reMarkable's 3.29.1.0 update image, reMarkable's own tool or its published U-Boot source, or run here; SOURCE CLAIM means another party's documentation or code; UNVERIFIED means not seen on the tablet yet.
 
-**A tablet that starts the reMarkable software (or full mode, which can restart into it):**
+**A tablet that starts the reMarkable OS (or full mode, which can restart into it):**
 
 | Path | What it is | Keeps notebooks | Developer Mode after | Label |
 | --- | --- | --- | --- | --- |

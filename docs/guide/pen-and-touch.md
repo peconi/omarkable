@@ -9,7 +9,7 @@ The Paper Pro has a touch screen and a pressure-sensitive pen (the Marker). omar
 
 - A tap is a click. Tap the bar, the app grid, Settings and the menus.
 - Tap the grid icon in the bar for the app grid, the gear for Settings, and any other item for its small panel (a dropdown, as in Omarchy; a tap outside closes it).
-- Palm rejection: while the pen is near the screen, touches are ignored, so your hand can rest on the glass while you write. It works in both modes; in light mode omarkable sets it up when it starts and removes it when you go back to reMarkable, so the reMarkable software is left as it was.
+- Palm rejection: while the pen is near the screen, touches are ignored, so your hand can rest on the glass while you write. It works in both modes; in light mode omarkable sets it up when it starts and removes it when you go back to reMarkable, so the reMarkable OS is left as it was.
 - Palm rejection On: tap the reMarkable key on the Type Folio (alone, no other key) and touch turns off entirely, for writing with your whole hand on the glass; tap it again for Auto. A notification says which one is on (`Palm rejection: Auto` or `Palm rejection: On`), and Settings > General > Palm rejection shows and sets the same. The reMarkable key stays Super in every key chord.
 
 ## Gestures
@@ -23,9 +23,17 @@ Everything you do with Super and a key has a gesture too, so the Type Folio is o
 | Swipe in from the left or right edge | Goes to the workspace before or after |
 | Tap with two fingers | Opens the Window menu: close, fullscreen, float, split, tabs, move to another workspace, hide, the keyboard, refresh the screen, screenshot |
 | Press and hold (about half a second, a little longer with the pen), then lift | Right-click at that spot |
+| Hold Super and drag a window with a finger | Moves the window, as Super and the pen do: a floating window follows your finger, a tiled one moves to where you lift it |
 
 1. To close an app without the keyboard: tap with two fingers, then tap Close.
 2. Expected: the app closes, as with Super+W.
+
+To move a window with a finger:
+
+1. Hold Super (the reMarkable key, or the key you chose as Super; see [Keyboard shortcuts](keyboard.md)) and drag the window with one finger.
+2. Expected: a floating window follows your finger; a tiled window shows where it will go and moves there when you lift your finger. The app under your finger gets no touch while Super is held, and lifting Super after a move does not switch palm rejection.
+
+Palm rejection still applies: with the pen near the screen, or with palm rejection On, a finger does nothing.
 
 Start a swipe right at the edge of the screen and move about 1.5 cm inward. In Xournal++ and KOReader the pen keeps drawing and selecting, so pen swipes and pen press-and-hold do nothing there; use a finger. Turn gestures off with `OMK_GESTURES=off` in `state/session.conf`.
 

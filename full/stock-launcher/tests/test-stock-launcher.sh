@@ -78,7 +78,7 @@ check "L1b feedback: one blink when armed, two when switching; front light level
   'grep -q "front light: 1 blink" "$work/l1" && grep -q "front light: 2 blink" "$work/l1" && [ "$(cat "$LS/sys/class/backlight/rm_frontlight/brightness")" = 800 ]' "$work/l1"
 check "L1c a wake lock with a timeout is held while the switch runs" \
   'grep -qx "omarkable-launcher 300000000000" "$LS/sys/power/wake_lock"'
-check "L1d no wait when the reMarkable software has run for over 2 minutes (only the blinks' short naps)" '! grep -qv "^sleep 0.3$" "$work/sleep.log"' "$work/sleep.log"
+check "L1d no wait when the reMarkable OS has run for over 2 minutes (only the blinks' short naps)" '! grep -qv "^sleep 0.3$" "$work/sleep.log"' "$work/sleep.log"
 
 # L2: one chord only arms
 ltree; chord 1000 > "$EVF"; watch_run "$work/l2"
@@ -123,7 +123,7 @@ check "L10 a failed switch is reported, with four blinks" \
 
 # L11: right after a stock start it waits for the 2 minutes switch needs, then switches
 ltree 100; { chord 1000; chord 1001; } > "$EVF"; watch_run "$work/l11"
-check "L11 waits until the reMarkable software has run for 125 s" \
+check "L11 waits until the reMarkable OS has run for 125 s" \
   'grep -qx "sleep 25" "$work/sleep.log" && [ "$(calls)" = 2 ]' "$work/l11"
 
 # L12: the automatic-update decision recorded at install goes to both switch calls
@@ -135,9 +135,9 @@ check "L12 the recorded --auto-update off reaches the dry run and the switch" \
 ltree; { chord 1000; chord 1001; chord 1002; chord 1003; } > "$EVF"; watch_run "$work/l13"
 check "L13 one switch per run" '[ "$(calls)" = 2 ]' "$work/l13"
 
-# L14: not the reMarkable software: it does not watch at all
+# L14: not the reMarkable OS: it does not watch at all
 ltree; printf 'NAME="omarkable"\nID=omarkable\n' > "$LS/etc/os-release"; { chord 1000; chord 1001; } > "$EVF"; watch_run "$work/l14"
-check "L14 does nothing outside the reMarkable software" '[ "$(calls)" = 0 ] && grep -q "not the reMarkable software" "$work/l14"' "$work/l14"
+check "L14 does nothing outside the reMarkable OS" '[ "$(calls)" = 0 ] && grep -q "not the reMarkable OS" "$work/l14"' "$work/l14"
 
 # L16: the device-test helper writes events the watcher reads as the chord (same byte layout)
 ltree; PATH="$stub:$PATH" OMK_INJECT_DEVICE=$EVF sh "$here/inject-chord.sh" 1 2 > "$work/l16a" 2>&1

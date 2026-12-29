@@ -461,7 +461,7 @@ if [ $rc = 3 ] && grep -q 'automatic updates are on' "$work/o33" && [ $rc2 = 0 ]
   ok "install: automatic-update decision required; switched off after the slot is written"
 else bad "install auto-update (rc=$rc/$rc2)" "$work/o33b"; fi
 
-# 34. the power menu's commands: reboot and reboot into the reMarkable software, both with a
+# 34. the power menu's commands: reboot and reboot into the reMarkable OS, both with a
 #     confirmation (or --yes from a menu that asked), allowed to the session user through sudo
 ov=$full/overlay
 if [ -x "$ov/usr/bin/omarkable-reboot" ] && [ -x "$ov/usr/bin/omarkable-reboot-to-remarkable" ] \
@@ -484,6 +484,41 @@ case $w_off in *"automatic updates are off (AutoUpdate=false)"*) ok "reboot to r
 case $w_abs in *"are on (the factory default"*"auto-update off --execute"*) ok "reboot to reMarkable: the factory default (on) named, with the way to switch it off" ;; *) bad "reboot to reMarkable with AutoUpdate absent: $w_abs" ;; esac
 case $w_unk in *"could not be read here"*) ok "reboot to reMarkable: an unreadable setting is not guessed" ;; *) bad "reboot to reMarkable without the data partition: $w_unk" ;; esac
 case "$w_off$w_abs$w_unk" in *"until the encrypted data area exists"* | *"cannot change that setting from here"*) bad "reboot to reMarkable: the stale notice is still there" ;; *) ok "reboot to reMarkable: no stale notice (encrypted data area, cannot change from here)" ;; esac
+# 34c. --check (the Ctrl + Alt + reMarkable key chord asks it before its feedback, through sudo):
+#      every check Go to reMarkable runs, and nothing written; a staged stock update is refused.
+#      A copy of the command with its fixed paths pointed at a fake slot library and stock slot.
+ck=$work/rtr-check; rm -rf "$ck"; mkdir -p "$ck/lib" "$ck/bin" "$ck/mnt"
+cat > "$ck/lib/omk-slot.sh" <<EOF
+omk_root_part() { echo b; }
+omk_other_slot() { echo a; }
+omk_slot_partno() { echo 2; }
+omk_block_busy() { return 1; }
+omk_lp_get() { case \$1 in swu_status) cat "$ck/swu" ;; boot_flow) echo regular ;; *) echo 0 ;; esac; }
+omk_lp_set() { echo "lp_set \$*" >> "$ck/writes"; }
+omk_select_slot() { echo "select \$*" >> "$ck/writes"; }
+EOF
+printf 'omarkable_slot=b\nstock_slot=a\n' > "$ck/lib/stock-pin.env"
+printf '#!/bin/sh\necho 0\n' > "$ck/bin/id"
+cat > "$ck/bin/mount" <<'EOF'
+#!/bin/sh
+for m; do :; done
+mkdir -p "$m/boot" "$m/etc"; echo k > "$m/boot/fitImage"
+printf 'NAME="Codex Linux"\nIMG_VERSION="3.29.1.0"\n' > "$m/etc/os-release"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$ck/bin/umount"; printf '#!/bin/sh\necho "systemctl $*" >> %s/writes\n' "$ck" > "$ck/bin/systemctl"
+chmod +x "$ck/bin/"*
+sed -e "s#/usr/lib/omarkable/full/#$ck/lib/#g" -e "s#/run/omarkable/stock-check#$ck/mnt#" "$rtr" > "$ck/rtr"
+echo 0 > "$ck/swu"; PATH="$ck/bin:$PATH" sh "$ck/rtr" --check < /dev/null > "$work/o34c" 2>&1; rc1=$?
+w1=$(cat "$ck/writes" 2>/dev/null)
+echo 1 > "$ck/swu"; PATH="$ck/bin:$PATH" sh "$ck/rtr" --check < /dev/null > "$work/o34d" 2>&1; rc2=$?
+w2=$(cat "$ck/writes" 2>/dev/null)
+echo 0 > "$ck/swu"; PATH="$ck/bin:$PATH" sh "$ck/rtr" --yes --no-reboot < /dev/null > "$work/o34e" 2>&1; rc3=$?
+if [ $rc1 = 0 ] && [ -z "$w1" ] && grep -q 'Next start: reMarkable 3.29.1.0 on root_a' "$work/o34c" \
+   && [ $rc2 = 3 ] && [ -z "$w2" ] && grep -q 'refused: a stock OS update is staged' "$work/o34d" \
+   && [ $rc3 = 0 ] && grep -q '^select a' "$ck/writes" \
+   && grep -q 'omarkable-reboot-to-remarkable --check' "$ov/etc/sudoers.d/20-omarkable-full"; then
+  ok "reboot to reMarkable --check: the same checks, nothing written, a staged update refused; sudo rule for omk"
+else bad "reboot to reMarkable --check (rc=$rc1/$rc2/$rc3, writes: $w1 | $w2)" "$work/o34c"; fi
 
 # 35. the session's panel-ready signal counts display interrupts over all CPU columns only (the
 #     line from the tablet: IRQ 19, four CPUs, then the controller's own numbers)
@@ -542,7 +577,7 @@ uninstall_fixture() {   # $1 = what root_b holds: omarkable | stock | unreadable
 uninstall_fixture omarkable; runit "$work/o39" uninstall; rc=$?
 if [ $rc = 0 ] && grep -q 'target_holds=omarkable' "$work/o39" && grep -q 'would write: write the backup .*root_b-1.img.gz back to /dev/mmcblk0p3' "$work/o39" \
    && ! grep -q 'root_b-2.img.gz back' "$work/o39" && grep -q "would write: put the reMarkable's automatic updates back as they were (previous=absent" "$work/o39" \
-   && grep -q 'would write: remove the full-mode files' "$work/o39" && grep -q 'will check: /dev/mmcblk0p3 mounted read-only holds the reMarkable software' "$work/o39" \
+   && grep -q 'would write: remove the full-mode files' "$work/o39" && grep -q 'will check: /dev/mmcblk0p3 mounted read-only holds the reMarkable OS' "$work/o39" \
    && grep -q -- '--confirm "RESTORE root_b"' "$work/o39" && grep -q '^PLAN_ID=' "$work/o39" && ! grep -q 'bootpart enable' "$work/o39"; then
   ok "uninstall plan: oldest backup to root_b, AutoUpdate back, files removed, typed RESTORE root_b, boot selection untouched"
 else bad "uninstall plan (rc=$rc)" "$work/o39"; fi
@@ -559,7 +594,7 @@ else bad "uninstall without backup (rc=$rc)" "$work/o40"; fi
 uninstall_fixture omarkable; runit "$work/o40b" uninstall --from running; rc=$?
 if [ $rc = 0 ] && grep -q 'source=running' "$work/o40b" && ! grep -q 'write the backup' "$work/o40b"; then ok "uninstall --from running ignores the backups"; else bad "--from running (rc=$rc)" "$work/o40b"; fi
 
-# 41. root_b already holds the reMarkable software (restored before, or replaced by a reMarkable
+# 41. root_b already holds the reMarkable OS (restored before, or replaced by a reMarkable
 #     update): no slot write, only AutoUpdate and the files
 uninstall_fixture stock; runit "$work/o41" uninstall; rc=$?
 if [ $rc = 0 ] && grep -q 'target_holds=stock' "$work/o41" && ! grep -q 'would write: write the backup' "$work/o41" \
@@ -577,7 +612,7 @@ uninstall_fixture omarkable; echo 1 > "$R/sys/devices/platform/lpgpr/swu_status"
 uninstall_fixture omarkable; echo 0x10 > "$R/fake-partition-config"; runit "$work/o43b" uninstall; rc2=$?
 uninstall_fixture omarkable; printf 'NAME="omarkable"\nID=omarkable\n' > "$R/etc/os-release"; runit "$work/o43c" uninstall; rc3=$?
 if [ $rc = 3 ] && grep -q 'stock update is staged' "$work/o43" && [ $rc2 = 3 ] && grep -q 'switch is already pending' "$work/o43b" \
-   && [ $rc3 = 3 ] && grep -q 'run this on the reMarkable software' "$work/o43c"; then
+   && [ $rc3 = 3 ] && grep -q 'run this on the reMarkable OS' "$work/o43c"; then
   ok "uninstall refuses a staged update, a pending switch, and running outside the stock OS"
 else bad "uninstall refusals ($rc/$rc2/$rc3)" "$work/o43"; fi
 
@@ -640,7 +675,7 @@ make_artifacts() {   # dir: fake fitImage and modules tarball, and the test pin 
   KFIT=$(sha "$a/fitImage"); KGFIT=$(sha "$a/fitImage-gpu")
 }
 snaptree() { (cd "$1" && find . | LC_ALL=C sort | while IFS= read -r f; do if [ -f "$f" ]; then echo "$(sha256sum "$f" | cut -d' ' -f1) $f"; else echo "d $f"; fi; done); }
-# omarkable full mode running on root_b with the stock kernel; the reMarkable software on root_a
+# omarkable full mode running on root_b with the stock kernel; the reMarkable OS on root_a
 full_fixture() {
   fixture b
   printf 'NAME="omarkable"\nID=omarkable\nID_LIKE=arch\n' > "$R/etc/os-release"
@@ -649,7 +684,7 @@ full_fixture() {
   s=$R/fake-mnt/mmcblk0p2; mkdir -p "$s/etc" "$s/boot"; printf 'NAME="Codex Linux"\n' > "$s/etc/os-release"; echo k > "$s/boot/fitImage"
   make_artifacts "$R/var/lib/omarkable/kernel/$KTAG"
 }
-# the reMarkable software on root_a, omarkable installed on root_b (its tree at fake-mnt/mmcblk0p3)
+# the reMarkable OS on root_a, omarkable installed on root_b (its tree at fake-mnt/mmcblk0p3)
 stock_kernel_fixture() {
   fixture a; mkdir -p "$H/full/state"
   printf 'slot=b\nfitimage_sha256=%s\n' "$FIT" > "$H/full/state/installed-root_b.env"
@@ -1230,7 +1265,7 @@ else bad "the backup does not use gzip_fast"; fi
 fixture a; prepared_image b; runit "$work/bk0" plan; id_keep=$(grep '^PLAN_ID=' "$work/bk0")
 mkdir -p "$R/fake-mnt/mmcblk0p3/etc" "$R/fake-mnt/mmcblk0p3/boot"; printf 'NAME="Codex Linux"\n' > "$R/fake-mnt/mmcblk0p3/etc/os-release"; echo k > "$R/fake-mnt/mmcblk0p3/boot/fitImage"
 runit "$work/bk1" plan --backup skip; rc=$?; id_skip=$(grep '^PLAN_ID=' "$work/bk1")
-if [ $rc = 0 ] && grep -q '^target_holds=stock$' "$work/bk1" && grep -q 'would write: back up all of /dev/mmcblk0p3 (root_b).*only if it does not hold the reMarkable software' "$work/bk1" \
+if [ $rc = 0 ] && grep -q '^target_holds=stock$' "$work/bk1" && grep -q 'would write: back up all of /dev/mmcblk0p3 (root_b).*only if it does not hold the reMarkable OS' "$work/bk1" \
    && [ -n "$id_skip" ] && [ "$id_skip" != "$id_keep" ] && grep -q -- '--backup skip --execute' "$work/bk1"; then
   ok "plan --backup skip: says what root_b holds, skips the backup of a reMarkable release, and binds the choice into the plan id"
 else bad "plan --backup skip (rc=$rc)" "$work/bk1"; fi

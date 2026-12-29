@@ -2,7 +2,7 @@
 
 How to print from the tablet to a printer on your network. omarkable sets printing up the way Omarchy does: CUPS (the print server), Avahi (finds printers on the network) and Print Settings, Omarchy's printer app. Printers that speak IPP Everywhere or AirPrint, which covers most network printers sold in the last ten years, need no driver and no setup: they show up in every app's Print dialog by themselves.
 
-Full mode only. Light mode runs inside the reMarkable software, which runs none of omarkable's background services, so its Settings shows the Printers row grayed out with "Needs full mode".
+Full mode only. Light mode runs inside the reMarkable OS, which runs none of omarkable's background services, so its Settings shows the Printers row grayed out with "Needs full mode".
 
 Status: tested on the tablet in full mode on 2026-12-25 without printing on paper: the tablet found the two network printers it was tested with, both appeared in Papers' Print dialog, Print Settings listed them, and a test page went through the whole driverless path to a test printer that saves the job as a file. A page on a real printer has not been printed yet.
 

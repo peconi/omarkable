@@ -73,7 +73,7 @@ case $cmd in
     [ -f "$LU" ] || { echo "NOTHING_TO_DO: the launcher is not installed"; exit 0; }
     phrase="REMOVE LAUNCHER" ;;
   uninstall)
-    if [ "$(slot_b)" = stock ] && [ ! -d "$F" ] && [ ! -f "$LU" ]; then echo "NOTHING_TO_DO: root_b holds the reMarkable software and $F does not exist; full mode is not installed"; exit 0; fi
+    if [ "$(slot_b)" = stock ] && [ ! -d "$F" ] && [ ! -f "$LU" ]; then echo "NOTHING_TO_DO: root_b holds the reMarkable OS and $F does not exist; full mode is not installed"; exit 0; fi
     echo "target_holds=$(slot_b)"
     phrase="RESTORE root_b" ;;
   storage)
@@ -132,7 +132,7 @@ case $cmd in
       ?*) { grep -v '^AutoUpdate=' "$X"; echo "AutoUpdate=$prev"; } >"$X.new" && mv "$X.new" "$X" ;;
     esac
     rm -rf "$F"
-    echo "OMK_FULL_UNINSTALLED: root_b holds the reMarkable software" ;;
+    echo "OMK_FULL_UNINSTALLED: root_b holds the reMarkable OS" ;;
   storage)
     mkdir -p "$D/full-home/omk" "$D/full-cache/pacman" && echo x >"$D/.omarkable-data"
     echo data >"$FAKE_DEVCFG/slot_b_storage"

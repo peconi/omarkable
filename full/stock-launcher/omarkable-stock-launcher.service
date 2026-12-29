@@ -2,7 +2,7 @@
 # `install-full.sh launcher install` puts it in /run/systemd/system (a runtime unit, gone at the next
 # reMarkable start); `launcher install --persist` also writes it to the running reMarkable root as
 # /etc/systemd/system/omarkable-stock-launcher.service with its multi-user.target.wants link, so it
-# starts at every reMarkable start. It orders itself after nothing the reMarkable software needs
+# starts at every reMarkable start. It orders itself after nothing the reMarkable OS needs
 # (only after /home is mounted, where its script lives) and nothing waits for it, so it cannot hold
 # up or fail the stock start; without its script (omarkable removed) it does not start at all.
 [Unit]

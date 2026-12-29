@@ -38,9 +38,9 @@ Screenshots taken inside the session on a Paper Pro: the desktop and the app gri
 | --- | --- | --- |
 | Where it runs | Its own system on the tablet's spare system slot | As an app on the reMarkable OS, in `/home/root/omarkable` |
 | The reMarkable OS | Stays on the other slot with your notebooks (dual boot) | Keeps running underneath; only its notebook app pauses |
-| Back to reMarkable | Go to reMarkable in Settings or Omarchy menu > System; the tablet restarts | Two taps, or a restart |
+| Back to reMarkable | Go to reMarkable in Settings or Omarchy menu > System, or Ctrl + Alt + the reMarkable key twice on the Type Folio; the tablet restarts | Two taps, or a restart |
 | Back to omarkable | Ctrl + Alt + the reMarkable key twice on the Type Folio, or one command from your computer | One command from your computer |
-| Sleep | Auto-sleep, the power button and the folio cover | Stays awake until you leave omarkable; the reMarkable software can then sleep |
+| Sleep | Auto-sleep, the power button and the folio cover | Stays awake until you leave omarkable; the reMarkable OS can then sleep |
 | Kernel | omarkable's own, built from reMarkable's source, or reMarkable's | reMarkable's |
 | Your files | On the tablet's encrypted data partition, unlocked with its own hardware-held key | In the tablet's encrypted home, beside your notebooks |
 | Apps | The full set; the large apps live on the data partition | The full set |
@@ -75,7 +75,7 @@ Both modes give you the same desktop, apps, look and PIN lock. The full comparis
 2. Connect the tablet with the USB-C cable and wake it. The installer waits up to 3 minutes for it.
 3. The first time, the installer creates its own SSH key on this computer, `~/.ssh/omarkable_ed25519` (used only for the tablet; your other keys are not touched), and asks once for the tablet's root password in a hidden prompt to add that key to the tablet. The password is on the tablet under Settings > General > Help > About > Copyrights and licenses. It is never stored, and you are never asked again. If the tablet already trusts another key of yours, `--key FILE` uses that one instead.
 4. Full mode builds its system from light mode's, so the installer installs light mode first when it is missing (it downloads Arch Linux ARM once, about 800 MB). Two answers have to be typed; `--yes` never gives them:
-   - `OFF` or `KEEP` for the reMarkable software's automatic updates. `OFF` is recommended: a reMarkable update writes into the slot full mode uses and erases it. `./uninstall-omarchy.sh --full` puts the old setting back.
+   - `OFF` or `KEEP` for the reMarkable OS's automatic updates. `OFF` is recommended: a reMarkable update writes into the slot full mode uses and erases it. `./uninstall-omarchy.sh --full` puts the old setting back.
    - `FULL`, after the installer shows its plan and before anything is written to a slot.
 5. The installer builds full mode's system on the tablet (7 minutes on the test tablet; allow up to 30), backs up the spare system slot, writes it, checks it and restarts the tablet. Expected: `ok: full mode answers at 10.11.99.1`, `ok: boot acknowledged: root_b runs omarkable, its error counter is 0 (the slot stays selected)`, then `omarkable full mode is running on root_b.` and the command to log in to full mode:
 
@@ -83,7 +83,7 @@ Both modes give you the same desktop, apps, look and PIN lock. The full comparis
    ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHostsFile=~/.ssh/omarkable_known_hosts root@10.11.99.1
    ```
 
-How long it takes, measured on the test tablet after a full uninstall (2026-12-28): from the published base image (the default) 15 minutes with the image already downloaded, 16 with its 1.8 GB download; built on the tablet (`--method tablet`) 29 minutes with the Arch Linux ARM download already on the computer, light mode 16 of them (about 13 with light mode already installed). From then on the tablet starts straight into omarkable (about 26 seconds from a restart to the usable desktop on the test tablet with v1.0's build; [Benchmarks](docs/benchmarks.md) has the earlier, slower median), and the first start opens the first-run questions. If full mode does not start, the tablet goes back to the reMarkable software by itself and the installer stops with exit code 17: see [Recovery](docs/recovery.md), section 3. How it works: [Full mode](docs/full-mode.md).
+How long it takes, measured on the test tablet after a full uninstall (2026-12-28): from the published base image (the default) 15 minutes with the image already downloaded, 16 with its 1.8 GB download; built on the tablet (`--method tablet`) 29 minutes with the Arch Linux ARM download already on the computer, light mode 16 of them (about 13 with light mode already installed). From then on the tablet starts straight into omarkable (about 26 seconds from a restart to the usable desktop on the test tablet with v1.0's build; [Benchmarks](docs/benchmarks.md) has the earlier, slower median), and the first start opens the first-run questions. If full mode does not start, the tablet goes back to the reMarkable OS by itself and the installer stops with exit code 17: see [Recovery](docs/recovery.md), section 3. How it works: [Full mode](docs/full-mode.md).
 
 ### Try it first: light mode
 
@@ -103,7 +103,7 @@ Add `--dry-run` to see what an installer would do without changing anything, and
 
 ### Undo
 
-- Leave omarkable without removing it. Light mode: Settings > reMarkable > Go to reMarkable, tap twice, or restart the tablet. Full mode: Go to reMarkable in the power menu (Omarchy menu > System) or in Settings, which restarts the tablet into the reMarkable software.
+- Leave omarkable without removing it. Light mode: Settings > reMarkable > Go to reMarkable, tap twice, or restart the tablet. Full mode: Go to reMarkable in the power menu (Omarchy menu > System) or in Settings, which restarts the tablet into the reMarkable OS.
 - Remove it with the uninstaller. Every step asks you to type a word first:
 
   ```
@@ -113,7 +113,7 @@ Add `--dry-run` to see what an installer would do without changing anything, and
   ./uninstall-omarchy.sh --all             # both
   ```
 
-  Expected for `--all`: `omarkable is removed from the tablet: the reMarkable software is on both slots, AutoUpdate is back as it was, /home/root/omarkable is gone.` Full mode's slot gets back exactly the reMarkable release it held before, checked by sha256. Running it again says there is nothing to remove.
+  Expected for `--all`: `omarkable is removed from the tablet: the reMarkable OS is on both slots, AutoUpdate is back as it was, /home/root/omarkable is gone.` Full mode's slot gets back exactly the reMarkable release it held before, checked by sha256. Running it again says there is nothing to remove.
 - If something goes wrong: [Recovery](docs/recovery.md).
 
 ## Status
@@ -123,7 +123,7 @@ Works, tested on a Paper Pro with reMarkable OS 3.29.1.0:
 - Full mode on the spare slot: install and uninstall from a Mac or a Linux computer, booting into the Omarchy Shell desktop, back to reMarkable and back to omarkable again. The whole round trip (remove everything, a fresh light install, a full install) passed on 2026-12-25.
 - Full mode on omarkable's own kernel, built from reMarkable's published source: switching to it and back to reMarkable's, from either side, was verified on 2026-12-25. New installs start omarkable's kernel by default (release v6.12.49-omk5, downloaded from its public GitHub release); reMarkable's kernel stays a choice (`--kernel stock`).
 - Full mode's home and its large apps on the reMarkable's encrypted data partition, opened at every start with the tablet's own hardware-held key, so full mode has the same apps as light mode (Brave, 1Password, Codex and the compiler included).
-- Back to omarkable from the reMarkable software with the Type Folio (Ctrl + Alt + the reMarkable key, twice), into full mode. The launcher starts with every start of the reMarkable software; tested with the key presses injected into the keyboard's input, also across a restart of the reMarkable side.
+- Back to omarkable from the reMarkable OS with the Type Folio (Ctrl + Alt + the reMarkable key, twice), into full mode. The launcher starts with every start of the reMarkable OS; tested with the key presses injected into the keyboard's input, also across a restart of the reMarkable side.
 - The Omarchy Shell desktop on the panel in full mode: the bar with Omarchy's dropdown panels (battery and power profiles, calendar, weather, LocalSend, front light, refresh level, color), the Omarchy menu, the touch app grid, Settings (Display & power, Network, General), the power menu with confirmations, the PIN lock, the first-run questions and eight e-ink themes, each in a paper and a color variant. Interface size Medium by default.
 - The e-ink bridge: fast black and white updates while you type, a gray cleanup when the screen is idle, a full refresh on demand, three refresh levels, color where you tick it (status bar, wallpaper, color apps; a key typed over a color wallpaper stays fast), and a pen mode that draws ink as solid lines while you write.
 - Pen and finger gestures (menus, app grid, workspaces, a Window menu, right-click), the on-screen keyboard for text fields, palm rejection and auto-rotation, tested on the panel in full mode with synthetic touches and pen strokes.
@@ -137,7 +137,7 @@ Works, tested on a Paper Pro with reMarkable OS 3.29.1.0:
 - LocalSend: sending and receiving files with phones and computers.
 - Signal and WhatsApp tiles, up to the QR code your phone scans.
 - Updates in full mode: an update sent from a computer over Wi-Fi (`./install-omarchy.sh --update`) installed by the tablet's own updater, and a rollback and back (`omarkable update --rollback`). The tablet's own check (`omarkable update`, Omarchy menu > Update > omarkable) pulls from this repository, public from v1.0 on.
-- Light mode: install, rerun and uninstall from a Mac or a Linux computer. A light-mode session with this release's desktop ran on the panel on 2026-12-25; what light mode does differently (palm rejection set up for the session, Settings rows it leaves out, the reMarkable software's power settings given back) is covered by tests on a computer.
+- Light mode: install, rerun and uninstall from a Mac or a Linux computer. A light-mode session with this release's desktop ran on the panel on 2026-12-25; what light mode does differently (palm rejection set up for the session, Settings rows it leaves out, the reMarkable OS's power settings given back) is covered by tests on a computer.
 - The default apps, each opened on the panel alone and tiled two and three across: [Apps](docs/guide/apps.md), [App audit](docs/app-audit.md).
 
 In progress:
@@ -156,7 +156,7 @@ In progress:
 
 ## How it works
 
-omarkable runs Arch Linux ARM on the tablet. A headless sway compositor draws an Omarchy-style desktop with upstream's Omarchy Shell, all in software: reMarkable's kernel keeps the tablet's GPU switched off, and with omarkable's own kernel the GPU works but measured slower than software for this e-ink screen. A small bridge program then copies every change onto the e-ink panel through reMarkable's own display engine, picking a fast black and white refresh while you type and a cleaner gray one when the screen is idle. That engine is read from your own tablet, never shipped. Light mode runs the Arch root beside the stock reMarkable software, in `/home/root/omarkable`; full mode starts it from the tablet's spare system slot and keeps reMarkable on the other one. Nothing of reMarkable's is in this repository or in any download: the display engine, waveforms, stock kernel and firmware stay on your tablet.
+omarkable runs Arch Linux ARM on the tablet. A headless sway compositor draws an Omarchy-style desktop with upstream's Omarchy Shell, all in software: reMarkable's kernel keeps the tablet's GPU switched off, and with omarkable's own kernel the GPU works but measured slower than software for this e-ink screen. A small bridge program then copies every change onto the e-ink panel through reMarkable's own display engine, picking a fast black and white refresh while you type and a cleaner gray one when the screen is idle. That engine is read from your own tablet, never shipped. Light mode runs the Arch root beside the stock reMarkable OS, in `/home/root/omarkable`; full mode starts it from the tablet's spare system slot and keeps reMarkable on the other one. Nothing of reMarkable's is in this repository or in any download: the display engine, waveforms, stock kernel and firmware stay on your tablet.
 
 ## Documentation
 

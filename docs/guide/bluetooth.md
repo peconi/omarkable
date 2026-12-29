@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > In full mode the tablet's Bluetooth radio comes up at every start, finds nearby devices and does not disturb Wi-Fi (tested on the tablet). Pairing a keyboard or mouse has not been tried on a tablet yet: please try it with your own keyboard as below and report what happens. Light mode works the same way but has had less testing.
 
-The Paper Pro has Bluetooth hardware (the same chip as Wi-Fi), but the reMarkable software leaves it switched off. omarkable switches it on with reMarkable's own driver and firmware already on the tablet. In full mode it runs Omarchy's own Bluetooth: the bar's Bluetooth panel and the Omarchy menu work as on any Omarchy computer.
+The Paper Pro has Bluetooth hardware (the same chip as Wi-Fi), but the reMarkable OS leaves it switched off. omarkable switches it on with reMarkable's own driver and firmware already on the tablet. In full mode it runs Omarchy's own Bluetooth: the bar's Bluetooth panel and the Omarchy menu work as on any Omarchy computer.
 
 ## Where Bluetooth is
 
@@ -62,7 +62,7 @@ New devices can pair only while the panel (or Settings, or bluetui) is searching
 ## Good to know
 
 - **Power**: with the Balanced power profile (the default) Bluetooth is switched off at the start of a session while nothing is paired, so it costs nothing until you use it. Once a keyboard or mouse is paired, Bluetooth stays as you left it. Saver always switches it off; Performance leaves it as you left it.
-- **Full mode remembers On or Off** across restarts. In light mode Bluetooth goes down with the omarkable session, however it ends, and the reMarkable software never runs with omarkable's radio on.
+- **Full mode remembers On or Off** across restarts. In light mode Bluetooth goes down with the omarkable session, however it ends, and the reMarkable OS never runs with omarkable's radio on.
 - Pairings are kept on the tablet, so they survive restarts.
 - While pairing, only the device you picked may connect; requests from any other device are refused.
 - In full mode the session gets permission for the Bluetooth switch at its next start: after updating from an older omarkable, restart once before using the bar's on/off switch.

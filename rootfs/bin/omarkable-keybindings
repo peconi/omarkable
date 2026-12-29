@@ -42,7 +42,7 @@ GROUPS = [
     ("Menus", [
         ("S+Space", "App grid", "$mod+Space"),
         ("S+Alt+Space", "Omarchy menu", "$mod+Alt+Space"),
-        ("S+Esc", "Power menu", "$mod+Escape"),
+        ("S+Esc", "Power menu; Ctrl+Alt+rM x2: rM", "$mod+Escape"),
         ("S+Ctrl+Esc", "Settings", "$mod+Ctrl+Escape"),
         ("S+Ctrl+B", "Bluetooth panel (full mode)", "$mod+Ctrl+b"),
         ("S+K", "This screen", "$mod+k"),

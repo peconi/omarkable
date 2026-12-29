@@ -29,6 +29,7 @@ SYN_REPORT = 0
 BTN_TOUCH, BTN_TOOL_PEN = 0x14A, 0x140
 ABS_X, ABS_Y, ABS_PRESSURE, ABS_DISTANCE = 0, 1, 0x18, 0x19
 ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
+ABS_MT_TOOL_TYPE, MT_TOOL_FINGER = 0x37, 0
 
 
 def find(name):
@@ -53,6 +54,16 @@ def emit(fd, events):
     t = time.time()
     sec, usec = int(t), int((t % 1) * 1e6)
     os.write(fd, b"".join(struct.pack("llHHi", sec, usec, ty, co, va) for ty, co, va in events))
+
+
+def finger_down(tid, rx, ry):
+    """The frame a finger lands with, in slot 0. It names the tool (MT_TOOL_FINGER) before the tracking id: the
+    kernel keeps each slot's last ABS_MT_TOOL_TYPE, the Paper Pro reports a resting hand as MT_TOOL_PALM, and
+    libinput drops a new touch whose slot still reads palm (src/evdev-fallback.c, ABS_MT_TRACKING_ID: PALM_WAS_PALM,
+    nothing sent). Without it, every written tap after the owner's palm last used slot 0 reaches no client, while
+    a real finger works (the digitizer sends its own tool type with each new contact)."""
+    return [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER), (EV_ABS, ABS_MT_TRACKING_ID, tid),
+            (EV_ABS, ABS_MT_POSITION_X, rx), (EV_ABS, ABS_MT_POSITION_Y, ry), (EV_KEY, BTN_TOUCH, 1), (EV_SYN, SYN_REPORT, 0)]
 
 
 def to_unit(x, y, w, h, rot):
@@ -92,8 +103,7 @@ def swipe(pen, xy, w, h, rot, steps=12):
         time.sleep(0.03)
         emit(fd, [(EV_KEY, BTN_TOOL_PEN, 0), (EV_SYN, SYN_REPORT, 0)])
     else:
-        emit(fd, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 4100), (EV_ABS, ABS_MT_POSITION_X, pts[0][0]),
-                  (EV_ABS, ABS_MT_POSITION_Y, pts[0][1]), (EV_KEY, BTN_TOUCH, 1), (EV_SYN, SYN_REPORT, 0)])
+        emit(fd, finger_down(4100, pts[0][0], pts[0][1]))
         for rx, ry in pts[1:]:
             time.sleep(0.04)
             emit(fd, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_POSITION_X, rx), (EV_ABS, ABS_MT_POSITION_Y, ry),
@@ -145,8 +155,7 @@ def main():
             time.sleep(0.03)
             emit(fd, [(EV_KEY, BTN_TOOL_PEN, 0), (EV_SYN, SYN_REPORT, 0)])
         else:
-            emit(fd, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, 4000 + i), (EV_ABS, ABS_MT_POSITION_X, rx),
-                      (EV_ABS, ABS_MT_POSITION_Y, ry), (EV_KEY, BTN_TOUCH, 1), (EV_SYN, SYN_REPORT, 0)])
+            emit(fd, finger_down(4000 + i, rx, ry))
             time.sleep(hold)
             emit(fd, [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_KEY, BTN_TOUCH, 0), (EV_SYN, SYN_REPORT, 0)])
         time.sleep(0.4)

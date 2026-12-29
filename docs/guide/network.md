@@ -2,7 +2,7 @@
 
 How to turn Wi-Fi on and off, join a network, and wake a sleeping tablet from another computer. Everything here is in **Settings > Network** (the gear at the top right of the bar, then the Network tab). Omarchy menu > Update > Hardware > Wi-Fi opens Settings on this tab directly.
 
-In full mode a tap on the Wi-Fi glyph in the bar opens the Wi-Fi panel, in the style of Omarchy's own: the network you are on with its signal and address, Wi-Fi on or off, the networks in range (known ones first), and a tap to join one (a password row opens for a new secured network; the on-screen keyboard comes up when the Type Folio is off). It drives full mode's Wi-Fi service, iwd, the same way Settings > Network does. In light mode the glyph opens Settings > Network, because the reMarkable software owns Wi-Fi there. Omarchy's own panel reads NetworkManager, which full mode leaves off because, on the tablet, NetworkManager forgot the saved network whenever iwd restarted under it (`OMK_BARPANELS_NM=1` with `apps/barpanels/install.sh` turns it on, at that risk). Status: the panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi, not yet on a tablet.
+In full mode a tap on the Wi-Fi glyph in the bar opens the Wi-Fi panel, in the style of Omarchy's own: the network you are on with its signal and address, Wi-Fi on or off, the networks in range (known ones first), and a tap to join one (a password row opens for a new secured network; the on-screen keyboard comes up when the Type Folio is off). It drives full mode's Wi-Fi service, iwd, the same way Settings > Network does. In light mode the glyph opens Settings > Network, because the reMarkable OS owns Wi-Fi there. Omarchy's own panel reads NetworkManager, which full mode leaves off because, on the tablet, NetworkManager forgot the saved network whenever iwd restarted under it (`OMK_BARPANELS_NM=1` with `apps/barpanels/install.sh` turns it on, at that risk). Status: the panel was tried in the session simulator against a stand-in for the tablet's Wi-Fi, not yet on a tablet.
 
 Status: in progress. The Network tab was built and tested on a computer (layout and every tap path with stand-ins for the tablet's Wi-Fi); on a tablet it has not been tried yet. Wi-Fi itself (the list, joining a network, On and Off) worked on the tablet before it moved to this tab, as a page of its own.
 
@@ -15,7 +15,7 @@ The first row shows the network you are on, its signal and the tablet's address,
 - **Off** switches Wi-Fi off, which saves a little battery. The list below empties.
 - **On** switches it back on and looks for networks.
 
-Light mode uses the reMarkable software's own Wi-Fi underneath, so networks you saved there work in omarkable too. Full mode runs its own Wi-Fi service; the networks saved in the reMarkable software are copied over when full mode is installed.
+Light mode uses the reMarkable OS's own Wi-Fi underneath, so networks you saved there work in omarkable too. Full mode runs its own Wi-Fi service; the networks saved in the reMarkable OS are copied over when full mode is installed.
 
 ### Join a network
 
@@ -40,7 +40,7 @@ Settings > Network > **Printers** shows how many printers the tablet sees on the
 
 Settings > Network > **Wake on LAN**: Off (default) or On. Wake the sleeping tablet from another computer over Wi-Fi. Uses a little more battery while asleep.
 
-Full mode only. In light mode the row is shown grayed out with "Needs full mode": there the reMarkable software puts the tablet to sleep, and omarkable cannot ask it to stay on the network.
+Full mode only. In light mode the row is shown grayed out with "Needs full mode": there the reMarkable OS puts the tablet to sleep, and omarkable cannot ask it to stay on the network.
 
 - **Off**: while the tablet sleeps it leaves the Wi-Fi network. Nothing on the network can reach it; only the power button or the cover wakes it. This uses the least battery.
 - **On**: the tablet stays on the Wi-Fi network while it sleeps, and a network connection from another computer (an SSH attempt, or `tools/wake-tablet.sh` below) wakes it, and so does a magic packet from any Wake on LAN tool on omarkable's kernel (v6.12.49-omk4 or later, the default; on reMarkable's kernel only a connection wakes it). Staying on the network costs battery while asleep: about 4 to 7 mW by the Wi-Fi chip's data sheet, which could cut standby from about 90 to about 60 days (an estimate, not measured yet). A program on your network that knocks on the tablet's ports wakes it too.
