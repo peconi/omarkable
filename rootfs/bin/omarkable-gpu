@@ -7,17 +7,28 @@
 #   omarkable-gpu renderer      pixman or gles2: what the full-mode session starts sway with
 #                               (read by /usr/lib/omarkable/full/session before each start)
 #   omarkable-gpu on|off        switch, in a terminal: on = the omarkable-gpu kernel (omarkable's
-#                               kernel with the device trees that switch the Vivante GPU on), off =
-#                               the plain omarkable kernel. It shows omarkable-kernel's plan, asks
+#                               kernel with the device trees that switch the Vivante GPU on) and sway
+#                               drawing with the GPU (GLES2); off = the plain omarkable kernel and
+#                               software rendering (pixman). It shows omarkable-kernel's dry run, asks
 #                               for the typed phrase KERNEL root_b, and restarts the tablet; that
-#                               start gets one attempt, a failure falls back to the reMarkable.
+#                               start gets one attempt, a failure falls back to the reMarkable OS.
+#   omarkable-gpu check on|off  can it switch now? one JSON object for Settings: {"ok": true} or
+#                               {"ok": false, "reason": "..."} in plain words (exit 0 or 3)
+#   omarkable-gpu switch on|off --yes
+#                               the same switch without a terminal (Settings' own confirm screen,
+#                               through omarkable-settings-root as root): the dry run, its own plan
+#                               id, then the execute in a unit of its own outside the session, so
+#                               the restart cannot cut it short; plan ids and phrases stay inside
 #
 # The GPU needs a kernel switch and a restart because only the device tree a kernel is started
 # with can enable it (docs/full-mode.md section 14). Light mode keeps reMarkable's kernel, so it
-# has no GPU. Which renderer the session uses with the GPU on: OMK_RENDERER in
-# /var/lib/omarkable/state/session.conf (auto, pixman or gles2). auto means pixman: the panel bridge
-# reads every frame back into shared memory, and with the GLES2 renderer on etnaviv that readback
-# made each update 2.6 times slower and cost sway 44 % more CPU (docs/hardware.md, GPU rows).
+# has no GPU. Settings and this command take the same path, and the renderer follows the kernel:
+# OMK_RENDERER in /var/lib/omarkable/state/session.conf is auto by default, which is gles2 (sway on
+# the GPU, the configuration docs/hardware.md section 2.3 measured: 79 against 31 ms per key, +44 %
+# sway CPU, +12 % power) while the omarkable-gpu kernel's etnaviv render node is there, and pixman
+# otherwise. OMK_RENDERER=pixman keeps software rendering on the GPU kernel (on then refuses, saying
+# so). A session that fails to start on gles2 leaves /run/omarkable/gpu-renderer-failed, and the
+# next start (until the next boot) is pixman. Omarchy Shell stays on Qt Quick's software renderer.
 # MIT License, part of omarkable (https://github.com/peconi/omarkable).
 set -u
 
@@ -27,8 +38,14 @@ SYSFS=${OMK_GPU_SYSFS:-/sys}
 DT=${OMK_GPU_DT:-/proc/device-tree}
 KERNEL_CMD=${OMK_GPU_KERNEL_CMD:-/usr/bin/omarkable-kernel}
 RENDER_NODE=${OMK_GPU_RENDER_NODE:-/dev/dri/renderD128}
-# auto's choice while the GPU is on (see the header): the measured faster path for the panel
-AUTO_RENDERER=pixman
+# the slot's kernel pin and the kernel files omarkable-kernel takes the GPU kernel from
+PIN=${OMK_GPU_PIN:-/usr/lib/omarkable/full/kernel-pin.env}
+ARTIFACTS=${OMK_GPU_ARTIFACTS:-/var/lib/omarkable/kernel}
+LOG=${OMK_GPU_LOG:-/var/log/omarkable/kernel-switch.log}
+# the session's marker for a GPU renderer that did not start (cleared by the next boot: /run)
+FALLBACK=${OMK_GPU_FALLBACK:-/run/omarkable/gpu-renderer-failed}
+# auto's choice while the GPU is on (see the header): Graphics acceleration on means the GPU draws
+AUTO_RENDERER=gles2
 
 full_mode() { [ -f "$KENV" ] || [ -x "$KERNEL_CMD" ]; }
 slot_kernel() { sed -n 's/^kernel=//p' "$KENV" 2>/dev/null | head -n 1; }
@@ -44,12 +61,13 @@ conf_renderer() {
   v=$(sed -n 's/^OMK_RENDERER=//p' "$STATE/session.conf" 2>/dev/null | tail -n 1 | tr -d '"'"'")
   case $v in pixman | gles2 | auto) echo "$v" ;; *) echo auto ;; esac
 }
-# pixman unless the GPU is there and the setting (or auto) asks for gles2
+# pixman unless the GPU is there, the setting (auto or gles2) asks for gles2 and the last start on
+# gles2 did not fail
 renderer() {
   local want
   want=$(conf_renderer)
   [ "$want" = auto ] && want=$AUTO_RENDERER
-  if [ "$want" = gles2 ] && gpu_ready; then echo gles2; else echo pixman; fi
+  if [ "$want" = gles2 ] && gpu_ready && [ ! -e "$FALLBACK" ]; then echo gles2; else echo pixman; fi
 }
 running_renderer() {
   local p v
@@ -64,15 +82,116 @@ state() {   # on, off or unavailable (light mode, or a slot on the stock kernel)
   case $(slot_kernel) in omarkable-gpu) echo on ;; omarkable) echo off ;; *) echo unavailable ;; esac
 }
 
+pinv() { sed -n "s/^$1=//p" "$PIN" 2>/dev/null | head -n 1; }
+# Does this release ship the GPU kernel, and are its files on the tablet? "available", or
+# "missing<TAB>the reason in plain words" (Settings shows On grayed out with it).
+gpu_kernel() {
+  local tag fit
+  tag=$(pinv OMK_KERNEL_TAG); fit=$(pinv OMK_KERNEL_GPU_FITIMAGE)
+  if [ -z "$tag" ]; then printf 'missing\tThis tablet has no omarkable kernel pin, so there is no GPU kernel to start.\n'
+  elif [ -z "$fit" ]; then printf 'missing\tThis omarkable release (kernel %s) has no GPU kernel.\n' "$tag"
+  elif [ ! -f "$ARTIFACTS/$tag/$fit" ]; then printf 'missing\tThe GPU kernel of this release (%s) is not on this tablet yet.\n' "$tag"
+  else echo available; fi
+}
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+# A BLOCKED line of omarkable-kernel's dry run, said in plain words (no paths, ids or phrases).
+plain_reason() {
+  case $1 in
+    *"names no GPU fitImage"*) echo "This omarkable release has no GPU kernel." ;;
+    *"kernel files are not in"*) echo "The kernel files of this omarkable release are not on this tablet yet." ;;
+    *"was interrupted"*) echo "An earlier kernel change did not finish. Open a terminal and run: omarkable-kernel status" ;;
+    *"not acknowledged yet"*) echo "omarkable has only just started and is not confirmed as good yet; try again in a few minutes." ;;
+    *"stock update is staged"*) echo "A reMarkable update is waiting to install; let it finish first." ;;
+    *) echo "omarkable's safety check refused the switch, so nothing was changed. For the details, run omarkable-gpu $2 in a terminal." ;;
+  esac
+}
+# The kernel a choice starts, or a reason it cannot switch now (light mode, the stock kernel,
+# already there): prints the reason and returns 3, or 4 for "already there". Run it in $(...);
+# set_want sets WANT in the caller's own shell.
+set_want() { case $1 in on) WANT=omarkable-gpu ;; *) WANT=omarkable ;; esac; }
+precheck() {   # on|off
+  set_want "$1"
+  if ! full_mode; then
+    echo "Graphics acceleration needs full mode: light mode runs reMarkable's kernel, which has no GPU driver."; return 3
+  fi
+  if [ "$(state)" = unavailable ]; then
+    echo "This slot starts reMarkable's kernel. Graphics acceleration switches between omarkable's own two kernels; first move to omarkable's kernel: omarkable-kernel set omarkable"; return 3
+  fi
+  if [ "$(slot_kernel)" = "$WANT" ]; then echo "Graphics acceleration is already $1."; return 4; fi
+  if [ "$1" = on ]; then
+    local gk; gk=$(gpu_kernel)
+    [ "$gk" = available ] || { printf '%s\n' "${gk#*	}"; return 3; }
+    # on means the GPU draws; a hand-set pixman would leave the GPU kernel drawing in software
+    if [ "$(conf_renderer)" = pixman ]; then
+      echo "OMK_RENDERER=pixman in $STATE/session.conf keeps software rendering, so turning the GPU on would change nothing. Remove that line (or set auto) first."; return 3
+    fi
+  fi
+  return 0
+}
+# omarkable-kernel's dry run for WANT: PLAN (its text), PLAN_ID, and REASON (empty when it may go).
+dry_run() {   # on|off
+  local prc line
+  PLAN=$(as_root "$KERNEL_CMD" set "$WANT" 2>&1); prc=$?
+  PLAN_ID=$(printf '%s\n' "$PLAN" | sed -n 's/^PLAN_ID=//p' | tail -n 1)
+  REASON=
+  line=$(printf '%s\n' "$PLAN" | grep -m 1 '^BLOCKED')
+  if [ -n "$line" ] || [ "$prc" != 0 ] || ! printf '%s' "$PLAN_ID" | grep -Eq '^[0-9a-f]{6,64}$'; then
+    REASON=$(plain_reason "$line" "$1")
+  fi
+}
+json_answer() {   # ok(true|false) [reason]
+  if [ "$1" = true ]; then echo '{"ok": true}'
+  else printf '{"ok": false, "reason": "%s"}\n' "$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\t' '  ')"; fi
+}
+check() {   # on|off: JSON for Settings, exit 0 (it may switch) or 3
+  local why rc
+  set_want "$1"
+  why=$(precheck "$1"); rc=$?
+  [ "$rc" = 4 ] && { json_answer true; return 0; }   # already there: nothing to do
+  [ "$rc" = 0 ] || { json_answer false "$why"; return 3; }
+  dry_run "$1"
+  [ -z "$REASON" ] || { json_answer false "$REASON"; return 3; }
+  json_answer true
+}
+# Settings' switch (after its own confirm screen): the dry run again, then exactly that plan,
+# executed in a transient unit of its own: the restart at its end stops the session, which must
+# not stop the kernel change with it. omarkable-kernel arms the single attempt; its output goes
+# to the log, never to the screen.
+switch_yes() {   # on|off
+  local why rc
+  set_want "$1"
+  why=$(precheck "$1"); rc=$?
+  [ "$rc" = 4 ] && { json_answer true; return 0; }   # already there: nothing to do
+  [ "$rc" = 0 ] || { json_answer false "$why"; return 3; }
+  dry_run "$1"
+  [ -z "$REASON" ] || { json_answer false "$REASON"; return 3; }
+  mkdir -p "${LOG%/*}" 2>/dev/null
+  { echo "== $(date -u +%FT%TZ) omarkable-gpu switch $1 (Settings): kernel set $WANT"; printf '%s\n' "$PLAN"; } >> "$LOG" 2>/dev/null
+  if command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --quiet --collect --wait --unit "omarkable-kernel-switch-$$.service" -p Type=exec \
+      -p StandardOutput="append:$LOG" -p StandardError="append:$LOG" -- \
+      "$KERNEL_CMD" set "$WANT" --execute --plan-id "$PLAN_ID" --confirm "KERNEL root_b"; rc=$?
+  else
+    "$KERNEL_CMD" set "$WANT" --execute --plan-id "$PLAN_ID" --confirm "KERNEL root_b" >> "$LOG" 2>&1; rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    json_answer false "The kernel change did not go through; the tablet keeps the kernel it has. The log: $LOG"; return 1
+  fi
+  json_answer true
+}
+
 status() {
-  local st k v g r rr
+  local st k v g r rr gk gkr fb
   st=$(state); k=$(slot_kernel); v=$(dt_variant); r=$(renderer); rr=$(running_renderer)
+  if [ -e "$FALLBACK" ]; then fb=yes; else fb=no; fi
   if gpu_ready; then g=yes; else g=no; fi
+  gk=$(gpu_kernel); gkr=; [ "$gk" = available ] || { gkr=${gk#*	}; gk=missing; }
   if [ "${1:-}" = --json ]; then
-    printf '{"state": "%s", "kernel": "%s", "device_tree": "%s", "gpu": "%s", "renderer_setting": "%s", "renderer_next": "%s", "renderer_running": "%s"}\n' \
-      "$st" "${k:-none}" "${v:-stock}" "$g" "$(conf_renderer)" "$r" "$rr"
+    printf '{"state": "%s", "kernel": "%s", "device_tree": "%s", "gpu": "%s", "renderer_setting": "%s", "renderer_next": "%s", "renderer_running": "%s", "renderer_fallback": "%s", "gpu_kernel": "%s", "gpu_kernel_reason": "%s"}\n' \
+      "$st" "${k:-none}" "${v:-stock}" "$g" "$(conf_renderer)" "$r" "$rr" "$fb" "$gk" "$gkr"
     return 0
   fi
+  echo "gpu_kernel=$gk${gkr:+ ($gkr)}"
   echo "graphics_acceleration=$st"
   echo "slot_kernel=${k:-none (light mode or a slot from before the kernel choice)}"
   echo "device_tree=${v:-stock (the reMarkable device trees, GPU off)}"
@@ -80,34 +199,29 @@ status() {
   echo "renderer_setting=$(conf_renderer) (OMK_RENDERER in $STATE/session.conf)"
   echo "renderer_next_session=$r"
   echo "renderer_running=$rr"
+  [ "$fb" = yes ] && echo "renderer_fallback=yes (the last start on the GPU renderer failed: $(head -n 1 "$FALLBACK" 2>/dev/null); pixman until the next restart)"
+  return 0
 }
 
-switch() {   # on|off
-  local want plan prc id phrase=""
-  case $1 in on) want=omarkable-gpu ;; off) want=omarkable ;; esac
-  if ! full_mode; then
-    echo "Graphics acceleration needs full mode: light mode runs reMarkable's kernel, which has no GPU driver."
-    return 3
+switch() {   # on|off, in a terminal: the dry run shown, the typed phrase, then exactly that plan
+  local why rc phrase=""
+  set_want "$1"
+  why=$(precheck "$1"); rc=$?
+  case $rc in 0) ;; 4) echo "$why"; return 0 ;; *) echo "$why"; return 3 ;; esac
+  if [ "$1" = on ]; then
+    echo "Graphics acceleration on: the tablet starts the $WANT kernel and sway draws the screen with the GPU (GLES2); this needs a restart."
+    echo "Measured on this panel, the GPU is slower than software rendering: 79 against 31 ms per key, 44 % more CPU, 12 % more power (docs/hardware.md section 2.3)."
+  else
+    echo "Graphics acceleration off: the tablet starts the $WANT kernel and sway draws the screen in software (pixman); this needs a restart."
   fi
-  if [ "$(state)" = unavailable ]; then
-    echo "This slot starts the $(slot_kernel || true) kernel. Graphics acceleration switches between omarkable's two kernels;"
-    echo "first move to omarkable's kernel: omarkable-kernel set omarkable"
-    return 3
-  fi
-  if [ "$(slot_kernel)" = "$want" ]; then
-    echo "Graphics acceleration is already $1 (the slot starts the $want kernel)."
-    return 0
-  fi
-  echo "Graphics acceleration $1: the tablet starts the $want kernel. This needs a restart."
-  echo "The new kernel gets one attempt; if it does not come up, the tablet starts the reMarkable OS"
-  echo "and you can come back from there (docs/recovery.md). Here is the plan; nothing is written yet."
+  echo "The new kernel gets one attempt; if it does not come up, the tablet starts the reMarkable OS by itself."
+  echo "omarkable-kernel's dry run (nothing is written yet):"
   echo
-  plan=$(sudo "$KERNEL_CMD" set "$want" 2>&1); prc=$?
-  printf '%s\n' "$plan"
-  id=$(printf '%s\n' "$plan" | sed -n 's/^PLAN_ID=//p' | tail -n 1)
-  if [ "$prc" != 0 ] || [ -z "$id" ] || printf '%s\n' "$plan" | grep -q '^BLOCKED'; then
+  dry_run "$1"
+  printf '%s\n' "$PLAN"
+  if [ -n "$REASON" ]; then
     echo
-    echo "The plan has a blocker (above); nothing was changed."
+    echo "The plan has a blocker (above); nothing was changed. $REASON"
     return 3
   fi
   echo
@@ -116,17 +230,21 @@ switch() {   # on|off
     echo "Cancelled; nothing was changed."
     return 1
   fi
-  sudo "$KERNEL_CMD" set "$want" --execute --plan-id "$id" --confirm "KERNEL root_b"
+  as_root "$KERNEL_CMD" set "$WANT" --execute --plan-id "$PLAN_ID" --confirm "KERNEL root_b"
 }
 
 case ${1:-status} in
   status) status "${2:-}" ;;
   renderer) renderer ;;
+  check)
+    case ${2:-} in on | off) check "$2" ;; *) echo "usage: omarkable-gpu check on|off" >&2; exit 2 ;; esac ;;
+  switch)
+    case ${2:-}:${3:-} in on:--yes | off:--yes) switch_yes "$2" ;; *) echo "usage: omarkable-gpu switch on|off --yes" >&2; exit 2 ;; esac ;;
   on | off)
     switch "$1"; rc=$?
     # a terminal opened from Settings would close at once; keep the answer readable
     [ -t 0 ] && [ "$rc" != 0 ] && read -r -p 'Press Enter to close. ' _ || true
     exit "$rc" ;;
-  -h | --help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) echo "usage: omarkable-gpu status [--json] | renderer | on | off" >&2; exit 2 ;;
+  -h | --help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: omarkable-gpu status [--json] | renderer | on | off | check on|off | switch on|off --yes" >&2; exit 2 ;;
 esac

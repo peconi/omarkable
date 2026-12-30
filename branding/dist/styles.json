@@ -37,7 +37,11 @@
         "wallpaper_accent": "wallpaper-accent-2160x1620.png",
         "wallpaper_accent_svg": "wallpaper-accent-2160x1620.svg",
         "boot": "boot-2160x1620.png",
-        "boot_svg": "boot-2160x1620.svg"
+        "boot_svg": "boot-2160x1620.svg",
+        "sleep_landscape": "sleep-2160x1620.png",
+        "sleep_landscape_svg": "sleep-2160x1620.svg",
+        "sleep_portrait": "sleep.png",
+        "sleep_portrait_svg": "sleep.svg"
       }
     },
     {
@@ -69,7 +73,11 @@
         "wallpaper_accent": "style2/wallpaper-accent-2160x1620.png",
         "wallpaper_accent_svg": "style2/wallpaper-accent-2160x1620.svg",
         "boot": "style2/boot-2160x1620.png",
-        "boot_svg": "style2/boot-2160x1620.svg"
+        "boot_svg": "style2/boot-2160x1620.svg",
+        "sleep_landscape": "sleep-2160x1620.png",
+        "sleep_landscape_svg": "sleep-2160x1620.svg",
+        "sleep_portrait": "sleep.png",
+        "sleep_portrait_svg": "sleep.svg"
       }
     }
   ]

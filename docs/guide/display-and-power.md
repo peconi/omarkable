@@ -80,13 +80,16 @@ A new install starts at Calm whatever the profile; a level you picked stays acro
 In full mode the tablet sleeps (suspend to RAM): the screen shows the lock screen picture at once, and about 30 seconds later, once the screen's power supply has switched off, the tablet goes to sleep and uses almost no power.
 
 - **Auto-sleep** (Settings > Display & power): 5, 15, 30 (default), 45 or 60 minutes without a touch, pen or key, or Never.
-- **The power button** puts the tablet to sleep, and wakes it.
+- **The power button** locks the tablet and puts it to sleep at once, and wakes it.
 - **Closing the folio cover** puts it to sleep; opening it wakes it.
-- If you set a PIN, the lock screen asks for it after a wake.
+- While it sleeps, the screen shows the omarkable logo with **Sleeping** written under it, so you can tell at a glance that it is asleep and not off (the e-ink screen keeps the picture without power). The front light goes off right away.
+- On a wake the front light comes back at the level you had, and the lock screen asks for your PIN (if you set one). Left alone at the lock screen for 30 seconds, the tablet goes back to sleep.
+- Auto-sleep goes the same way: lock, the Sleeping screen, the light off.
+- **Power off** leaves the screen blank (white) with the front light off. Every start, after a power off or a restart, begins with the front light off; turn it on from the bar or with the keys.
 
 Tested so far: sleeping and waking on a timer, with the desktop, Wi-Fi and the USB connection all back afterwards, and waking over Wi-Fi with Wake on LAN. Waking with the power button or the cover is next.
 
-Going to sleep can take 2 to 4 attempts: the screen's power chip often refuses the first, and omarkable tries again by itself, so the tablet may take a few more seconds to sleep.
+Going to sleep takes about a minute after the Sleeping screen appears: the screen's power chip has to switch itself off first (it waits 30 seconds after the last screen update). The screen and the light already look asleep during that minute.
 
 The tablet does not sleep while a program holds a wake lock (for example while it is being worked on over the USB cable).
 
@@ -99,7 +102,12 @@ To wake a sleeping tablet from another computer over Wi-Fi, turn on Settings > N
 The tablet's graphics chip is switched off in the reMarkable OS. omarkable's own kernel can switch it on, and Settings > Display & power > **Graphics acceleration** (Off, On) does that. It is **Off** by default and you do not need it: on this tablet the screen is faster without it. Measured, a typed key reached the screen in about 79 ms with the graphics chip and about 31 ms without it, and typing drew more power with it. The Performance profile leaves it off too.
 
 - The row works only in full mode on omarkable's own kernel; otherwise it is grayed out ("Full mode with omarkable's kernel only").
-- Switching changes the kernel, so it restarts the tablet. A terminal opens, shows the plan and asks you to type `KERNEL root_b`; nothing changes until you do. If the tablet does not start properly on the other kernel, it goes back to the reMarkable OS by itself.
+- On starts the same omarkable kernel with the GPU driver switched on, and the screen is then drawn by the GPU (the setup the numbers above were measured with). Off goes back to the usual kernel and software rendering. Either way the tablet restarts.
+- A tap on the other choice opens a confirm card under the row. For On it says why you probably do not want it: "The chip has a GPU, but on this e-ink panel it is slower than software rendering: typing takes about 79 ms to reach the screen instead of 31 ms, and it uses 44 % more CPU and 12 % more power." **Keep software rendering** (the default) closes the card; **Turn on and restart** checks that the switch can go ahead and restarts the tablet. Nothing changes before that tap. If the tablet does not start properly on the other kernel, it goes back to the reMarkable OS by itself.
+- When the switch is not possible right now (for example a reMarkable update is waiting to install), the card says why and changes nothing. If this omarkable release has no GPU kernel, On is grayed out with the reason.
+- If the desktop does not start with the GPU drawing, it comes back in software rendering by itself until the next restart (`omarkable-gpu status` then says `renderer_fallback=yes`).
+- If you set `OMK_RENDERER=pixman` yourself (in `/var/lib/omarkable/state/session.conf`), On is refused with that reason, because it would change nothing.
+- In a terminal, `omarkable-gpu on` or `off` does exactly the same (the same kernel and renderer) with the kernel's full plan and a typed confirmation. `omarkable-gpu status` shows the kernel and the renderer sway runs with (`renderer_running`: `gles2` or `pixman`).
 
 The numbers: [hardware notes, section 2.3](../hardware.md#23-can-we-use-the-graphics-hardware).
 

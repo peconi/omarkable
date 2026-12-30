@@ -42,7 +42,7 @@ case "$1 $2" in
   "release create")
     [ -e "$t/gh.fail" ] && { echo 'gh: HTTP 502: Bad Gateway' >&2; exit 1; }
     tag=$3 target=""; shift 3
-    while [ $# -gt 0 ]; do case $1 in --target) target=$2; shift ;; --title) printf '%s\n' "$2" > "$t/gh.title" ;; esac; shift; done
+    while [ $# -gt 0 ]; do case $1 in --target) target=$2; shift ;; --title) printf '%s\n' "$2" > "$t/gh.title" ;; --notes-file) cp "$2" "$t/gh.notes" ;; esac; shift; done
     git -C "$t/public.git" tag "$tag" "$target" || exit 1
     echo "https://github.com/x/y/releases/tag/$tag" ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
@@ -187,13 +187,24 @@ commit h.txt eight "eighth change"
 nr=v$(cat "$REPO/TRAIN").$(git -C "$D" rev-list --count main)
 : > "$T/gh.fail"
 rc=$(run --execute); eq "the push done, the release failed: exit 1" "$rc" 1
+# the notes survive the run (its temp folder is gone): the by-hand command names the kept file
+cmd=$(sed -n 's/^.*create it by hand: //p' "$T/out" | tail -n 1)
+nf=$(printf '%s\n' "$cmd" | sed -n 's/.*--notes-file \([^ ]*\).*/\1/p')
+if [ -n "$nf" ] && grep -q -- '- eighth change' "$nf" 2>/dev/null; then ok "the failed release's notes are kept in $nf"; else bad "the failed release's notes are kept" "$cmd"; fi
 rm -f "$T/gh.fail"
 rc=$(run --execute); eq "the next run does not call it nothing to publish: exit 1" "$rc" 1
 has "it names the release never created" "GitHub release $nr was never created" "$T/out"
 has "it says how to create it" "release create $nr --target $(git -C "$T/public.git" rev-parse main)" "$T/out"
 grep -q -- '--notes-file CHANGELOG' "$T/out" && bad "the by-hand command names a CHANGELOG file that is not there" || ok "the by-hand command names no missing notes file"
-git -C "$T/public.git" tag "$nr" main
+cmd=$(sed -n 's/^.*create it by hand: //p' "$T/out" | tail -n 1)
+case $cmd in *"--notes-file $nf "*) ok "the next run names the same kept notes" ;; *) bad "the next run names the same kept notes" "$cmd" ;; esac
+rm -f "$T/gh.notes" "$T/gh.title"
+(eval "$cmd") > /dev/null 2>&1; eq "the by-hand command, run as printed, works (exit 0)" "$?" 0
+eq "it creates the tag on the pushed commit" "$(git -C "$T/public.git" rev-parse -q --verify "refs/tags/$nr^{commit}" 2>/dev/null)" "$(git -C "$T/public.git" rev-parse main)"
+eq "it carries the kept notes" "$(grep -c -- '- eighth change' "$T/gh.notes" 2>/dev/null)" 1
+eq "it carries the release title" "$(cat "$T/gh.title" 2>/dev/null)" "$(git -C "$T/public.git" log -1 --format=%s main)"
 rc=$(run --execute); eq "once the tag exists: nothing to publish, exit 0" "$rc" 0
+[ -n "$nf" ] && [ ! -e "$nf" ] && ok "the kept notes are removed once the release exists" || bad "the kept notes are removed once the release exists" "$nf"
 has "and says nothing to publish" "nothing to publish" "$T/out"
 eq "the made tag is recorded" "$(git -C "$D" config publish.public.lastTag)" "$nr"
 

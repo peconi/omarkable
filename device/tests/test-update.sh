@@ -52,8 +52,22 @@ git -C "$O" config uploadpack.allowFilter true
 git -C "$O" config uploadpack.allowAnySHA1InWant true
 pushall() { g push -q "$O" "$@" 2>/dev/null; }
 ver() { (cd "$SRC" && bash tools/version.sh); }
-# The short display users see: v1.0.870-f1c823b[-dirty] -> 1.0.870 (the build number, no hash).
-short() { local v=${1%%-*}; echo "${v#v}"; }
+# The short display users see: v1.0.870-f1c823b[-dirty] -> 1.0.870 (the build number, no hash);
+# anything else as it is, like the updater's ver_short (the parity checks below hold them together).
+short() { case $1 in v[0-9]*.[0-9]*.[0-9]*-[0-9a-f]*) local v=${1%%-*}; echo "${v#v}" ;; *) echo "$1" ;; esac; }
+# fn_of FILE NAME...: the named shell functions' source, each from its NAME() line to its closing }
+# line (a one-line function is that line alone). Exit 1, printing nothing, when one is missing or
+# never closes: a renamed function fails its checks instead of evaluating the rest of the file.
+fn_of() {
+  local f=$1; shift
+  awk -v want=" $* " '
+    !infn && match($0, /^[A-Za-z_][A-Za-z0-9_]*\(\)/) {
+      n = substr($0, 1, RLENGTH - 2)
+      if (index(want, " " n " ") && !(n in seen)) { seen[n] = 1; body = body $0 "\n"; infn = ($0 !~ /}[ \t]*$/); next }
+    }
+    infn { body = body $0 "\n"; if ($0 ~ /^}/) infn = 0 }
+    END { if (infn) exit 1; k = split(want, w, " "); for (i = 1; i <= k; i++) if (w[i] != "" && !(w[i] in seen)) exit 1; printf "%s", body }' "$f"
+}
 V1=$(ver)
 
 # --- the fake tablet root and the applier ---
@@ -1378,7 +1392,7 @@ infile "omarkable update check as the session user uses the check's own sudo rul
 # 4. The version arithmetic: train first, then the commit count.
 for c in "v1.0.870-aaaaaaa v1.0.855-f1c823b 0" "v1.0.855-f1c823b v1.0.870-aaaaaaa 1" "v1.0.1000-aaaaaaa v1.0.999-bbbbbbb 0" "v1.0.553-5fc768e v1.0.552-f42ca10 0" "v1.0.552-f42ca10 v1.0.553-5fc768e 1" "v1.1.2-aaaaaaa v1.0.900-bbbbbbb 0" "v1.0.10-aaaaaaa v1.0.9-bbbbbbb 0" "v1.0.9-aaaaaaa v1.0.9-bbbbbbb 1"; do
   set -- $c
-  rc=$(bash -c 'eval "$(sed -n "/^ver_num()/,/^}/p; /^ver_higher()/,/^}/p" "$0")"; ver_higher "$1" "$2"; echo $?' "$UPD_BIN" "$1" "$2")
+  rc=$(bash -c 'eval "$1"; ver_higher "$2" "$3"; echo $?' _ "$(fn_of "$UPD_BIN" ver_num ver_higher)" "$1" "$2")
   eq "ver_higher $1 $2" "$rc" "$3"
 done
 
@@ -1386,7 +1400,33 @@ done
 echo "--- release tags are build numbers (v1.0.<build>): an older build updates to one, every screen shows the number"
 for c in "v1.0.870-f1c823b 1.0.870" "v1.0.613-0abcdef-dirty 1.0.613" "unknown unknown" "v1.1.2.5-aaaaaaa 1.1.2.5" "v1.0.870 v1.0.870"; do
   set -- $c
-  eq "ver_short $1" "$(bash -c 'eval "$(sed -n "/^ver_short()/,/^}/p" "$0")"; ver_short "$1"' "$UPD_BIN" "$1")" "$2"
+  eq "ver_short $1" "$(bash -c 'eval "$1"; ver_short "$2"' _ "$(fn_of "$UPD_BIN" ver_short)" "$1")" "$2"
+done
+# fn_of takes exactly the function asked for, and a missing one fails instead of evaluating nothing
+printf '%s\n' 'one() { echo one; }' 'echo SPILLED' 'two() {' '  echo two' '}' 'echo SPILLED' > "$W/fns.sh"
+eq "fn_of: a one-line function is that line alone" "$(fn_of "$W/fns.sh" one)" "one() { echo one; }"
+eq "fn_of: a function up to its closing brace" "$(fn_of "$W/fns.sh" two | tr '\n' '|')" "two() {|  echo two|}|"
+fn_of "$W/fns.sh" three > "$W/fns.out"; rc=$?
+eq "fn_of: a missing function fails (exit 1)" "$rc" 1
+eq "fn_of: a missing function prints nothing" "$(cat "$W/fns.out")" ""
+for f in ver_short ver_num ver_higher; do
+  if fn_of "$UPD_BIN" "$f" | head -n 1 | grep -q "^$f()"; then ok "omarkable-update defines $f()"; else bad "omarkable-update defines $f()"; fi
+done
+# every short display agrees with the updater's ver_short: this test's short(), the host installer's
+# omk_version_short and Settings' (omarkable-grid, Python)
+for v in v1.0.870-f1c823b v1.0.613-0abcdef-dirty v1.1.2.5-aaaaaaa v1.0.870 unknown; do
+  want=$(bash -c 'eval "$1"; ver_short "$2"' _ "$(fn_of "$UPD_BIN" ver_short)" "$v")
+  eq "short() agrees with ver_short: $v" "$(short "$v")" "$want"
+  eq "the host installer agrees with ver_short: $v" "$(bash -c '. "$1"; omk_version_short "$2"' _ "$REPO/host/payload.sh" "$v")" "$want"
+  eq "Settings agrees with ver_short: $v" "$(python3 - "$REPO/rootfs/bin/omarkable-grid" "$v" <<'PY'
+import ast, sys
+fn = next(n for n in ast.parse(open(sys.argv[1], encoding="utf-8").read()).body
+          if isinstance(n, ast.FunctionDef) and n.name == "omk_version_short")
+ns = {}
+exec(compile(ast.Module(body=[fn], type_ignores=[]), "omarkable-grid", "exec"), ns)
+print(ns["omk_version_short"](sys.argv[2]))
+PY
+)" "$want"
 done
 g checkout -q main 2>/dev/null
 VOLD=$(ver)

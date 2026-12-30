@@ -136,8 +136,9 @@ bindsym $mod+Ctrl+b exec omarchy-shell shell toggle omarchy.bluetooth
 # The theme's next wallpaper (Omarchy's background switcher key; omarkable-theme background next).
 bindsym $mod+Ctrl+w exec omarkable-theme background next
 # The stock logind ignores the power key (HandlePowerKey=ignore), so the session owns it: in full mode
-# it puts the tablet to sleep (the sleep screen, suspend to RAM; the lock screen after the wake when a
-# PIN is set), elsewhere it locks (omarkable-lock returns at once when no PIN is set or the lock is up).
+# it locks and sleeps at once (the PIN lock, the sleep screen with "Sleeping", the front light off,
+# suspend to RAM; the wake gives the light back and shows the lock, which sleeps again after 30 s left
+# alone), elsewhere it locks (omarkable-lock returns at once when no PIN is set or the lock is up).
 bindsym XF86PowerOff exec omarkable-display power-key || omarkable-lock
 # Closing the Type Folio's cover sleeps the same way; opening it wakes the tablet (a wake source).
 bindswitch --locked lid:on exec omarkable-display sleep

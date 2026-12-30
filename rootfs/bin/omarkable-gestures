@@ -46,7 +46,16 @@ ignores the release that ends a Super + finger or Super + pen move.
 On-screen keyboard: the daemon is also the session's input method (zwp_input_method_v2, it never
 grabs the keyboard and never types), so it learns when a text field gains or loses focus: while the
 Type Folio is detached, a focused text field shows wvkbd (omarkable-osk show) and leaving it hides
-the keyboard again; attaching the folio hides it.
+the keyboard again; attaching the folio hides it. Not by itself on a layer surface (the Omarchy
+menu, the Apps grid, a picker: sway's seat focus is 0 while one holds the keyboard): those put the
+focus on their search line as they open, but people mostly tap their rows, so the keyboard waits for
+a finger or pen tap on that line. A field on a layer surface counts as tapped when a touch-down came
+at most 1.5 s before it took the focus and after every opener's mark (the Omarchy menu's openers, the
+bar's logo and omarkable-bar menu, write $XDG_RUNTIME_DIR/omarkable-menu.opened; omarkable-grid
+writes omarkable-grid.field just before its search line takes the focus): a Settings field the user
+taps shows the keyboard at once. The line is found by its rectangle (the menu's cursor rectangle in
+omarkable-menu.field from the bar's logo module, the grid's line in omarkable-grid.field). The kind of the
+focused field goes to omarkable-osk.field (none, window, layer or menu).
 
 Palms: the digitizer marks a resting hand as a palm (ABS_MT_TOOL_TYPE MT_TOOL_PALM, which the
 kernel keeps per slot until the next value), and libinput gives the apps nothing for it. The daemon
@@ -109,6 +118,18 @@ GRID_SHOWN = os.path.join(RUN, "omarkable-grid.shown")
 # Super + finger moves: the chord marker omarkable-display's lone-key palm switch reads, and the lock screen's
 # and first-run screens' guard files (no grab while they are up: they need the finger as a touch).
 CHORD = os.path.join(RUN, "omarkable-super.chord")
+# The on-screen keyboard and the Omarchy menu (Osk, Daemon.text_field): whether the keyboard shows
+# (omarkable-osk), the kind of the focused text field (written here, read by the bar's OskButton.qml),
+# when the menu was last opened (wall-clock ms, its openers) and its search line's cursor rectangle
+# ("X,Y,W,H" in logical pixels, the bar's OmarkableMenu.qml).
+OSK_STATE = os.path.join(RUN, "omarkable-osk.state")
+OSK_FIELD = os.path.join(RUN, "omarkable-osk.field")
+MENU_MARK = os.path.join(RUN, "omarkable-menu.opened")
+MENU_LINE = os.path.join(RUN, "omarkable-menu.field")
+# The Apps grid's mark: the wall-clock ms its search line took the focus and the line's rectangle
+# ("MS X,Y,W,H" in logical pixels, omarkable-grid write_field_mark).
+GRID_FIELD = os.path.join(RUN, "omarkable-grid.field")
+TAP_FOCUS = 1.5  # s from a touch-down on a text field to that field taking the focus
 LOCK_GUARD = os.path.join(RUN, "omarkable-locked")
 FIRSTRUN_TOUCH = os.path.join(RUN, "omarkable-firstrun.touch")
 KEY_LEFTALT, KEY_CAPSLOCK, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA = 56, 58, 100, 125, 126
@@ -150,6 +171,9 @@ OWN_LONGPRESS = PEN_APPS + ("brave", "chromium", "chrome")
 # fix. omarkable-folio-patch writes touch_menu=yes here then; without it (upstream's 0.8.7 opens no
 # menu on a hold) the daemon's right-click is the only hold menu.
 FOLIO_PATCH_STATE = "/var/lib/omarkable/folio-patch/state"
+# Folio's windows by their exact app ids (src/main.cpp's desktop file names): the browser, the file
+# chooser it serves to other apps and its preview. An app id that merely contains "folio" is not one.
+FOLIO_APPS = ("folio", "folio-chooser", "folio-preview")
 COMMANDS = {
     ("edge", "top"): ["omarkable-bar", "menu", "root"],
     ("edge", "bottom"): ["omarkable-grid", "apps"],
@@ -396,7 +420,7 @@ def allowed(action, app, mode, locked):
         return False
     if action[0] == "longpress" and by == "touch" and any(p in app for p in OWN_LONGPRESS):
         return False
-    if action[0] == "longpress" and by == "touch" and "folio" in app and folio_touch_menu():
+    if action[0] == "longpress" and by == "touch" and app in FOLIO_APPS and folio_touch_menu():
         return False
     return True
 
@@ -449,33 +473,123 @@ def command(action, ws=None):
 class Osk:
     """When the on-screen keyboard shows and hides: for a focused text field while the folio is
     detached; hides only what it showed. Never over omarkable's PIN lock: the lock is a terminal (a
-    text field) with its own number pad, which the keyboard would cover."""
+    text field) with its own number pad, which the keyboard would cover. Not by itself for the
+    Omarchy menu's search line (`menu`): held until that line is tapped (menu_tap)."""
 
     def __init__(self, auto=True):
         self.auto = auto
         self.shown = False
+        self.menu = False   # the focused text field is the Omarchy menu's
+        self.held = False   # ... and the keyboard waits for a tap on its search line
 
-    def text_field(self, active, keyboard, locked=False):
+    def text_field(self, active, keyboard, locked=False, menu=False):
         if not self.auto:
             return None
+        self.menu = bool(active and menu and not locked)
         if locked:
+            self.held = False
             if self.shown:
                 self.shown = False
                 return "hide"
             return None
+        if active and menu and not self.shown:
+            self.held = not keyboard
+            return None
         if active and not keyboard and not self.shown:
             self.shown = True
             return "show"
-        if not active and self.shown:
-            self.shown = False
-            return "hide"
+        if not active:
+            self.held = False
+            if self.shown:
+                self.shown = False
+                return "hide"
+        return None
+
+    def menu_tap(self, keyboard, hidden):
+        """A tap on the menu's search line: the keyboard, when it is not there yet (held back, or put
+        away with its X) and no hardware keyboard is."""
+        if not self.auto or not self.menu or keyboard:
+            return None
+        if self.held or hidden:
+            self.held = False
+            self.shown = True
+            return "show"
         return None
 
     def keyboard_attached(self):
+        self.held = False
         if self.shown:
             self.shown = False
             return "hide"
         return None
+
+
+def field_kind(active, layer, menu):
+    """omarkable-osk.field's word for the focused text field."""
+    if not active:
+        return "none"
+    if menu:
+        return "menu"
+    return "layer" if layer else "window"
+
+
+def read_mark(path):
+    """An opener's mark ("MS" or "MS X,Y,W,H": MENU_MARK, GRID_FIELD) as (wall-clock s, rectangle or
+    None); (None, None) when there is none."""
+    try:
+        with open(path) as f:
+            v = f.read().split()
+        t = float(v[0]) / 1000
+    except (OSError, ValueError, IndexError):
+        return None, None
+    try:
+        r = [float(x) for x in v[1].split(",")] if len(v) > 1 else None
+    except ValueError:
+        r = None
+    return t, (r if r and len(r) == 4 and r[2] > 0 and r[3] > 0 else None)
+
+
+def hold_for_tap(layer, now, last_tap, marks, window=TAP_FOCUS):
+    """Whether the keyboard waits for a tap on a text field that just took the focus (wall-clock s).
+    Only on a layer surface (a menu, the Apps grid, a picker): they focus their search line as they
+    open, while a field in an app window shows it at once. Not when a finger or the pen touched down
+    at most `window` s before and after every opener's mark in `marks`: that touch was on the field
+    itself (a Settings field the user tapped); a touch before a mark is the one that opened it."""
+    if not layer:
+        return False
+    if last_tap is None or not 0 <= now - last_tap <= window:
+        return True
+    return any(m is not None and m >= last_tap for m in marks)
+
+
+def in_field(x, y, rect):
+    """Whether a tap at (x, y) lands on a field's rectangle, with half its height around it."""
+    if not rect:
+        return False
+    rx, ry, rw, rh = rect
+    pad = max(rh * 0.5, 6)
+    return rx - pad <= x <= rx + rw + pad and ry - pad <= y <= ry + rh + pad
+
+
+def read_rect(path):
+    try:
+        with open(path) as f:
+            r = [float(v) for v in f.read().strip().split(",")]
+        return r if len(r) == 4 and r[2] >= 0 and r[3] > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def on_search_line(x, y, rect, width):
+    """Whether a tap at (x, y) (logical output pixels) lands on the Omarchy menu's search line, from
+    its cursor rectangle: the line's height plus half of it above and below, from the cursor's left
+    edge to the same distance from the right on the centered card (the field fills the card's row)."""
+    if not rect:
+        return False
+    rx, ry, rw, rh = rect
+    pad = max(rh * 0.5, 6)
+    right = max(width - rx, rx + rw)
+    return rx - pad <= x <= right + pad and ry - pad <= y <= ry + rh + pad
 
 
 # ---------------------------------------------------------------- sway IPC (i3 protocol)
@@ -935,7 +1049,79 @@ class Daemon:
                              stderr=subprocess.DEVNULL, start_new_session=True)
 
     def text_field(self, active):
-        self.osk_do(self.osk.text_field(active, self.keyboard_present(), locked=self.pin_lock_up()))
+        layer = active and self.layer_has_keyboard()
+        menu = layer and hold_for_tap(layer, time.time(), getattr(self, "last_tap", None),
+                                      [read_mark(MENU_MARK)[0], read_mark(GRID_FIELD)[0]])
+        if menu:
+            try:
+                with open(MENU_MARK) as f:
+                    self.menu_mark = f.read()
+            except OSError:
+                self.menu_mark = None
+        was_menu = self.osk.menu
+        self.osk_do(self.osk.text_field(active, self.keyboard_present(), locked=self.pin_lock_up(), menu=menu))
+        if was_menu and not self.osk.menu:
+            try:  # the menu's field let go: its mark is used up (Settings opened from it is a field again),
+                with open(MENU_MARK) as f:  # unless the menu was opened again meanwhile
+                    if f.read() == getattr(self, "menu_mark", None):
+                        os.unlink(MENU_MARK)
+            except OSError:
+                pass
+        self.write_field(field_kind(active, layer, self.osk.menu))
+
+    def write_field(self, kind):
+        if getattr(self, "dry", False):
+            return
+        try:
+            tmp = OSK_FIELD + ".new"
+            with open(tmp, "w") as f:
+                f.write(kind + "\n")
+            os.replace(tmp, OSK_FIELD)
+        except OSError as e:
+            log("%s: %s" % (OSK_FIELD, e))
+
+    def layer_has_keyboard(self):
+        """Whether a layer surface (a shell menu, Settings, the app grid) holds the keyboard: sway's
+        seat focus is 0 exactly then."""
+        try:
+            s = Sway()
+            seats = s.ask(101)
+            s.s.close()
+            return any(x.get("focus") == 0 for x in seats or [])
+        except OSError:
+            return False
+
+    def osk_hidden(self):
+        """Whether the keyboard is away: omarkable-osk's state says so, or wvkbd is not running."""
+        try:
+            with open(OSK_STATE) as f:
+                if f.read().strip() != "shown":
+                    return True
+            return subprocess.run(["pgrep", "-x", "wvkbd-mobintl"], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=2).returncode != 0
+        except (OSError, subprocess.SubprocessError):
+            return True
+
+    def contact_down(self, x, y):
+        """A finger or the pen touched down at output-normalized (x, y): kept as the last tap (a field
+        that takes the focus right after it was tapped, hold_for_tap); on the search line of a menu or
+        the Apps grid whose field holds the focus, that brings the keyboard."""
+        self.last_tap = time.time()
+        osk = getattr(self, "osk", None)
+        if osk is None or not osk.menu:
+            return
+        w, h = self.output_size()
+        if self.on_held_line(x * w, y * h, w):
+            self.osk_do(self.osk.menu_tap(self.keyboard_present(), self.osk_hidden()))
+
+    def on_held_line(self, x, y, width):
+        """Whether (x, y) is on the held field's line: the Apps grid's when its mark is the newer one,
+        else the Omarchy menu's."""
+        menu_t = read_mark(MENU_MARK)[0]
+        grid_t, grid_rect = read_mark(GRID_FIELD)
+        if grid_t is not None and (menu_t is None or grid_t >= menu_t):
+            return in_field(x, y, grid_rect)
+        return on_search_line(x, y, read_rect(MENU_LINE), width)
 
     def pin_lock_up(self):
         """Whether omarkable's lock screen is up asking a PIN, whose number pad needs no keyboard (one
@@ -1217,6 +1403,7 @@ class Daemon:
                             self.fingers_off = display_palm() == "on"
                         if not getattr(self, "fingers_off", False):
                             acts += self.rec.down(t, slot, *self.norm(s[1], s[2], self.trange))
+                            self.contact_down(*self.norm(s[1], s[2], self.trange))
                     elif getattr(self, "fingers_off", False):
                         pass
                     elif tid < 0 and prev >= 0:
@@ -1256,6 +1443,7 @@ class Daemon:
                 if p[0] == 2:
                     p[0] = 1
                     acts += self.rec.pen_down(t, *self.norm(p[1], p[2], self.prange))
+                    self.contact_down(*self.norm(p[1], p[2], self.prange))
                 elif p[0] == 1 and p[3] and self.rec.pen_tracking():
                     acts += self.rec.pen_move(t, *self.norm(p[1], p[2], self.prange))
                 p[3] = False

@@ -29,6 +29,7 @@
 """
 import importlib.machinery
 import importlib.util
+import ast
 import json
 import os
 import re
@@ -296,8 +297,11 @@ class Policy(unittest.TestCase):
                 self.assertTrue(G.allowed(lp, "folio", "default", False))
                 with open(st, "w") as f:
                     f.write("state=active\ninstalled=0.8.7-1.1\ntouch_menu=yes\n")
-                for app in ("folio", "org.omarchy.folio"):
+                # Folio's own windows (src/main.cpp's desktop file names), and nothing else
+                for app in ("folio", "folio-chooser", "folio-preview", "Folio"):
                     self.assertFalse(G.allowed(lp, app, "default", False), app)
+                for app in ("org.example.myfolio", "portfolio-tracker", "folio2"):
+                    self.assertTrue(G.allowed(lp, app, "default", False), app)
                 self.assertTrue(G.allowed(("longpress", 0.5, 0.5, "pen"), "folio", "default", False))
                 self.assertTrue(G.allowed(lp, "org.gnome.Nautilus", "default", False))
                 self.assertTrue(G.allowed(lp, "foot", "default", False))
@@ -367,6 +371,377 @@ class Keyboard(unittest.TestCase):
     def test_off(self):
         o = G.Osk(auto=False)
         self.assertEqual(o.text_field(True, keyboard=False), None)
+
+
+class MenuKeyboard(unittest.TestCase):
+    """The owner (2026-12-29): the keyboard popped up over the Omarchy menu, whose search line takes
+    the focus as it opens, though people mostly tap its rows. It waits for a tap on that line; every
+    other text field keeps showing it by itself; its X (omarkable-osk hide) puts it away."""
+
+    def test_held_for_the_menu_until_its_search_line_is_tapped(self):
+        o = G.Osk()
+        self.assertEqual(o.text_field(True, keyboard=False, menu=True), None)  # the menu opens: no keyboard
+        self.assertTrue(o.held)
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=True), "show")      # its search line tapped
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=False), None)       # already there
+        self.assertEqual(o.text_field(False, keyboard=False), "hide")          # the menu closes: ours goes
+        self.assertFalse(o.menu)
+        self.assertEqual(o.text_field(True, keyboard=False), "show")           # any other field: by itself
+
+    def test_closed_menu_without_a_tap_hides_nothing(self):
+        o = G.Osk()
+        o.text_field(True, keyboard=False, menu=True)
+        self.assertEqual(o.text_field(False, keyboard=False), None)
+        self.assertFalse(o.held)
+
+    def test_after_the_x_a_tap_on_the_line_brings_it_back(self):
+        o = G.Osk()
+        o.text_field(True, keyboard=False, menu=True)
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=True), "show")
+        # the X hid it (omarkable-osk.state says hidden): the next tap on the line shows it again
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=True), "show")
+
+    def test_hardware_keyboard_or_off_or_not_the_menu(self):
+        o = G.Osk()
+        o.text_field(True, keyboard=True, menu=True)
+        self.assertFalse(o.held)
+        self.assertEqual(o.menu_tap(keyboard=True, hidden=True), None)
+        o = G.Osk()
+        self.assertEqual(o.text_field(True, keyboard=False), "show")            # an ordinary field
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=True), None)         # taps there do nothing
+        o = G.Osk(auto=False)
+        self.assertEqual(o.text_field(True, keyboard=False, menu=True), None)
+        self.assertEqual(o.menu_tap(keyboard=False, hidden=True), None)
+
+    def test_search_line_geometry(self):
+        # a centered card 600 wide on a 1234 output, the cursor at the line's left edge
+        rect = (330, 200, 2, 30)
+        self.assertTrue(G.on_search_line(340, 215, rect, 1234))
+        self.assertTrue(G.on_search_line(895, 215, rect, 1234))    # the line's right end
+        self.assertTrue(G.on_search_line(340, 190, rect, 1234))    # a little above
+        self.assertFalse(G.on_search_line(340, 260, rect, 1234))   # the first row under it
+        self.assertFalse(G.on_search_line(300, 215, rect, 1234))   # the back button's side
+        self.assertFalse(G.on_search_line(950, 215, rect, 1234))
+        self.assertFalse(G.on_search_line(340, 215, None, 1234))   # no rectangle known: no tap rule
+
+    def test_field_kind_and_mark(self):
+        self.assertEqual(G.field_kind(False, True, True), "none")
+        self.assertEqual(G.field_kind(True, True, True), "menu")
+        self.assertEqual(G.field_kind(True, True, False), "layer")
+        self.assertEqual(G.field_kind(True, False, False), "window")
+        with tempfile.TemporaryDirectory() as d:
+            mark = os.path.join(d, "omarkable-menu.opened")
+            self.assertEqual(G.read_mark(mark), (None, None))
+            with open(mark, "w") as f:
+                f.write("8000\n")
+            self.assertEqual(G.read_mark(mark), (8.0, None))
+            with open(mark, "w") as f:
+                f.write("8000 900,40.5,300,44\n")
+            self.assertEqual(G.read_mark(mark), (8.0, [900.0, 40.5, 300.0, 44.0]))
+            with open(mark, "w") as f:
+                f.write("junk\n")
+            self.assertEqual(G.read_mark(mark), (None, None))
+
+    def daemon(self, d, layer=True, keyboard=False):
+        dm = G.Daemon.__new__(G.Daemon)
+        dm.osk = G.Osk()
+        dm.dry = False
+        dm.done = []
+        dm.layer_has_keyboard = lambda: layer
+        dm.keyboard_present = lambda: keyboard
+        dm.pin_lock_up = lambda: False
+        dm.osk_do = lambda what: what and dm.done.append(what)
+        dm.output_size = lambda: (1234, 925)
+        return dm
+
+    def patched(self, d):
+        saved = {k: getattr(G, k, None) for k in ("MENU_MARK", "MENU_LINE", "OSK_FIELD", "OSK_STATE", "GRID_FIELD")}
+        G.MENU_MARK, G.MENU_LINE = os.path.join(d, "m.opened"), os.path.join(d, "m.field")
+        G.GRID_FIELD = os.path.join(d, "grid.field")
+        G.OSK_FIELD, G.OSK_STATE = os.path.join(d, "osk.field"), os.path.join(d, "osk.state")
+        self.addCleanup(lambda: [setattr(G, k, v) for k, v in saved.items()])
+
+    def test_daemon_menu_flow(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            import time as _t
+            with open(G.MENU_MARK, "w") as f:
+                f.write("%d\n" % (_t.time() * 1000))
+            with open(G.MENU_LINE, "w") as f:
+                f.write("330,200,2,30\n")
+            dm = self.daemon(d)
+            dm.text_field(True)                       # the menu's search line takes the focus
+            self.assertEqual(dm.done, [])
+            self.assertEqual(open(G.OSK_FIELD).read().strip(), "menu")
+            dm.contact_down(100 / 1234, 600 / 925)    # a row: nothing
+            self.assertEqual(dm.done, [])
+            dm.contact_down(400 / 1234, 215 / 925)    # the search line
+            self.assertEqual(dm.done, ["show"])
+            dm.text_field(False)                      # the menu closes
+            self.assertEqual(dm.done, ["show", "hide"])
+            self.assertFalse(os.path.exists(G.MENU_MARK))   # used up
+            self.assertEqual(open(G.OSK_FIELD).read().strip(), "none")
+            dm.last_tap -= 10                         # some time later, no tap since
+            dm.text_field(True)                       # a layer field nobody tapped: it waits
+            self.assertEqual(dm.done, ["show", "hide"])
+            dm.text_field(False)
+            dm.contact_down(500 / 1234, 400 / 925)    # a Settings field the user taps: at once
+            dm.text_field(True)
+            self.assertEqual(dm.done, ["show", "hide", "show"])
+            self.assertEqual(open(G.OSK_FIELD).read().strip(), "layer")
+
+    def test_daemon_window_field_with_a_fresh_mark(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            import time as _t
+            with open(G.MENU_MARK, "w") as f:
+                f.write("%d\n" % (_t.time() * 1000))
+            dm = self.daemon(d, layer=False)          # an app window's field, not a layer surface
+            dm.text_field(True)
+            self.assertEqual(dm.done, ["show"])
+            self.assertEqual(open(G.OSK_FIELD).read().strip(), "window")
+
+    def test_daemon_untapped_layer_field_waits(self):
+        # an old mark and no tap: a menu or picker opened by keys, nothing to show by itself
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            with open(G.MENU_MARK, "w") as f:
+                f.write("1000\n")
+            dm = self.daemon(d)
+            dm.text_field(True)
+            self.assertEqual(dm.done, [])
+
+    def test_taps_feed_the_menu_rule(self):
+        # both the finger's and the pen's touch-down reach contact_down
+        with open(SRC, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("self.contact_down(*self.norm(s[1], s[2], self.trange))", src)
+        self.assertIn("self.contact_down(*self.norm(p[1], p[2], self.prange))", src)
+        self.assertIn("s.ask(101)", src.split("    def layer_has_keyboard(self):", 1)[1].split("\n    def ", 1)[0])
+
+
+class LauncherKeyboard(unittest.TestCase):
+    """The owner (2026-12-29, 20:22): "when I open apps now the keyboard auto opens since the app search
+    field gets focus". A text field that takes the focus on any layer surface (the Omarchy menu, the
+    Apps grid, a picker) waits for a finger or pen tap on it; a field the user tapped (a Settings field,
+    the Wi-Fi password after a tap on the network) and a field in an app window show the keyboard at
+    once; a hardware keyboard never shows it."""
+
+    def test_rule(self):
+        H = G.hold_for_tap
+        self.assertFalse(H(False, 100.0, None, []))           # an app window's field
+        self.assertTrue(H(True, 100.0, None, []))             # a layer field nobody tapped
+        self.assertTrue(H(True, 100.0, 99.5, [99.7]))         # the tap opened it (marked after the tap)
+        self.assertFalse(H(True, 100.0, 99.5, [90.0, None]))  # the tap landed on the field itself
+        self.assertTrue(H(True, 100.0, 90.0, []))             # a tap long before: not on this field
+        self.assertTrue(H(True, 100.0, 100.5, []))            # a clock step back: no tap rule
+
+    daemon = MenuKeyboard.daemon
+    patched = MenuKeyboard.patched
+
+    def grid_open(self, now, mark_ago=0.2):
+        with open(G.GRID_FIELD, "w") as f:                    # omarkable-grid marks its search line
+            f.write("%d 900,40,300,44\n" % ((now - mark_ago) * 1000))
+
+    def test_daemon_apps_grid_flow(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            dm = self.daemon(d)
+            now = _t.time()
+            dm.last_tap = now - 0.3                           # the tap on the bar's Apps button
+            self.grid_open(now)
+            dm.text_field(True)                               # the grid's search line takes the focus
+            self.assertEqual(dm.done, [])
+            dm.contact_down(600 / 1234, 500 / 925)            # the tiles: nothing
+            dm.contact_down(400 / 1234, 215 / 925)            # where the menu's line would be: nothing
+            self.assertEqual(dm.done, [])
+            dm.contact_down(1000 / 1234, 60 / 925)            # the search line
+            self.assertEqual(dm.done, ["show"])
+            dm.text_field(False)                              # the grid closes
+            self.assertEqual(dm.done, ["show", "hide"])
+
+    def test_daemon_apps_grid_opened_by_a_swipe_or_keys(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            dm = self.daemon(d)
+            self.grid_open(_t.time())
+            dm.text_field(True)
+            self.assertEqual(dm.done, [])
+
+    def test_daemon_apps_grid_with_the_folio(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            dm = self.daemon(d, keyboard=True)
+            self.grid_open(_t.time())
+            dm.text_field(True)
+            dm.contact_down(1000 / 1234, 60 / 925)
+            self.assertEqual(dm.done, [])
+
+    def test_daemon_window_field_after_the_grid(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            dm = self.daemon(d, layer=False)                  # an app launched from the grid: a terminal
+            self.grid_open(_t.time(), mark_ago=0.0)
+            dm.text_field(True)
+            self.assertEqual(dm.done, ["show"])
+
+
+class MenuOpeners(unittest.TestCase):
+    """Every way the Omarchy menu opens without a keyboard marks it first; the bar's keyboard button
+    is a module of omarkable's own that stays above the menu and the keyboard has a dismiss X."""
+
+    def read(self, *parts):
+        with open(os.path.join(REPO, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_logo_and_top_edge_mark_the_menu(self):
+        qml = self.read("rootfs", "config", "omarchy", "bar", "OmarkableMenu.qml")
+        body = qml.split("function openMenu()", 1)[1]
+        self.assertLess(body.index("menuMark.setText"), body.index("toggle(\"omarchy.menu\""))
+        self.assertIn('"/omarkable-menu.opened"', qml)
+        self.assertIn('"/omarkable-menu.field"', qml)
+        self.assertIn("Qt.inputMethod.cursorRectangle", qml)
+        bar = self.read("rootfs", "bin", "omarkable-bar")
+        menu = bar.split("  menu)", 1)[1].split(";;", 1)[0]
+        self.assertIn("omarkable-menu.opened", menu)
+        self.assertLess(menu.index("omarkable-menu.opened"), menu.index("omarchy-menu toggle"))
+        self.assertEqual(G.COMMANDS[("edge", "top")][:2], ["omarkable-bar", "menu"])
+
+    # The bar's keyboard button as it was before the vkbd merge (5a6899f): upstream's command module.
+    # The owner (2026-12-29): a QML button with its own copy surface over the menu showed through the
+    # apps picker and drew its glyph at half the size of the icons beside it.
+    OSK_MODULE = {"id": "omarkable-osk", "type": "command", "exec": "omarkable-status glyph keyboard",
+                  "interval": 86400, "tooltip": "Keyboard", "onClick": "omarkable-osk toggle"}
+
+    def osk_modules(self):
+        conf = json.loads(self.read("rootfs", "config", "omarchy", "shell.json"))
+        found = []
+
+        def walk(v):
+            if isinstance(v, dict):
+                if v.get("id") == "omarkable-osk":
+                    found.append(v)
+                for x in v.values():
+                    walk(x)
+            elif isinstance(v, list):
+                for x in v:
+                    walk(x)
+        walk(conf)
+        return conf, found
+
+    def test_bar_button_is_the_command_module_from_before_vkbd(self):
+        conf, found = self.osk_modules()
+        self.assertEqual(found, [self.OSK_MODULE])
+        left = [m.get("id") for m in conf["bar"]["layout"]["left"]]
+        self.assertEqual(left.index("omarkable-osk"), left.index("omarkable-apps") + 1)
+        # no QML keyboard button, and no copy of it on a surface of its own over menus and pickers
+        bar = os.path.join(REPO, "rootfs", "config", "omarchy", "bar")
+        self.assertFalse(os.path.exists(os.path.join(bar, "OskButton.qml")))
+        for root, _, files in os.walk(os.path.join(REPO, "rootfs", "config", "omarchy")):
+            for f in files:
+                with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                self.assertNotIn("OskButton", text, f)
+                self.assertNotIn("omarkable-osk-button", text, f)
+
+    def test_bar_button_glyph_is_drawn_like_the_icons_beside_it(self):
+        # One Nerd Font code point from omarkable-status, no fontSize of its own, the same keys as the
+        # Apps item beside it: upstream's WidgetButton takes a lone private-use glyph for an icon and
+        # draws it with OpticalGlyph at Style.bar.iconSize in a Style.bar.iconSlot slot, as Bluetooth,
+        # Wi-Fi and the light are drawn, so it follows shell.toml's tokens at every Interface size.
+        import subprocess
+        conf, found = self.osk_modules()
+        apps = [m for m in conf["bar"]["layout"]["left"] if m.get("id") == "omarkable-apps"][0]
+        self.assertEqual(set(found[0]), set(apps))
+        self.assertNotIn("fontSize", found[0])
+        out = subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-status"), "glyph", "keyboard"],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        self.assertEqual(len(out), 1)
+        self.assertTrue(0xF0000 <= ord(out) <= 0xFFFFD, hex(ord(out)))
+        rel = os.path.join("upstream", "omarchy", "shell", "Ui", "WidgetButton.qml")
+        cands = [os.path.join(REPO, rel)]
+        common = subprocess.run(["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+        if common:
+            cands.append(os.path.join(os.path.dirname(common), rel))
+        path = next((c for c in cands if os.path.isfile(c)), None)
+        if not path:
+            self.skipTest("upstream submodule not checked out")
+        with open(path, encoding="utf-8") as f:
+            up = f.read()
+        self.assertIn("(code >= 0xf0000 && code <= 0xffffd)", up)
+        self.assertIn("(iconLabel ? Style.bar.iconSlot", up)
+        loader = up[up.index("id: iconLoader"):]
+        self.assertIn("width: Style.bar.iconCanvas", loader)
+        self.assertIn("paintedSize: Style.bar.iconSize", loader[:loader.index("MouseArea {")])
+
+    def test_dismiss_x_is_only_the_round_button(self):
+        # The X's own surface is the circle plus a finger margin, fully transparent around an opaque
+        # white circle with a black ring and X; no antialiased or translucent edge anywhere.
+        over = self.read("rootfs", "config", "omarchy", "bar", "ShellOverlay.qml")
+        self.assertIn("OskDismiss { bar: root.bar }", over)
+        qml = self.read("rootfs", "config", "omarchy", "bar", "OskDismiss.qml")
+        wins = qml.split("PanelWindow {")[1:]
+        self.assertEqual(len(wins), 1)
+        dismiss = wins[0]
+        self.assertIn('visible: root.osk === "shown"', dismiss)
+        self.assertIn('"/omarkable-osk.state"', qml)
+        self.assertIn("WlrKeyboardFocus.None", dismiss)
+        self.assertIn("anchors { bottom: true; right: true }", dismiss)
+        self.assertIn('["omarkable-osk", "hide"]', dismiss)
+        self.assertIn('color: "transparent"', dismiss)
+        self.assertNotIn("left: true", dismiss)
+        pad = int(re.search(r"readonly property int dismissPad: (\d+)", qml).group(1))
+        self.assertTrue(4 <= pad <= 6, "a finger margin that never reaches down onto the keyboard")
+        self.assertIn("implicitWidth: root.size + 2 * root.dismissPad", dismiss)
+        self.assertIn("implicitHeight: root.size + 2 * root.dismissPad", dismiss)
+        self.assertIn("margins { bottom: root.keyboardHeight + 6 - root.dismissPad; right: 12 - root.dismissPad }", dismiss)
+        self.assertEqual(dismiss.count("Rectangle {"), 1)
+        self.assertIn("antialiasing: false", dismiss)
+        self.assertNotIn("opacity", dismiss)
+        for c in re.findall(r'color: "([^"]+)"', dismiss):
+            self.assertIn(c, ("transparent", "#ffffff", "#000000"))
+        self.assertIn("renderType: Text.NativeRendering", dismiss)
+        osk = self.read("rootfs", "bin", "omarkable-osk")
+        m = re.search(r"-L (\d+) -H (\d+)", osk)
+        self.assertIn("Screen.width > Screen.height ? %s : %s" % (m.group(1), m.group(2)), qml)
+        # wvkbd itself: every color opaque and no key-press popup above the keyboard (a full-width
+        # surface a key row tall above it, where the pressed key's preview shows in the press color)
+        start = osk[osk.index("  start)"):osk.index("  show) show")]
+        for flag in ("--no-popup", "--alpha 255", "--bg-alpha 255"):
+            self.assertIn(flag, start)
+        for m in re.finditer(r"--(?:bg|fg|fg-sp|press|press-sp|text|text-sp) (\S+)", start):
+            self.assertRegex(m.group(1), r"^[0-9a-f]{6}$")
+
+    def test_osk_keeps_its_state(self):
+        # pgrep and pkill faked on PATH (a shebang script's process name is its interpreter on macOS)
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "signals")
+            for name, body in (("wvkbd-fake", "exit 0"),
+                               ("pgrep", "exit 0"),
+                               ("pkill", "echo \"$1\" >> %s" % log)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("#!/bin/bash\n%s\n" % body)
+                os.chmod(os.path.join(d, name), 0o755)
+            env = dict(os.environ, XDG_RUNTIME_DIR=d, OMK_OSK_BIN="wvkbd-fake", PATH=d + os.pathsep + os.environ["PATH"])
+            osk = os.path.join(REPO, "rootfs", "bin", "omarkable-osk")
+            state = os.path.join(d, "omarkable-osk.state")
+
+            def run(*a):
+                subprocess.run(["bash", osk] + list(a), env=env, check=True, timeout=20)
+                return open(state).read().strip()
+            self.assertEqual(run("toggle"), "shown")
+            self.assertEqual(run("toggle"), "hidden")
+            self.assertEqual(run("show"), "shown")
+            self.assertEqual(run("hide"), "hidden")
+            out = subprocess.run(["bash", osk, "state"], env=env, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, "hidden")
+            self.assertEqual(open(log).read().split(), ["-USR2", "-USR1", "-USR2", "-USR1"])
 
 
 class Config(unittest.TestCase):

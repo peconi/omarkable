@@ -41,6 +41,7 @@ LOG=${OMK_FOLIO_LOG:-$ROOT/var/log/omarkable-folio-patch.log}
 PACMAN=${OMK_FOLIO_PACMAN:-/usr/bin/pacman}
 VERCMP=${OMK_FOLIO_VERCMP:-vercmp}
 CACHE=${OMK_FOLIO_PKGCACHE:-$ROOT/var/cache/pacman/pkg}
+FLOCK=${OMK_FOLIO_FLOCK:-flock}
 BIN=$ROOT/usr/bin/folio
 STATE=$STATE_DIR/state
 
@@ -94,13 +95,42 @@ classify() {
 }
 INST='' BIN_SHA='' ST=''
 
-write_state() {   # STATE-WORD
-  local touch=no
+state_dir() {   # the state directory, made when missing; one that cannot be made is said, not ignored
+  mkdir -p "$STATE_DIR" 2>/dev/null && [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ] && return 0
+  log "cannot create the state directory $STATE_DIR: nothing recorded"
+  return 1
+}
+
+write_state() {   # STATE-WORD: the state file, replaced whole through a temp file of this run's own
+  local touch=no tmp
   case $1 in active | fixed) touch=yes ;; esac
-  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  state_dir || return 1
   chmod 0755 "$STATE_DIR" 2>/dev/null || true
-  printf 'state=%s\ninstalled=%s\ntouch_menu=%s\npatch=%s\ntime=%s\n' "$1" "${INST:-none}" "$touch" "$P_VER" "$(date -u +%FT%TZ)" > "$STATE.new" \
-    && chmod 0644 "$STATE.new" && mv -f "$STATE.new" "$STATE"
+  tmp=$(mktemp "$STATE_DIR/.state.XXXXXX" 2>/dev/null) || { log "cannot write the state in $STATE_DIR"; return 1; }
+  if printf 'state=%s\ninstalled=%s\ntouch_menu=%s\npatch=%s\ntime=%s\n' "$1" "${INST:-none}" "$touch" "$P_VER" "$(date -u +%FT%TZ)" > "$tmp" \
+    && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE"; then
+    return 0
+  fi
+  rm -f "$tmp"; log "cannot write the state file $STATE"
+  return 1
+}
+
+# one_at_a_time MODE: hold $STATE_DIR/lock for the rest of this run (fd 9; pacman -U does not inherit
+# it). apply, rollback and enable wait for another run, up to OMK_FOLIO_LOCK_WAIT seconds (default
+# 900: two downloads and a pacman -U), then give up (1). The hook never waits (2 when busy): the
+# pacman that runs it may be the one inside an apply or rollback, which records the state itself once
+# pacman returns, and waiting there would deadlock. Without flock it runs unlocked, said in the log.
+one_at_a_time() {
+  command -v "$FLOCK" >/dev/null 2>&1 || { log "no flock: running unlocked"; return 0; }
+  exec 9>> "$STATE_DIR/lock" || { log "cannot open the lock $STATE_DIR/lock: running unlocked"; return 0; }
+  if [ "$1" = hook ]; then
+    "$FLOCK" -n 9 && return 0
+    log "another omarkable-folio-patch is running (its pacman runs this hook): it records the state"
+    return 2
+  fi
+  "$FLOCK" -w "${OMK_FOLIO_LOCK_WAIT:-900}" 9 && return 0
+  log "another omarkable-folio-patch is running: gave up after ${OMK_FOLIO_LOCK_WAIT:-900} s (the next update tries again)"
+  return 1
 }
 
 forget_packages() {   # the patch no longer applies: free the cached packages
@@ -130,11 +160,16 @@ keep_original() {   # the upstream package (and signature) this patch replaces, 
   if [ "$(sha_of "$d/$FOR_FILE.sig")" != "$FOR_SIG_SHA" ] && [ "$(sha_of "$CACHE/$FOR_FILE.sig")" = "$FOR_SIG_SHA" ]; then
     cp -f "$CACHE/$FOR_FILE.sig" "$d/$FOR_FILE.sig.part" && mv -f "$d/$FOR_FILE.sig.part" "$d/$FOR_FILE.sig"
   fi
-  fetch "$FOR_URL" "$d/$FOR_FILE" "$FOR_PKG_SHA" && fetch "$FOR_URL.sig" "$d/$FOR_FILE.sig" "$FOR_SIG_SHA"
+  fetch "$FOR_URL" "$d/$FOR_FILE" "$FOR_PKG_SHA" || return 1
+  # The signature is a bonus: the pin's sha256 already vouches for the package, and pacman installs a
+  # local package without one (LocalFileSigLevel = Optional). A rollback fetches it again if it can.
+  fetch "$FOR_URL.sig" "$d/$FOR_FILE.sig" "$FOR_SIG_SHA" \
+    || log "upstream's signature $FOR_FILE.sig is not kept, its package is: a rollback works without it"
+  return 0
 }
 
 pacman_u() {   # FILE: install one package file (past Omarchy's direct-pacman guard)
-  OMARCHY_ALLOW_DIRECT_PACMAN=1 "$PACMAN" -U --noconfirm "$1" >&2
+  OMARCHY_ALLOW_DIRECT_PACMAN=1 "$PACMAN" -U --noconfirm "$1" >&2 9>&-
 }
 
 report() {   # STATE-WORD: the log line for a state apply and hook leave alone
@@ -149,6 +184,14 @@ report() {   # STATE-WORD: the log line for a state apply and hook leave alone
 }
 
 cmd=${1:-}
+case $cmd in
+  apply | rollback | enable)
+    state_dir || exit 4
+    one_at_a_time "$cmd" || exit 4 ;;
+  hook)
+    state_dir || exit 0
+    one_at_a_time hook || exit 0 ;;
+esac
 case $cmd in
   apply)
     classify; st=$ST
@@ -200,12 +243,12 @@ case $cmd in
     ;;
   rollback)
     classify; st=$ST
-    mkdir -p "$STATE_DIR" && : > "$STATE_DIR/disabled"
+    : > "$STATE_DIR/disabled"
     if [ "$st" != active ]; then
       write_state "$st"; log "rollback: folio $INST is not the patched build: nothing to put back (the patch stays disabled)"; exit 0
     fi
     o=$STATE_DIR/orig/$FOR_FILE
-    if [ "$(sha_of "$o")" != "$FOR_PKG_SHA" ] && ! keep_original; then
+    if { [ "$(sha_of "$o")" != "$FOR_PKG_SHA" ] || [ "$(sha_of "$o.sig")" != "$FOR_SIG_SHA" ]; } && ! keep_original; then
       log "rollback: upstream's $FOR_FILE is not kept and cannot be downloaded"; exit 4
     fi
     if ! pacman_u "$o"; then log "rollback: pacman -U $o failed"; classify; st=$ST; write_state "$st"; exit 4; fi

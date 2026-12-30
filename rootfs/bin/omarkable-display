@@ -57,10 +57,15 @@
                                   own pen and touch arbitration), on = touch off (pen and keys only);
                                   next switches between them (the reMarkable key, tapped alone) and
                                   shows an Omarchy notification "Palm rejection: Auto" or "... On"
-  omarkable-display sleep [SECS]  sleep now: the sleep screen, then suspend to RAM (full mode); wakes
-                                  on the power key and on opening the folio (SECS: also on the RTC
-                                  alarm after that many seconds, for tests)
-  omarkable-display power-key     the power key: sleep in full mode, else the lock screen
+  omarkable-display sleep [SECS]  sleep now (full mode): the PIN lock, the sleep screen (the mark with
+                                  "Sleeping" under it), the front light off, then suspend to RAM; wakes on
+                                  the power key and on opening the folio (SECS: also on the RTC alarm after
+                                  that many seconds, for tests) with the front light back at its level and
+                                  the lock screen up; left alone at the lock for 30 s it sleeps again
+  omarkable-display power-key     the power key: lock and sleep at once in full mode (a held tablet
+                                  too), else the lock screen
+  omarkable-display lock-idle     the lock screen after a wake had no input for 30 s: sleep again
+                                  (swayidle runs it; nothing while unlocked or held awake)
   omarkable-display orient landscape|portrait|landscape-flipped|portrait-flipped|sensor
                                   act as if the motion sensor reported this (tests); sensor = the
                                   real sensor again
@@ -332,6 +337,49 @@ def subtract(r, c):
     if x1 < rx1:
         out.append(rect(x1, y0, rx1 - x1, y1 - y0))
     return out
+
+
+def lock_up(run=None):
+    """True while omarkable-lock holds the session: its guard file names a live process."""
+    try:
+        with open(os.path.join(run or RUN, "omarkable-locked")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+# The front light across a sleep (the owner, 2026-12-29: "remember the currently set brightness level, and
+# then turn off back light. When user wakes the tablet from sleep, restore back the original brightness").
+FRONTLIGHT = os.environ.get("OMK_FRONTLIGHT_DEV", "/sys/class/backlight/rm_frontlight")
+# After a wake the lock screen left alone this long sleeps again (the owner: "in LOCK screen, it should go
+# to actually sleep after 30 seconds"), not after the auto-sleep delay.
+LOCK_IDLE_SLEEP_S = 30
+LOCK_DRAW_WAIT_S = 4.0    # the lock's first frame before the sleep screen covers it
+LONG_COMMANDS = ("sleep", "power-key", "lock-idle")   # the client waits for the wake
+
+
+def light_level(dev=None):
+    """The front light's raw level (0 = off), or None when there is none to read."""
+    try:
+        with open(os.path.join(dev or FRONTLIGHT, "brightness")) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def light_write(value, dev=None):
+    """Set the front light's raw level; the session user may (group frontlight). True when written."""
+    try:
+        with open(os.path.join(dev or FRONTLIGHT, "brightness"), "w") as f:
+            f.write("%d\n" % value)
+        return True
+    except OSError as e:
+        log("front light %d: %s" % (value, e))
+        return False
 
 
 def lock_died(run=None):
@@ -921,6 +969,13 @@ def ask_or_save(argv):
         return subprocess.run(ROOT_HELPER + ["set"] + [x for k, v in kv.items() for x in (k, v)]).returncode
 
 
+def client_timeout(argv):
+    """Seconds the client waits for the daemon's answer: a sleep answers after the wake. The power key's
+    8 s ran out mid-sleep, and sway's `|| omarkable-lock` fallback then started the lock while the
+    tablet was going to sleep."""
+    return 900 if argv[:1] and argv[0] in LONG_COMMANDS else 8
+
+
 def client(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -938,7 +993,7 @@ def client(argv):
         return 0
     line = " ".join(argv)
     try:
-        r = ask_daemon(line, timeout=900 if argv[0] == "sleep" else 8)
+        r = ask_daemon(line, timeout=client_timeout(argv))
     except OSError:
         # No daemon (no session): save a plain choice so the next session starts with it.
         if len(argv) == 2 and argv[0] in SAVE_KEYS and argv[1] not in ("next", "toggle"):
@@ -983,6 +1038,7 @@ class Daemon:
         self.zones = None           # the color sets last sent to the bridge: {"zones": ..., ...} (None: none yet)
         self.overlay = None         # the overlay last sent to the bridge (menu_overlay)
         self.idle_proc = None
+        self.lock_idle_proc = None
         self.sleeping = False
         self.woke_at = 0.0
         self.last_sleep = {}
@@ -1353,9 +1409,61 @@ class Daemon:
         except OSError as e:
             log("auto-sleep: swayidle missing (%s)" % e)
 
+    def lock_first(self):
+        """The PIN lock before the sleep (the owner, 2026-12-29: "show lock - go to sleep"): the session is
+        locked before anything else, so a refused suspend still leaves it locked. Waits for the lock's first
+        frame (at most LOCK_DRAW_WAIT_S) so the sleep screen covers a drawn lock. Returns "up" (it was),
+        "drawn", "slow" (still starting, no frame yet), "none" (no PIN set: omarkable-lock returned at once)
+        or "failed" (it could not start). A failed lock still sleeps: awake, the tablet would be just as
+        unlocked, and the wake tries the lock again."""
+        if lock_up():
+            return "up"
+        mark = os.path.join(RUN, "omarkable-lock-drawn")
+        try:
+            os.unlink(mark)
+        except OSError:
+            pass
+        try:
+            p = subprocess.Popen(["omarkable-lock"], cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log("sleep: no lock (%s)" % e)
+            return "failed"
+        end = time.monotonic() + LOCK_DRAW_WAIT_S
+        while time.monotonic() < end:
+            if os.path.exists(mark):
+                return "drawn"
+            if p.poll() is not None and not lock_up():
+                return "none"
+            time.sleep(0.1)
+        return "slow" if lock_up() or p.poll() is None else "failed"
+
+    def lock_idle_start(self):
+        """After a wake at the lock screen: sleep again after LOCK_IDLE_SLEEP_S without input (swayidle
+        counts the pen, touch and keys), whatever the auto-sleep delay says."""
+        self.lock_idle_stop()
+        try:
+            self.lock_idle_proc = subprocess.Popen(
+                ["swayidle", "-w", "timeout", str(LOCK_IDLE_SLEEP_S), "omarkable-display lock-idle"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log("lock screen: sleeps again after %d s without input" % LOCK_IDLE_SLEEP_S)
+        except OSError as e:
+            log("lock screen idle: swayidle missing (%s)" % e)
+
+    def lock_idle_stop(self):
+        p = getattr(self, "lock_idle_proc", None)
+        self.lock_idle_proc = None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
     def do_sleep(self, wake_after=None):
-        """The sleep screen, then suspend to RAM; back on the desktop after the wake. wake_after
-        (seconds) arms the RTC alarm for tests."""
+        """Lock, the sleep screen, the front light off, then suspend to RAM; on the wake the front light
+        back at its level, then the lock screen (left alone for LOCK_IDLE_SLEEP_S it sleeps again).
+        wake_after (seconds) arms the RTC alarm for tests."""
         if not sleep_supported():
             return "sleep is supported in full mode only"
         if self.sleeping:
@@ -1365,8 +1473,16 @@ class Daemon:
         if time.monotonic() - self.woke_at < 8:
             return "just woke up"
         self.sleeping = True
+        self.lock_idle_stop()
+        light = None
         try:
+            locked = self.lock_first()
             subprocess.run(["omarkable-grid", "sleep"], timeout=10, capture_output=True)
+            # The front light off at once, its level kept for the wake.
+            light = light_level()
+            if light:
+                light_write(0)
+            log("sleep: lock %s, front light %s" % (locked, "off (was %d)" % light if light else "already off"))
             # Let the sleep screen reach the panel in quality, then draw nothing more: the helper
             # waits for the panel's power IC to switch off (30 s after the last update) before it
             # can suspend, and any update would start that wait again.
@@ -1383,17 +1499,27 @@ class Daemon:
                 if wake_net != "off":
                     self.wake_net_disarm()
             self.last_sleep = {"rc": p.returncode, "at": int(t0), "out": p.stdout.strip()[-200:],
-                               "err": p.stderr.strip()[-200:], "wake_net": wake_net}
+                               "err": p.stderr.strip()[-200:], "wake_net": wake_net, "lock": locked,
+                               "light": light}
             log("sleep: rc %d %s %s" % (p.returncode, p.stdout.strip(), p.stderr.strip()))
             self.woke_at = time.monotonic()
+            # The light first, so the lock screen the wake uncovers can be seen.
+            if light:
+                light_write(light)
+            light = None
             subprocess.run(["omarkable-grid", "wake"], timeout=10, capture_output=True)
             self.ctl("release")
             if p.returncode == 0:
-                subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                if not lock_up():   # the lock from before the sleep is up: never a second one
+                    subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                if locked != "none":
+                    self.lock_idle_start()
                 return None
             return (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
         finally:
+            if light:
+                light_write(light)   # whatever stopped the sleep: the light comes back
             self.sleeping = False
             self.write_state()
 
@@ -1629,6 +1755,17 @@ class Daemon:
                     log("auto-sleep held: %s" % hold)
                     return "held: " + hold
             return self.do_sleep(int(arg) if arg.isdigit() else None)
+        if cmd == "lock-idle":
+            # swayidle after LOCK_IDLE_SLEEP_S without input at the lock screen a wake left up.
+            if not lock_up():
+                self.lock_idle_stop()
+                return None
+            hold = stay_awake_hold()
+            if hold:
+                log("lock screen sleep held: %s" % hold)
+                return "held: " + hold
+            log("lock screen left alone for %d s: sleeping again" % LOCK_IDLE_SLEEP_S)
+            return self.do_sleep()
         if cmd == "power-key":
             if sleep_supported():
                 return self.do_sleep()
@@ -1663,6 +1800,8 @@ class Daemon:
                 and (ev.get("container") or {}).get("app_id") == "omarkable-lock"):
             # The lock window closed: if the lock itself is gone without the PIN, lock again at once.
             self.later("relock", 0.5, lambda: lock_died() and (log("lock died without the PIN: locking again"), relock()))
+            # Unlocked: no more sleeping again at the lock screen.
+            self.later("lock-idle-end", 1.0, lambda: lock_up() or self.lock_idle_stop())
         if t == 0x80000015:  # input
             if (ev.get("input") or {}).get("type") in POINTER_TYPES and ev.get("change") in ("added", "removed"):
                 self.update_cursor("%s %s" % ((ev.get("input") or {}).get("identifier", "?"), ev["change"]))

@@ -9,6 +9,8 @@
 #                      wallpaper, the ticked bar, the color apps, never a key typed in another window
 #   test-cursor.c      the mouse cursor on the panel (src/cursor.c): frames carry it only while the
 #                      session says a mouse is connected, and every change takes one whole frame
+#   test-pixfmt.c      the frame formats the bridge takes (src/pixfmt.c): XBGR8888 from sway's GLES2
+#                      renderer (Graphics acceleration on) with red and blue swapped in damaged rows
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/omk-bridge-test.XXXXXX")
@@ -25,8 +27,10 @@ trap 'rm -rf "$out"' EXIT
     "$here/test-colorzone.c" "$here/../src/colorzone.c"
 "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$here/../src" -o "$out/test-cursor" \
     "$here/test-cursor.c" "$here/../src/cursor.c"
+"${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$here/../src" -o "$out/test-pixfmt" \
+    "$here/test-pixfmt.c" "$here/../src/pixfmt.c"
 p=0 f=0
-for t in test-refresh test-damage test-engine-sim test-wakelock test-colorzone test-cursor; do
+for t in test-refresh test-damage test-engine-sim test-wakelock test-colorzone test-cursor test-pixfmt; do
     rc=0
     "$out/$t" > "$out/$t.log" 2>&1 || rc=$?
     grep -v -E '^[0-9]+ passed, [0-9]+ failed$' "$out/$t.log" || true

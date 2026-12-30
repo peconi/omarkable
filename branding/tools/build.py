@@ -654,6 +654,12 @@ FILES = [
     ("wallpaper_accent", "wallpaper-accent-2160x1620.png"), ("wallpaper_accent_svg", "wallpaper-accent-2160x1620.svg"),
     ("boot", "boot-2160x1620.png"), ("boot_svg", "boot-2160x1620.svg"),
 ]
+# The sleep screen (branding/tools/make-sleep-screen.py, run on its own: it needs fontTools and the pinned
+# Caveat font): one set at the top of dist/ for every style, since every style has the same mark.
+SHARED = [
+    ("sleep_landscape", "sleep-2160x1620.png"), ("sleep_landscape_svg", "sleep-2160x1620.svg"),
+    ("sleep_portrait", "sleep.png"), ("sleep_portrait_svg", "sleep.svg"),
+]
 
 
 def write(path, text):
@@ -767,6 +773,10 @@ def build_style(key, tmp):
         if not os.path.isfile(os.path.join(out, fname)):
             fail(f"{st['prefix']}{fname} was not built")
         files[role] = st["prefix"] + fname
+    for role, fname in SHARED:
+        if not os.path.isfile(os.path.join(DIST, fname)):
+            fail(f"{fname} is missing (branding/tools/make-sleep-screen.py makes it)")
+        files[role] = fname
     return {"id": key, "name": st["name"], "files": files}
 
 

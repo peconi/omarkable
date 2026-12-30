@@ -116,6 +116,15 @@ eq "--train" "$(ov --train)" "1.0"
 eq "--n" "$(ov --n)" "612"
 eq "--sha" "$(ov --sha)" "3eae645"
 eq "--id" "$(ov --id)" "1.0.612"
+# docs/install.md's example of the root's /etc/os-release is what --os-release writes for that version
+osr=$(ov --os-release)
+ex=$(grep 'in the omarkable root (`PRETTY_NAME=' "$REPO/docs/install.md" | grep -oE '`(PRETTY_NAME|VERSION|VERSION_ID|BUILD_ID)=[^`]*`' | tr -d '`')
+[ "$(printf '%s\n' "$ex" | grep -c .)" = 4 ] && ok "docs/install.md shows the root's four os-release lines" || bad "docs/install.md shows the root's four os-release lines" "$ex"
+while IFS= read -r l; do
+  [ -n "$l" ] || continue
+  if printf '%s\n' "$osr" | grep -qxF -- "$l"; then ok "docs/install.md's $l is what omarkable-version writes"
+  else bad "docs/install.md's $l is what omarkable-version writes" "it writes $(printf '%s\n' "$osr" | grep "^${l%%=*}=")"; fi
+done <<< "$ex"
 eq "--json" "$(ov --json)" '{"version":"v1.0.612-3eae645","train":"1.0","n":612,"sha":"3eae645","id":"1.0.612","dirty":false}'
 ov --os-release > "$T/osr"
 for l in 'NAME="omarkable"' 'PRETTY_NAME="omarkable 1.0.612"' 'ID=omarkable' 'ID_LIKE=arch' \

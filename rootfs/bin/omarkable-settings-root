@@ -46,6 +46,13 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                                ends (state/requests/poweroff; the session then
                                                leaves with `swaymsg exit`)
   omarkable-settings-root reboot-request       the same for a reboot (state/requests/reboot)
+  omarkable-settings-root gpu check|switch on|off
+                                               Graphics acceleration (full mode, Settings' own
+                                               confirm screen): runs omarkable-gpu from this script's
+                                               own directory, `check on|off` (JSON: may it switch
+                                               now, or why not) or `switch on|off --yes` (the
+                                               kernel's dry run, then exactly that plan: one armed
+                                               attempt and a restart)
   omarkable-settings-root wakenet arm|disarm|status
                                                Wake-on-WLAN around one sleep: runs omarkable-wakenet
                                                from this script's own directory (full mode)
@@ -963,6 +970,16 @@ def cmd_wakenet(what):
     os.execv(helper, [helper, what])
 
 
+def cmd_gpu(args):
+    """gpu check|switch on|off: omarkable-gpu from this script's own directory (as wakenet), with
+    fixed arguments only; the kernel's plan id and typed phrase never leave omarkable-gpu."""
+    if len(args) != 2 or args[0] not in ("check", "switch") or args[1] not in ("on", "off"):
+        die("usage: gpu check|switch on|off", 2)
+    helper = os.path.join(os.path.dirname(os.path.realpath(__file__)), "omarkable-gpu")
+    argv = [helper] + args + (["--yes"] if args[0] == "switch" else [])
+    os.execv("/bin/bash", ["bash"] + argv)
+
+
 def main():
     a = sys.argv[1:]
     if os.geteuid() != 0:
@@ -981,6 +998,8 @@ def main():
         cmd_request("reboot")
     elif len(a) == 2 and a[0] == "update-auto" and a[1] in ("on", "off"):
         os.execv("/usr/local/bin/omarkable-update", ["omarkable-update", "auto-check", a[1]])
+    elif a and a[0] == "gpu":
+        cmd_gpu(a[1:])
     elif len(a) == 2 and a[0] == "wakenet":
         cmd_wakenet(a[1])
     elif a and a[0] == "wifi":

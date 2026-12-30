@@ -166,7 +166,22 @@ if [ -n "$vs" ] && g cat-file blob "$vs" | grep -q NBASE; then
   okl "NBASE=$NBASE_NEW: the public N is $PUBN (development N $devn, public main's N $pubn)"
 fi
 # the notes part of a by-hand release command: the changelog file given, else none (gh release edit adds them)
-notes_hint() { if [ -n "$CHANGELOG" ] && [ -f "$CHANGELOG" ]; then printf -- '--notes-file %s' "$CHANGELOG"; else printf -- "--notes ''"; fi; }
+notes_hint() { if [ -n "$CHANGELOG" ] && [ -f "$CHANGELOG" ]; then printf -- '--notes-file %q' "$CHANGELOG"; else printf -- "--notes ''"; fi; }
+# retry_cmd TAG TARGET TITLE NOTES: the by-hand release command, quoted to run as printed; NOTES is
+# the notes file a failed run kept (its own temp folder is gone by then), else notes_hint
+retry_cmd() {
+  local notes title=""
+  if [ -n "$4" ] && [ -f "$4" ]; then notes="--notes-file $(printf '%q' "$4")"; else notes=$(notes_hint); fi
+  [ -z "$3" ] || title=" --title $(printf '%q' "$3")"
+  printf '%q release create %q --target %q%s %s --latest%s\n' "$GH" "$1" "$2" "$title" "$notes" "${GHREPO:+ -R $(printf '%q' "$GHREPO")}"
+}
+# clear_pending: the release exists now: forget the failed run's record and its kept notes
+clear_pending() {
+  local n k
+  n=$(g config --get "publish.$REMOTE.pendingNotes" 2>/dev/null || true)
+  [ -z "$n" ] || rm -f "$n"
+  for k in pendingRelease pendingTarget pendingTitle pendingNotes; do g config --unset "publish.$REMOTE.$k" 2>/dev/null || true; done
+}
 if [ -z "$GHREPO" ]; then
   case $url in *github.com[:/]*) GHREPO=${url#*github.com[:/]}; GHREPO=${GHREPO%.git} ;; esac
 fi
@@ -176,11 +191,11 @@ if [ -n "$PUB" ] && [ "$PTREE" = "$(g rev-parse "$PUB^{tree}")" ]; then
   ptag=$(g config --get "publish.$REMOTE.pendingRelease" 2>/dev/null || true)
   if [ -n "$ptag" ] && [ "$(g config --get "publish.$REMOTE.pendingTarget" 2>/dev/null)" = "$(g rev-parse "$PUB")" ]; then
     if [ -n "$(g ls-remote --tags "$REMOTE" "refs/tags/$ptag" 2>/dev/null)" ]; then
-      g config --unset "publish.$REMOTE.pendingRelease"; g config --unset "publish.$REMOTE.pendingTarget"
+      clear_pending
       g config "publish.$REMOTE.lastTag" "$ptag"
     else
       say "the public $BRANCH ($(g rev-parse --short=7 "$PUB")) holds this tree, but its GitHub release $ptag was never created"
-      say "create it by hand: $GH release create $ptag --target $(g rev-parse "$PUB") $(notes_hint) --latest${GHREPO:+ -R $GHREPO}"
+      say "create it by hand: $(retry_cmd "$ptag" "$(g rev-parse "$PUB")" "$(g config --get "publish.$REMOTE.pendingTitle" 2>/dev/null)" "$(g config --get "publish.$REMOTE.pendingNotes" 2>/dev/null)")"
       exit 1
     fi
   fi
@@ -320,12 +335,19 @@ say "published: $url $BRANCH is now $(g rev-parse --short=7 "$NEW") ($TITLE)"
 # The tag and the GitHub release on the commit just pushed (the tag is made on GitHub: no second push).
 if "$GH" release create "$TAG" --target "$NEW" --title "$TITLE" --notes-file "$T/body" --latest -R "$GHREPO" > "$T/gh.out" 2>&1; then
   g config "publish.$REMOTE.lastTag" "$TAG"
-  g config --unset "publish.$REMOTE.pendingRelease" 2>/dev/null || true
-  g config --unset "publish.$REMOTE.pendingTarget" 2>/dev/null || true
+  clear_pending
   say "released: $TAG \"$TITLE\" $(tail -n 1 "$T/gh.out")"
 else
+  # The notes live in this run's temp folder, which goes at exit: keep them beside the repository's
+  # git data (never in the tree) for the by-hand command, until the release exists.
+  clear_pending
+  notes=$(g rev-parse --absolute-git-dir)/publish-$REMOTE-$TAG.notes
+  cp "$T/body" "$notes" 2>/dev/null || notes=""
   g config "publish.$REMOTE.pendingRelease" "$TAG"; g config "publish.$REMOTE.pendingTarget" "$NEW"
+  g config "publish.$REMOTE.pendingTitle" "$TITLE"
+  [ -z "$notes" ] || g config "publish.$REMOTE.pendingNotes" "$notes"
   say "the push is done, but the GitHub release failed: $(tail -n 3 "$T/gh.out" | tr '\n' ' ')"
-  say "create it by hand: $GH release create $TAG --target $NEW --title \"$TITLE\" $(notes_hint) --latest -R $GHREPO"
+  [ -z "$notes" ] || say "its notes are kept in $notes"
+  say "create it by hand: $(retry_cmd "$TAG" "$NEW" "$TITLE" "$notes")"
   exit 1
 fi

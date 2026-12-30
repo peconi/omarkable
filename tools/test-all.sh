@@ -45,6 +45,7 @@ SUITES=(
   "python3 device/tests/test-themes.py"
   "python3 device/tests/test-display.py"
   "python3 device/tests/test-settings-scroll.py"
+  "python3 device/tests/test-settings-gpu-bar.py"
   "python3 device/tests/test-firstrun-screens.py"
   "python3 device/tests/test-gestures.py"
   "bash device/tests/test-folio-patch.sh"

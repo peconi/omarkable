@@ -32,7 +32,7 @@ log() {
   printf '%s omarkable-power: %s\n' "$(date '+%F %T')" "$*" >> "$d/power.log" 2>/dev/null || true
 }
 
-# End the session; the grid first leaves the lock screen artwork on the panel when asked (e-ink keeps
+# End the session; the grid first leaves a blank white page on the panel when asked (e-ink keeps
 # the last frame while the tablet is off).
 leave() { # [goodbye]
   if [ "${1:-}" = goodbye ] && omarkable-grid goodbye 2>/dev/null; then

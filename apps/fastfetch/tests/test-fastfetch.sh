@@ -95,6 +95,8 @@ EOF
   # with his X address, then his work and his app as typeable addresses (e-ink cannot click), each line
   # centered in the boxes' width and no wider than it; the About window is tall enough for every row.
   rows=$(sed -n 's/.*--window-size-chars=[0-9]*x\([0-9]*\).*/\1/p' "$HERE/bin/omarkable-about")
+  crow=$(sed -n 's/.* \([0-9][0-9]*\) rows hold every row.*/\1/p' "$HERE/bin/omarkable-about")
+  eq "the About window's comment names the rows it opens with" "${crow:-none}" "${rows:-0}"
   if python3 - "$HERE/config/config.jsonc" "${rows:-0}" <<'EOF'
 import json, sys
 text = "".join(l for l in open(sys.argv[1], encoding="utf-8") if not l.lstrip().startswith("//"))

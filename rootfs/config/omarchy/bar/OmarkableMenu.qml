@@ -12,6 +12,11 @@
 // A click, not a press, opens the menu, and a second click within 600 ms is ignored: a finger that
 // bounces on the glass gives two, and the second closed the menu again at once. TouchBar.qml keeps
 // upstream's drag-to-edit area from swallowing the click.
+//
+// The on-screen keyboard waits for a tap on the menu's search line (omarkable-gestures): opening
+// the menu writes the time to $XDG_RUNTIME_DIR/omarkable-menu.opened first, and the search line's
+// cursor rectangle (Qt.inputMethod's, in the menu's full-screen window, so screen logical pixels)
+// goes to omarkable-menu.field whenever it changes.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -86,7 +91,31 @@ Item {
     fillMode: Image.PreserveAspectFit
   }
 
+  readonly property string runDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+  FileView {
+    id: menuMark
+    path: root.runDir + "/omarkable-menu.opened"
+    blockLoading: false
+    blockWrites: true
+    atomicWrites: true
+    printErrors: false
+  }
+  FileView {
+    id: menuLine
+    path: root.runDir + "/omarkable-menu.field"
+    atomicWrites: true
+    printErrors: false
+  }
+  Connections {
+    target: Qt.inputMethod
+    function onCursorRectangleChanged() {
+      var r = Qt.inputMethod.cursorRectangle
+      if (r.height > 0) menuLine.setText(Math.round(r.x) + "," + Math.round(r.y) + "," + Math.round(r.width) + "," + Math.round(r.height) + "\n")
+    }
+  }
+
   function openMenu() {
+    menuMark.setText(String(Date.now()) + "\n")   // before the menu takes the focus
     var payload = JSON.stringify({ menu: "root" })
     if (root.bar && root.bar.shell && typeof root.bar.shell.toggle === "function" && root.bar.shell.toggle("omarchy.menu", payload))
       return

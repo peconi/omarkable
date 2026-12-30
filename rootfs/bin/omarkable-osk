@@ -4,17 +4,38 @@
 #
 #   omarkable-osk [toggle]   show it, or hide it when it is shown (starts it first when needed)
 #   omarkable-osk show|hide  show or hide it
+#   omarkable-osk state      print shown or hidden
 #   omarkable-osk start      start it hidden
-case ${1:-} in -h | --help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
-kb=wvkbd-mobintl
+#
+# Whether it shows is kept in $XDG_RUNTIME_DIR/omarkable-osk.state (shown or hidden): a toggle is an
+# explicit show or hide, and the bar draws the keyboard's dismiss button (an X just above its top
+# right corner, rootfs/config/omarchy/bar/OskDismiss.qml) exactly while it shows.
+# OMK_OSK_BIN names the keyboard program (tests); default wvkbd-mobintl.
+# wvkbd draws fully opaque (--alpha, --bg-alpha 255) and without its key-press popup (--no-popup):
+# the popup is a full-width surface over the keyboard's top row height above it, where a pressed key's
+# preview shows in the press color; on e-ink it read as a gray band across the X's row and left a
+# dark blob beside the X.
+case ${1:-} in -h | --help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+kb=${OMK_OSK_BIN:-wvkbd-mobintl}
+state=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarkable-osk.state
 command -v "$kb" >/dev/null 2>&1 || exit 0
+put() { printf '%s\n' "$1" > "$state.$$" && mv -f "$state.$$" "$state"; }  # one temp name per call
+shown() { [[ $(cat "$state" 2>/dev/null) == shown ]] && pgrep -x "$kb" >/dev/null; }
+show() {
+  pgrep -x "$kb" >/dev/null || { setsid -f "$0" start; sleep 1; }
+  pkill -USR2 -x "$kb" && put shown
+}
+hide() { pkill -USR1 -x "$kb"; put hidden; }
 case "${1:-toggle}" in
   start)
     pgrep -x "$kb" >/dev/null && exit 0
+    put hidden
     exec "$kb" --hidden -L 420 -H 560 --fn "DejaVu Sans 22" \
       --bg ffffff --fg ffffff --fg-sp eeeeee --press 000000 --press-sp 000000 \
-      --text 000000 --text-sp 000000 >/dev/null 2>&1 ;;
-  show) pkill -USR2 -x "$kb" ;;
-  hide) pkill -USR1 -x "$kb" ;;
-  toggle) pgrep -x "$kb" >/dev/null || { setsid -f "$0" start; sleep 1; }; pkill -RTMIN -x "$kb" ;;
+      --text 000000 --text-sp 000000 --alpha 255 --bg-alpha 255 --no-popup >/dev/null 2>&1 ;;
+  show) show ;;
+  hide) hide ;;
+  state) if shown; then echo shown; else echo hidden; fi ;;
+  toggle) if shown; then hide; else show; fi ;;
+  *) echo "omarkable-osk: unknown command: $1" >&2; exit 2 ;;
 esac

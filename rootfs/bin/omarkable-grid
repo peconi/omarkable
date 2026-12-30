@@ -17,8 +17,8 @@
   omarkable-grid wifi         Settings, opened on the Network tab
   omarkable-grid bluetooth    Settings, opened on the Bluetooth tab
   omarkable-grid power        Settings, opened on the Display & power tab (the battery status item)
-  omarkable-grid goodbye      the lock screen artwork, then the session ends (power off)
-  omarkable-grid sleep        the sleep screen (the lock screen artwork) until `omarkable-grid wake`
+  omarkable-grid goodbye      a blank white page, the front light off, then the session ends (power off)
+  omarkable-grid sleep        the sleep screen (the mark with "Sleeping") until `omarkable-grid wake`
                               (omarkable-display shows it before the tablet suspends)
   omarkable-grid palm auto|on omarkable-display's palm rejection changed outside Settings (the
                               reMarkable key, the command line): an open Settings page on General
@@ -52,6 +52,62 @@ import time
 RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 PIDF = os.path.join(RUN, "omarkable-grid.pid")
 SOCK = os.path.join(RUN, "omarkable-grid.sock")
+
+
+def artwork_role(mode, portrait):
+    """The brand role the full-screen artwork shows (omarkable-brand file ROLE): the sleep screen, the mark
+    with "Sleeping" hand-lettered under it, while the tablet sleeps; None for goodbye (power off), a blank
+    white page: a tablet that is off shows nothing (the owner, 2026-12-29: "If shut down, system should be
+    blank")."""
+    if mode == "sleep":
+        return "sleep_portrait" if portrait else "sleep_landscape"
+    return None
+
+
+def takes_keyboard(mode):
+    """Whether the grid's surface takes the keyboard in MODE. The artwork (sleep, goodbye) never does: the
+    PIN lock sits under the sleep screen, and its watcher sends Escape to a layer surface that holds the
+    keyboard, which closed the sleep screen two seconds into the sleep; keys then reach the lock."""
+    return mode not in ("sleep", "goodbye")
+
+
+def write_field_mark(path, ms, rect=None):
+    """omarkable-gestures' mark for the Apps search line, which takes the focus by itself as the grid
+    opens: the wall-clock ms written just before it does, and its rectangle once laid out ("MS" or
+    "MS X,Y,W,H", logical output pixels). The on-screen keyboard then waits for a tap on that line;
+    the Folio still types into it at once."""
+    line = "%d" % ms if not rect else "%d %d,%d,%d,%d" % ((ms,) + tuple(int(v) for v in rect))
+    tmp = "%s.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            f.write(line + "\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def widget_rect(widget, top):
+    """WIDGET's (x, y, width, height) inside TOP, or None before it is laid out. PyGObject's Gtk 3
+    override of translate_coordinates returns (x, y) or None; the bare call returns (ok, x, y)."""
+    try:
+        r = widget.translate_coordinates(top, 0, 0)
+        a = widget.get_allocation()
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not r:
+        return None
+    if len(r) == 3:
+        if not r[0]:
+            return None
+        r = r[1:]
+    if len(r) != 2 or a.width <= 1 or a.height <= 1:
+        return None
+    return (r[0], r[1], a.width, a.height)
 
 
 def cli_page(args):
@@ -146,11 +202,15 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E40
 
 STATE_CONF = "/var/lib/omarkable/state/session.conf"
 FL = "/sys/class/backlight/rm_frontlight"
+GOODBYE_REFRESH_MS = 700   # power off: the blank page first, then one full refresh cleans what it left
+GOODBYE_EXIT_MS = 4000     # ... and sway goes once that refresh's flash is over (about 2 s)
 HOME = os.environ.get("HOME", "/home/omk")
 OMARCHY_CHECK = os.path.join(HOME, ".local/state/omarkable/omarchy-check.json")  # Settings > Update's last Omarchy check
 # Kept while the grid is on screen: omarkable-gestures then leaves the right edge to the scroll
 # column (no wheel steps of its own, no workspace swipes under the grid).
 GRID_SHOWN = os.path.join(RUN, "omarkable-grid.shown")
+# The Apps search line's focus mark for omarkable-gestures (write_field_mark).
+FIELD_MARK = os.path.join(RUN, "omarkable-grid.field")
 
 # The scroll column of every scrolled page (the app grid, Settings): one narrow column
 # directly under the page's close button, Up at its top, the scroll bar, Down at its bottom, so the
@@ -664,6 +724,9 @@ entry selection { background-color: #000000; color: #ffffff; }
 .rowlabel { font-size: 17px; font-weight: 800; }
 .section { font-size: 21px; font-weight: 800; border-bottom: 2px solid #000000; margin-top: 6px; padding-bottom: 4px; }
 .seg { font-size: 16px; min-height: 50px; padding: 0 20px; border: 2px solid #000000; margin-right: 10px; }
+.card { border: 3px solid #000000; padding: 18px 22px; background-color: #ffffff; }
+.cardtitle { font-size: 21px; font-weight: 800; }
+.cardbody { font-size: 17px; }
 .tab { padding: 0 14px; }
 .big { font-size: 22px; }
 .passkey { font-size: 44px; font-weight: 800; }
@@ -712,6 +775,55 @@ def read_conf():
     return v
 
 
+# Settings > Display & power > Graphics acceleration: the row's note and the confirm card. The
+# numbers are docs/hardware.md section 2.3 (2026-12-25, the same boot, sway on GLES2 against pixman):
+# a key typed into foot 78.9 ms against 30.6 to 30.8 ms to the screen, sway's CPU per key +44 %, the
+# power while typing +12 %.
+GPU_NOTE = ("Off (the default): omarkable's usual kernel and software rendering. On: the same kernel with the GPU "
+            "driver switched on and the screen drawn by the GPU, after a restart. Measured here, the GPU made typing "
+            "slower and used more power; Off goes back the same way.")
+GPU_CITE = "Measured on this tablet: docs/hardware.md, section 2.3."
+
+
+def gpu_card_text(want, phase, reason=""):
+    """title, body, cite, status and buttons [(label, keep|go)] of the Graphics acceleration card."""
+    if want == "on":
+        t = {"title": "Turn on the GPU?",
+             "body": "On restarts the tablet with the GPU driver switched on and draws the screen with the GPU. "
+                     "The chip has a GPU, but on this e-ink panel it is slower than software rendering: typing takes "
+                     "about 79 ms to reach the screen instead of 31 ms, and it uses 44 % more CPU and 12 % more power. "
+                     "That is why omarkable uses software rendering by default, and you probably do not want this. "
+                     "It needs a restart; if the GPU kernel does not start, the tablet goes back to the reMarkable OS "
+                     "by itself.",
+             "cite": GPU_CITE, "buttons": [("Keep software rendering", "keep"), ("Turn on and restart", "go")]}
+    else:
+        t = {"title": "Turn off the GPU?",
+             "body": "omarkable goes back to its usual kernel and software rendering, the faster choice on this panel. "
+                     "It needs a restart; if the kernel does not start, the tablet goes back to the reMarkable OS by "
+                     "itself.",
+             "cite": "", "buttons": [("Keep the GPU on", "keep"), ("Turn off and restart", "go")]}
+    t["status"] = ""
+    if phase == "checking":
+        t["status"] = "Checking that the switch can go ahead..."
+    elif phase == "switching":
+        t["status"] = "Switching the kernel. The tablet restarts by itself in a moment; do not turn it off."
+        t["buttons"] = []
+    elif phase in ("blocked", "failed"):
+        t["status"] = ("Not possible right now: " if phase == "blocked" else "") + (reason or "nothing was changed.")
+        t["buttons"] = [("OK", "keep")]
+    return t
+
+
+def gpu_answer(out, err):
+    """(ok, reason) from omarkable-gpu check/switch's JSON line (through the root helper)."""
+    try:
+        j = json.loads((out or "").strip().splitlines()[-1])
+        return bool(j.get("ok")), str(j.get("reason") or "")
+    except (ValueError, IndexError, AttributeError):
+        last = ((err or "").strip().splitlines() or ["the check did not answer"])[-1]
+        return False, "nothing was changed (%s)." % last.replace("omarkable-settings-root: ", "")
+
+
 def run_bg(argv, done=None, stdin=None, timeout=60):
     """Run argv off the GTK thread; done(rc, stdout, stderr) back on it."""
     def work():
@@ -725,14 +837,24 @@ def run_bg(argv, done=None, stdin=None, timeout=60):
     threading.Thread(target=work, daemon=True).start()
 
 
+def light_off(fl=None):
+    """The front light off (power off). The session user may write it (group frontlight)."""
+    try:
+        with open(os.path.join(fl or FL, "brightness"), "w") as f:
+            f.write("0\n")
+        return True
+    except OSError:
+        return False
+
+
 def spawn(argv):
     """Start a program detached from the grid (it stays in the session)."""
     subprocess.Popen(argv, cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def root(*args, stdin=None, done=None):
-    run_bg(["sudo", "-n", "/usr/local/bin/omarkable-settings-root", *args], done=done, stdin=stdin)
+def root(*args, stdin=None, done=None, timeout=60):
+    run_bg(["sudo", "-n", "/usr/local/bin/omarkable-settings-root", *args], done=done, stdin=stdin, timeout=timeout)
 
 
 class App:
@@ -822,11 +944,10 @@ class Grid:
         GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.OVERLAY)
         for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
             GtkLayerShell.set_anchor(self.win, e, True)
-        GtkLayerShell.set_exclusive_zone(self.win, -1)
-        try:
-            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
-        except AttributeError:
-            GtkLayerShell.set_keyboard_interactivity(self.win, True)
+        self.zone = None
+        self.keys = None
+        self.fit_layer(mode)
+        self.fit_keys(mode)
         self.win.connect("key-press-event", self.on_key)
         self.win.connect("destroy", lambda *_: Gtk.main_quit())
         self.page = None
@@ -841,6 +962,29 @@ class Grid:
         self.show(mode)
         self.win.show_all()
         self.shown(True)
+
+    def fit_layer(self, mode):
+        """Settings leaves the status bar on screen and usable; the app grid and the full-screen
+        artwork (sleep, goodbye) cover the whole output. Exclusive zone 0 asks sway to keep the
+        surface out of other surfaces' exclusive zones (it arranges those first), so Settings starts
+        under the bar's own zone in every orientation and Interface size, with no height of ours to
+        keep in step; -1 is the whole output, bar included."""
+        z = 0 if mode == "settings" else -1
+        if self.zone != z:
+            self.zone = z
+            GtkLayerShell.set_exclusive_zone(self.win, z)
+
+    def fit_keys(self, mode):
+        """The keyboard for the pages, none for the artwork (takes_keyboard)."""
+        want = takes_keyboard(mode)
+        if self.keys == want:
+            return
+        self.keys = want
+        try:
+            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.EXCLUSIVE if want
+                                            else GtkLayerShell.KeyboardMode.NONE)
+        except AttributeError:
+            GtkLayerShell.set_keyboard_interactivity(self.win, want)
 
     def shown(self, up):
         """On screen or not; GRID_SHOWN tells omarkable-gestures (it leaves the right edge alone)."""
@@ -895,6 +1039,8 @@ class Grid:
             return True
         self.conf = read_conf()
         self.confirm = None
+        if not self.visible:
+            self.gpu_ask = None
         self.show(msg)
         if not self.visible:
             self.win.show_all()
@@ -928,6 +1074,8 @@ class Grid:
         elif mode in dict(PAGE_TABS):  # the other tabs by name: usb, general, update (`settings update`)
             self.settings_tab, mode = dict(PAGE_TABS)[mode], "settings"
         self.mode = mode
+        self.fit_layer(mode)
+        self.fit_keys(mode)
         self.wifi_prompt = None
         theme_css()
         if not self.resident:
@@ -947,7 +1095,7 @@ class Grid:
             self.page, self.apps_cache = self.apps_cache, None
             self.win.add(self.page)
             self.entry.set_text("")
-            GLib.idle_add(lambda: (self.entry.grab_focus_without_selecting(), False)[1])
+            self.focus_search()
             return
         self.page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.page.get_style_context().add_class("omk")
@@ -1031,6 +1179,7 @@ class Grid:
             self.win.hide()
             self.shown(False)
             self.confirm = None
+            self.gpu_ask = None
             self.status = None
             if self.page is not None and self.page is not self.apps_cache:
                 self.win.remove(self.page)
@@ -1197,6 +1346,8 @@ class Grid:
         return None
 
     def on_key(self, _w, ev):
+        if not takes_keyboard(getattr(self, "mode", "")):
+            return True   # the sleep screen and goodbye stay until the wake or the power off
         if ev.keyval in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down, Gdk.KEY_KP_Page_Up, Gdk.KEY_KP_Page_Down):
             adj = self.page_adjustment()
             if adj is not None:
@@ -1224,6 +1375,7 @@ class Grid:
         self.entry.set_placeholder_text("Type to search")
         self.entry.set_width_chars(22)
         self.entry.connect("changed", lambda *_: self.flow.invalidate_filter())
+        self.entry.connect("size-allocate", self.mark_search)
         h.pack_end(self.entry, False, False, 24)
         self.apps = list_apps()
         self.flow = Gtk.FlowBox()
@@ -1281,7 +1433,25 @@ class Grid:
         sw.set_margin_bottom(20)
         self.page.pack_start(self.scrolled(sw), True, True, 0)
         if focus:
-            GLib.idle_add(lambda: (self.entry.grab_focus_without_selecting(), False)[1])
+            self.focus_search()
+
+    def focus_search(self):
+        """The search line takes the focus (a Folio types into it at once); FIELD_MARK first, so the
+        on-screen keyboard waits for a tap on the line, then the line's rectangle (mark_search)."""
+        self.field_ms = time.time() * 1000
+        write_field_mark(FIELD_MARK, self.field_ms)
+        entry = self.entry
+        GLib.idle_add(lambda: (entry.grab_focus_without_selecting(), self.mark_search(), False)[2])
+
+    def mark_search(self, *_):
+        """The search line's rectangle in output pixels beside its mark (the apps page fills the
+        output), again whenever it moves (a rotation, the Interface size)."""
+        ms, entry = getattr(self, "field_ms", None), getattr(self, "entry", None)
+        if ms is None or entry is None or getattr(self, "mode", "") != "apps":
+            return
+        rect = widget_rect(entry, self.win)
+        if rect:
+            write_field_mark(FIELD_MARK, ms, rect)
 
     def match(self, a):
         q = self.entry.get_text().strip().lower() if self.mode == "apps" else ""
@@ -1411,6 +1581,7 @@ class Grid:
         self.page.pack_start(self.scrolled(sw), True, True, 0)
 
     def settings_switch(self, tab):
+        self.gpu_ask = None
         self.settings_tab = tab
         self.color_apps_edit = False
         self.show("settings")
@@ -1552,24 +1723,113 @@ class Grid:
         if "gpu" not in rows:
             return
         # Graphics acceleration (full mode): the GPU is switched on by a kernel's device trees, so a
-        # change is a kernel switch plus a restart, confirmed by typing in a terminal (omarkable-gpu).
+        # change is a kernel switch plus a restart. A tap opens a confirm card under the row (the
+        # measured numbers, docs/hardware.md section 2.3); its Turn on/off button runs omarkable-gpu's
+        # switch through the root helper: the kernel's dry run, then exactly that plan, with its one
+        # armed attempt and fallback. No terminal, no plan id or typed phrase on the screen.
         try:
             g = json.loads(subprocess.run(["omarkable-gpu", "status", "--json"], capture_output=True, text=True,
                                           timeout=10).stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
             g = {}
         gst = g.get("state", "unavailable")
+        missing = g.get("gpu_kernel") == "missing" and gst == "off"
         if gst in ("on", "off"):
-            gpu = [self.button(lab, lambda _b, v=v: v != gst and self.tool(
-                ["foot", "--app-id=org.omarchy.terminal", "-e", "omarkable-gpu", v]), "seg", on=(v == gst))
+            gpu = [self.button(lab, lambda _b, v=v: self.gpu_tap(v, gst), "seg", on=(v == gst))
                    for v, lab in (("off", "Off"), ("on", "On"))]
-            gnote = "Switching changes the kernel and restarts the tablet; type KERNEL root_b to confirm"
+            if missing:
+                gpu[1].set_sensitive(False)
+            gnote = GPU_NOTE
+            if missing:
+                gnote += " " + (g.get("gpu_kernel_reason") or "This release has no GPU kernel.")
         else:
             gpu = [self.button("Full mode with omarkable's kernel only", lambda *_: None, "seg")]
             gpu[0].set_sensitive(False)
             gnote = ""
         self.row(box, "Graphics acceleration", gpu)
         self.row(box, "", [], note=note(gnote))
+        a = getattr(self, "gpu_ask", None)
+        if a and gst in ("on", "off") and a["want"] != gst:
+            self.gpu_card(box, a)
+
+    def gpu_card(self, box, a):
+        """The confirm card for a Graphics acceleration switch (gpu_ask: want, phase, reason)."""
+        t = gpu_card_text(a["want"], a["phase"], a.get("reason", ""))
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("card")
+        card.set_margin_start(230)  # under the buttons, not the row names
+        card.set_margin_top(8)
+        for text, cls in ((t["title"], "cardtitle"), (t["body"], "cardbody"), (t["cite"], "note"), (t["status"], "cardbody")):
+            if not text:
+                continue
+            lab = Gtk.Label(label=text, xalign=0)
+            lab.set_line_wrap(True)
+            if cls:
+                lab.get_style_context().add_class(cls)
+            card.pack_start(lab, False, False, 0)
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.gpu_keep = None
+        for label, what in t["buttons"]:
+            b = self.button(label, lambda _b, w=what: self.gpu_go() if w == "go" else self.gpu_cancel(), "seg")
+            if what == "go" and a["phase"] != "ready":
+                b.set_sensitive(False)  # checking: the dry run has not answered yet
+            if what == "keep":
+                self.gpu_keep = b
+            line.pack_start(b, False, False, 0)
+        if t["buttons"]:
+            card.pack_start(line, False, False, 0)
+        box.pack_start(card, False, False, 0)
+
+    def gpu_tap(self, v, gst):
+        if v == gst:
+            return
+        self.gpu_ask = {"want": v, "phase": "checking", "reason": ""}
+        self.gpu_refresh(focus=True)
+
+        def done(rc, out, err):
+            a = getattr(self, "gpu_ask", None)
+            if not a or a["want"] != v or a["phase"] != "checking":
+                return
+            ok, reason = gpu_answer(out, err)
+            a["phase"], a["reason"] = ("ready", "") if ok else ("blocked", reason)
+            self.gpu_refresh(focus=ok)
+        root("gpu", "check", v, done=done, timeout=120)
+
+    def gpu_go(self):
+        a = getattr(self, "gpu_ask", None)
+        if not a or a["phase"] != "ready":
+            return
+        a["phase"] = "switching"
+        self.gpu_refresh()
+
+        def done(rc, out, err):
+            ok, reason = gpu_answer(out, err)
+            if ok:
+                return  # the restart is under way; the card keeps saying so
+            a["phase"], a["reason"] = "failed", reason
+            self.gpu_refresh()
+        root("gpu", "switch", a["want"], done=done, timeout=900)
+
+    def gpu_cancel(self):
+        self.gpu_ask = None
+        if self.visible and self.mode == "settings":
+            self.show("settings")
+
+    def gpu_refresh(self, focus=False):
+        """Build the page again with the card (the scroll position is kept), then bring the card into
+        view; focus on the Keep button, the default choice."""
+        if not (self.visible and self.mode == "settings" and getattr(self, "settings_tab", "") == "display"):
+            return
+        self.show("settings")
+
+        def later():
+            adj = self.page_adjustment()
+            if adj is not None:
+                self.scroll_to(adj, adj.get_upper() - adj.get_page_size())
+            if focus and getattr(self, "gpu_keep", None) is not None:
+                self.gpu_keep.grab_focus()
+            return False
+        GLib.timeout_add(150, later)
 
     def build_general(self, box):
         styles = []
@@ -2388,23 +2648,32 @@ class Grid:
         return False
 
     def goodbye(self):
-        """Leave the lock screen artwork on the panel (e-ink keeps it), then end the session."""
-        # The exit is armed first, so nothing below can leave the session hanging on a blank page.
-        GLib.timeout_add(2500, lambda: (subprocess.run(["swaymsg", "exit"], capture_output=True), False)[1])
+        """Power off: a blank white page with the front light off, cleaned by one full refresh, then the
+        session ends (e-ink keeps the white page while the tablet is off: the owner, 2026-12-29, "If shut
+        down, system should be blank")."""
+        # The exit is armed first, so nothing below can leave the session hanging. 4 s: the page (about
+        # 0.5 s), then the full refresh's flash (about 2 s) must be on the panel before sway goes.
+        GLib.timeout_add(GOODBYE_EXIT_MS, lambda: (subprocess.run(["swaymsg", "exit"], capture_output=True), False)[1])
+        self.mode = "goodbye"
         self.artwork()
+        light_off()
+        GLib.timeout_add(GOODBYE_REFRESH_MS, lambda: (spawn(["omarkable-refresh"]), False)[1])
 
     def artwork(self):
-        """The lock screen artwork for the output's orientation, full screen (goodbye and sleep)."""
+        """Full screen for the output's orientation: the sleep screen (sleep), a blank white page (goodbye)."""
+        self.fit_layer("artwork")
+        self.fit_keys(self.mode)
         self.win.remove(self.page)
-        role = "lockscreen_landscape"
+        portrait = False
         try:
             geo = Gdk.Display.get_default().get_monitor(0).get_geometry()
-            if geo.width < geo.height:
-                role = "lockscreen_portrait"
+            portrait = geo.width < geo.height
         except (AttributeError, TypeError):
             pass
+        role, p = artwork_role(self.mode, portrait), ""
         try:
-            p = subprocess.run(["omarkable-brand", "file", role], capture_output=True, text=True, timeout=5).stdout.strip()
+            if role:
+                p = subprocess.run(["omarkable-brand", "file", role], capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             p = ""
         # The 2160x1620 artwork pixel for pixel on the scale-2 output: CSS -gtk-scaled() takes the
@@ -2413,6 +2682,10 @@ class Grid:
         # cover: at Interface size Compact or Medium the output is wider than 1080 logical px, and the
         # artwork still fills it (at scale 2 cover is its own size, so nothing is resampled there).
         self.page = Gtk.Box()
+        css = Gtk.CssProvider()
+        css.load_from_data(b".goodbye { background-color: #ffffff; background-image: none; }")
+        self.page.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.page.get_style_context().add_class("goodbye")
         if p and re.fullmatch(r"[A-Za-z0-9_./@-]+", p):
             css = Gtk.CssProvider()
             css.load_from_data((".goodbye { background-color: #ffffff; background-image: -gtk-scaled(url('%s'), url('%s'));"

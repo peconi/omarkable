@@ -2,6 +2,25 @@
 
 How to test new versions of omarkable on your own Paper Pro without losing your own setup each time. The dev loop itself (`tools/dev.sh tablet`, `device/omk-sync.sh`) is in [AGENTS.md](../AGENTS.md) ("Dev loop on a real tablet").
 
+## Deploying over Wi-Fi (the dev loop off the cable)
+
+`device/omk-sync.sh` reaches the tablet with plain `ssh` (by default the USB address `10.11.99.1`, or the alias in `--host` / `$OMK_SYNC_HOST`, usually `omk-full`). When the tablet is off the cable, give the route for that one command; never put an ssh wrapper on PATH, which leaks into the shell and reroutes every other ssh there.
+
+| Option | Env (one command) | What every ssh call of the run gets |
+| --- | --- | --- |
+| `--wifi` | | `--ssh-config` from `git config omarkable.sshConfig`, `--hostname omarkable.local`, `--host omk-full`, each only where not given; with no config set it is refused (exit 2) |
+| `--ssh-config FILE` | `OMK_SYNC_SSH_CONFIG=FILE` | `ssh -F FILE`; a FILE that is not there is refused (exit 2) before any ssh runs |
+| `--hostname NAME` | `OMK_SYNC_HOSTNAME=NAME` | `ssh -o HostName=NAME` (the tablet's mDNS name or its Wi-Fi address) |
+
+```sh
+git config omarkable.sshConfig /path/to/the/private/ssh/hosts.conf   # once per clone (worktrees share it)
+device/omk-sync.sh --wifi --dry-run     # read the changed: list
+device/omk-sync.sh --wifi
+tools/dev.sh tablet --wifi              # passes it on to both runs
+```
+
+The setting lives in the clone's `.git/config`, outside the tree, and only `--wifi` reads it: a run without it is unchanged. The alias stays `omk-full`: only its address changes, so its `HostKeyAlias omk-full`, its own known_hosts file and `StrictHostKeyChecking yes` still apply, and any other device that answers at that name (or at `10.11.99.1`) is refused. Every ssh call goes through one function (`rssh`): the mode check, the tree push, the apply and, in light mode, the reMarkable-side refresh and the session restart. Tested by `bash tests/host/run.sh omk_sync_route` (a fake ssh records each call's arguments).
+
 ## Keep your pairings between test installs
 
 `tools/dev/devstate.sh` is a developer tool, not a product feature. A release test starts from a clean install and stays clean: nothing is ever restored unless you ask. While you develop, it keeps your own Bluetooth pairings, Wi-Fi networks, reMarkable cloud pairing, files and (optionally) session settings on your computer, so a reinstall does not mean pairing and adding everything again. It works with full mode. VERIFIED on a Paper Pro in full mode on 2026-12-28: a save converted from a backup and a `restore --dry-run` against the tablet (host tests: `bash tests/host/test-devstate.sh`). Restored onto a fresh public v1.0.3 install on 2026-12-28 (2 pairings, rmsync, Documents, KOReader, settings: refresh Calm, bar Solid, color on the wallpaper) in 48 s with no step by hand; that tablet had no drive yet, so its Drive files went into a plain folder, which the restore now refuses.

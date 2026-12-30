@@ -44,8 +44,10 @@ refuses an address that is not a GitHub no-reply address.
    (the tag is made on GitHub, no second push). Edit the notes afterwards with `gh release edit` when
    they need more than the changelog.
    When the push went through but the release failed (gh not signed in, GitHub down), the script
-   prints the `gh release create` command to run by hand, and every later run refuses with that
-   command instead of "nothing to publish" until the tag exists on the public repository.
+   keeps the release notes in the checkout's git folder (`.git/publish-<remote>-<tag>.notes`, never
+   in the tree) and prints the exact `gh release create` command to run by hand, title and notes
+   file included, ready to paste. Every later run refuses with that command instead of "nothing to
+   publish" until the tag exists on the public repository; then the kept notes are deleted.
 4. Rebuild and redeploy the website (omarkable.org) after the release, so its hero names the new version.
 
 The same source, changelog and public `main` always give the same commit id, so the dry run names the

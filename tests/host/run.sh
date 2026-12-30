@@ -1337,6 +1337,117 @@ EOS
   finish_case
 }
 
+# The dev loop's route options (device/omk-sync.sh --wifi, --ssh-config, --hostname and their env
+# forms). A fake ssh records each call's whole argv (one line per call, fields ending in '|'):
+# without them nothing changes; with them every call (mode check, push, apply, and in light mode the
+# reMarkable-side refresh and the session restart) carries -F FILE and -o HostName=NAME, the
+# destination stays the alias (omk-full, so its HostKeyAlias and StrictHostKeyChecking yes still
+# refuse another device), and a config file that is not there is refused before any ssh runs.
+t_omk_sync_route() {
+  local d=$WORK/omk-sync-route stub out rc n line r
+  CASE=omk-sync-route FLAVOR=dev BASHV=bash RUN=0 CHECK_FAILED=0
+  rm -rf "$d"; mkdir -p "$d/stub" "$d/tmp"
+  stub=$d/stub
+  : >"$d/hosts.conf"
+  cat >"$stub/ssh" <<EOS
+#!/bin/sh
+for a in "\$@"; do printf '%s|' "\$a"; done | tr '\n' ' ' >>"$d/ssh.log"
+echo >>"$d/ssh.log"
+for a in "\$@"; do cmd=\$a; done
+case "\$cmd" in
+  *boot-ok*setup-chroot.sh*) echo "\${FAKE_MODE:-full}" ;;
+  *"tar --no-same-owner -xzf -"*) cat >/dev/null ;;
+  *omk-apply.sh*) echo "restart: \${FAKE_NEED:-none}" ;;
+  *omk-light-refresh.sh*) : ;;
+  *"omarkable status"*) echo "session: active" ;;
+  *"omarkable stop"*) : ;;
+  *) echo "fake ssh: unexpected command: \$cmd" >&2; exit 97 ;;
+esac
+EOS
+  chmod 755 "$stub/ssh"
+  # sync ARGS...: one run with the fake ssh; sets rc, out and a fresh ssh.log
+  sync_() {
+    RUN=$((RUN + 1)); out=$d/out.$RUN; : >"$d/ssh.log"
+    env -u OMK_SYNC_SSH_CONFIG -u OMK_SYNC_HOSTNAME -u OMK_SYNC_HOST PATH="$stub:$PATH" TMPDIR="$d/tmp" "$@" >"$out" 2>&1
+    rc=$?
+  }
+  # every_ WHAT PATTERN: each recorded call matches the shell PATTERN (at least 3 calls)
+  every_() {
+    n=0
+    while IFS= read -r line; do
+      n=$((n + 1))
+      # shellcheck disable=SC2254
+      case $line in $2) ;; *) bad "run $RUN: call $n lacks $1: $line" ;; esac
+    done <"$d/ssh.log"
+    [ "$n" -ge 3 ] || bad "run $RUN: only $n ssh call(s) recorded ($out)"
+  }
+
+  # 1. default: unchanged (no -F, no HostName, the given destination)
+  sync_ bash "$REPO/device/omk-sync.sh" --host fake-full --restart none
+  [ "$rc" = 0 ] || bad "default run exited $rc ($out)"
+  every_ "the plain options" "-o|BatchMode=yes|-o|ConnectTimeout=6|-o|ServerAliveInterval=10|fake-full|*"
+  if grep -qE -- '(^|\|)-F\||HostName=' "$d/ssh.log"; then bad "the default run added a route option"; fi
+
+  # 2. --wifi: -F (OMK_SYNC_SSH_CONFIG here; git config omarkable.sshConfig by default, case 6) and
+  # HostName=omarkable.local on every call, the destination the omk-full alias; full mode, oldest bash
+  for b in bash /bin/bash; do
+    command -v "$b" >/dev/null 2>&1 || continue
+    sync_ env OMK_SYNC_SSH_CONFIG="$d/hosts.conf" "$b" "$REPO/device/omk-sync.sh" --wifi --restart none
+    [ "$rc" = 0 ] || bad "--wifi ($b) exited $rc ($out)"
+    every_ "-F and HostName=omarkable.local and the alias omk-full" "*-F|$d/hosts.conf|*-o|HostName=omarkable.local|omk-full|*"
+  done
+
+  # 3. light mode with a session restart: the refresh and the restart calls carry the route too
+  sync_ env FAKE_MODE=light FAKE_NEED=session OMK_SYNC_SSH_CONFIG="$d/hosts.conf" bash "$REPO/device/omk-sync.sh" --wifi
+  [ "$rc" = 0 ] || bad "--wifi in light mode exited $rc ($out)"
+  every_ "-F and HostName=omarkable.local and the alias omk-full" "*-F|$d/hosts.conf|*-o|HostName=omarkable.local|omk-full|*"
+  grep -q 'omk-light-refresh' "$d/ssh.log" && grep -q 'omarkable stop' "$d/ssh.log" ||
+    bad "light-mode run did not reach the refresh and the restart ($out)"
+
+  # 4. --ssh-config and --hostname with an explicit --host; the same by env alone
+  sync_ bash "$REPO/device/omk-sync.sh" --ssh-config "$d/hosts.conf" --hostname 192.0.2.7 --host omk-full --restart none
+  [ "$rc" = 0 ] || bad "--ssh-config --hostname exited $rc ($out)"
+  every_ "-F and HostName=192.0.2.7" "*-F|$d/hosts.conf|*-o|HostName=192.0.2.7|omk-full|*"
+  sync_ env OMK_SYNC_SSH_CONFIG="$d/hosts.conf" OMK_SYNC_HOSTNAME=omk.example OMK_SYNC_HOST=omk-full bash "$REPO/device/omk-sync.sh" --restart none
+  [ "$rc" = 0 ] || bad "OMK_SYNC_SSH_CONFIG/OMK_SYNC_HOSTNAME exited $rc ($out)"
+  every_ "-F and HostName=omk.example" "*-F|$d/hosts.conf|*-o|HostName=omk.example|omk-full|*"
+
+  # 5. a config file that is not there is refused (exit 2) before any ssh call
+  for r in "--ssh-config $d/nope.conf --host omk-full" "--wifi"; do
+    # shellcheck disable=SC2086
+    sync_ env OMK_SYNC_SSH_CONFIG="$d/nope.conf" bash "$REPO/device/omk-sync.sh" $r --restart none
+    [ "$rc" = 2 ] || bad "missing config ($r) exited $rc, expected 2 ($out)"
+    [ -s "$d/ssh.log" ] && bad "missing config ($r): ssh ran anyway"
+    grep -q 'nope.conf' "$out" || bad "missing config ($r): the refusal does not name the file ($out)"
+  done
+  sync_ bash "$REPO/device/omk-sync.sh" --hostname 'bad host;x' --host omk-full --restart none
+  [ "$rc" = 2 ] && [ ! -s "$d/ssh.log" ] || bad "a bad --hostname was not refused (rc=$rc, $out)"
+
+  # 6. --wifi's own default: the clone's git config omarkable.sshConfig (outside the tree, never on
+  # PATH); refused when it is not set or names a file that is not there
+  mkdir -p "$d/r/repo/device"
+  cp "$REPO/device/omk-sync.sh" "$d/r/repo/device/"
+  git init -q "$d/r/repo"
+  sync_ bash "$d/r/repo/device/omk-sync.sh" --wifi
+  [ "$rc" = 2 ] && [ ! -s "$d/ssh.log" ] || bad "--wifi with no ssh config set was not refused (rc=$rc, $out)"
+  grep -q 'omarkable.sshConfig' "$out" || bad "--wifi refusal does not say how to set the config ($out)"
+  git -C "$d/r/repo" config omarkable.sshConfig "$d/r/gone.conf"
+  sync_ bash "$d/r/repo/device/omk-sync.sh" --wifi
+  [ "$rc" = 2 ] && [ ! -s "$d/ssh.log" ] && grep -q 'gone.conf' "$out" ||
+    bad "--wifi with omarkable.sshConfig naming a missing file was not refused (rc=$rc, $out)"
+  : >"$d/r/hosts.conf"
+  git -C "$d/r/repo" config omarkable.sshConfig "$d/r/hosts.conf"
+  sync_ env FAKE_MODE=none bash "$d/r/repo/device/omk-sync.sh" --wifi
+  [ "$rc" = 3 ] || bad "--wifi with omarkable.sshConfig: exit $rc, expected 3 from the fake 'none' ($out)"
+  line=$(head -n 1 "$d/ssh.log")
+  case $line in *"-F|$d/r/hosts.conf|"*"-o|HostName=omarkable.local|omk-full|"*) ;;
+    *) bad "--wifi did not use omarkable.sshConfig: $line" ;; esac
+  # ...and the default run of that clone stays unchanged (the setting is for --wifi only)
+  sync_ env FAKE_MODE=none bash "$d/r/repo/device/omk-sync.sh" --host fake-full
+  if grep -qE -- '(^|\|)-F\||HostName=' "$d/ssh.log"; then bad "omarkable.sshConfig leaked into a run without --wifi"; fi
+  finish_case
+}
+
 t_cli() {
   new_case cli
   inst "" --help
@@ -1588,6 +1699,7 @@ echo
 echo "== tablet-side scripts"
 want t_device_uninstall_light && t_device_uninstall_light
 want t_omk_sync && t_omk_sync
+want t_omk_sync_route && t_omk_sync_route
 
 echo
 echo "passed: $PASS, failed: $FAIL"

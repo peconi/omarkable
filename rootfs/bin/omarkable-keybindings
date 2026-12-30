@@ -55,7 +55,7 @@ GROUPS = [
         ("S+Ctrl+Up/Down", "Front light", "$mod+Ctrl+Up"),
         ("S+Ctrl+Alt+C", "Screenshot", "$mod+Ctrl+Alt+c"),
         ("S+Ctrl+W", "Next wallpaper", "$mod+Ctrl+w"),
-        ("Power button", "Lock (once a PIN is set)", "XF86PowerOff"),
+        ("Power button", "Lock; sleeps in full mode", "XF86PowerOff"),
     ]),
     ("Windows", [
         ("S+W", "Close", "$mod+w"),

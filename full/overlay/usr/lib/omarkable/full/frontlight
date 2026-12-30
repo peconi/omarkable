@@ -1,12 +1,13 @@
 #!/bin/sh
-# frontlight restore|save: the front light level across restarts in full mode
+# frontlight restore|save: the front light at the start and the end of full mode
 # (omarkable-frontlight.service: restore at start, save at shutdown).
-# The panel's front light driver starts at a level of its own (20 of 2047, under 1 %), and the
-# reMarkable OS keeps the user's level in its encrypted home, which full mode does not open.
-# So full mode keeps its own: saved at every shutdown and reboot to state/frontlight, restored at
-# every start. With nothing saved yet: OMK_FRONTLIGHT_DEFAULT percent from state/session.conf (40).
-# systemd-backlight@backlight:rm_frontlight is masked so the two never race (it also raises low
-# levels on restore, and "Off" chosen in Settings must stay off).
+# Every start begins with the front light OFF (the owner, 2026-12-29: "Whenever system starts up from
+# power off - always start with no backlight"): restore writes 0. The panel's driver starts at a level of
+# its own (20 of 2047, under 1 %), which would otherwise stay on. The user turns the light on from the bar
+# or the keys; a sleep keeps the level the user had (omarkable-display) and gives it back at the wake.
+# save, at every shutdown and reboot, keeps the last level in state/frontlight (for the record; nothing
+# reads it back at start any more) and then turns the light off, after the session drew its blank page.
+# systemd-backlight@backlight:rm_frontlight is masked so the two never race (it would put a level back).
 set -u
 DEV=${OMK_FRONTLIGHT_DEV:-/sys/class/backlight/rm_frontlight}
 STATE=${OMK_STATE_DIR:-/var/lib/omarkable/state}
@@ -21,26 +22,15 @@ wait_dev() {   # the driver may bind after this unit starts (udev coldplug): up 
 case "${1:-}" in
   restore)
     wait_dev || exit 0
-    max=$(cat "$DEV/max_brightness")
-    v=$(sed -n '1{s/[^0-9]//g;p;}' "$F" 2>/dev/null)
-    if [ -n "$v" ]; then
-      src="saved"
-    else
-      pct=$(sed -n 's/^[[:space:]]*OMK_FRONTLIGHT_DEFAULT=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$STATE/session.conf" 2>/dev/null | tail -n 1)
-      pct=${pct:-40}
-      [ "$pct" -le 100 ] || pct=100
-      v=$((max * pct / 100))
-      src="default $pct %"
-    fi
-    [ "$v" -le "$max" ] || v=$max
-    echo "$v" > "$DEV/brightness" || exit 1
-    echo "frontlight: restored $v of $max ($src)"
+    echo 0 > "$DEV/brightness" || exit 1
+    echo "frontlight: off at start (0 of $(cat "$DEV/max_brightness"))"
     ;;
   save)
     wait_dev || exit 0
     v=$(cat "$DEV/brightness") || exit 1
     mkdir -p "$STATE" && echo "$v" > "$F.new" && mv -f "$F.new" "$F" || exit 1
-    echo "frontlight: saved $v of $(cat "$DEV/max_brightness")"
+    echo 0 > "$DEV/brightness" || exit 1
+    echo "frontlight: saved $v of $(cat "$DEV/max_brightness"), then off"
     ;;
   *) echo "usage: $0 restore|save" >&2; exit 2 ;;
 esac

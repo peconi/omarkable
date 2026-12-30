@@ -43,7 +43,9 @@ case $1 in
     [ "${FAKE_U_FAIL:-0}" = 1 ] && exit 1
     f=${!#}; d=$(mktemp -d); tar -xf "$f" -C "$d" || exit 1
     mkdir -p "$FAKE_ROOT/usr/bin"; cp "$d/usr/bin/folio" "$FAKE_ROOT/usr/bin/folio"
-    echo "folio $(sed -n 's/^pkgver = //p' "$d/.PKGINFO")" > "$FAKE_DB"; rm -rf "$d" ;;
+    echo "folio $(sed -n 's/^pkgver = //p' "$d/.PKGINFO")" > "$FAKE_DB"; rm -rf "$d"
+    # the pacman hook, run inside this transaction as libalpm does (FAKE_HOOK: its command)
+    [ -z "${FAKE_HOOK:-}" ] || $FAKE_HOOK ;;
   *) exit 1 ;;
 esac
 EOF
@@ -199,6 +201,62 @@ fresh "" ""
 rm -f "$R/usr/bin/folio"
 run apply
 if [ "$RC" = 0 ] && [ "$(installs)" = 0 ] && [ "$(state state)" = none ]; then ok; else bad "folio not installed: exit 0, nothing"; fi
+
+# 7b. the signature is a bonus: upstream's package kept is enough (the pin's sha256 vouches for it, and
+# pacman takes a local package without one: LocalFileSigLevel = Optional)
+fresh 0.8.7-1 "$UP_BIN"
+cp "$T/pkgs/folio-0.8.7-1-aarch64.pkg.tar.zst" "$R/var/cache/pacman/pkg/"
+runc() { OUT=$(PATH="$T/bin:$PATH" OMK_FOLIO_PIN=$T/pin-cache.env OMK_FOLIO_ROOT=$R OMK_FOLIO_PACMAN=$T/bin/pacman OMK_FOLIO_VERCMP=$T/bin/vercmp bash "$TOOL" "$@" 2>&1); RC=$?; }
+runc apply
+if [ "$RC" = 0 ] && grep -qx 'folio 0.8.7-1.1' "$FAKE_DB"; then ok; else bad "no signature to keep (not cached, offline): patched anyway ($OUT)"; fi
+check "no signature: upstream's package kept" [ "$(sha "$R/var/lib/omarkable/folio-patch/orig/folio-0.8.7-1-aarch64.pkg.tar.zst")" = "$(sha "$T/pkgs/folio-0.8.7-1-aarch64.pkg.tar.zst")" ]
+check "no signature: logged" grep -q 'signature' "$R/var/log/omarkable-folio-patch.log"
+runc rollback
+if [ "$RC" = 0 ] && grep -qx 'folio 0.8.7-1' "$FAKE_DB"; then ok; else bad "no signature: rollback puts upstream's package back ($OUT)"; fi
+
+# 7c. one run at a time: apply waits for another run's lock (and gives up after OMK_FOLIO_LOCK_WAIT
+# seconds); the hook, run by the pacman inside an apply, never waits: that apply records the state
+if command -v flock >/dev/null 2>&1; then
+  fresh 0.8.7-1 "$UP_BIN"
+  L=$R/var/lib/omarkable/folio-patch/lock; mkdir -p "${L%/*}"; rm -f "$T/held"
+  bash -c 'exec 9> "$1" && flock 9 && : > "$2" && exec sleep 30' _ "$L" "$T/held" & holder=$!
+  for _ in $(seq 50); do [ -e "$T/held" ] && break; sleep 0.1; done
+  export OMK_FOLIO_LOCK_WAIT=1
+  run apply
+  if [ "$RC" = 4 ] && [ "$(installs)" = 0 ]; then ok; else bad "another run holds the lock: apply gives up (exit 4), installs nothing ($RC $OUT)"; fi
+  check "another run holds the lock: logged" grep -q 'another omarkable-folio-patch is running' "$R/var/log/omarkable-folio-patch.log"
+  printf 'state=active\ntouch_menu=yes\ntime=the other run\n' > "$R/var/lib/omarkable/folio-patch/state"
+  run hook
+  if [ "$RC" = 0 ] && [ "$(state time)" = "the other run" ]; then ok; else bad "hook while another run holds the lock: exit 0, the state left to that run ($RC $OUT)"; fi
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+  # the hook inside apply's own pacman -U: no wait on apply's lock, and apply records the state
+  fresh 0.8.7-1 "$UP_BIN"
+  export FAKE_HOOK="bash $TOOL hook" OMK_FOLIO_LOCK_WAIT=5
+  t0=$SECONDS; run apply; took=$((SECONDS - t0))
+  unset FAKE_HOOK OMK_FOLIO_LOCK_WAIT
+  if [ "$RC" = 0 ] && [ "$took" -lt 4 ] && [ "$(state state)" = active ] && grep -q 'its pacman runs this hook' "$R/var/log/omarkable-folio-patch.log"; then ok
+  else bad "the hook inside apply's pacman: skipped at once, apply records active ($RC, ${took}s, $OUT)"; fi
+  run apply
+  unset OMK_FOLIO_LOCK_WAIT
+  if [ "$RC" = 0 ] && grep -qx 'folio 0.8.7-1.1' "$FAKE_DB"; then ok; else bad "lock released: apply patches ($OUT)"; fi
+else
+  echo "SKIP: no flock here, the lock checks did not run" >&2
+fi
+
+# 7d. the state file goes through a unique temp file (a leftover state.new is no obstacle); a state
+# directory that cannot be made is said, never ignored
+fresh 0.8.7-1 "$UP_BIN"
+mkdir -p "$R/var/lib/omarkable/folio-patch/state.new"
+run apply
+if [ "$RC" = 0 ] && [ "$(state state)" = active ]; then ok; else bad "a leftover state.new: the state is still written ($OUT)"; fi
+check "no temp state file left" [ -z "$(ls -A "$R/var/lib/omarkable/folio-patch" | grep '^\.state\.')" ]
+fresh 0.8.7-1 "$UP_BIN"
+: > "$T/notadir"
+runs() { OUT=$(PATH="$T/bin:$PATH" OMK_FOLIO_STATE=$T/notadir/x OMK_FOLIO_PIN=$T/pin.env OMK_FOLIO_ROOT=$R OMK_FOLIO_PACMAN=$T/bin/pacman OMK_FOLIO_VERCMP=$T/bin/vercmp bash "$TOOL" "$@" 2>&1); RC=$?; }
+runs apply
+if [ "$RC" = 4 ] && [ "$(installs)" = 0 ] && grep -q 'cannot create the state directory' <<< "$OUT"; then ok; else bad "no state directory: apply says so, exit 4, installs nothing ($RC $OUT)"; fi
+runs hook
+if [ "$RC" = 0 ] && grep -q 'cannot create the state directory' <<< "$OUT"; then ok; else bad "no state directory: the hook says so, exit 0 ($RC $OUT)"; fi
 
 # 8. what ships
 PIN=$REPO/rootfs/config/folio-patch.env

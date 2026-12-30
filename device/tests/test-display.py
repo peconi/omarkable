@@ -5229,5 +5229,411 @@ class BarPercent(unittest.TestCase):
             self.assertNotIn("OMK_BAR_LIGHT_PCT", src, rel)
 
 
+def _png_gray(path):
+    """(width, height, rows of 0..255) of an 8-bit grayscale, non-interlaced PNG (the sleep screen)."""
+    import struct
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    pos, idat, w, h = 8, b"", 0, 0
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, ctype, _c, _f, inter = struct.unpack(">IIBBBBB", body)
+            assert (depth, ctype, inter) == (8, 0, 0), (path, depth, ctype, inter)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw, rows, prev = zlib.decompress(idat), [], bytearray(w)
+    for y in range(h):
+        ft, line = raw[y * (w + 1)], bytearray(raw[y * (w + 1) + 1:(y + 1) * (w + 1)])
+        for x in range(w):
+            a = line[x - 1] if x else 0
+            b, c = prev[x], (prev[x - 1] if x else 0)
+            if ft == 1:
+                line[x] = (line[x] + a) & 255
+            elif ft == 2:
+                line[x] = (line[x] + b) & 255
+            elif ft == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif ft == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    return w, h, rows
+
+
+class SleepLocksAndDimsTheLight(unittest.TestCase):
+    """The power key locks and sleeps at once (the owner, 2026-12-29: "show lock - go to sleep - with Omarkable
+    logo + "Sleeping" ... if user clicks power button, remember the currently set brightness level, and then
+    turn off back light. When user wakes the tablet from sleep, restore back the original brightness set
+    before going to sleep so lock screen can be seen"; "in LOCK screen, it should go to actually sleep after
+    30 seconds"). Order: the lock, the sleep screen, the light off, the suspend; on the wake the light back
+    before the sleep screen goes, then 30 s without input at the lock sleeps again."""
+
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp(prefix="omk-sleeplock-")
+        self.log = os.path.join(self.d, "calls.log")
+        self.fl = os.path.join(self.d, "rm_frontlight")
+        os.makedirs(self.fl)
+        self.light(1234)
+        self.saved = (D.STATE_CONF, D.STATEF, D.CTL, D.PANEL_STATUS, D.ROOT_HELPER, D.LOG, D.STAY_AWAKE,
+                      D.WAKE_LOCKS, D.sleep_supported, D.RUN, getattr(D, "FRONTLIGHT", None),
+                      getattr(D, "LOCK_DRAW_WAIT_S", None), os.environ.get("PATH"))
+        D.STATE_CONF = os.path.join(self.d, "session.conf")
+        D.STATEF = os.path.join(self.d, "display.json")
+        D.CTL = os.path.join(self.d, "no-bridge.ctl")
+        D.PANEL_STATUS = os.path.join(self.d, "no-panel.status")
+        D.LOG = os.path.join(self.d, "display.log")
+        D.STAY_AWAKE = os.path.join(self.d, "stay-awake")
+        D.WAKE_LOCKS = os.path.join(self.d, "wake_lock")
+        D.sleep_supported = lambda: True
+        D.RUN = self.d
+        D.FRONTLIGHT = self.fl
+        D.LOCK_DRAW_WAIT_S = 2.0
+        bindir = os.path.join(self.d, "bin")
+        os.makedirs(bindir)
+        L, B = self.log, os.path.join(self.fl, "brightness")
+        fakes = {
+            # suspend: what the light was at that moment; exits 4 when the file refuse exists
+            "settings-root": "case \"$1\" in suspend) echo \"suspend light=$(cat %s)\" >> %s;"
+                             " [ -e %s/refuse ] && { echo 'wake lock held, not suspending: x' >&2; exit 4; };"
+                             " echo '{\"slept_s\": 1}';; esac\n" % (B, L, self.d),
+            "omarkable-grid": "echo \"grid $1 light=$(cat %s)\" >> %s\n" % (B, L),
+            # the lock: up (its guard names a live process, this test) and drawn, unless no-pin exists
+            "omarkable-lock": "echo lock >> %s\n[ -e %s/no-pin ] && exit 0\n[ -e %s/omarkable-locked ] && exit 0\n"
+                              "echo %d > %s/omarkable-locked\n: > %s/omarkable-lock-drawn\n"
+                              % (L, self.d, self.d, os.getpid(), self.d, self.d),
+            "swayidle": "echo \"swayidle $*\" >> %s\nexec sleep 30\n" % L,
+        }
+        for name, body in fakes.items():
+            path = os.path.join(bindir, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+        D.ROOT_HELPER = [os.path.join(bindir, "settings-root")]
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+
+    def tearDown(self):
+        import shutil
+        for dm in getattr(self, "dms", []):
+            stop = getattr(dm, "lock_idle_stop", None)
+            if stop:
+                stop()
+        (D.STATE_CONF, D.STATEF, D.CTL, D.PANEL_STATUS, D.ROOT_HELPER, D.LOG, D.STAY_AWAKE, D.WAKE_LOCKS,
+         D.sleep_supported, D.RUN, fl, wait, path) = self.saved
+        if fl is not None:
+            D.FRONTLIGHT = fl
+        if wait is not None:
+            D.LOCK_DRAW_WAIT_S = wait
+        os.environ["PATH"] = path or ""
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def light(self, v=None):
+        p = os.path.join(self.fl, "brightness")
+        if v is not None:
+            with open(p, "w") as f:
+                f.write("%d\n" % v)
+        with open(p) as f:
+            return int(f.read().strip())
+
+    def daemon(self, conf=""):
+        with open(D.STATE_CONF, "w") as f:
+            f.write(conf)
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf = D.read_conf()
+        dm.sway = FakeSway()
+        dm.timers = {}
+        dm.sensor = dm.fake = None
+        dm.keyboard = False
+        dm.orient = "landscape"
+        dm.zones = dm.overlay = None
+        dm.last_sleep = {}
+        dm.sleeping = False
+        dm.woke_at = -100.0
+        dm.idle_proc = None
+        self.dms = getattr(self, "dms", []) + [dm]
+        return dm
+
+    def calls(self, wait_for=None):
+        import time
+        for _ in range(30):
+            try:
+                with open(self.log) as f:
+                    got = [ln.strip() for ln in f if ln.strip()]
+            except OSError:
+                got = []
+            if wait_for is None or any(c.startswith(wait_for) for c in got):
+                return got
+            time.sleep(0.1)
+        return got
+
+    def test_power_key_locks_then_sleeps_with_the_light_off_and_back(self):
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = self.calls(wait_for="swayidle")
+        self.assertEqual(calls[:4], ["lock", "grid sleep light=1234", "suspend light=0", "grid wake light=1234"],
+                         calls)
+        self.assertEqual(self.light(), 1234)
+        self.assertEqual(dm.last_sleep["light"], 1234)
+        self.assertEqual(dm.last_sleep["lock"], "drawn")
+        self.assertIn("swayidle -w timeout 30 omarkable-display lock-idle", calls)
+        self.assertEqual(D.LOCK_IDLE_SLEEP_S, 30)
+        __import__("time").sleep(0.5)
+        self.assertEqual(self.calls().count("lock"), 1)   # the lock that is up is not started again (review)
+
+    def test_a_slow_lock_still_counts_as_locked(self):
+        # A lock still starting after LOCK_DRAW_WAIT_S (its sudo status call is slow) is "slow", not
+        # "failed": the sleep goes on and the lock screen after the wake sleeps again when left alone.
+        bindir = os.path.join(self.d, "bin")
+        with open(os.path.join(bindir, "omarkable-lock"), "w") as f:
+            f.write("#!/bin/sh\necho lock >> %s\nexec sleep 3\n" % self.log)
+        D.LOCK_DRAW_WAIT_S = 0.5
+        dm = self.daemon()
+        self.assertEqual(dm.lock_first(), "slow")
+
+    def test_the_brand_tool_finds_the_sleep_screen(self):
+        dist = os.path.join(REPO, "branding", "dist")
+        env = dict(os.environ, OMK_BRANDING_DIR=dist, OMK_STATE_CONF=os.path.join(self.d, "none.conf"),
+                   OMK_BRAND_PLAIN="1")
+        for role, name in (("sleep_landscape", "sleep-2160x1620.png"), ("sleep_portrait", "sleep.png")):
+            p = subprocess.run([sys.executable, os.path.join(REPO, "rootfs", "bin", "omarkable-brand"), "file", role],
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.stdout.strip(), os.path.join(dist, name), (role, p.stderr))
+
+    def test_a_light_that_was_off_stays_off(self):
+        self.light(0)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertIn("suspend light=0", self.calls())
+        self.assertEqual(self.light(), 0)
+
+    def test_a_refused_suspend_stays_locked_and_gives_the_light_back(self):
+        open(os.path.join(self.d, "refuse"), "w").close()
+        dm = self.daemon()
+        err = dm.command("power-key")
+        self.assertIn("wake lock held", err or "")
+        calls = self.calls()
+        self.assertEqual(calls[:3], ["lock", "grid sleep light=1234", "suspend light=0"])
+        self.assertEqual(self.light(), 1234)
+        self.assertTrue(D.lock_up())          # locked: the power key was pressed
+        self.assertFalse(any(c.startswith("swayidle") for c in calls))
+
+    def test_no_pin_sleeps_without_the_lock_idle(self):
+        open(os.path.join(self.d, "no-pin"), "w").close()
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = self.calls()
+        self.assertIn("suspend light=0", calls)
+        self.assertEqual(dm.last_sleep["lock"], "none")
+        self.assertFalse(any(c.startswith("swayidle") for c in calls))
+
+    def test_auto_sleep_goes_the_same_way(self):
+        dm = self.daemon()
+        self.assertIsNone(dm.command("sleep"))
+        self.assertEqual(self.calls(wait_for="swayidle")[:4],
+                         ["lock", "grid sleep light=1234", "suspend light=0", "grid wake light=1234"])
+
+    def test_lock_idle_sleeps_again_only_at_the_lock_and_never_while_held(self):
+        dm = self.daemon()
+        self.assertIsNone(dm.command("lock-idle"))         # unlocked: nothing
+        self.assertEqual(self.calls(), [])
+        with open(os.path.join(self.d, "omarkable-locked"), "w") as f:
+            f.write("%d\n" % os.getpid())
+        with open(D.STAY_AWAKE, "w") as f:
+            f.write("%d\n" % (__import__("time").time() + 3600))
+        self.assertTrue(dm.command("lock-idle").startswith("held: "))
+        self.assertEqual(self.calls(), [])
+        os.unlink(D.STAY_AWAKE)
+        self.assertIsNone(dm.command("lock-idle"))
+        calls = self.calls()
+        self.assertNotIn("lock", calls)                    # the lock was already up
+        self.assertIn("suspend light=0", calls)
+
+    def test_the_client_waits_for_the_wake(self):
+        # The power key's 8 s ran out mid-sleep and sway's `|| omarkable-lock` fallback fired.
+        for cmd in ("power-key", "lock-idle", "sleep"):
+            self.assertGreaterEqual(D.client_timeout([cmd]), 600, cmd)
+        self.assertEqual(D.client_timeout(["status"]), 8)
+
+
+class SleepScreen(unittest.TestCase):
+    """The sleep screen is the omarkable mark with "Sleeping" hand-lettered under it (Caveat glyphs as paths,
+    branding/tools/make-sleep-screen.py), not the lock screen's artwork; power off leaves a blank page with
+    the light off; the artwork never takes the keyboard (the lock's watcher sent it Escape, which closed it)."""
+    PNGS = {"sleep-2160x1620.png": ("7c19283ea9fc6e5e4bcb82bdeec6692b2c0df21c1dfd6970913c22efc70c9cb4", 2160, 1620),
+            "sleep.png": ("21367b03975b12788b970c7225ac230026c8ddaabdb84c9ab6d68bb31aaede7c", 1620, 2160)}
+
+    def setUp(self):
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+            self.src = f.read()
+
+    grid_function = GridScrolling.grid_function
+
+    def test_sleep_shows_the_sleep_screen_and_goodbye_a_blank_page(self):
+        role, _ = self.grid_function("artwork_role")
+        self.assertEqual(role("sleep", False), "sleep_landscape")
+        self.assertEqual(role("sleep", True), "sleep_portrait")
+        self.assertIsNone(role("goodbye", False))
+        body = self.src.split("    def artwork(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertNotIn("lockscreen_", body)
+
+    def test_the_artwork_never_takes_the_keyboard(self):
+        keys, _ = self.grid_function("takes_keyboard")
+        self.assertFalse(keys("sleep"))
+        self.assertFalse(keys("goodbye"))
+        self.assertTrue(keys("settings"))
+        self.assertTrue(keys("apps"))
+        on_key = self.src.split("    def on_key(self, _w, ev):", 1)[1].split("\n    def ", 1)[0]
+        self.assertLess(on_key.index("takes_keyboard"), on_key.index("KEY_Escape"))
+        self.assertIn("KeyboardMode.NONE", self.src)
+
+    def test_apps_search_keeps_the_keyboard_and_marks_its_focus(self):
+        # The Folio types into the Apps search at once (EXCLUSIVE, takes_keyboard), while
+        # omarkable-gestures holds the on-screen keyboard back until that line is tapped: the grid marks
+        # the time before the line takes the focus, and its rectangle once laid out (the owner,
+        # 2026-12-29: the keyboard opened with the Apps grid).
+        import tempfile
+        mark, ns = self.grid_function("write_field_mark")
+        ns["os"] = os
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "omarkable-grid.field")
+            self.assertTrue(mark(p, 12345.6))
+            self.assertEqual(open(p).read(), "12345\n")
+            self.assertTrue(mark(p, 12345, (900, 40.5, 300, 44)))
+            self.assertEqual(open(p).read(), "12345 900,40,300,44\n")
+            self.assertEqual(sorted(os.listdir(d)), ["omarkable-grid.field"])
+            self.assertFalse(mark(os.path.join(d, "missing", "f"), 1))
+        self.assertIn('FIELD_MARK = os.path.join(RUN, "omarkable-grid.field")', self.src)
+        body = self.src.split("    def focus_search(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertLess(body.index("write_field_mark(FIELD_MARK"), body.index("grab_focus_without_selecting"))
+        self.assertEqual(self.src.count("self.focus_search()"), 2)   # the kept and the built apps page
+        self.assertEqual(self.src.count("grab_focus_without_selecting"), 1)
+        keys, _ = self.grid_function("takes_keyboard")
+        self.assertTrue(keys("apps"))
+        self.assertIn("KeyboardMode.EXCLUSIVE if want", self.src)
+
+    def test_search_line_rectangle_from_either_pygobject_shape(self):
+        # review (Cerebras, 2026-12-29): translate_coordinates is (x, y) through PyGObject's Gtk 3
+        # override and (ok, x, y) without it; neither may raise inside a GTK signal handler
+        rect, _ = self.grid_function("widget_rect")
+
+        class A:
+            width, height = 300, 44
+
+        class W:
+            def __init__(self, r):
+                self.r = r
+
+            def translate_coordinates(self, top, x, y):
+                return self.r
+
+            def get_allocation(self):
+                return A()
+        self.assertEqual(rect(W((900, 40)), None), (900, 40, 300, 44))
+        self.assertEqual(rect(W((True, 900, 40)), None), (900, 40, 300, 44))
+        self.assertIsNone(rect(W((False, 0, 0)), None))
+        self.assertIsNone(rect(W(None), None))
+        body = self.src.split("    def mark_search(self, *_):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("widget_rect(entry, self.win)", body)
+        self.assertNotIn("translate_coordinates", body)
+
+    def test_goodbye_turns_the_light_off_and_cleans_the_page(self):
+        import tempfile
+        body = self.src.split("    def goodbye(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("light_off()", body)
+        self.assertIn('"omarkable-refresh"', body)
+        off, ns = self.grid_function("light_off")
+        self.assertLess(ns["GOODBYE_REFRESH_MS"], ns["GOODBYE_EXIT_MS"])
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "brightness"), "w") as f:
+            f.write("900\n")
+        ns["os"] = os
+        self.assertTrue(off(d))
+        with open(os.path.join(d, "brightness")) as f:
+            self.assertEqual(f.read().strip(), "0")
+
+    def test_every_style_has_the_sleep_screen(self):
+        dist = os.path.join(REPO, "branding", "dist")
+        with open(os.path.join(dist, "styles.json")) as f:
+            styles = json.load(f)["styles"]
+        self.assertGreaterEqual(len(styles), 2)
+        for st in styles:
+            self.assertEqual(st["files"].get("sleep_landscape"), "sleep-2160x1620.png", st["id"])
+            self.assertEqual(st["files"].get("sleep_portrait"), "sleep.png", st["id"])
+            for role in ("sleep_landscape", "sleep_portrait", "sleep_landscape_svg", "sleep_portrait_svg"):
+                self.assertTrue(os.path.isfile(os.path.join(dist, st["files"][role])), (st["id"], role))
+
+    def test_the_pictures_by_checksum_and_where_the_ink_lies(self):
+        import hashlib
+        dist = os.path.join(REPO, "branding", "dist")
+        for name, (sha, w, h) in self.PNGS.items():
+            path = os.path.join(dist, name)
+            with open(path, "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), sha, name)
+            gw, gh, rows = _png_gray(path)
+            self.assertEqual((gw, gh), (w, h), name)
+            ink_rows = [y for y, r in enumerate(rows) if min(r) < 128]
+            cols = [x for x in range(w) if any(rows[y][x] < 128 for y in ink_rows[::4])]
+            # white paper all round, the drawing centered both ways
+            self.assertTrue(all(v == 255 for v in rows[0]) and all(v == 255 for v in rows[-1]), name)
+            self.assertLess(abs((cols[0] + cols[-1]) / 2 - w / 2), 12, name)
+            self.assertLess(abs((ink_rows[0] + ink_rows[-1]) / 2 - h / 2), 12, name)
+            # two bands, the mark then the word, with white between them
+            gaps = [(a, b) for a, b in zip(ink_rows, ink_rows[1:]) if b - a > 40]
+            self.assertEqual(len(gaps), 1, (name, gaps))
+            mark_h, word_h = gaps[0][0] - ink_rows[0], ink_rows[-1] - gaps[0][1]
+            self.assertTrue(480 <= mark_h <= 560, (name, mark_h))       # the mark, 520 px
+            self.assertTrue(150 <= word_h <= 320, (name, word_h))       # "Sleeping", ascenders to descenders
+            ink = sum(1 for y in ink_rows for v in rows[y] if v < 128) / float(w * h)
+            self.assertTrue(0.02 < ink < 0.12, (name, ink))
+
+
+class FrontLightOffAtStart(unittest.TestCase):
+    """Every start begins with the front light off (the owner, 2026-12-29: "Whenever system starts up from
+    power off - always start with no backlight"); the shutdown keeps the last level and turns it off."""
+    SCRIPT = os.path.join(REPO, "full", "overlay", "usr", "lib", "omarkable", "full", "frontlight")
+
+    def run_script(self, what, level, saved=None):
+        import tempfile
+        d = tempfile.mkdtemp()
+        dev, state = os.path.join(d, "dev"), os.path.join(d, "state")
+        os.makedirs(dev)
+        os.makedirs(state)
+        for n, v in (("brightness", level), ("max_brightness", 2047)):
+            with open(os.path.join(dev, n), "w") as f:
+                f.write("%d\n" % v)
+        if saved is not None:
+            with open(os.path.join(state, "frontlight"), "w") as f:
+                f.write("%d\n" % saved)
+        env = dict(os.environ, OMK_FRONTLIGHT_DEV=dev, OMK_STATE_DIR=state)
+        p = subprocess.run(["sh", self.SCRIPT, what], env=env, capture_output=True, text=True, timeout=30)
+        with open(os.path.join(dev, "brightness")) as f:
+            now = int(f.read().strip())
+        try:
+            with open(os.path.join(state, "frontlight")) as f:
+                kept = int(f.read().strip())
+        except OSError:
+            kept = None
+        return p, now, kept
+
+    def test_the_start_turns_it_off_whatever_was_saved(self):
+        for saved in (1500, None):
+            p, now, _ = self.run_script("restore", 20, saved)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(now, 0, (saved, p.stdout))
+
+    def test_the_shutdown_keeps_the_level_and_turns_it_off(self):
+        p, now, kept = self.run_script("save", 700)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(kept, 700)
+        self.assertEqual(now, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

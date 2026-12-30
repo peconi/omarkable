@@ -7,6 +7,7 @@
  * glibc and runs unchanged on the stock OS or inside the Arch chroot. */
 #define _GNU_SOURCE
 #include "wl.h"
+#include "pixfmt.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -25,8 +26,6 @@ enum objtype {
 
 #define MAX_IDS 1024
 #define MAX_OUTPUTS 8
-#define SHM_FORMAT_ARGB8888 0
-#define SHM_FORMAT_XRGB8888 1
 
 struct output {
     uint32_t global, id, version;
@@ -59,11 +58,14 @@ struct omk_wl {
     uint8_t *buf_map;
     size_t buf_size;
     int buf_w, buf_h, buf_stride, buf_format;
+    int buf_swap;    /* the buffer's format has red and blue swapped: convert each frame on arrival */
+    int buf_fresh;   /* a new buffer since the last frame: convert all of it (the reader takes it all) */
 
     /* current capture */
     uint32_t frame;
     int with_damage;
     int offer_ok, offer_w, offer_h, offer_stride, offer_format;
+    int offer_kind;  /* OMK_PIXFMT_NATIVE, or OMK_PIXFMT_SWAP_RB (XBGR8888 from sway on GLES2) */
     int copied;
     struct omk_frame cur;
     int fatal;
@@ -212,6 +214,8 @@ static int ensure_buffer(struct omk_wl *w, int width, int height, int stride, in
     w->buf_h = height;
     w->buf_stride = stride;
     w->buf_format = format;
+    w->buf_swap = omk_pixfmt_kind((uint32_t)format) == OMK_PIXFMT_SWAP_RB;
+    w->buf_fresh = 1;
     if (w->verbose)
         fprintf(stderr, "omarkable-panel: shm buffer %dx%d stride %d format %d\n", width, height,
                 stride, format);
@@ -221,7 +225,7 @@ static int ensure_buffer(struct omk_wl *w, int width, int height, int stride, in
 static void frame_copy(struct omk_wl *w) {
     if (w->copied) return;
     if (!w->offer_ok) {
-        fprintf(stderr, "omarkable-panel: compositor offers no XRGB8888/ARGB8888 shm buffer\n");
+        fprintf(stderr, "omarkable-panel: compositor offers no XRGB8888/ARGB8888/XBGR8888/ABGR8888 shm buffer\n");
         w->fatal = 1;
         return;
     }
@@ -338,8 +342,12 @@ static int handle(struct omk_wl *w, uint32_t id, uint16_t op, const uint8_t *p, 
         case 0: { /* buffer: format, width, height, stride (shm) */
             uint32_t fmt = a_u32(p, &o, n);
             int bw = (int)a_u32(p, &o, n), bh = (int)a_u32(p, &o, n), bs = (int)a_u32(p, &o, n);
-            if (!w->offer_ok && (fmt == SHM_FORMAT_XRGB8888 || fmt == SHM_FORMAT_ARGB8888)) {
+            /* B, G, R, X formats first; sway on the GLES2 renderer offers only XBGR8888, which is
+             * taken with red and blue swapped on arrival (src/pixfmt.c) */
+            int kind = omk_pixfmt_kind(fmt);
+            if (kind != OMK_PIXFMT_NONE && (!w->offer_ok || (kind == OMK_PIXFMT_NATIVE && w->offer_kind != kind))) {
                 w->offer_ok = 1;
+                w->offer_kind = kind;
                 w->offer_format = (int)fmt;
                 w->offer_w = bw;
                 w->offer_h = bh;
@@ -403,6 +411,10 @@ static int parse(struct omk_wl *w, struct omk_frame *f) {
                 w->cur.height = w->buf_h;
                 w->cur.stride = w->buf_stride;
                 if (w->cur.n_damage == 0) w->cur.full = 1;
+                if (w->buf_swap)
+                    omk_pixfmt_to_xrgb(w->buf_map, w->buf_stride, w->buf_w, w->buf_h, w->cur.damage,
+                                       w->cur.n_damage, w->cur.full || w->buf_fresh);
+                w->buf_fresh = 0;
                 *f = w->cur;
             }
             w->frame = 0;

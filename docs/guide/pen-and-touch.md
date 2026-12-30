@@ -112,11 +112,13 @@ The speedometer glyph in the bar opens the refresh level's panel (Calm, Balanced
 
 ## On-screen keyboard
 
-Without the Type Folio, the on-screen keyboard appears by itself when you tap into a text field, and goes away when you leave it. Attach the folio and it goes away too. To show or hide it yourself:
+Without the Type Folio, the on-screen keyboard appears by itself when you tap into a text field, and goes away when you leave it. Attach the folio and it goes away too. Menus and launchers are the exception (the Omarchy menu, the Apps grid, a picker): their search line is ready as they open, but the keyboard waits until you tap that line with the pen or a finger, so their rows stay in view. A field you tap in Settings brings it at once, as in any app. To show or hide it yourself:
 
 1. Tap the keyboard button in the bar (next to the app grid button), or press Super+Ctrl+K, or open Settings > Tools > on-screen keyboard.
 2. Expected: a keyboard appears on the screen and stays above other windows.
 3. Tap the button again to hide it.
+
+The bar's keyboard button shows or hides the keyboard (with a menu or panel open, the tap closes it as well, like any tap outside it). To put the keyboard away while you are typing, tap the round X just above its top right corner. It comes back with the next text field you tap into, a tap on the menu's search line, or the bar's keyboard button.
 
 To keep it from showing by itself, set `OMK_OSK_AUTO=off` in `state/session.conf`.
 

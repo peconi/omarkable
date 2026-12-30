@@ -20,7 +20,8 @@ int omk_wl_fd(struct omk_wl *w);
 
 /* A captured frame: pixels stay valid until the next omk_wl_capture call. */
 struct omk_frame {
-    const uint8_t *pixels; /* XRGB8888 or ARGB8888 little-endian: B, G, R, X */
+    const uint8_t *pixels; /* XRGB8888 or ARGB8888 little-endian: B, G, R, X (an XBGR8888 or ABGR8888
+                            * frame arrives converted in every damaged row; other rows are not read) */
     int width, height, stride;
     int y_invert;
     int n_damage;          /* 0 with full = 1 means the whole frame */

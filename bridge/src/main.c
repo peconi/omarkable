@@ -35,7 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.5.1"
+#define VERSION "0.5.2"
 
 enum policy { POLICY_AUTO, POLICY_FAST, POLICY_QUALITY };
 enum kind { KIND_FAST, KIND_GRAY, KIND_COLOR, KIND_PEN };

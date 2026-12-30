@@ -123,4 +123,7 @@ Item {
 
   Process { id: tell }
   Process { id: tellPanel }
+
+  // the on-screen keyboard's dismiss X (OskDismiss.qml beside this file)
+  OskDismiss { bar: root.bar }
 }

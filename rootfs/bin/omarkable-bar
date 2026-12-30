@@ -187,6 +187,8 @@ case "${1:-}" in
     exec pkill -USR1 -x waybar ;;
   menu)
     route=${2:-root}
+    # The on-screen keyboard waits for a tap on the menu's search line (omarkable-gestures, MENU_MARK).
+    date +%s%3N > "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarkable-menu.opened" 2>/dev/null
     if [ "$(shell_kind)" = omarchy ]; then exec omarchy-menu toggle "$route"; fi
     if [ "$route" = system ]; then exec omarkable-menu-system; fi
     exec omarkable-grid settings ;;

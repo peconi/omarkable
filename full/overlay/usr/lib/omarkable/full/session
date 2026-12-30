@@ -284,8 +284,19 @@ else
   } > /etc/omarkable/session.conf
 fi
 
-# sway's renderer: pixman (CPU) unless Graphics acceleration is on (the omarkable-gpu kernel) and
-# omarkable-gpu picks the GPU (gles2 on the etnaviv render node); any doubt means pixman.
+# sway's renderer: the GPU (gles2 on the etnaviv render node) when Graphics acceleration is on (the
+# omarkable-gpu kernel; OMK_RENDERER auto or gles2), else pixman (CPU); any doubt means pixman.
+# A start on gles2 that fails before the panel is driven leaves GPU_FALLBACK, which omarkable-gpu
+# reads: systemd's restart then comes up on pixman, until the next boot clears /run.
+GPU_FALLBACK=/run/omarkable/gpu-renderer-failed
+start_fail() {   # reason: ends this start; on gles2 the next start falls back to pixman
+  if [ "${renderer:-pixman}" = gles2 ]; then
+    mkdir -p "${GPU_FALLBACK%/*}" 2>/dev/null
+    printf '%s\n' "$*" > "$GPU_FALLBACK" 2>/dev/null
+    log "the GPU renderer did not start ($*); the next start uses software rendering (pixman)"
+  fi
+  die "$*"
+}
 renderer=pixman
 [ -x /usr/local/bin/omarkable-gpu ] && renderer=$(/usr/local/bin/omarkable-gpu renderer 2>/dev/null)
 case $renderer in gles2) render_dev=/dev/dri/renderD128 ;; *) renderer=pixman; render_dev= ;; esac
@@ -328,11 +339,11 @@ sock=
 i=0
 while [ "$i" -lt 600 ] && [ -z "$sock" ]; do
   for s in "$RUNDIR"/wayland-[0-9]; do [ -S "$s" ] && sock=$s; done
-  kill -0 "$SWAY_PID" 2>/dev/null || die "sway exited (see $LOGS/sway.log)"
+  kill -0 "$SWAY_PID" 2>/dev/null || start_fail "sway exited (see $LOGS/sway.log)"
   [ -n "$sock" ] || sleep 0.1
   i=$((i + 1))
 done
-[ -n "$sock" ] || die "sway did not open a Wayland socket within 60 s"
+[ -n "$sock" ] || start_fail "sway did not open a Wayland socket within 60 s"
 log "sway up on $sock at $(up) s"
 
 # sway draws black until the wallpaper client (swaybg) has drawn: start the bridge once swaybg runs
@@ -354,7 +365,7 @@ log "panel bridge started at $(up) s (pid $PANEL_PID, lcdif interrupts so far $b
 # idle never reaches (the counter stays put while nothing is drawn).
 i=0
 while [ "$i" -lt 300 ]; do
-  kill -0 "$PANEL_PID" 2>/dev/null || die "panel bridge exited before the first refresh (see $LOGS/panel.log)"
+  kill -0 "$PANEL_PID" 2>/dev/null || start_fail "panel bridge exited before the first refresh (see $LOGS/panel.log)"
   now=$(lcdif_count)
   if [ $((now - before)) -ge 20 ]; then
     : > /run/omarkable/panel-ready
@@ -364,7 +375,7 @@ while [ "$i" -lt 300 ]; do
   sleep 0.2
   i=$((i + 1))
 done
-[ -e /run/omarkable/panel-ready ] || die "the panel was not driven within 60 s (lcdif interrupts unchanged)"
+[ -e /run/omarkable/panel-ready ] || start_fail "the panel was not driven within 60 s (lcdif interrupts unchanged)"
 
 while :; do
   kill -0 "$PANEL_PID" 2>/dev/null || { rc=0; wait "$PANEL_PID" || rc=$?; die "panel bridge exited ($rc)"; }
