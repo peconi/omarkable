@@ -5,7 +5,7 @@
 #   omarkable-status light-up | light-down | light-set PERCENT | light-get
 # The bar fields are a Nerd Font glyph and a number (the pen field is empty while no pen is paired).
 # Omarchy Shell shows them as command modules (config/omarchy/shell.json), waybar as custom modules.
-FL=/sys/class/backlight/rm_frontlight
+FL=${OMK_FRONTLIGHT_DEV:-/sys/class/backlight/rm_frontlight}
 G_LIGHT=$(printf '\363\260\203\237')   # U+F00DF nf-md-brightness_6, as UTF-8 bytes (any locale)
 G_PEN=$(printf '\363\260\217\252')     # U+F03EA nf-md-pen
 G_APPS=$(printf '\363\260\200\273')    # U+F003B nf-md-apps
@@ -28,6 +28,14 @@ wifi_glyph() { # level 0..3: nf-md-wifi_strength_1..4
   esac
 }
 bar_signal() { pkill -RTMIN+9 -x waybar 2>/dev/null || true; }
+# The level the user set (the bar's slider, the keys): omarkable-display gives it back at every wake, never
+# the 0 its own sleep wrote (omarkable-display, LIGHT_USER).
+user_level() {
+  r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  [ -d "$r" ] && echo "$1" > "$r/omarkable-light-user.new" 2>/dev/null &&
+    mv -f "$r/omarkable-light-user.new" "$r/omarkable-light-user" 2>/dev/null
+  return 0
+}
 light() {
   b=$(cat "$FL/actual_brightness" 2>/dev/null) m=$(cat "$FL/max_brightness" 2>/dev/null)
   if [ -n "$b" ] && [ -n "$m" ] && [ "$m" -gt 0 ]; then
@@ -37,11 +45,11 @@ light() {
 step_light() { # +1 or -1: ten steps over the range; needs write access (group frontlight, gid 500)
   b=$(cat "$FL/actual_brightness") m=$(cat "$FL/max_brightness")
   n=$(( b + $1 * m / 10 )); [ "$n" -lt 0 ] && n=0; [ "$n" -gt "$m" ] && n=$m
-  echo "$n" > "$FL/brightness" && bar_signal
+  echo "$n" > "$FL/brightness" && user_level "$n" && bar_signal
 }
 set_light() { # percent 0..100
   m=$(cat "$FL/max_brightness"); n=$(( $1 * m / 100 )); [ "$n" -gt "$m" ] && n=$m
-  echo "$n" > "$FL/brightness" && bar_signal
+  echo "$n" > "$FL/brightness" && user_level "$n" && bar_signal
 }
 case "${1:-}" in
   light) light ;;

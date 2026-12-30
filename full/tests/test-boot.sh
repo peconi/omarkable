@@ -608,14 +608,15 @@ else bad "session: the portal calls at boot and shutdown" "$work/o14f"; fi
 
 # 14g. The TERM trap runs at once: a stop that arrives while the main loop sleeps used to wait for that
 #      sleep to end (a shell runs a trap only after its foreground child returns), up to 2 s per restart (the fake 2 s sleep lasts 30 s here, so a deferred trap cannot pass under load).
-loop=$(sed -n '/^while :; do$/,/^done$/p' "$session")
+loop=$(sed -n '/^power_request() {$/,/^}$/p; /^watch_desktop() {$/,/^}$/p' "$session")
 sl=$work/sl; mkdir -p "$sl"
 printf '#!/bin/sh\n[ "$1" = 2 ] && { echo $$ >> "%s/pids"; exec /bin/sleep 30; }\nexec /bin/sleep "$@"\n' "$sl" > "$sl/sleep"; chmod +x "$sl/sleep"
 /bin/sleep 30 & la=$!; /bin/sleep 30 & lb=$!; /bin/sleep 30 & lc=$!
 PATH="$sl:$PATH" bash -c "trap 'echo trapped; exit 143' TERM
 die() { echo died; exit 1; }; log() { :; }
 PANEL_PID=$la SWAY_PID=$lb SEATD_PID=$lc
-$loop" > "$work/o14g" 2>&1 &
+$loop
+watch_desktop" > "$work/o14g" 2>&1 &
 lp=$!
 /bin/sleep 0.5; kill -TERM "$lp" 2>/dev/null
 i=0; while [ "$i" -lt 25 ] && kill -0 "$lp" 2>/dev/null; do /bin/sleep 0.1; i=$((i + 1)); done
@@ -626,6 +627,77 @@ echo "$g14 | loop lines $(printf '%s\n' "$loop" | wc -l)" >> "$work/o14g"
 if [ -n "$loop" ] && grep -q '^trapped' "$work/o14g" && [ "$g14" != "still running 2.5 s after TERM" ]; then
   ok "session: a stop during the main loop's 2 s sleep runs the teardown at once"
 else bad "session: the TERM trap during the main loop" "$work/o14g"; fi
+
+# ================================================================ the last frame at shutdown
+# 16. Every way down ends with a blank panel (the owner, 2026-12-29: "long press / power off to clear screen
+#     fully"): the bridge draws the panel white with one full refresh when it ends while the system goes down
+#     (bridge/src/goodbye.h, tested in bridge/tests/test-goodbye.c), never on a session restart.
+# 16a. The session asks for it.
+if grep -q -- '--rotate "$OMK_ROTATE" --clear-at-shutdown' "$session"; then
+  ok "session: the bridge clears the panel to white when the system goes down (--clear-at-shutdown)"
+else bad "session: the bridge's --clear-at-shutdown"; fi
+
+# 16b. The teardown gives a bridge drawing that white page up to 10 s before any KILL while the system goes
+#      down (a KILL mid-refresh leaves a half-drawn panel while the tablet is off); a restart keeps 2 s.
+pb=$work/pb; mkdir -p "$pb"
+printf '#!/bin/sh\n[ "$1" = is-system-running ] && cat "$FAKE/state.sys"\nexit 0\n' > "$pb/systemctl"
+printf '#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\n' > "$pb/sleep"
+printf '#!/bin/sh\ncase "$1" in list-sessions) : ;; *) echo "loginctl $*" >> "$FAKE/calls" ;; esac\n' > "$pb/loginctl"
+chmod +x "$pb/systemctl" "$pb/sleep" "$pb/loginctl"
+fn_w=$(sed -n '/^GONE_TICKS=/p; /^wait_gone() {/,/^}/p' "$session")
+fn_td=$(sed -n '/^teardown() {/,/^}/p' "$session" | sed "s|/sys/power/|$work/pb-|g")
+fn_ds=$(sed -n '/^desktop_sessions() {/,/^}/p; /^end_desktop_sessions() {/,/^}/p' "$session")
+for st in stopping running; do
+  fresh 16; echo "$st" > "$FAKE/state.sys"
+  PATH="$pb:$PATH" sh -c "kill() { echo \"kill \$*\" >> \"\$FAKE/calls\"; return 0; }
+log() { :; }
+stop_portals() { :; }
+rm() { :; }
+OMK_UID=1000 PANEL_PID=101 SWAY_PID=102 SEATD_PID=103 WARM_PID=104
+$fn_ds
+$fn_w
+$fn_td
+teardown" > "$FAKE/out" 2>&1
+  echo "$st: $(grep -c '^0.2$' "$FAKE/sleeps") polls, then $(grep -c '^kill -KILL' "$FAKE/calls") KILLs" >> "$work/o16b"
+done
+if [ -n "$fn_w" ] && grep -qx 'stopping: 50 polls, then 3 KILLs' "$work/o16b" && grep -qx 'running: 10 polls, then 3 KILLs' "$work/o16b"; then
+  ok "session teardown: up to 10 s for the bridge's white page while the system goes down, 2 s on a restart"
+else bad "session teardown: the wait for the bridge's white page at shutdown" "$work/o16b"; fi
+
+# 16c. Settings > Power off ends sway, and with it the bridge (its compositor is gone), often before the
+#      main loop sees runuser end: the power off request still counts, never a desktop restart instead.
+fn_wd=$(sed -n '/^power_request() {$/,/^}$/p; /^watch_desktop() {$/,/^}$/p' "$session")
+for req in poweroff none; do
+  fresh 16; mkdir -p "$FAKE/state/requests"; [ "$req" = none ] || : > "$FAKE/state/requests/$req"
+  printf '#!/bin/sh\necho "systemctl $*" >> "$FAKE/calls"\n' > "$pb/systemctl"; chmod +x "$pb/systemctl"
+  rc=0
+  PATH="$pb:$PATH" sh -c "kill() { [ \"\$2\" = 101 ] && return 1; return 0; }
+wait() { return 7; }
+die() { echo \"died: \$*\"; exit 1; }
+log() { echo \"log: \$*\" >> \"\$FAKE/calls\"; }
+sync() { :; }
+STATE=\$FAKE/state PANEL_PID=101 SWAY_PID=102 SEATD_PID=103
+$fn_wd
+watch_desktop
+echo fell through" > "$FAKE/out" 2>&1 || rc=$?
+  { echo "== $req: exit $rc"; cat "$FAKE/out" "$FAKE/calls"; ls "$FAKE/state/requests"; } >> "$work/o16c"
+  case $req in
+    poweroff) [ "$rc" = 0 ] && grep -qx 'systemctl --no-block poweroff' "$FAKE/calls" && ! grep -q died "$FAKE/out" \
+                && [ ! -e "$FAKE/state/requests/poweroff" ] && g16c_req=yes ;;
+    none) [ "$rc" = 1 ] && grep -q 'died: panel bridge exited (7)' "$FAKE/out" && ! grep -q '^systemctl' "$FAKE/calls" \
+            && g16c_none=yes ;;
+  esac
+done
+if [ -n "$fn_wd" ] && [ "${g16c_req:-}" = yes ] && [ "${g16c_none:-}" = yes ]; then
+  ok "session: a power off request counts when the bridge ends before sway (no restart instead); without one the desktop restarts"
+else bad "session: the power off request when the bridge ends first" "$work/o16c"; fi
+
+# 16d. The long press stays logind's power off (it works even when the desktop hangs); the short press is
+#      the session's (sway binds it on the release: device/tests/test-display.py PowerOffClearsThePanel).
+lg=$ov/etc/systemd/logind.conf.d/10-omarkable.conf
+if grep -qx 'HandlePowerKey=ignore' "$lg" && grep -qx 'HandlePowerKeyLongPress=poweroff' "$lg"; then
+  ok "logind: the power key's short press is the session's, the long press powers off"
+else bad "logind: HandlePowerKey=ignore and HandlePowerKeyLongPress=poweroff" "$lg"; fi
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

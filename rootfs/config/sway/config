@@ -139,9 +139,15 @@ bindsym $mod+Ctrl+w exec omarkable-theme background next
 # it locks and sleeps at once (the PIN lock, the sleep screen with "Sleeping", the front light off,
 # suspend to RAM; the wake gives the light back and shows the lock, which sleeps again after 30 s left
 # alone), elsewhere it locks (omarkable-lock returns at once when no PIN is set or the lock is up).
-bindsym XF86PowerOff exec omarkable-display power-key || omarkable-lock
+# On the key's release: a long press (held 5 s) is logind's power off (HandlePowerKeyLongPress), which
+# then never starts a sleep and a lock on its way, and a held key does not repeat the command; the panel
+# is cleared to white as the system goes down (the bridge's --clear-at-shutdown).
+bindsym --release XF86PowerOff exec omarkable-display power-key || omarkable-lock
 # Closing the Type Folio's cover sleeps the same way; opening it wakes the tablet (a wake source).
-bindswitch --locked lid:on exec omarkable-display sleep
+bindswitch --locked lid:on exec omarkable-display folio
+# Opening the folio during a dark wake (the network woke the tablet, the Sleeping screen stayed) wakes it
+# the normal way; at any other time it does nothing.
+bindswitch --locked lid:off exec omarkable-display wake
 bindsym $mod+Shift+s exec omarkable-localsend open
 bindsym $mod+k exec omarkable-keybindings
 bindsym $mod+Shift+Space exec omarkable-bar toggle

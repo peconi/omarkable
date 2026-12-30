@@ -659,6 +659,9 @@ FILES = [
 SHARED = [
     ("sleep_landscape", "sleep-2160x1620.png"), ("sleep_landscape_svg", "sleep-2160x1620.svg"),
     ("sleep_portrait", "sleep.png"), ("sleep_portrait_svg", "sleep.svg"),
+    # The dark wake's corner icons (branding/tools/make-sleep-icons.py).
+    ("sleep_icon_wol", "sleep-icon-wol.png"), ("sleep_icon_wol_svg", "sleep-icon-wol.svg"),
+    ("sleep_icon_ssh", "sleep-icon-ssh.png"), ("sleep_icon_ssh_svg", "sleep-icon-ssh.svg"),
 ]
 
 
@@ -775,7 +778,7 @@ def build_style(key, tmp):
         files[role] = st["prefix"] + fname
     for role, fname in SHARED:
         if not os.path.isfile(os.path.join(DIST, fname)):
-            fail(f"{fname} is missing (branding/tools/make-sleep-screen.py makes it)")
+            fail(f"{fname} is missing (branding/tools/make-sleep-screen.py or make-sleep-icons.py makes it)")
         files[role] = fname
     return {"id": key, "name": st["name"], "files": files}
 

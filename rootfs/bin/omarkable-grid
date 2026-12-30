@@ -20,6 +20,10 @@
   omarkable-grid goodbye      a blank white page, the front light off, then the session ends (power off)
   omarkable-grid sleep        the sleep screen (the mark with "Sleeping") until `omarkable-grid wake`
                               (omarkable-display shows it before the tablet suspends)
+  omarkable-grid sleep wol [ssh]
+                              the same page with small icons in its top right corner (a dark wake:
+                              the Wake on LAN square, the user icon left of it while SSH is open);
+                              on a page already shown only the corner changes
   omarkable-grid palm auto|on omarkable-display's palm rejection changed outside Settings (the
                               reMarkable key, the command line): an open Settings page on General
                               redraws its Palm rejection row; nothing opens, nothing without a resident grid
@@ -62,6 +66,24 @@ def artwork_role(mode, portrait):
     if mode == "sleep":
         return "sleep_portrait" if portrait else "sleep_landscape"
     return None
+
+
+# A dark wake (the network woke the tablet) keeps the Sleeping page and puts small icons in its top right
+# corner (the owner, 2026-12-29: "Let it say sleeping but two icons on top right. One little WOL square icon
+# for wake on lan. And to the left of it a user / network computer icon to indicate active ssh connection if
+# any. That way it shows sleeping but we omarkablians know what they stand for."): `omarkable-grid sleep wol
+# [ssh]`, left to right SLEEP_ICONS, each SLEEP_ICON_PX logical px (the 44 px artwork at scale 2, about a
+# status bar glyph), no text.
+SLEEP_ICONS = ("ssh", "wol")
+SLEEP_ICON_PX = 22
+SLEEP_ICON_GAP = 10
+SLEEP_ICON_MARGIN = 24
+
+
+def sleep_icons(msg):
+    """The corner icons a sleep message asks for, in the order they stand ("sleep wol ssh" -> ("ssh", "wol"))."""
+    words = msg.split()
+    return tuple(n for n in SLEEP_ICONS if n in words[1:]) if words[:1] == ["sleep"] else ()
 
 
 def takes_keyboard(mode):
@@ -121,7 +143,9 @@ def cli_page(args):
         return "usbmode" if len(args) == 1 else None
     if page == "settings" and len(args) > 1:
         page = {"display": "power", "network": "wifi", "settings": "?"}.get(args[1], args[1])
-    if page in ("apps", "settings", "wifi", "power", "bluetooth", "usb", "general", "update", "goodbye", "sleep", "wake"):
+    if page == "sleep":  # with the dark wake's corner icons: "sleep wol ssh" (omarkable-display)
+        return " ".join(["sleep"] + [n for n in ("wol", "ssh") if n in args[1:]])
+    if page in ("apps", "settings", "wifi", "power", "bluetooth", "usb", "general", "update", "goodbye", "wake"):
         return page
     return None
 
@@ -181,7 +205,7 @@ else:
         sys.exit(0)  # no resident grid: no Settings page on screen to bring up to date
     if MODE == "usbmode":
         sys.exit(0)  # the same for omarkable-usbmode's call: no Settings > USB page on screen
-    if MODE in ("goodbye", "sleep", "wake"):
+    if MODE.split()[0] in ("goodbye", "sleep", "wake"):
         sys.exit(1)  # nothing on screen to draw it with: the caller goes on without it
     toggle()
 
@@ -209,6 +233,25 @@ OMARCHY_CHECK = os.path.join(HOME, ".local/state/omarkable/omarchy-check.json") 
 # Kept while the grid is on screen: omarkable-gestures then leaves the right edge to the scroll
 # column (no wheel steps of its own, no workspace swipes under the grid).
 GRID_SHOWN = os.path.join(RUN, "omarkable-grid.shown")
+# Written once the sleep page is drawn over the whole output (omarkable-display waits for it, then has the
+# bridge refresh the whole panel, then holds it for the sleep).
+SLEEP_DRAWN = os.path.join(RUN, "omarkable-sleep-drawn")
+
+
+def output_size():
+    """The output's size in logical pixels (width, height), or None when GDK cannot say."""
+    try:
+        geo = Gdk.Display.get_default().get_monitor(0).get_geometry()
+        return (geo.width, geo.height)
+    except (AttributeError, TypeError):
+        return None
+
+
+def covers_output(width, height, size):
+    """Whether a page of WIDTH x HEIGHT covers the whole output of SIZE (unknown size: assume it does)."""
+    if not size:
+        return width > 1 and height > 1
+    return width >= size[0] and height >= size[1]
 # The Apps search line's focus mark for omarkable-gestures (write_field_mark).
 FIELD_MARK = os.path.join(RUN, "omarkable-grid.field")
 
@@ -257,6 +300,12 @@ SETTINGS_TABS = [("general", "General"), ("display", "Display & power"), ("netwo
 TAB_GAP = 10
 WIFI_KEEP = 30         # s a network list is shown again without a new scan (a scan takes about 4 s)
 WAKE_LAN_NOTE = "Wake the sleeping tablet from another computer over Wi-Fi. Uses a little more battery while asleep."
+# Wake on LAN's sub-choice (omarkable-display wake-net-filter; omarkable-wakenet, omarkable-kernel patch 0009):
+# value, button, the one short line under it.
+WAKE_FILTER_CHOICES = (
+    ("magic", "Magic packet (recommended)", "Magic packet: only a Wake-on-LAN packet (a router, an app) wakes it."),
+    ("any", "Any network traffic", "Any network traffic: also any connection, such as SSH or an app's server."))
+WAKE_FILTER_SWITCH = "/sys/module/iw61x_mlan/parameters/omk_wake_filters"
 # The top of Settings > USB: what Drive, Drive size and Keep mean (docs/guide/usb.md).
 USB_NOTE = ("Tap Drive to copy files from your computer to your tablet. Look for the USB drive named PAPERPRO on "
             "your computer. Drive size sets how much of your tablet's storage the drive uses. In Drive or "
@@ -412,6 +461,23 @@ def wake_lan_row(full, state, conf):
         cur = "off"
     held = cur == "off" and str(state.get("wake_net_now", "")).startswith("held")
     return True, cur, "On for now: an agent holds the tablet awake" if held else ""
+
+
+def wake_filter_switch():
+    """Whether the running kernel has the wake filter list (omarkable-kernel v6.12.49-omk7 and later)."""
+    return os.path.exists(WAKE_FILTER_SWITCH)
+
+
+def wake_filter_row(full, state, conf, switch):
+    """Settings > Network > Wake on LAN's sub-choice as (enabled, current choice, short note): magic (the
+    default) or any. Full mode only, like the row above. A kernel without the switch wakes on any
+    network connection whatever the choice, and the note says so."""
+    if not full:
+        return False, "magic", "Needs full mode"
+    cur = state.get("wake_net_filter") or conf.get("OMK_WAKE_NET_FILTER") or "magic"
+    if cur not in ("magic", "any"):
+        cur = "magic"
+    return True, cur, "" if switch else "This kernel wakes on any traffic: update the kernel"
 
 
 # Settings > Bluetooth (apps/bluetooth, docs/guide/bluetooth.md): everything through omarkable-bt, which
@@ -1004,19 +1070,23 @@ class Grid:
         if msg == "ping":
             return True
         if msg == "goodbye":
-            if not self.visible:
-                self.show("settings")
-                self.win.show_all()
-                self.shown(True)
             self.goodbye()
+            self.map_artwork()
             return True
-        if msg == "sleep":
-            if not self.visible:
-                self.show("settings")
-                self.win.show_all()
-                self.shown(True)
+        if msg.split()[0] == "sleep":
+            icons = sleep_icons(msg)
+            if self.visible and self.mode == "sleep" and getattr(self, "sleep_icon", None) and \
+                    self.win.get_child() is self.page:
+                # The page is up (a dark wake): only the corner icons change, so the panel gets a small
+                # update of the corner, never a new page.
+                self.show_sleep_icons(icons)
+                return True
+            # Straight to the full-screen artwork: never mapped first as Settings, whose page is built
+            # for the area under the bar (exclusive zone 0), so the panel never gets a smaller page.
             self.mode = "sleep"
+            self.sleep_icons_wanted = icons
             self.artwork()
+            self.map_artwork()
             return True
         if msg == "wake":
             if self.visible and self.mode == "sleep":
@@ -2017,6 +2087,15 @@ class Grid:
             b.set_sensitive(sens)
         self.row(box, "Wake on LAN", wake, self.note(now))
         self.row(box, "", [], note=self.note(WAKE_LAN_NOTE))
+        # What wakes it (omarkable-display wake-net-filter): a magic packet only by default.
+        fsens, fcur, fnow = wake_filter_row(full_mode(), self.display_state(), self.conf, wake_filter_switch())
+        wf = [self.button(lab, lambda _b, v=v: v != fcur and self.display_set("wake-net-filter", v), "seg",
+                          on=(fsens and v == fcur)) for v, lab, _line in WAKE_FILTER_CHOICES]
+        for b in wf:
+            b.set_sensitive(fsens)
+        self.row(box, "Wakes on", wf, self.note(fnow))
+        for _v, _lab, line in WAKE_FILTER_CHOICES:
+            self.row(box, "", [], note=self.note(line))
         self.printers_row(box)  # Printers (apps/printing)
         self.nettui_row(box, "wifi")  # impala (apps/nettui)
         # The networks, in the tab itself; a tap joins one (a password prompt for a new secured one).
@@ -2659,11 +2738,31 @@ class Grid:
         light_off()
         GLib.timeout_add(GOODBYE_REFRESH_MS, lambda: (spawn(["omarkable-refresh"]), False)[1])
 
+    def map_artwork(self):
+        """Show the window holding the artwork, when the resident grid was hidden."""
+        if not self.visible:
+            self.win.show_all()
+            self.shown(True)
+
+    def sleep_drawn(self, widget, _cr):
+        """The sleep page has been drawn: once it fills the output (covers_output, either orientation),
+        SLEEP_DRAWN tells omarkable-display that the whole panel can get its full refresh now."""
+        if self.mode == "sleep" and covers_output(widget.get_allocated_width(), widget.get_allocated_height(),
+                                                  output_size()):
+            try:
+                with open(SLEEP_DRAWN, "w") as f:
+                    f.write("%d\n" % os.getpid())
+            except OSError:
+                pass
+        return False
+
     def artwork(self):
         """Full screen for the output's orientation: the sleep screen (sleep), a blank white page (goodbye)."""
         self.fit_layer("artwork")
         self.fit_keys(self.mode)
-        self.win.remove(self.page)
+        old = self.win.get_child()
+        if old is not None:
+            self.win.remove(old)
         portrait = False
         try:
             geo = Gdk.Display.get_default().get_monitor(0).get_geometry()
@@ -2692,8 +2791,51 @@ class Grid:
                                 " background-repeat: no-repeat; background-position: center; background-size: cover; }" % (p, p)).encode())
             self.page.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
             self.page.get_style_context().add_class("goodbye")
+        self.sleep_icon = {}
+        if self.mode == "sleep":
+            self.page.connect_after("draw", self.sleep_drawn)
+            self.sleep_corner()
         self.win.add(self.page)
         self.page.show_all()
+
+    def sleep_corner(self):
+        """The top right corner of the sleep page: one slot per icon (SLEEP_ICONS), always laid out, so showing
+        or hiding one redraws its own square and moves nothing; shown by opacity."""
+        corner = Gtk.Box(spacing=SLEEP_ICON_GAP, halign=Gtk.Align.END, valign=Gtk.Align.START)
+        corner.set_margin_top(SLEEP_ICON_MARGIN)
+        corner.set_margin_end(SLEEP_ICON_MARGIN)
+        for name in SLEEP_ICONS:
+            slot = Gtk.Box()
+            slot.set_size_request(SLEEP_ICON_PX, SLEEP_ICON_PX)
+            slot.omk_css = False
+            slot.set_opacity(0.0)
+            corner.pack_start(slot, False, False, 0)
+            self.sleep_icon[name] = slot
+        self.page.pack_end(corner, False, False, 0)
+        self.sleep_corner_box = corner
+        self.show_sleep_icons(getattr(self, "sleep_icons_wanted", ()))
+
+    def show_sleep_icons(self, icons):
+        """Show exactly ICONS in the corner. Each icon's picture is looked up the first time it shows
+        (omarkable-brand file sleep_icon_NAME), so a plain sleep costs no lookup. Only the corner is
+        redrawn; its draw runs the page's (clipped to the corner), which writes SLEEP_DRAWN."""
+        for name, slot in self.sleep_icon.items():
+            on = name in icons
+            if on and not slot.omk_css:
+                try:
+                    p = subprocess.run(["omarkable-brand", "file", "sleep_icon_" + name], capture_output=True,
+                                       text=True, timeout=5).stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    p = ""
+                if p and re.fullmatch(r"[A-Za-z0-9_./@-]+", p):
+                    css = Gtk.CssProvider()
+                    css.load_from_data((".omk-sleep-icon { background-image: url('%s'); background-repeat: no-repeat;"
+                                        " background-size: %dpx %dpx; }" % (p, SLEEP_ICON_PX, SLEEP_ICON_PX)).encode())
+                    slot.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+                    slot.get_style_context().add_class("omk-sleep-icon")
+                    slot.omk_css = True   # found: never looked up again (not found: the next showing tries again)
+            slot.set_opacity(1.0 if on else 0.0)
+        self.sleep_corner_box.queue_draw()
 
     # --- Wi-Fi networks (Settings > Network) ---
     def wifi_say(self, text):

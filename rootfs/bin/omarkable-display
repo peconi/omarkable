@@ -50,8 +50,12 @@
                                   sleep after that many idle minutes (full mode)
   omarkable-display wake-net on|off
                                   Wake from the network: Wake-on-WLAN armed for each sleep, so a
-                                  magic packet or an SSH attempt wakes the tablet (full mode; off by
-                                  default, and on by itself while an agent's stay-awake hold is set)
+                                  magic packet wakes the tablet (full mode; off by default, and on by
+                                  itself while an agent's stay-awake hold is set)
+  omarkable-display wake-net-filter magic|any
+                                  what wakes it: magic = only a Wake-on-LAN magic packet (the
+                                  default), any = also any network connection to it (an SSH attempt,
+                                  an app's server); kernels before omk7 always wake on any
   omarkable-display palm auto|on|next
                                   palm rejection: auto = touch pauses while the pen is near (libinput's
                                   own pen and touch arbitration), on = touch off (pen and keys only);
@@ -63,9 +67,24 @@
                                   that many seconds, for tests) with the front light back at its level and
                                   the lock screen up; left alone at the lock for 30 s it sleeps again
   omarkable-display power-key     the power key: lock and sleep at once in full mode (a held tablet
-                                  too), else the lock screen
+                                  too), else the lock screen; nothing while the system goes down (a
+                                  long press powers off)
   omarkable-display lock-idle     the lock screen after a wake had no input for 30 s: sleep again
                                   (swayidle runs it; nothing while unlocked or held awake)
+  omarkable-display folio         the folio closed: sleep, whatever app holds a wake lock (only an
+                                  agent's stay-awake hold keeps it awake)
+  omarkable-display idle-resume   input after an idle sleep waited for an app's wake lock: the normal
+                                  idle timer again (swayidle runs it)
+  omarkable-display wake          during a dark wake (the network woke it: the page still says Sleeping,
+                                  with the Wake on LAN square in its top right corner and a user icon
+                                  left of it while an SSH session is open; the light stays off, no lock):
+                                  the normal wake, light back and the lock (the folio opening does it, and
+                                  the power key); a dark wake with no SSH session or agent hold for 30 s
+                                  clears the icons and sleeps again
+  omarkable-display sleep-now     sleep at once the product's way, held or not (`omarkable sleep` over SSH)
+Wake locks: the power key, the folio and `omarkable sleep` always sleep (the owner asked; no app's wake
+lock stops them). Idle sleep (auto-sleep, the lock screen's 30 s) waits for an app's kernel wake lock
+(a download) only until that lock is APP_LOCK_CAP_S (10 min) old, then sleeps anyway.
   omarkable-display orient landscape|portrait|landscape-flipped|portrait-flipped|sensor
                                   act as if the motion sensor reported this (tests); sensor = the
                                   real sensor again
@@ -214,6 +233,9 @@ DEFAULTS = {"OMK_REFRESH_LEVEL": "calm", "OMK_COLOR": "wallpaper", "OMK_COLOR_ON
             "OMK_ROTATION_LOCKED": "landscape", "OMK_KEYBOARD_LANDSCAPE": "off", "OMK_POWER_PROFILE": "balanced",
             "OMK_AUTOSLEEP": "30", "OMK_SCALE": "1.75", "OMK_MENU_TEXT": "medium",
             "OMK_COLOR_APPS": "auto", "OMK_COLOR_APP_LIST": COLOR_APP_LIST, "OMK_WAKE_NET": "off",
+            # Wake on LAN's choice: magic = only a Wake-on-LAN magic packet wakes the sleeping tablet,
+            # any = also any TCP frame (omarkable-wakenet, omarkable-kernel patch 0009)
+            "OMK_WAKE_NET_FILTER": "magic",
             "OMK_PALM": "auto", "OMK_BAR_BACKGROUND": "transparent",
             # Show % in status bar (the battery and front light panels' last row): the battery's percent
             # on, the front light's off (its icon shows off, dimmed or full); the bar always shows the
@@ -358,8 +380,42 @@ FRONTLIGHT = os.environ.get("OMK_FRONTLIGHT_DEV", "/sys/class/backlight/rm_front
 # After a wake the lock screen left alone this long sleeps again (the owner: "in LOCK screen, it should go
 # to actually sleep after 30 seconds"), not after the auto-sleep delay.
 LOCK_IDLE_SLEEP_S = 30
+# The Sleeping screen (omarkable-grid writes SLEEP_DRAWN in RUN once its page fills the output), then one
+# full refresh of the whole panel before the bridge is held.
+SLEEP_DRAWN = "omarkable-sleep-drawn"
+# A sleep in progress ("sleep", then "dark" during a dark wake), in the runtime folder: removed when the sleep
+# ends, kept when the daemon is stopped during it (a deploy over SSH during a Wake on LAN wake). A new daemon
+# that finds it at its start knows the Sleeping page is up over an awake tablet (reconcile_sleep).
+SLEEP_MARK = "omarkable-display-sleeping"
+SLEEP_DRAW_WAIT_S = 5.0
+SCREENCOPY_SETTLE_S = 0.5
+FULL_REFRESH_WAIT_S = 2.0
+# A dark wake (the network woke the tablet, not its owner): awake this long after the wake and after the
+# last SSH session or agent hold (the owner: "if no ssh in 30 seconds after WOL it goes back to sleep"),
+# the front light and the lock untouched, the Sleeping page with its corner icons (dark_icons), then the
+# plain Sleeping page and asleep again.
+DARK_WAKE_S = 30
+# A charger plugged into the sleeping tablet wakes it (omarkable-settings-root's wake guard, rm_hwmon's
+# charger-connected bit; the owner, 2026-12-30: "should it wake if it has to to start one charge. Then sleep
+# again?"): asleep, the charger's input limit stays at the USB-C driver's 50 mA safe value until the driver
+# has read the charger's advertisement, about a second after the wake. That wake draws nothing, keeps the
+# light off and the lock as it is, and suspends again once the limit has left 50 mA (at least
+# CHARGE_WAKE_MIN_S, at most CHARGE_WAKE_S). After CHARGE_WAKES_MAX of them in one sleep the rest of the
+# sleep goes without the charger wake (a charger that keeps waking it cannot keep it awake).
+POWER_SUPPLY = os.environ.get("OMK_POWER_SUPPLY", "/sys/class/power_supply")
+CHARGE_SAFE_UA = 50000
+CHARGE_WAKE_MIN_S = 2.0
+CHARGE_WAKE_S = 5.0
+CHARGE_WAKES_MAX = 3
+# A battery running empty while asleep wakes the tablet (omarkable-settings-root keeps rm_hwmon's low power
+# alarm as a wake source): that wake, and any wake with the battery at UPower's critical level, is the
+# normal wake (the light back, the lock screen), never a dark or a charger wake, and the tablet stays awake,
+# so UPower's critical action (CriticalPowerAction, PowerOff here) powers it off cleanly.
+BATTERY_NAME = "max1726x_battery"
+UPOWER_CONF = "/etc/UPower/UPower.conf"
+UPOWER_PERCENTAGE_ACTION = 2.0   # UPower's default PercentageAction
 LOCK_DRAW_WAIT_S = 4.0    # the lock's first frame before the sleep screen covers it
-LONG_COMMANDS = ("sleep", "power-key", "lock-idle")   # the client waits for the wake
+LONG_COMMANDS = ("sleep", "power-key", "lock-idle", "sleep-now", "folio")   # the client waits for the wake
 
 
 def light_level(dev=None):
@@ -380,6 +436,84 @@ def light_write(value, dev=None):
     except OSError as e:
         log("front light %d: %s" % (value, e))
         return False
+
+
+# The level the USER set, kept apart from what the light reads now (the owner, 2026-12-30: "light didn't come
+# back on and when i set it to sleep last it was on"). A sleep turns the light off; a daemon stopped during
+# that sleep (a sync's restart) never put it back, and every later sleep then saved the 0 it found and gave
+# 0 back at each wake: a woken tablet looked asleep at night. Only user actions write this file (the bar's
+# slider and the keys through omarkable-status, and a lit light at the start of a sleep, which is the level
+# the user had); the sleep's own off never does. In RUN, so it outlives daemon and session restarts.
+LIGHT_USER = "omarkable-light-user"
+
+
+def light_user(run=None):
+    """The front light level the user last set, or None when unknown (a fresh boot)."""
+    try:
+        with open(os.path.join(run or RUN, LIGHT_USER)) as f:
+            return max(0, int(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def light_user_save(value, run=None):
+    path = os.path.join(run or RUN, LIGHT_USER)
+    try:
+        with open(path + ".new", "w") as f:
+            f.write("%d\n" % value)
+        os.replace(path + ".new", path)
+    except OSError as e:
+        log("front light: your level %d not kept: %s" % (value, e))
+
+
+def light_default(dev=None, state=None):
+    """A visible level for a wake the owner made when no level of his is known or it is 0: the level saved
+    at the last shutdown (state/frontlight) when it is not 0, else half the range."""
+    state = state or os.path.join(os.path.dirname(STATE_CONF), "frontlight")
+    try:
+        with open(state) as f:
+            v = int(f.read().split()[0])
+        if v > 0:
+            return v
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open(os.path.join(dev or FRONTLIGHT, "max_brightness")) as f:
+            return max(1, int(f.read().strip()) // 2)
+    except (OSError, ValueError):
+        return 1024
+
+
+def wake_light(before, woke, run=None):
+    """The level the front light gets back after a sleep. before: what it read when the sleep began (the
+    sleep turned it off); woke: the owner woke the tablet (the power key, the folio, the end of a dark wake),
+    not a refused suspend. The user's level wins; with none (or 0) a wake the owner made still gets a
+    visible light, a refused suspend keeps what it had."""
+    user = light_user(run)
+    if user:
+        return user
+    if before:
+        return before
+    return light_default() if woke else 0
+
+
+# swayidle: exactly one at a time, the daemon's own (the auto-sleep one, or the lock screen's 30 s one in its
+# place after a wake). A daemon that died (sway closed its IPC socket at a reload) left its swayidle running,
+# and the next daemon added one: three ran at once on the owner's tablet.
+IDLE_PIDS = "omarkable-display-swayidle.pid"
+IDLE_RE = re.compile(r"^\s*(\d+)\s+swayidle -w timeout \d+ omarkable-display (sleep|lock-idle)"
+                     r"( timeout 1 true resume omarkable-display idle-resume)?\s*$")
+
+
+def stray_idles(ps_text, keep=()):
+    """PIDs of swayidle processes that run omarkable-display's sleep commands, from `ps -o pid=,args=`
+    lines, without the ones in keep."""
+    out = []
+    for line in ps_text.splitlines():
+        m = IDLE_RE.match(line)
+        if m and int(m.group(1)) not in keep:
+            out.append(int(m.group(1)))
+    return out
 
 
 def lock_died(run=None):
@@ -876,7 +1010,8 @@ def on_off(conf, key):
 
 SAVE_KEYS = {"level": "OMK_REFRESH_LEVEL", "profile": "OMK_POWER_PROFILE",
              "autosleep": "OMK_AUTOSLEEP", "keyboard-landscape": "OMK_KEYBOARD_LANDSCAPE", "rotation": "OMK_ROTATION",
-             "menu-text": "OMK_MENU_TEXT", "wake-net": "OMK_WAKE_NET", "palm": "OMK_PALM",
+             "menu-text": "OMK_MENU_TEXT", "wake-net": "OMK_WAKE_NET",
+             "wake-net-filter": "OMK_WAKE_NET_FILTER", "palm": "OMK_PALM",
              "bar": "OMK_BAR_BACKGROUND", "bar-battery-pct": "OMK_BAR_BATTERY_PCT",
              "bar-light-pct": "OMK_BAR_LIGHT_PCT"}
 
@@ -991,6 +1126,10 @@ def client(argv):
     if argv[0] == "color-apps" and argv[1:] == ["known"]:
         print(json.dumps(known_apps(read_conf())))
         return 0
+    if argv == ["power-key"] and system_stopping():
+        # The system is going down (the long press's power off): no sleep, and exit 0 so sway's
+        # `|| omarkable-lock` does not start a lock either.
+        return 0
     line = " ".join(argv)
     try:
         r = ask_daemon(line, timeout=client_timeout(argv))
@@ -1038,7 +1177,11 @@ class Daemon:
         self.zones = None           # the color sets last sent to the bridge: {"zones": ..., ...} (None: none yet)
         self.overlay = None         # the overlay last sent to the bridge (menu_overlay)
         self.idle_proc = None
+        self.idle_mode = None
         self.lock_idle_proc = None
+        self.lock_proc = None
+        self.suspend_proc = None
+        self.sleep_abort = None
         self.sleeping = False
         self.woke_at = 0.0
         self.last_sleep = {}
@@ -1147,6 +1290,7 @@ class Daemon:
               "autosleep": c["OMK_AUTOSLEEP"], "sleep_supported": sleep_supported(), "zones": z.get("zones"),
               "size": size_name(c["OMK_SCALE"]), "scale": c["OMK_SCALE"], "menu_text": c["OMK_MENU_TEXT"],
               "wake_net": c["OMK_WAKE_NET"], "wake_net_now": wake_net_reason(c, stay_awake_hold()),
+              "wake_net_filter": c["OMK_WAKE_NET_FILTER"] if c.get("OMK_WAKE_NET_FILTER") in WAKE_FILTERS else "magic",
               "palm": c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto",
               "bar": c.get("OMK_BAR_BACKGROUND") if c.get("OMK_BAR_BACKGROUND") in BAR_BACKGROUND else "transparent",
               "bar_battery_pct": on_off(c, "OMK_BAR_BATTERY_PCT"), "bar_light_pct": on_off(c, "OMK_BAR_LIGHT_PCT"),
@@ -1392,22 +1536,92 @@ class Daemon:
 
     # --- sleep
     def restart_idle(self):
-        if self.idle_proc:
-            self.idle_proc.terminate()
-            try:
-                self.idle_proc.wait(3)
-            except subprocess.TimeoutExpired:
-                self.idle_proc.kill()
-            self.idle_proc = None
+        """The auto-sleep swayidle (the chosen idle minutes), in place of whatever swayidle ran before."""
         mins = self.conf["OMK_AUTOSLEEP"]
         if mins == "off" or not sleep_supported():
+            self.stop_idle()
             return
-        try:
-            self.idle_proc = subprocess.Popen(["swayidle", "-w", "timeout", str(int(mins) * 60), "omarkable-display sleep"],
-                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.spawn_idle("auto", int(mins) * 60, "sleep"):
             log("auto-sleep after %s min (swayidle)" % mins)
+
+    def spawn_idle(self, mode, secs, what):
+        """Exactly one swayidle: stop the running one, then start this one (mode auto, lock or wait). Its pid
+        goes to RUN, so a later daemon can stop it even when this one dies without its cleanup. Mode wait (an
+        idle sleep waiting for an app's wake lock) also reports the first input (idle-resume), so the normal
+        idle timer comes back for the next idle stretch."""
+        self.stop_idle()
+        argv = ["swayidle", "-w", "timeout", str(secs), "omarkable-display " + what]
+        if mode == "wait":
+            argv += ["timeout", "1", "true", "resume", "omarkable-display idle-resume"]
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
-            log("auto-sleep: swayidle missing (%s)" % e)
+            log("%s: swayidle missing (%s)" % ({"lock": "lock screen idle", "wait": "idle sleep's wait"}.get(
+                mode, "auto-sleep"), e))
+            return False
+        self.idle_proc, self.idle_mode = p, mode
+        try:
+            with open(os.path.join(RUN, IDLE_PIDS), "w") as f:
+                f.write("%d\n" % p.pid)
+        except OSError:
+            pass
+        return True
+
+    def stop_idle(self):
+        for attr in ("idle_proc", "lock_idle_proc"):
+            p = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        self.idle_mode = None
+
+    def stop_stray_idles(self, ps=None):
+        """At the start: end every swayidle an earlier daemon left (by the pid it wrote, and by its command
+        line for the ones from before that file), so the session has the one this daemon starts."""
+        keep = {self.idle_proc.pid} if getattr(self, "idle_proc", None) else set()
+        pids = []
+        try:
+            with open(os.path.join(RUN, IDLE_PIDS)) as f:
+                old = int(f.read().split()[0])
+            with open("/proc/%d/cmdline" % old, "rb") as f:
+                args = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            pids += stray_idles("%d %s" % (old, args), keep)
+        except (OSError, ValueError, IndexError):
+            pass
+        if ps is None:
+            try:
+                ps = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,args="], capture_output=True,
+                                    text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                ps = ""
+        for pid in sorted(set(pids + stray_idles(ps, keep))):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                log("an earlier daemon's swayidle (pid %d) stopped: one swayidle only" % pid)
+            except OSError:
+                pass
+
+    def spawn_lock(self):
+        """omarkable-lock, at most one: never while a lock is up or the last one this daemon started still
+        runs (it takes a few seconds to write its guard), and each one is reaped when it ends (an unreaped
+        lock stayed as a second, defunct omarkable-lock process). Returns the process or None."""
+        prev = getattr(self, "lock_proc", None)
+        if lock_up() or (prev is not None and prev.poll() is None):
+            return None
+        try:
+            p = subprocess.Popen(["omarkable-lock"], cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log("lock: %s" % e)
+            return None
+        self.lock_proc = p
+        threading.Thread(target=p.wait, daemon=True).start()
+        return p
 
     def lock_first(self):
         """The PIN lock before the sleep (the owner, 2026-12-29: "show lock - go to sleep"): the session is
@@ -1423,11 +1637,9 @@ class Daemon:
             os.unlink(mark)
         except OSError:
             pass
-        try:
-            p = subprocess.Popen(["omarkable-lock"], cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError as e:
-            log("sleep: no lock (%s)" % e)
+        p = self.spawn_lock() or getattr(self, "lock_proc", None)
+        if p is None:
+            log("sleep: no lock")
             return "failed"
         end = time.monotonic() + LOCK_DRAW_WAIT_S
         while time.monotonic() < end:
@@ -1440,88 +1652,330 @@ class Daemon:
 
     def lock_idle_start(self):
         """After a wake at the lock screen: sleep again after LOCK_IDLE_SLEEP_S without input (swayidle
-        counts the pen, touch and keys), whatever the auto-sleep delay says."""
-        self.lock_idle_stop()
-        try:
-            self.lock_idle_proc = subprocess.Popen(
-                ["swayidle", "-w", "timeout", str(LOCK_IDLE_SLEEP_S), "omarkable-display lock-idle"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        counts the pen, touch and keys: each one starts the 30 s again), whatever the auto-sleep delay
+        says. This swayidle REPLACES the auto-sleep one; unlocking puts that one back."""
+        if self.spawn_idle("lock", LOCK_IDLE_SLEEP_S, "lock-idle"):
             log("lock screen: sleeps again after %d s without input" % LOCK_IDLE_SLEEP_S)
-        except OSError as e:
-            log("lock screen idle: swayidle missing (%s)" % e)
 
     def lock_idle_stop(self):
-        p = getattr(self, "lock_idle_proc", None)
-        self.lock_idle_proc = None
-        if p and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(3)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        """The lock screen's swayidle ends (unlocked, or a sleep starts): the auto-sleep one again."""
+        if getattr(self, "idle_mode", None) in ("lock", "wait") or getattr(self, "lock_idle_proc", None):
+            self.restart_idle()
 
-    def do_sleep(self, wake_after=None):
+    def idle_app_locks(self, what):
+        """Idle sleep (WHAT: sleep or lock-idle) and apps' kernel wake locks: (None, allowed names) when it
+        may sleep now, the allowed ones being locks at least APP_LOCK_CAP_S old; (reason, ()) while a
+        younger app lock holds it, after arming a swayidle that tries again when the youngest reaches the
+        cap (or at the next idle stretch after any input)."""
+        seen = self.__dict__.setdefault("app_lock_seen", {})
+        locks = app_wake_locks(seen=seen)
+        young = {n: a for n, a in locks.items() if a < APP_LOCK_CAP_S}
+        if not young:
+            if locks:
+                log("idle sleep: wake lock %s held past %d min: sleeping anyway"
+                    % (" ".join(sorted(locks)), APP_LOCK_CAP_S // 60))
+            return None, tuple(sorted(locks))
+        wait = max(1, int(APP_LOCK_CAP_S - max(young.values())) + 1)
+        why = "wake lock %s (%d s old): sleeps in %d s at the latest" % (
+            " ".join(sorted(young)), int(max(young.values())), wait)
+        self.spawn_idle("wait", wait, what)
+        return why, ()
+
+    def run_suspend(self, argv):
+        """The root helper's suspend, serving clients while it runs: its wait for the e-paper power IC
+        takes 30-60 s, and a daemon that answered nothing then lost the owner's power key (the tablet
+        showed Sleeping, was awake, and suspended anyway). The power key or the folio (`wake`) during the
+        wait writes "abort" to the helper's stdin; it stops before the suspend (exit 5)."""
+        self.sleep_abort = None
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        self.suspend_proc = proc
+        srv = getattr(self, "srv", None)
+        try:
+            while srv is not None and proc.poll() is None:
+                try:
+                    r, _, _ = select.select([srv], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if r:
+                    c, _ = srv.accept()
+                    c.settimeout(2)
+                    self.on_client(c)
+            out, err = proc.communicate()
+        finally:
+            self.suspend_proc = None
+        return subprocess.CompletedProcess(argv, proc.returncode, out or "", err or "")
+
+    def abort_suspend(self, why):
+        """The owner pressed the power key (or opened the folio) while a sleep was on its way: no suspend,
+        the normal wake. True when a suspend was waiting."""
+        p = getattr(self, "suspend_proc", None)
+        if p is None or p.poll() is not None:
+            return False
+        if not getattr(self, "sleep_abort", None):
+            log("%s before the suspend: not suspending, the normal wake" % why)
+        self.sleep_abort = why
+        try:
+            p.stdin.write("abort\n")
+            p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        return True
+
+    def do_sleep(self, wake_after=None, owner=False, allow=(), resume=False):
         """Lock, the sleep screen, the front light off, then suspend to RAM; on the wake the front light
         back at its level, then the lock screen (left alone for LOCK_IDLE_SLEEP_S it sleeps again).
-        wake_after (seconds) arms the RTC alarm for tests."""
+        wake_after (seconds) arms the RTC alarm for tests. owner: the owner asked (power key, folio, `omarkable
+        sleep`), so no app's wake lock stops it; allow: app locks an idle sleep already waited out. resume: an
+        earlier daemon stopped during a sleep (reconcile_sleep): the page already says Sleeping and the light
+        is off; it goes on as a dark wake."""
         if not sleep_supported():
             return "sleep is supported in full mode only"
         if self.sleeping:
             return None
         # The power key that woke the tablet reaches sway after the resume, and the power key
         # means sleep: ignore sleep requests for a few seconds after a wake.
-        if time.monotonic() - self.woke_at < 8:
+        if not resume and time.monotonic() - self.woke_at < 8:
             return "just woke up"
         self.sleeping = True
         self.lock_idle_stop()
-        light = None
+        light, stopping = None, False
         try:
-            locked = self.lock_first()
-            subprocess.run(["omarkable-grid", "sleep"], timeout=10, capture_output=True)
-            # The front light off at once, its level kept for the wake.
-            light = light_level()
-            if light:
-                light_write(0)
-            log("sleep: lock %s, front light %s" % (locked, "off (was %d)" % light if light else "already off"))
-            # Let the sleep screen reach the panel in quality, then draw nothing more: the helper
-            # waits for the panel's power IC to switch off (30 s after the last update) before it
-            # can suspend, and any update would start that wait again.
-            time.sleep(1.0)
-            self.ctl("clean")
-            time.sleep(1.0)
-            self.ctl("hold 900")
-            t0 = time.time()
-            extra = ["--wake-after", str(wake_after)] if wake_after else []
-            wake_net = self.wake_net_arm()
-            try:
-                p = subprocess.run(ROOT_HELPER + ["suspend"] + extra, capture_output=True, text=True, timeout=None)
-            finally:
-                if wake_net != "off":
-                    self.wake_net_disarm()
-            self.last_sleep = {"rc": p.returncode, "at": int(t0), "out": p.stdout.strip()[-200:],
-                               "err": p.stderr.strip()[-200:], "wake_net": wake_net, "lock": locked,
-                               "light": light}
-            log("sleep: rc %d %s %s" % (p.returncode, p.stdout.strip(), p.stderr.strip()))
+            sleep_mark("sleep")
+            if resume:
+                locked = "up" if lock_up() else "none"
+            else:
+                locked = self.lock_first()
+                mark = os.path.join(RUN, SLEEP_DRAWN)
+                try:
+                    os.unlink(mark)
+                except OSError:
+                    pass
+                subprocess.run(["omarkable-grid", "sleep"], timeout=10, capture_output=True)
+                # The front light off at once, its level kept for the wake: as the user's level first, so a
+                # daemon stopped during this sleep still gives it back (never the 0 the sleep itself wrote).
+                light = light_level()
+                if light:
+                    light_user_save(light)
+                    light_write(0)
+                log("sleep: lock %s, front light %s" % (locked, "off (was %d)" % light if light else
+                                                         "already off (your level %s)" % light_user()))
+                self.sleep_page_full_refresh(mark)
+            dark = charges = 0
+            low = owner_wake = False
+            if resume:
+                # The earlier daemon's sleep or dark wake goes on as a dark wake: the corner icons, the
+                # grace, then asleep again; the power key, the folio or `wake` make it the normal wake.
+                dark = 1
+                sleep_mark("dark")
+                self.ctl("release")
+                self.dark_page(dark_icons(ssh_sessions()))
+                why = self.dark_wait()
+                owner_wake = why == "owner"
+                log("dark wake (continued after a daemon restart): %s%s" % (
+                    why, ": the normal wake" if owner_wake else ": sleeping again"))
+                if not owner_wake:
+                    self.dark_page(())
+            while not owner_wake:
+                t0 = time.time()
+                extra = ["--wake-after", str(wake_after)] if wake_after else []
+                if charges >= CHARGE_WAKES_MAX:
+                    extra = ["--no-charger-wake"] + extra
+                wake_net, woke = self.wake_net_arm(), {}
+                try:
+                    locks = ["--owner"] if owner else [x for n in allow for x in ("--allow-lock", n)]
+                    p = self.run_suspend(ROOT_HELPER + ["suspend", "--abortable"] + locks + extra)
+                finally:
+                    if wake_net != "off":
+                        woke = self.wake_net_disarm()
+                self.last_sleep = {"rc": p.returncode, "at": int(t0), "out": p.stdout.strip()[-200:],
+                                   "err": p.stderr.strip()[-200:], "wake_net": wake_net, "lock": locked,
+                                   "light": light, "dark_wakes": dark, "charge_wakes": charges}
+                log("sleep: rc %d %s %s" % (p.returncode, p.stdout.strip(), p.stderr.strip()))
+                if getattr(self, "sleep_abort", None) or p.returncode != 0:
+                    break
+                if low_battery_wake(p.stdout):
+                    # Never dark and never asleep again: UPower's critical action powers it off cleanly.
+                    low = True
+                    self.last_sleep["low_battery"] = True
+                    log("sleep: woken with the battery low: the normal wake, no sleep again (UPower powers it off)")
+                    break
+                if charger_wake(p.stdout) and not network_wake(woke):
+                    # A charger plugged in woke it: nothing is drawn (the bridge stays held on the Sleeping
+                    # page), the light stays off, no lock; asleep again once the charger's limit is set.
+                    charges += 1
+                    log("charge wake %d: a charger was plugged in: dark until its input limit is set" % charges)
+                    why = self.charge_wait()
+                    self.last_sleep["charge_wakes"] = charges
+                    if why == "owner":
+                        log("charge wake %d: the owner woke it: the normal wake" % charges)
+                        break
+                    log("charge wake %d: %s: sleeping again" % (charges, why))
+                    wake_after = None
+                    continue
+                if not (wake_net.startswith("armed") and network_wake(woke)):
+                    break
+                # A dark wake: the network woke the tablet (any TCP frame does, through reMarkable's
+                # Wi-Fi filter), not its owner. The panel keeps the Sleeping screen (the bridge stays
+                # held), the light stays off, no lock is drawn; it sleeps again once nothing keeps it.
+                dark += 1
+                sleep_mark("dark")
+                self.ctl("release")
+                self.dark_page(dark_icons(ssh_sessions()))
+                why = self.dark_wait()
+                self.last_sleep["dark_wakes"] = dark
+                if why == "owner":
+                    log("dark wake %d: the owner woke it: the normal wake" % dark)
+                    break
+                log("dark wake %d: %s: sleeping again" % (dark, why))
+                self.dark_page(())
+                wake_after = None
+            self.dark = False
             self.woke_at = time.monotonic()
-            # The light first, so the lock screen the wake uncovers can be seen.
-            if light:
-                light_write(light)
+            # The owner woke it (the power key, the folio, the end of a dark wake, or a press during the wait
+            # before the suspend): the lock screen with the light at his level, visible even when that level
+            # is unknown. The light first, so the lock screen the wake uncovers can be seen.
+            woke = owner_wake or p.returncode == 0 or bool(getattr(self, "sleep_abort", None))
+            back = wake_light(light, woke)
+            if back:
+                light_write(back)
             light = None
             subprocess.run(["omarkable-grid", "wake"], timeout=10, capture_output=True)
             self.ctl("release")
-            if p.returncode == 0:
-                if not lock_up():   # the lock from before the sleep is up: never a second one
-                    subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
-                if locked != "none":
+            if woke:
+                self.spawn_lock()   # the lock from before the sleep is up: never a second one
+                if locked != "none" and not low:
                     self.lock_idle_start()
                 return None
             return (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
+        except SystemExit:
+            # The daemon is being stopped during the sleep (a deploy, a session restart): the page stays
+            # Sleeping and the light off; the mark tells the next daemon (reconcile_sleep), and the user's
+            # level (light_user) comes back at the wake that ends it.
+            stopping, light = True, None
+            raise
         finally:
             if light:
                 light_write(light)   # whatever stopped the sleep: the light comes back
+            if not stopping:
+                sleep_mark(None)
             self.sleeping = False
+            self.dark = False
             self.write_state()
+
+    def reconcile_sleep(self):
+        """At the start: an earlier daemon stopped during a sleep or a dark wake (its SLEEP_MARK is still
+        there) left the Sleeping page up over an awake tablet, and a new daemon knew nothing of it: `wake`
+        did not clear the page, and nothing put the tablet back to sleep. That sleep goes on as a dark wake
+        (do_sleep resume): the page with its corner icons, the light off, asleep again after the quiet time;
+        the power key, the folio or `omarkable-display wake` end it with the normal wake."""
+        what = read_text(os.path.join(RUN, SLEEP_MARK))
+        if not what:
+            return None
+        log("start: an earlier daemon stopped during a sleep (%s): the Sleeping page is up over an awake "
+            "tablet: continuing as a dark wake" % what)
+        return self.do_sleep(resume=True)
+
+    def sleep_page_full_refresh(self, mark):
+        """The Sleeping screen on the whole panel with one full refresh, then the bridge held. The grid
+        writes MARK once its sleep page is drawn at the output's full size (either orientation); a
+        partial update made before that left part of the lock screen (its Forgot PIN? button) on the
+        panel under the hold. "full" must reach the bridge before "hold": a held bridge skips it.
+        After this nothing is drawn: the suspend helper waits for the panel's power IC to switch off
+        (30 s after the last update), and any update would start that wait again."""
+        drawn = wait_for_file(mark, SLEEP_DRAW_WAIT_S)
+        log("sleep screen %s" % ("drawn" if drawn else "not confirmed after %.0f s" % SLEEP_DRAW_WAIT_S))
+        time.sleep(SCREENCOPY_SETTLE_S)   # the bridge's capture of that frame
+        self.ctl("full")
+        time.sleep(FULL_REFRESH_WAIT_S)
+        self.ctl("hold 900")
+
+    def dark_page(self, icons):
+        """A dark wake's only panel change (the owner, 2026-12-29: "No light no nothing"; 23:15: "Let it say
+        sleeping but two icons on top right"): the Sleeping page stays and only its top right corner changes
+        (`omarkable-grid sleep wol [ssh]`), a small partial update with its clean pass, never a full refresh;
+        the front light and the lock are not touched. No icons (the plain Sleeping page) ends held again for
+        the suspend."""
+        mark = os.path.join(RUN, SLEEP_DRAWN)
+        try:
+            os.unlink(mark)
+        except OSError:
+            pass
+        subprocess.run(["omarkable-grid", "sleep"] + list(icons), timeout=10, capture_output=True)
+        drawn = wait_for_file(mark, SLEEP_DRAW_WAIT_S)
+        time.sleep(SCREENCOPY_SETTLE_S)
+        self.ctl("clean")
+        self.dark_shown = tuple(icons)
+        log("dark wake: Sleeping page, corner icons %s, %s" % (" ".join(icons) or "none",
+                                                               "drawn" if drawn else "not confirmed"))
+        if not icons:
+            time.sleep(FULL_REFRESH_WAIT_S)
+            self.ctl("hold 900")
+
+    def charge_wait(self):
+        """A charger wake: serve clients (the power key or `omarkable-display wake` makes it "owner", the
+        normal wake; `omarkable sleep` ends it) until the charger's input limit (charger_input_limit) has
+        left the 50 mA safe value, or CHARGE_WAKE_S. Nothing here touches the panel, the bridge or the front light."""
+        self.dark, self.dark_owner, self.dark_sleep = True, False, False
+        t0 = time.monotonic()
+        try:
+            while True:
+                if self.dark_owner:
+                    return "owner"
+                if self.dark_sleep:
+                    return "asked to sleep (omarkable sleep)"
+                elapsed = time.monotonic() - t0
+                limit = charger_input_limit()
+                if charge_wait_done(limit, elapsed):
+                    if limit is None:
+                        return "input limit unknown after %.1f s" % elapsed
+                    if limit == CHARGE_SAFE_UA:
+                        return "input limit still %d mA after %.1f s" % (limit // 1000, elapsed)
+                    return "input limit %d mA after %.1f s" % (limit // 1000, elapsed)
+                try:
+                    r, _, _ = select.select([self.srv], [], [], 0.2)
+                except (OSError, ValueError, AttributeError, TypeError):
+                    time.sleep(0.2)
+                    continue
+                if r:
+                    c, _ = self.srv.accept()
+                    c.settimeout(2)
+                    self.on_client(c)
+        finally:
+            self.dark = False
+
+    def dark_wait(self):
+        """A dark wake's grace: stay awake DARK_WAKE_S after the wake, and for as long as an SSH session
+        is open or an agent's hold is set (an agent sent the magic packet to work on the tablet), then
+        "quiet". Clients keep being served meanwhile; the power key (or `omarkable-display wake`) makes
+        it "owner", the normal wake. Nothing here touches the panel or the front light."""
+        self.dark, self.dark_owner, self.dark_sleep = True, False, False
+        busy_until = time.monotonic() + DARK_WAKE_S
+        while True:
+            if self.dark_owner:
+                return "owner"
+            if self.dark_sleep:
+                return "asked to sleep (omarkable sleep)"
+            now = time.monotonic()
+            ssh = ssh_sessions()
+            icons = dark_icons(ssh)
+            if icons != getattr(self, "dark_shown", None):
+                self.dark_page(icons)   # the user icon comes and goes with the SSH sessions
+                now = time.monotonic()
+            keep = ssh or stay_awake_hold()
+            if keep:
+                busy_until = max(busy_until, now + DARK_WAKE_S)
+            if now >= busy_until:
+                return "quiet for %d s" % DARK_WAKE_S
+            try:
+                r, _, _ = select.select([self.srv], [], [], min(1.0, busy_until - now))
+            except (OSError, ValueError, AttributeError):
+                time.sleep(min(1.0, max(0.0, busy_until - now)))
+                continue
+            if r:
+                c, _ = self.srv.accept()
+                c.settimeout(2)
+                self.on_client(c)
 
     def apply_palm_sway(self, mode):
         """On turns the touch screen off in sway (apps get no finger input; the gesture helper reads
@@ -1584,12 +2038,19 @@ class Daemon:
 
     def wake_net_disarm(self):
         """After the wake: Wake-on-WLAN back to what it was (also after a failed arm, which may have
-        changed part of it); the helper's answer names the interrupt that woke the tablet."""
+        changed part of it); the helper's answer names the interrupt that woke the tablet. Returns
+        that answer (a dict, empty when it could not be read)."""
         try:
             p = subprocess.run(ROOT_HELPER + ["wakenet", "disarm"], capture_output=True, text=True, timeout=30)
             log("wake-net disarmed: %s" % (p.stdout.strip() or p.stderr.strip() or "rc %d" % p.returncode))
         except (OSError, subprocess.SubprocessError) as e:
             log("wake-net disarm: %s" % e)
+            return {}
+        try:
+            j = json.loads(p.stdout.strip().splitlines()[-1])
+            return j if isinstance(j, dict) else {}
+        except (ValueError, IndexError):
+            return {}
 
     # --- power profile
     def apply_profile(self, name):
@@ -1748,13 +2209,42 @@ class Daemon:
                 return "wake-net: on or off"
             self.save(OMK_WAKE_NET=arg)
             return None
+        if cmd == "wake-net-filter":
+            if arg not in WAKE_FILTERS:
+                return "wake-net-filter: magic or any"
+            self.save(OMK_WAKE_NET_FILTER=arg)
+            self.write_state()
+            return None
         if cmd == "sleep":
-            if not arg.isdigit():
-                hold = stay_awake_hold()
-                if hold:
-                    log("auto-sleep held: %s" % hold)
-                    return "held: " + hold
-            return self.do_sleep(int(arg) if arg.isdigit() else None)
+            if arg.isdigit():
+                return self.do_sleep(int(arg), owner=True)   # tests: the RTC wakes it after ARG seconds
+            hold = stay_awake_hold()
+            if hold:
+                log("auto-sleep held: %s" % hold)
+                return "held: " + hold
+            wait, allow = self.idle_app_locks("sleep")
+            if wait:
+                log("auto-sleep waits: %s" % wait)
+                return "held: " + wait
+            return self.do_sleep(allow=allow)
+        if cmd == "folio":
+            # The folio closed: the owner's sleep. No app's wake lock stops it; an agent's deliberate hold
+            # does (it also covers a session start with the folio closed, which reports lid:on).
+            if system_stopping():
+                log("folio closed: the system is going down; nothing to do")
+                return None
+            hold = stay_awake_hold()
+            if hold:
+                log("folio closed, sleep held: %s" % hold)
+                return "held: " + hold
+            return self.do_sleep(owner=True)
+        if cmd == "idle-resume":
+            if getattr(self, "idle_mode", None) == "wait":
+                if lock_up():
+                    self.lock_idle_start()
+                else:
+                    self.restart_idle()
+            return None
         if cmd == "lock-idle":
             # swayidle after LOCK_IDLE_SLEEP_S without input at the lock screen a wake left up.
             if not lock_up():
@@ -1764,13 +2254,46 @@ class Daemon:
             if hold:
                 log("lock screen sleep held: %s" % hold)
                 return "held: " + hold
+            if battery_critical():
+                log("lock screen sleep held: the battery is at UPower's critical level (it powers off)")
+                return "held: battery critical"
+            wait, allow = self.idle_app_locks("lock-idle")
+            if wait:
+                log("lock screen sleep waits: %s" % wait)
+                return "held: " + wait
             log("lock screen left alone for %d s: sleeping again" % LOCK_IDLE_SLEEP_S)
-            return self.do_sleep()
+            return self.do_sleep(allow=allow)
         if cmd == "power-key":
+            if system_stopping():
+                log("power key: the system is going down; nothing to do")
+                return None
+            if self.abort_suspend("power key"):
+                return None    # pressed while the sleep waited for the panel: wake, no suspend
+            if getattr(self, "dark", False):
+                # Pressed during a dark wake: the owner's wake (dark_wait ends, do_sleep wakes normally).
+                self.dark_owner = True
+                return None
             if sleep_supported():
-                return self.do_sleep()
+                return self.do_sleep(owner=True)
             subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
+            return None
+        if cmd == "sleep-now":
+            # `omarkable sleep` (over SSH): the product's own sleep, whatever holds it awake (like the power
+            # key); during a dark wake it ends the grace at once and the tablet sleeps again.
+            if getattr(self, "dark", False):
+                self.dark_sleep = True
+                return None
+            if not sleep_supported():
+                return "sleep is supported in full mode only"
+            return self.do_sleep(owner=True)
+        if cmd == "wake":
+            # The folio opened, or an agent: a dark wake becomes the normal wake, a sleep still waiting for
+            # the panel wakes instead of suspending; otherwise nothing.
+            if self.abort_suspend("wake (folio)"):
+                return None
+            if getattr(self, "dark", False):
+                self.dark_owner = True
             return None
         if cmd == "reapply":
             self.later("reapply", 0.5, lambda: self.apply_orientation(self.orient, force=True))
@@ -1846,7 +2369,10 @@ class Daemon:
         self.bridge_ready = False
         self.write_state()
         self.start_sensor()
+        self.stop_stray_idles()
         self.restart_idle()
+        # An earlier daemon stopped during a sleep: once the bridge has had its moment, go on with it.
+        self.later("reconcile-sleep", 2.0, self.reconcile_sleep)
         self.apply_palm(self.conf.get("OMK_PALM", "auto") if self.conf.get("OMK_PALM") in PALM else "auto")
         p = subprocess.run(ROOT_HELPER + ["profile", self.conf["OMK_POWER_PROFILE"]], capture_output=True, text=True,
                            timeout=30)
@@ -1925,6 +2451,7 @@ def visible_windows(tree, ws_name):
 
 STAY_AWAKE = "/var/lib/omarkable/state/stay-awake"
 WAKE_LOCKS = "/sys/power/wake_lock"
+PROC = os.environ.get("OMK_PROC", "/proc")
 
 
 def stay_awake_hold(now=None):
@@ -1950,6 +2477,183 @@ def stay_awake_hold(now=None):
     return ""
 
 
+OWN_WAKE_LOCKS = {"omarkable", "omarkable-panel"}   # the session's and the bridge's (settings-root OWN_LOCKS)
+APP_LOCK_CAP_S = 600     # idle sleep waits for an app's wake lock at most this long (the lock's age)
+WAKEUP_CLASS = "/sys/class/wakeup"
+
+
+def app_wake_locks(now=None, seen=None):
+    """{name: age in seconds} of the kernel wake locks apps hold (/sys/power/wake_lock without the
+    session's own and the agents' omk-agent* holds, which stay_awake_hold handles). The age is the
+    kernel's (the wakeup source's active_time_ms, the time since the lock was taken, which taking it
+    again does not reset) or, when unreadable, the time since SEEN (the daemon's own {name: first
+    monotonic time seen}, pruned to the locks still held) first listed it, whichever is larger."""
+    now = time.monotonic() if now is None else now
+    try:
+        with open(WAKE_LOCKS) as f:
+            names = [n for n in f.read().split() if n not in OWN_WAKE_LOCKS and not n.startswith("omk-agent")]
+    except OSError:
+        names = []
+    if seen is not None:
+        for n in list(seen):
+            if n not in names:
+                del seen[n]
+    kernel = {}
+    if names:
+        import glob
+        for d in glob.glob(os.path.join(WAKEUP_CLASS, "wakeup*")):
+            try:
+                with open(os.path.join(d, "name")) as f:
+                    n = f.read().strip()
+                if n in names:
+                    with open(os.path.join(d, "active_time_ms")) as f:
+                        kernel[n] = max(kernel.get(n, 0.0), int(f.read().split()[0]) / 1000.0)
+            except (OSError, ValueError, IndexError):
+                pass
+    out = {}
+    for n in names:
+        mine = now - seen.setdefault(n, now) if seen is not None else 0.0
+        out[n] = max(kernel.get(n, 0.0), mine)
+    return out
+
+
+def charger_wake(out):
+    """Whether the root helper's suspend answer (its last line, JSON) says a charger plugged in woke it."""
+    try:
+        j = json.loads((out or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False
+    return isinstance(j, dict) and j.get("charger_wake") is True
+
+
+def sleep_mark(what, run=None):
+    """SLEEP_MARK: write WHAT ("sleep" or "dark"), or remove it (None)."""
+    path = os.path.join(run or RUN, SLEEP_MARK)
+    try:
+        if what:
+            with open(path + ".new", "w") as f:
+                f.write(what + "\n")
+            os.replace(path + ".new", path)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def battery_critical():
+    """Whether UPower's critical action is due: not charging, at or under its PercentageAction (UPower.conf,
+    else UPower's default 2 %), the level at which UPower powers the tablet off. No battery: never."""
+    level = UPOWER_PERCENTAGE_ACTION
+    try:
+        with open(UPOWER_CONF) as f:
+            for ln in f:
+                k, _, v = ln.partition("=")
+                if k.strip() == "PercentageAction" and v.strip():
+                    level = float(v.strip())
+    except (OSError, ValueError):
+        pass
+    bat = os.path.join(POWER_SUPPLY, BATTERY_NAME)
+    try:
+        with open(os.path.join(bat, "capacity")) as f:
+            cap = int(f.read().strip())
+        with open(os.path.join(bat, "status")) as f:
+            status = f.read().strip()
+    except (OSError, ValueError):
+        return False
+    return status not in ("Charging", "Full") and cap <= level
+
+
+def low_battery_wake(out):
+    """A wake by the battery running empty (the root helper's suspend answer, its last line, says
+    low_power_wake: rm_hwmon's low power alarm fired), or any wake at UPower's critical level."""
+    try:
+        j = json.loads((out or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        j = None
+    if isinstance(j, dict) and j.get("low_power_wake") is True:
+        return True
+    return battery_critical()
+
+
+def charger_input_limit():
+    """The charger's input current limit in uA, or None when it cannot be read: max77963's charger side
+    reports CHGIN_ILIM as current_max (50 mA reads back as 50000, 3 A as 3075000; the driver adds 2.5 %).
+    Not max77963-bat's current_max, which is the battery's fast-charge current."""
+    try:
+        with open(os.path.join(POWER_SUPPLY, "max77963-charger", "current_max")) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def charge_wait_done(limit_ua, elapsed, min_s=None, cap_s=None):
+    """A charger wake may sleep again: the limit has left the 50 mA safe value and the USB-C driver had its
+    time (min_s, CHARGE_WAKE_MIN_S: it reads the charger about a second after the wake), or cap_s
+    (CHARGE_WAKE_S) went by whatever the limit says."""
+    min_s = CHARGE_WAKE_MIN_S if min_s is None else min_s
+    cap_s = CHARGE_WAKE_S if cap_s is None else cap_s
+    if elapsed >= cap_s:
+        return True
+    return limit_ua is not None and limit_ua != CHARGE_SAFE_UA and elapsed >= min_s
+
+
+def network_wake(disarm):
+    """Whether the network woke the tablet: omarkable-wakenet disarm's answer says the interrupt that
+    ended the sleep was the Wi-Fi card's (woke_by_wifi). Anything else (the power key, the folio, the
+    RTC, an unreadable answer) is the owner's wake, which shows the lock with the light back."""
+    return isinstance(disarm, dict) and disarm.get("woke_by_wifi") is True
+
+
+def dark_icons(ssh):
+    """The corner icons of a dark wake's Sleeping page (omarkable-grid sleep ICONS): the Wake on LAN square
+    for as long as the network has the tablet awake, and left of it the user icon while SSH sessions (SSH)
+    are open. No words: anyone else sees a sleeping tablet."""
+    return ("wol", "ssh") if ssh else ("wol",)
+
+
+def ssh_sessions(proc=None):
+    """How many SSH logins are open (an agent working on a dark-woken tablet keeps it awake)."""
+    proc = proc or PROC
+    n = 0
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                args = f.read().split(b"\0")[0].decode(errors="replace")
+        except OSError:
+            continue
+        # OpenSSH 9.8+ names a login's process "sshd-session: user@tty" (older: "sshd: user@tty");
+        # the listener is "sshd: /usr/bin/sshd ..." and the pre-auth child has "[" in it.
+        if (args.startswith("sshd-session: ") or args.startswith("sshd: ")) and "@" in args and "[" not in args:
+            n += 1
+    return n
+
+
+def wait_for_file(path, secs):
+    """True once PATH exists, False after SECS."""
+    end = time.monotonic() + secs
+    while True:
+        if os.path.exists(path):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
+
+
+WAKE_FILTERS = ("magic", "any")
+
+
 def wake_net_reason(conf, hold):
     """Why this sleep arms Wake from the network, or "" (not armed). Off by default: staying on the
     Wi-Fi network costs power while asleep (docs/hardware.md, section 7). On with the setting, and
@@ -1965,6 +2669,17 @@ def wake_net_reason(conf, hold):
 def sleep_supported():
     """Suspend to RAM in full mode only: in light mode the reMarkable OS owns sleep."""
     return os.path.exists("/usr/lib/omarkable/full/boot-ok") and os.environ.get("OMK_FULL_MODE", "1") == "1"
+
+
+def system_stopping(run=subprocess.run):
+    """Whether the system is going down (a power off, reboot or halt runs: `systemctl is-system-running` says
+    stopping). The power key then does nothing: a long press (logind's HandlePowerKeyLongPress) is already
+    powering off, and the bridge clears the panel to white on its way out (docs/guide/display-and-power.md)."""
+    try:
+        p = run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return (p.stdout or "").strip() == "stopping"
 
 
 def main():

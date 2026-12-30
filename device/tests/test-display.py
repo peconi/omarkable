@@ -2730,13 +2730,13 @@ class WakeNetDaemon(unittest.TestCase):
     def test_off_sleeps_without_arming(self):
         dm = self.daemon("OMK_WAKE_NET=off\n")
         self.assertIsNone(dm.command("power-key"))
-        self.assertEqual(self.calls(), ["suspend"])
+        self.assertEqual(self.calls(), ["suspend --abortable --owner"])
         self.assertEqual(dm.last_sleep["wake_net"], "off")
 
     def test_on_arms_right_before_the_suspend_and_disarms_after(self):
         dm = self.daemon("OMK_WAKE_NET=on\n")
         self.assertIsNone(dm.command("power-key"))
-        self.assertEqual(self.calls(), ["wakenet arm", "suspend", "wakenet disarm"])
+        self.assertEqual(self.calls(), ["wakenet arm", "suspend --abortable --owner", "wakenet disarm"])
         self.assertEqual(dm.last_sleep["wake_net"], "armed (setting)")
         with open(D.LOG) as f:
             log = f.read()
@@ -2750,14 +2750,14 @@ class WakeNetDaemon(unittest.TestCase):
         self.assertTrue(dm.command("sleep").startswith("held: "))  # idle sleep stays held
         self.assertEqual(self.calls(), [])
         self.assertIsNone(dm.command("power-key"))
-        self.assertEqual(self.calls(), ["wakenet arm", "suspend", "wakenet disarm"])
+        self.assertEqual(self.calls(), ["wakenet arm", "suspend --abortable --owner", "wakenet disarm"])
         self.assertTrue(dm.last_sleep["wake_net"].startswith("armed (held (stay-awake until"))
 
     def test_an_arm_failure_still_sleeps(self):
         open(os.path.join(self.d, "arm-fails"), "w").close()
         dm = self.daemon("OMK_WAKE_NET=on\n")
         self.assertIsNone(dm.command("power-key"))
-        self.assertEqual(self.calls()[:2], ["wakenet arm", "suspend"])
+        self.assertEqual(self.calls()[:2], ["wakenet arm", "suspend --abortable --owner"])
         self.assertIn("wakenet disarm", self.calls())  # undo whatever part of arm did happen
         self.assertTrue(dm.last_sleep["wake_net"].startswith("arm failed"))
         self.assertIn("no Wi-Fi", dm.last_sleep["wake_net"])
@@ -2830,7 +2830,7 @@ class WakeNetHelper(unittest.TestCase):
 
     def run_helper(self, *args):
         env = dict(os.environ, OMK_SYSFS=self.sys, OMK_PROC=self.proc, OMK_IW=self.iw,
-                   OMK_WAKENET_STATE=self.state)
+                   OMK_WAKENET_STATE=self.state, OMK_STATE_DIR=os.path.join(self.d, "state"))
         return subprocess.run([sys.executable, WAKENET] + list(args), capture_output=True, text=True, env=env,
                               timeout=30)
 
@@ -5322,7 +5322,7 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
     def tearDown(self):
         import shutil
         for dm in getattr(self, "dms", []):
-            stop = getattr(dm, "lock_idle_stop", None)
+            stop = getattr(dm, "stop_idle", None) or getattr(dm, "lock_idle_stop", None)
             if stop:
                 stop()
         (D.STATE_CONF, D.STATEF, D.CTL, D.PANEL_STATUS, D.ROOT_HELPER, D.LOG, D.STAY_AWAKE, D.WAKE_LOCKS,
@@ -5406,12 +5406,55 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
                                env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(p.stdout.strip(), os.path.join(dist, name), (role, p.stderr))
 
-    def test_a_light_that_was_off_stays_off(self):
+    def test_a_light_that_was_off_comes_on_at_a_wake_the_owner_made(self):
+        # The owner, 2026-12-30, at night: "light didn't come back on". With no level of his known (a fresh
+        # boot starts with the light off), a wake he made still lights the lock screen: half the range, or
+        # the level saved at the last shutdown.
         self.light(0)
+        with open(os.path.join(self.fl, "max_brightness"), "w") as f:
+            f.write("2047\n")
         dm = self.daemon()
         self.assertIsNone(dm.command("power-key"))
         self.assertIn("suspend light=0", self.calls())
+        self.assertEqual(self.light(), 1023)
+        with open(os.path.join(self.d, "frontlight"), "w") as f:
+            f.write("2047\n")
+        self.light(0)
+        dm2 = self.daemon()
+        self.assertIsNone(dm2.command("power-key"))
+        self.assertEqual(self.light(), 2047)
+
+    def test_a_refused_suspend_with_the_light_off_keeps_it_off(self):
+        self.light(0)
+        open(os.path.join(self.d, "refuse"), "w").close()
+        dm = self.daemon()
+        self.assertIn("wake lock held", dm.command("power-key") or "")
         self.assertEqual(self.light(), 0)
+
+    def test_the_light_the_sleep_turned_off_comes_back_after_a_daemon_restart(self):
+        # Seen 2026-12-29 23:34-00:13: a sleep turned the light off (was 2047), the daemon was restarted
+        # during it, and every later sleep found "front light already off" and gave 0 back at each wake.
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.light(), 1234)
+        self.light(0)                     # what the stopped daemon left
+        dm2 = self.daemon()               # the next daemon
+        self.assertIsNone(dm2.command("power-key"))
+        self.assertEqual(self.light(), 1234)
+
+    def test_the_users_own_level_wins_and_the_bar_sets_it(self):
+        with open(os.path.join(self.fl, "max_brightness"), "w") as f:
+            f.write("2047\n")
+        env = dict(os.environ, OMK_FRONTLIGHT_DEV=self.fl, XDG_RUNTIME_DIR=self.d)
+        p = subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-status"), "light-set", "25"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.light(), 511)
+        self.assertEqual(D.light_user(), 511)
+        self.light(0)                     # off by the sleep of a daemon that was stopped
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.light(), 511)
 
     def test_a_refused_suspend_stays_locked_and_gives_the_light_back(self):
         open(os.path.join(self.d, "refuse"), "w").close()
@@ -5461,6 +5504,241 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
             self.assertGreaterEqual(D.client_timeout([cmd]), 600, cmd)
         self.assertEqual(D.client_timeout(["status"]), 8)
 
+
+class ThePowerKeyAlwaysWakes(unittest.TestCase):
+    """The owner, 2026-12-30 00:15: "i am trying to wake the tablet now with a button and no luck. It keeps
+    sleeping." A press during the 30-60 s the suspend helper waits for the panel's power IC was lost (the
+    daemon answered nothing), the lock screen's 30 s swayidle came on top of the auto-sleep one (three ran),
+    and an unreaped lock stayed as a second omarkable-lock process."""
+
+    setUp = SleepLocksAndDimsTheLight.setUp
+    tearDown = SleepLocksAndDimsTheLight.tearDown
+    light = SleepLocksAndDimsTheLight.light
+    daemon = SleepLocksAndDimsTheLight.daemon
+    calls = SleepLocksAndDimsTheLight.calls
+
+    def slow_helper(self):
+        """A suspend that waits 6 s for the panel and stops at the line "abort" on stdin (exit 5)."""
+        path = os.path.join(self.d, "bin", "settings-root")
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\n[ \"$1\" = suspend ] || exit 0\necho \"suspend $2 light=$(cat %s/brightness)\" >> %s\n"
+                    "for i in 1 2 3 4 5 6; do\n  if read -r -t 1 line; then\n"   # bash 3.2: whole seconds
+                    "    [ \"$line\" = abort ] && { echo aborted >> %s; echo 'not suspending' >&2; exit 5; }\n"
+                    "  fi\ndone\necho slept >> %s\necho '{\"slept_s\": 1}'\n"
+                    % (self.fl, self.log, self.log, self.log))
+        os.chmod(path, 0o755)
+
+    def serve(self, dm):
+        import socket
+        sock = os.path.join(self.d, "display.sock")
+        dm.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dm.srv.bind(sock)
+        dm.srv.listen(8)
+        return sock
+
+    def send(self, sock, line):
+        import socket
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(10)
+        c.connect(sock)
+        c.sendall((line + "\n").encode())
+        try:
+            return c.recv(65536).decode()
+        except OSError:
+            return ""
+        finally:
+            c.close()
+
+    def test_the_power_key_during_the_wait_before_the_suspend_wakes_it(self):
+        import threading
+        import time
+        self.slow_helper()
+        dm = self.daemon()
+        sock = self.serve(dm)
+        res = {}
+        t = threading.Thread(target=lambda: res.setdefault("err", dm.command("power-key")), daemon=True)
+        t.start()
+        self.calls(wait_for="suspend")
+        t0 = time.monotonic()
+        got = {}
+        k = threading.Thread(target=lambda: got.setdefault("reply", self.send(sock, "power-key")), daemon=True)
+        k.start()
+        t.join(4)
+        self.assertFalse(t.is_alive(), "the press during the wait did not wake it: %s" % self.calls())
+        self.assertLess(time.monotonic() - t0, 4)
+        calls = self.calls()
+        self.assertIn("suspend --abortable light=0", calls)
+        self.assertIn("aborted", calls)
+        self.assertNotIn("slept", calls)
+        self.assertIsNone(res["err"])               # a wake, not an error
+        self.assertEqual(self.light(), 1234)        # the light at his level
+        self.assertTrue(D.lock_up())                # the lock screen up
+        self.assertIn("swayidle -w timeout 30 omarkable-display lock-idle", self.calls(wait_for="swayidle"))
+        k.join(5)
+        self.assertIn('"ok": true', got.get("reply", ""))
+
+    def test_the_helper_stops_its_wait_at_abort_and_only_with_abortable(self):
+        import time
+        loader = importlib.machinery.SourceFileLoader(
+            "omk_settings_root_abort", os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(m)
+        r, w = os.pipe()
+        try:
+            m._ABORT["fd"] = r
+            t0 = time.monotonic()
+            m.abort_wait(0.2)                          # nothing written: the whole wait
+            self.assertGreaterEqual(time.monotonic() - t0, 0.15)
+            os.write(w, b"hello\n")
+            m.abort_wait(0.2)                          # other text: no abort
+            os.write(w, b"abort\n")
+            t0 = time.monotonic()
+            with self.assertRaises(m.SuspendAborted):
+                m.abort_wait(5)
+            self.assertLess(time.monotonic() - t0, 1)
+            os.close(w)
+            w = None
+            m._ABORT["buf"] = b""
+            m.abort_wait(0.1)                          # the pipe's end: plain sleeps from now on
+            self.assertIsNone(m._ABORT["fd"])
+        finally:
+            os.close(r)
+            if w is not None:
+                os.close(w)
+        src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root")).read()
+        self.assertIn('die("the owner woke it before the suspend (power key or folio): not suspending", 5)', src)
+
+    def test_exactly_one_swayidle_the_lock_one_replaces_the_auto_one(self):
+        def idles(n):
+            for _ in range(50):
+                got = [c for c in self.calls() if c.startswith("swayidle")]
+                if len(got) >= n:
+                    return got
+                __import__("time").sleep(0.1)
+            return got
+
+        dm = self.daemon("OMK_AUTOSLEEP=30\n")
+        dm.restart_idle()
+        auto = dm.idle_proc
+        self.assertIsNotNone(auto)
+        idles(1)
+        dm.lock_idle_start()
+        idles(2)
+        self.assertIsNotNone(auto.poll(), "the auto-sleep swayidle still runs beside the lock screen's")
+        live = [p for p in (dm.idle_proc, getattr(dm, "lock_idle_proc", None)) if p and p.poll() is None]
+        self.assertEqual(len(live), 1)
+        lock = live[0]
+        dm.lock_idle_stop()                          # unlocked: the auto one back, the lock one gone
+        self.assertIsNotNone(lock.poll())
+        self.assertIsNotNone(dm.idle_proc)
+        self.assertIsNone(dm.idle_proc.poll())
+        self.assertEqual(idles(3),
+                         ["swayidle -w timeout 1800 omarkable-display sleep",
+                          "swayidle -w timeout 30 omarkable-display lock-idle",
+                          "swayidle -w timeout 1800 omarkable-display sleep"])
+
+    def test_a_new_daemon_stops_the_swayidles_an_earlier_one_left(self):
+        ps = ("1276 swayidle -w timeout 1800 omarkable-display sleep\n"
+              "12838 swayidle -w timeout 1800 omarkable-display sleep\n"
+              "  99 swayidle -w timeout 30 omarkable-display lock-idle\n"
+              "5 /bin/sh /tmp/x/bin/swayidle -w timeout 1800 omarkable-display sleep\n"
+              "7 swayidle -w timeout 300 swaylock\n")
+        self.assertEqual(D.stray_idles(ps, keep={12838}), [1276, 99])
+        stray = subprocess.Popen(["sleep", "30"])
+        try:
+            dm = self.daemon()
+            dm.stop_stray_idles(ps="%d swayidle -w timeout 1800 omarkable-display sleep\n" % stray.pid)
+            self.assertEqual(stray.wait(5), -15)
+        finally:
+            if stray.poll() is None:
+                stray.kill()
+                stray.wait()
+
+    def test_at_most_one_lock_process_and_it_is_reaped(self):
+        import time
+        with open(os.path.join(self.d, "bin", "omarkable-lock"), "w") as f:
+            f.write("#!/bin/sh\necho lock >> %s\nsleep 1\n" % self.log)
+        dm = self.daemon()
+        p = dm.spawn_lock()
+        self.assertIsNotNone(p)
+        self.assertIsNone(dm.spawn_lock())           # still starting: not a second one
+        for _ in range(40):
+            if p.returncode is not None:
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(p.returncode, "the ended lock was not reaped")
+        self.assertEqual(self.calls().count("lock"), 1)
+
+
+
+class PowerOffClearsThePanel(unittest.TestCase):
+    """Every way of powering off ends with a blank panel (the owner, 2026-12-29: "I need you to work on long
+    press / power off to clear screen fully"). A long press of the power key stays logind's power off
+    (HandlePowerKeyLongPress=poweroff, which works even when the desktop hangs) and the bridge clears the panel
+    on its way out (--clear-at-shutdown, bridge/tests/test-goodbye.c). The key's sway binding acts on the
+    release, so the long press never starts a lock and a sleep first and a held key repeats nothing, and the
+    power key does nothing while the system goes down."""
+
+    setUp = SleepLocksAndDimsTheLight.setUp
+    tearDown = SleepLocksAndDimsTheLight.tearDown
+    light = SleepLocksAndDimsTheLight.light
+    daemon = SleepLocksAndDimsTheLight.daemon
+    calls = SleepLocksAndDimsTheLight.calls
+
+    def systemctl(self, state):
+        path = os.path.join(self.d, "bin", "systemctl")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n[ \"$1\" = is-system-running ] && echo %s\nexit 1\n" % state)
+        os.chmod(path, 0o755)
+
+    def test_the_power_key_acts_on_its_release(self):
+        for rel in ("rootfs/config/sway/config", "rootfs/config/firstrun/sway.conf"):
+            with open(os.path.join(REPO, rel)) as f:
+                lines = [ln.strip() for ln in f if "XF86PowerOff" in ln and ln.strip().startswith("bindsym")]
+            self.assertTrue(lines, rel)
+            for ln in lines:
+                self.assertIn("--release", ln.split("XF86PowerOff")[0], "%s: %s" % (rel, ln))
+
+    def test_the_power_key_does_nothing_while_the_system_goes_down(self):
+        self.systemctl("stopping")
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        __import__("time").sleep(0.3)
+        self.assertEqual(self.calls(), [])   # no lock, no sleep screen, no suspend
+        self.assertEqual(self.light(), 1234)
+        self.assertFalse(dm.sleeping)
+
+    def test_the_power_key_still_sleeps_while_the_system_runs(self):
+        self.systemctl("running")
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.calls(wait_for="swayidle")[:3], ["lock", "grid sleep light=1234", "suspend light=0"])
+
+    def test_the_client_answers_0_while_the_system_goes_down(self):
+        # No daemon may be left (shutdown stops it first): exit 0 all the same, so sway's
+        # `|| omarkable-lock` starts no lock on the way down.
+        import subprocess
+        self.systemctl("stopping")
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.d)
+        p = subprocess.run([sys.executable, os.path.join(REPO, "rootfs", "bin", "omarkable-display"), "power-key"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.systemctl("running")
+        p = subprocess.run([sys.executable, os.path.join(REPO, "rootfs", "bin", "omarkable-display"), "power-key"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(p.returncode, 0, "without a daemon the running system's power key falls back to the lock")
+
+    def test_the_system_state_is_read_from_systemd(self):
+        class P:
+            def __init__(self, out):
+                self.stdout = out
+        self.assertTrue(D.system_stopping(run=lambda *a, **k: P("stopping\n")))
+        for out in ("running\n", "degraded\n", "starting\n", "", None):
+            self.assertFalse(D.system_stopping(run=lambda *a, **k: P(out)), out)
+
+        def boom(*a, **k):
+            raise OSError("no systemctl")
+        self.assertFalse(D.system_stopping(run=boom))
 
 class SleepScreen(unittest.TestCase):
     """The sleep screen is the omarkable mark with "Sleeping" hand-lettered under it (Caveat glyphs as paths,
@@ -5569,6 +5847,41 @@ class SleepScreen(unittest.TestCase):
             for role in ("sleep_landscape", "sleep_portrait", "sleep_landscape_svg", "sleep_portrait_svg"):
                 self.assertTrue(os.path.isfile(os.path.join(dist, st["files"][role])), (st["id"], role))
 
+    # The dark wake's corner icons (branding/tools/make-sleep-icons.py): 44 px squares, 22 logical px at scale 2.
+    ICONS = {"sleep-icon-wol.png": "9a1d022fa6ce100bcce41830375ad19a8a10d89f4d4d8aaa33c9e3d295998e5f", "sleep-icon-ssh.png": "c7f2ab757a222ecd88bcc2c43119a339a3dc4ef463761c90b35b2598e89643aa"}
+
+    def test_every_style_has_the_corner_icons_and_no_on_lan_page(self):
+        dist = os.path.join(REPO, "branding", "dist")
+        with open(os.path.join(dist, "styles.json")) as f:
+            styles = json.load(f)["styles"]
+        for st in styles:
+            self.assertEqual(st["files"].get("sleep_icon_wol"), "sleep-icon-wol.png", st["id"])
+            self.assertEqual(st["files"].get("sleep_icon_ssh"), "sleep-icon-ssh.png", st["id"])
+            self.assertEqual([r for r in st["files"] if "onlan" in r], [], st["id"])
+        self.assertEqual([f for f in os.listdir(dist) if f.startswith("onlan")], [])
+
+    def test_the_corner_icons_are_small_black_on_white(self):
+        import hashlib
+        dist = os.path.join(REPO, "branding", "dist")
+        inks = {}
+        for name, sha in self.ICONS.items():
+            path = os.path.join(dist, name)
+            with open(path, "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), sha, name)
+            w, h, rows = _png_gray(path)
+            self.assertEqual((w, h), (44, 44), name)
+            # pure black and white (crisp on the panel), a white frame so the two never touch
+            self.assertEqual(set(v for r in rows for v in r), {0, 255}, name)
+            self.assertTrue(all(v == 255 for v in rows[0] + rows[-1]), name)
+            self.assertTrue(all(r[0] == 255 and r[-1] == 255 for r in rows), name)
+            inks[name] = [(x, y) for y, r in enumerate(rows) for x, v in enumerate(r) if v == 0]
+            self.assertTrue(0.15 < len(inks[name]) / (w * h) < 0.6, (name, len(inks[name])))
+        self.assertNotEqual(inks["sleep-icon-wol.png"], inks["sleep-icon-ssh.png"])
+        # the Wake on LAN icon is a square: ink along all four sides
+        wol = set(inks["sleep-icon-wol.png"])
+        for x, y in ((22, 2), (22, 41), (2, 22), (41, 22)):
+            self.assertIn((x, y), wol, (x, y))
+
     def test_the_pictures_by_checksum_and_where_the_ink_lies(self):
         import hashlib
         dist = os.path.join(REPO, "branding", "dist")
@@ -5634,6 +5947,1039 @@ class FrontLightOffAtStart(unittest.TestCase):
         self.assertEqual(kept, 700)
         self.assertEqual(now, 0)
 
+
+class WakeNetMmcHost(WakeNetHelper):
+    """The Paper Pro's kernel names the Wi-Fi card's interrupt after the MMC host (`200: ... mmc1`), not the
+    platform device, so disarm said woke_by_wifi false for every network wake (2026-12-29 journal)."""
+
+    def test_a_wake_by_the_wifi_cards_mmc_host_is_wifi(self):
+        self.put(os.path.join(self.proc, "interrupts"),
+                 "           CPU0       CPU1\n 21:          3          0     GICv3  51 Level     30370000.snvs:snvs-rtc-lp\n"
+                 "200:       1234          0     GICv3  55 Level     mmc1\n")
+        self.put(os.path.join(self.sys, "power", "pm_wakeup_irq"), "200\n")
+        self.json_out(self.run_helper("arm"))
+        j = self.json_out(self.run_helper("disarm"))
+        self.assertEqual((j["woke_by"], j["woke_by_wifi"]), ("mmc1", True))
+
+
+class WakeNetFilter(WakeNetHelper):
+    """Wake on LAN's sub-choice (the owner, 2026-12-29: "Magic packet. Any general WOL packet", with
+    Any network traffic as the other choice): reMarkable's Wi-Fi driver let ANY TCP frame wake a
+    sleeping tablet (a messenger's server closing its connection woke it every 1 to 3 minutes).
+    omarkable-kernel patch 0009 keeps that filter out unless /sys/module/iw61x_mlan/parameters/
+    omk_wake_any_tcp is 1; omarkable-wakenet writes the switch before each sleep from
+    OMK_WAKE_NET_FILTER (session.conf: magic, the default, or any) and never writes the setting.
+    The kernel's side is a list of filter names (omk_wake_filters), so drop-in files in
+    /etc/omarkable/wake.d can add filters a later kernel knows (the owner's design, 2026-12-29)."""
+
+    def setUp(self):
+        super().setUp()
+        self.param = os.path.join(self.sys, "module", "iw61x_mlan", "parameters", "omk_wake_filters")
+        os.makedirs(os.path.dirname(self.param))
+        self.put(self.param, "magic,tcp-any\n")  # as an earlier "any" left it
+        self.conf = os.path.join(self.d, "state", "session.conf")
+        os.makedirs(os.path.dirname(self.conf))
+        self.waked = os.path.join(self.d, "wake.d")
+        os.makedirs(self.waked)
+
+    def run_helper(self, *args):
+        os.environ["OMK_WAKE_D"] = self.waked
+        try:
+            return super().run_helper(*args)
+        finally:
+            del os.environ["OMK_WAKE_D"]
+
+    def test_magic_packet_only_by_default(self):
+        j = self.json_out(self.run_helper("arm"))
+        self.assertEqual(self.get(self.param), "magic")
+        self.assertEqual((j["wake_filter"], j["wake_filters"]), ("magic", "magic"))
+        self.assertEqual(j["triggers"], ["magic packet"])
+        self.assertFalse(os.path.exists(self.conf))  # the default is never written into the settings
+
+    def test_any_network_traffic_turns_the_drivers_tcp_filter_on(self):
+        self.put(self.conf, "OMK_WAKE_NET=on\nOMK_WAKE_NET_FILTER=any\n")
+        self.put(self.param, "magic\n")
+        j = self.json_out(self.run_helper("arm"))
+        self.assertEqual(self.get(self.param), "magic,tcp-any")
+        self.assertEqual((j["wake_filter"], j["wake_filters"]), ("any", "magic,tcp-any"))
+        self.assertEqual(self.get(self.conf), "OMK_WAKE_NET=on\nOMK_WAKE_NET_FILTER=any")  # untouched
+
+    def test_each_sleep_follows_the_setting_of_that_moment(self):
+        self.put(self.conf, "OMK_WAKE_NET_FILTER=any\n")
+        self.json_out(self.run_helper("arm"))
+        self.json_out(self.run_helper("disarm"))
+        self.assertEqual(self.get(self.param), "magic,tcp-any")
+        self.put(self.conf, "OMK_WAKE_NET_FILTER=magic\n")
+        self.json_out(self.run_helper("arm"))
+        self.assertEqual(self.get(self.param), "magic")
+
+    def test_an_unknown_value_means_magic_packet(self):
+        self.put(self.conf, "OMK_WAKE_NET_FILTER=tcp\n")
+        j = self.json_out(self.run_helper("arm"))
+        self.assertEqual((self.get(self.param), j["wake_filter"]), ("magic", "magic"))
+
+    def test_a_kernel_without_the_switch_still_arms_and_says_so(self):
+        os.unlink(self.param)  # omk6 and older: reMarkable's filter is always there
+        j = self.json_out(self.run_helper("arm"))
+        self.assertEqual((j["armed"], j["wake_filter"], j["wake_filters"]), (True, "magic", None))
+        self.assertFalse(os.path.exists(self.param))
+
+    def test_status_reports_the_choice_and_the_kernels_switch(self):
+        self.put(self.conf, "OMK_WAKE_NET_FILTER=any\n")
+        j = self.json_out(self.run_helper("status"))
+        self.assertEqual((j["wake_filter"], j["wake_filters"]), ("any", "magic,tcp-any"))
+        self.assertEqual(self.get(self.param), "magic,tcp-any")  # status changes nothing
+
+    def test_drop_in_files_add_filters_once(self):
+        self.put(os.path.join(self.waked, "10-ssh.conf"), "# SSH wakes it\ntcp-port:22\n\ntcp-any  # also\n")
+        self.put(os.path.join(self.waked, "20-bad.conf"), "magic; rm -rf /\nTCP ANY\n")
+        self.put(os.path.join(self.waked, "30-open.conf"), "tcp-port:80\n")
+        os.chmod(os.path.join(self.waked, "30-open.conf"), 0o666)  # writable by others: ignored
+        self.put(os.path.join(self.waked, "notes.txt"), "tcp-port:443\n")
+        self.json_out(self.run_helper("arm"))
+        self.assertEqual(self.get(self.param), "magic,tcp-port:22,tcp-any")
+
+
+class WakeNetFilterSetting(unittest.TestCase):
+    """The setting's way in: omarkable-display wake-net-filter magic|any (saved through the root
+    helper, default magic), the root helper's allowed values, and Settings > Network's sub-choice
+    under Wake on LAN with one short line per choice."""
+
+    def test_the_daemon_keeps_magic_by_default_and_a_users_choice(self):
+        self.assertEqual(D.DEFAULTS["OMK_WAKE_NET_FILTER"], "magic")
+        self.assertEqual(D.SAVE_KEYS["wake-net-filter"], "OMK_WAKE_NET_FILTER")
+        t = WakeNetDaemon("test_off_by_default")
+        t.setUp()
+        try:
+            dm = t.daemon()
+            self.assertEqual(dm.state()["wake_net_filter"], "magic")
+            self.assertIsNone(dm.command("wake-net-filter any"))
+            for _ in range(50):  # the save runs in the background
+                if t.calls():
+                    break
+                time.sleep(0.1)
+            self.assertEqual(t.calls(), ["set OMK_WAKE_NET_FILTER any"])
+            self.assertEqual(dm.state()["wake_net_filter"], "any")
+            self.assertEqual(dm.command("wake-net-filter tcp"), "wake-net-filter: magic or any")
+            self.assertEqual(t.daemon("OMK_WAKE_NET_FILTER=any\n").state()["wake_net_filter"], "any")
+            self.assertEqual(t.daemon("OMK_WAKE_NET_FILTER=tcp\n").state()["wake_net_filter"], "magic")
+        finally:
+            t.tearDown()
+
+    def test_the_root_helper_takes_magic_or_any(self):
+        loader = importlib.machinery.SourceFileLoader("omksettingsroot2", SETTINGS_ROOT)
+        sspec = importlib.util.spec_from_loader("omksettingsroot2", loader)
+        assert sspec is not None
+        s = importlib.util.module_from_spec(sspec)
+        loader.exec_module(s)
+        self.assertEqual(s.allowed()["OMK_WAKE_NET_FILTER"], ["magic", "any"])
+
+    def test_the_settings_sub_choice(self):
+        ns = grid_ns("wake_filter_row")
+        row = ns["wake_filter_row"]
+        self.assertEqual(row(True, {}, {}, True), (True, "magic", ""))                     # magic by default
+        self.assertEqual(row(True, {}, {"OMK_WAKE_NET_FILTER": "any"}, True), (True, "any", ""))
+        self.assertEqual(row(True, {"wake_net_filter": "magic"}, {"OMK_WAKE_NET_FILTER": "any"}, True),
+                         (True, "magic", ""))                                                # the daemon's word
+        self.assertEqual(row(True, {"wake_net_filter": "bogus"}, {}, True), (True, "magic", ""))
+        self.assertEqual(row(False, {}, {}, True), (False, "magic", "Needs full mode"))
+        sens, cur, note = row(True, {}, {}, False)       # a kernel without patch 0009
+        self.assertEqual((sens, cur), (True, "magic"))
+        self.assertIn("kernel", note)
+        choices = grid_ns()["WAKE_FILTER_CHOICES"]
+        self.assertEqual([(v, lab) for v, lab, _line in choices],
+                         [("magic", "Magic packet (recommended)"), ("any", "Any network traffic")])
+        for _v, _lab, line in choices:                   # one short line each
+            self.assertLessEqual(len(line), 90)
+            self.assertNotIn("\n", line)
+        src = grid_source()
+        network = grid_method(src, "build_network")
+        self.assertIn('self.display_set("wake-net-filter", v)', network)
+        self.assertIn("wake_filter_row(full_mode(), self.display_state(), self.conf, wake_filter_switch())", network)
+        self.assertLess(network.index('"Wake on LAN"'), network.index("WAKE_FILTER_CHOICES"))
+
+
+class WakeGuard(unittest.TestCase):
+    """Asleep, nothing but Wake on LAN and the owner's hand wakes the tablet (the owner, 2026-12-29:
+    "nothing can wake it other than WOL ... No app. No incoming connection. Nothing. Like when
+    remarkable sleeps. Dead."). omarkable-settings-root suspend keeps the power key, the folio's Hall
+    sensor and the Wi-Fi card's SDIO host (omarkable-wakenet's) as wake sources, keeps the RTC only
+    for an agent's --wake-after, limits reMarkable's hardware monitor (rm_hwmon) to the folio, turns
+    every other enabled source off (accelerometer, USB-C port, Bluetooth host wake, ...) and puts
+    each back after the wake."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="omk-wakeguard-")
+        self.sys = os.path.join(self.d, "sys")
+        loader = importlib.machinery.SourceFileLoader("omksettingsroot3", SETTINGS_ROOT)
+        sspec = importlib.util.spec_from_loader("omksettingsroot3", loader)
+        assert sspec is not None
+        self.s = importlib.util.module_from_spec(sspec)
+        loader.exec_module(self.s)
+        self.devs = {}
+        soc = os.path.join(self.sys, "devices", "platform", "soc@0")
+        spec = [("pwrkey", "snvs/30370000.snvs:snvs-powerkey", "snvs_pwrkey", "enabled"),
+                ("hall", "../gpio-hall-sensors", "gpio-keys", "enabled"),
+                ("mmc", "bus/30b50000.mmc", "sdhci-esdhc-imx", "enabled"),
+                ("rtc", "snvs/30370000.snvs:snvs-rtc-lp", "snvs_rtc", "enabled"),
+                ("alarm", "snvs/30370000.snvs:snvs-rtc-lp/rtc/rtc0/alarmtimer.0.auto", "alarmtimer", "enabled"),
+                ("accel", "bus/i2c-4/4-0019", "st_lis2dw12_i2c", "enabled"),
+                ("usbc", "bus/i2c-4/4-0021", "fusb303b", "enabled"),
+                ("bt", "bus/serial1/serial1-0", "btnxpuart", "enabled"),
+                ("hwmon", "bus/serial0/serial0-0", "rm_hwmon", "enabled"),
+                ("psy", "bus/i2c-1/1-0036/power_supply/max1726x_battery", "", "enabled"),
+                ("touch", "bus/spi1/spi1.1", "elants_spi", "disabled")]
+        for i, (key, rel, drv, val) in enumerate(spec):
+            dev = os.path.normpath(os.path.join(soc, rel))
+            os.makedirs(os.path.join(dev, "power"), exist_ok=True)
+            self.put(os.path.join(dev, "power", "wakeup"), val + "\n")
+            if drv:
+                ddir = os.path.join(self.sys, "bus", "x", "drivers", drv)
+                os.makedirs(ddir, exist_ok=True)
+                os.symlink(ddir, os.path.join(dev, "driver"))
+            w = os.path.join(self.sys, "class", "wakeup", "wakeup%d" % i)
+            os.makedirs(w)
+            os.symlink(dev, os.path.join(w, "device"))
+            self.devs[key] = dev
+        os.makedirs(os.path.join(self.devs["mmc"], "mmc_host", "mmc1"))
+        self.put(os.path.join(self.devs["hwmon"], "allowed_wakeup"), "0x07ff\n")
+        w = os.path.join(self.sys, "class", "wakeup", "wakeup99")  # a hwmon wake reason: the same device
+        os.makedirs(w)
+        os.symlink(self.devs["hwmon"], os.path.join(w, "device"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def put(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def wake(self, key):
+        with open(os.path.join(self.devs[key], "power", "wakeup")) as f:
+            return f.read().strip()
+
+    def snapshot(self):
+        out = {k: self.wake(k) for k in self.devs}
+        with open(os.path.join(self.devs["hwmon"], "allowed_wakeup")) as f:
+            out["hwmon_allowed"] = f.read().strip()
+        return out
+
+    def test_only_wake_on_lan_and_the_owners_hand_stay(self):
+        before = self.snapshot()
+        changes = self.s.wake_guard(self.sys, rtc=False)
+        now = self.snapshot()
+        for k in ("pwrkey", "hall", "mmc", "hwmon", "psy"):
+            self.assertEqual(now[k], "enabled", k)
+        for k in ("rtc", "alarm", "accel", "usbc", "bt", "touch"):
+            self.assertEqual(now[k], "disabled", k)
+        # rm_hwmon: the folio (bit 7), a charger plugged in (bit 6, RM_HWMON_WS_CHARGER_CONNECTED: a connect
+        # only, so unplugging wakes nothing) and the low power alarm (bit 10, so a battery running empty is
+        # woken to power off cleanly); keys, pen, taps, motion, accessories stay off
+        self.assertEqual(now["hwmon_allowed"], "0x04c0")
+        self.s.wake_restore(changes)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_without_the_charger_wake_the_monitor_keeps_the_folio_only(self):
+        changes = self.s.wake_guard(self.sys, rtc=False, charger=False)
+        self.assertEqual(self.snapshot()["hwmon_allowed"], "0x0480")   # the folio and the low power alarm
+        self.s.wake_restore(changes)
+        self.assertEqual(self.snapshot()["hwmon_allowed"], "0x07ff")
+
+    def wake_count_dirs(self, counts):
+        for i, (name, n) in enumerate(counts.items()):
+            w = os.path.join(self.sys, "class", "wakeup", "wakeup%d" % (200 + i))
+            os.makedirs(w, exist_ok=True)
+            self.put(os.path.join(w, "name"), name + "\n")
+            self.put(os.path.join(w, "event_count"), "%d\n" % n)
+
+    def test_a_charger_wake_is_told_by_the_wake_counts(self):
+        # rm_hwmon reports the reason of its wake as an event of the wakeup source named after it; the power
+        # key, the folio's sensor or the folio bit rising too means the owner's hand, not the charger
+        base = {"RM_HWMON_WS_CHARGER_CONNECTED": 3, "RM_HWMON_WS_FOLIO_OPENED": 0,
+                "30370000.snvs:snvs-powerkey": 5, "gpio-hall-sensors": 1, "mmc1": 0}
+        self.wake_count_dirs(base)
+        before = self.s.wake_counts(self.sys)
+        self.assertEqual(before["RM_HWMON_WS_CHARGER_CONNECTED"], 3)
+        self.assertFalse(self.s.woke_by_charger(before, dict(before)))
+        for rose, want in (((("RM_HWMON_WS_CHARGER_CONNECTED"),), True),
+                           (("RM_HWMON_WS_CHARGER_CONNECTED", "30370000.snvs:snvs-powerkey"), False),
+                           (("RM_HWMON_WS_CHARGER_CONNECTED", "gpio-hall-sensors"), False),
+                           (("RM_HWMON_WS_CHARGER_CONNECTED", "RM_HWMON_WS_FOLIO_OPENED"), False),
+                           (("30370000.snvs:snvs-powerkey",), False), (("mmc1",), False)):
+            after = dict(before)
+            for name in rose:
+                after[name] += 1
+            self.assertEqual(self.s.woke_by_charger(before, after), want, rose)
+        self.assertFalse(self.s.woke_by_charger({}, {"RM_HWMON_WS_CHARGER_CONNECTED": 1}))  # unknown before
+
+    def test_the_hwmon_bits_are_the_vendor_drivers(self):
+        # rm_hwmon.h: RM_HWMON_WS_KEYBOARD_PRESS = 0, ..., CHARGER_CONNECTED = 6, FOLIO_OPENED = 7, ...,
+        # LOW_POWER_DETECTED = 10; bit n of allowed_wakeup is reason n
+        names = ["KEYBOARD_PRESS", "DOCKED_PEN", "UNDOCKED_PEN", "DOUBLE_TAP", "SINGLE_TAP", "MOTION",
+                 "CHARGER_CONNECTED", "FOLIO_OPENED", "ACCESSORY_ATTACHED", "ACCESSORY_DETACHED", "LOW_POWER_DETECTED"]
+
+        def bits(v):
+            n = int(v, 16)
+            self.assertEqual(n >> len(names), 0, v)
+            return [x for i, x in enumerate(names) if n & (1 << i)]
+        self.assertEqual(bits(self.s.HWMON_SLEEP_WAKE), ["CHARGER_CONNECTED", "FOLIO_OPENED", "LOW_POWER_DETECTED"])
+        self.assertEqual(bits(self.s.HWMON_NO_CHARGER), ["FOLIO_OPENED", "LOW_POWER_DETECTED"])
+
+    def test_a_low_power_wake_is_told_by_the_wake_counts(self):
+        # the low power alarm rising wins over everything else that rose in the same wake: the battery is empty
+        base = {"RM_HWMON_WS_LOW_POWER_DETECTED": 0, "RM_HWMON_WS_CHARGER_CONNECTED": 3,
+                "30370000.snvs:snvs-powerkey": 5, "mmc1": 0}
+        self.wake_count_dirs(base)
+        before = self.s.wake_counts(self.sys)
+        self.assertFalse(self.s.woke_by_low_power(before, dict(before)))
+        for rose, low, charger in (((("RM_HWMON_WS_LOW_POWER_DETECTED"),), True, False),
+                                   (("RM_HWMON_WS_LOW_POWER_DETECTED", "RM_HWMON_WS_CHARGER_CONNECTED"), True, False),
+                                   (("RM_HWMON_WS_LOW_POWER_DETECTED", "mmc1"), True, False),
+                                   (("RM_HWMON_WS_CHARGER_CONNECTED",), False, True), (("mmc1",), False, False)):
+            after = dict(before)
+            for name in rose:
+                after[name] += 1
+            self.assertEqual(self.s.woke_by_low_power(before, after), low, rose)
+            self.assertEqual(self.s.woke_by_charger(before, after), charger, rose)
+
+    def test_the_suspend_reports_a_low_power_wake(self):
+        body = open(SETTINGS_ROOT, encoding="utf-8").read().split("def suspend_guarded(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn('"low_power_wake": woke_by_low_power(', body)
+
+    def test_the_suspend_reports_a_charger_wake(self):
+        src = open(SETTINGS_ROOT, encoding="utf-8").read()
+        body = src.split("def suspend_guarded(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(body.index("wake_counts(SYSFS)"), body.index("write_once(\"/sys/power/state\""))
+        self.assertIn('"charger_wake": woke_by_charger(', body)
+        cmd = src.split("def cmd_suspend(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn('"--no-charger-wake"', cmd)
+        self.assertIn("charger=charger", cmd)
+
+    def test_an_agents_rtc_alarm_stays_a_wake_source(self):
+        changes = self.s.wake_guard(self.sys, rtc=True)
+        self.assertEqual((self.wake("rtc"), self.wake("alarm"), self.wake("accel")), ("enabled", "enabled", "disabled"))
+        self.s.wake_restore(changes)
+        self.assertEqual(self.wake("accel"), "enabled")
+
+    def test_the_suspend_guards_and_always_restores(self):
+        body = open(SETTINGS_ROOT, encoding="utf-8").read().split("def cmd_suspend(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("wake_guard(SYSFS, rtc=bool(wake_after), charger=charger)", body)
+        self.assertIn("finally:", body)
+        self.assertIn("wake_restore(", body.split("finally:", 1)[1])
+
+
+class DarkWake(SleepLocksAndDimsTheLight):
+    """A wake by the network is dark (the owner, 2026-12-29: "Screen should not even show it is being woken
+    ... No light no nothing"; "if no ssh in 30 seconds after WOL it goes back to sleep"; 23:15: "Let it say
+    sleeping but two icons on top right. One little WOL square icon for wake on lan. And to the left of it a
+    user / network computer icon to indicate active ssh connection if any"): the light stays off, no lock,
+    the page keeps saying Sleeping with the Wake on LAN square in its top right corner, the user icon left of
+    it while an SSH session is open, and without SSH or a hold the corner is cleared and it suspends again.
+    Icon changes are partial updates of the corner (a clean pass, never a full refresh). The power key during
+    it wakes normally. The Sleeping screen itself reaches the panel as one full refresh after the grid drew
+    it over the output."""
+
+    def setUp(self):
+        super().setUp()
+        import socket
+        import tempfile
+        self.dsaved = (D.DARK_WAKE_S, D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S, D.PROC)
+        D.DARK_WAKE_S, D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S = 0.4, 0.3, 0.0, 0.0
+        D.PROC = tempfile.mkdtemp(prefix="omk-proc-", dir=self.d)
+        # the root helper: disarm answers woke_by_wifi true while the file net-wakes holds a count above 0
+        L, B, n = self.log, os.path.join(self.fl, "brightness"), os.path.join(self.d, "net-wakes")
+        with open(D.ROOT_HELPER[0], "w") as f:
+            f.write("#!/bin/sh\ncase \"$1 $2\" in\n"
+                    " suspend*) echo \"suspend light=$(cat %s)\" >> %s; echo '{\"slept_s\": 1}';;\n"
+                    " 'wakenet arm') echo '{\"armed\": true}';;\n"
+                    " 'wakenet disarm') c=$(cat %s 2>/dev/null || echo 0);"
+                    " if [ \"$c\" -gt 0 ]; then echo $((c - 1)) > %s; echo '{\"woke_by\": \"mmc1\", \"woke_by_wifi\": true}';"
+                    " else echo '{\"woke_by\": \"gpio-keys\", \"woke_by_wifi\": false}'; fi;;\nesac\n" % (B, L, n, n))
+        # the grid draws its page and says so (omarkable-sleep-drawn), like the real one at full size
+        with open(os.path.join(self.d, "bin", "omarkable-grid"), "w") as f:
+            f.write("#!/bin/sh\necho \"grid $* light=$(cat %s)\" >> %s\n"
+                    "case \"$1\" in sleep) : > %s/%s;; esac\n" % (B, L, self.d, D.SLEEP_DRAWN))
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(os.path.join(self.d, "display.sock"))
+        self.srv.listen(4)
+
+    def tearDown(self):
+        self.srv.close()
+        D.DARK_WAKE_S, D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S, D.PROC = self.dsaved
+        super().tearDown()
+
+    def net_wakes(self, n):
+        with open(os.path.join(self.d, "net-wakes"), "w") as f:
+            f.write("%d\n" % n)
+
+    def dark_daemon(self):
+        dm = self.daemon("OMK_WAKE_NET=on\n")
+        dm.srv = self.srv
+        dm.sent = []
+        mark = os.path.join(self.d, D.SLEEP_DRAWN)
+        dm.ctl = lambda *lines: dm.sent.extend("%s%s" % (ln, " (page drawn)" if os.path.exists(mark) else "")
+                                               for ln in lines) or True
+        return dm
+
+    def test_a_network_wake_stays_dark_shows_the_wol_icon_and_sleeps_again(self):
+        self.net_wakes(1)
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = [c for c in self.calls(wait_for="swayidle") if not c.startswith("swayidle")]
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0", "grid sleep wol light=0",
+                                 "grid sleep light=0", "suspend light=0", "grid wake light=1234"], calls)
+        self.assertEqual(dm.last_sleep["dark_wakes"], 1)
+        self.assertFalse(dm.dark)
+
+    def ssh_login(self, pid, args=b"sshd-session: omk@pts/0"):
+        os.makedirs(os.path.join(D.PROC, pid))
+        with open(os.path.join(D.PROC, pid, "cmdline"), "wb") as f:
+            f.write(args + b"\0")
+
+    def test_the_corner_icons_follow_wake_on_lan_and_ssh(self):
+        # WOL only: the square; an SSH session: the user icon too; it ends: the square only; asleep: none.
+        import shutil
+        import threading
+        self.net_wakes(1)
+        D.DARK_WAKE_S = 2.0
+        dm = self.dark_daemon()
+        t = threading.Thread(target=dm.command, args=("power-key",), daemon=True)
+        t.start()
+        self.calls(wait_for="grid sleep wol light")
+        self.ssh_login("21")
+        self.ssh_login("20", b"sshd-session: omk [priv]")        # the privileged half is not a session
+        self.calls(wait_for="grid sleep wol ssh")
+        shutil.rmtree(os.path.join(D.PROC, "21"))
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        grid = [c.rsplit(" light=", 1)[0] for c in self.calls() if c.startswith("grid")]
+        self.assertEqual(grid, ["grid sleep", "grid sleep wol", "grid sleep wol ssh", "grid sleep wol",
+                                "grid sleep", "grid wake"], grid)
+        # the first Sleeping screen is the one full refresh; every icon change is a clean pass of the corner
+        sent = [x.split(" (")[0] for x in dm.sent]
+        self.assertEqual(sent[:2], ["full", "hold 900"], sent)
+        self.assertNotIn("full", sent[2:], sent)
+        self.assertEqual(sent[2:], ["release", "clean", "clean", "clean", "clean", "hold 900", "release"], sent)
+
+    def test_the_icons_a_dark_wake_shows(self):
+        self.assertEqual(D.dark_icons(0), ("wol",))
+        self.assertEqual(D.dark_icons(1), ("wol", "ssh"))
+        self.assertEqual(D.dark_icons(3), ("wol", "ssh"))
+
+    def test_no_on_lan_page_is_left(self):
+        for name in ("omarkable-display", "omarkable-grid"):
+            with open(os.path.join(REPO, "rootfs", "bin", name)) as f:
+                src = f.read()
+            self.assertNotIn("onlan", src, name)
+            self.assertNotIn("On LAN", src, name)
+
+    def test_the_sleeping_screen_is_one_full_refresh_after_it_is_drawn(self):
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(dm.sent[:2], ["full (page drawn)", "hold 900 (page drawn)"], dm.sent)
+        self.assertNotIn("clean", " ".join(dm.sent[:2]))
+
+    def test_the_power_key_during_a_dark_wake_wakes_normally(self):
+        import socket
+        import threading
+        self.net_wakes(100)
+        D.DARK_WAKE_S = 20
+        dm = self.dark_daemon()
+        t = threading.Thread(target=dm.command, args=("power-key",), daemon=True)
+        t.start()
+        self.calls(wait_for="grid sleep wol")
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(os.path.join(self.d, "display.sock"))
+        c.sendall(b"power-key\n")
+        c.settimeout(10)
+        self.assertIn(b'"ok": true', c.recv(65536))
+        c.close()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        calls = self.calls()
+        self.assertEqual(calls.count("suspend light=0"), 1, calls)
+        self.assertIn("grid wake light=1234", calls)
+        self.assertEqual(self.light(), 1234)
+
+    def test_omarkable_sleep_ends_a_dark_wake_and_ssh_keeps_it(self):
+        dm = self.dark_daemon()
+        dm.dark = True
+        self.assertIsNone(dm.command("sleep-now"))
+        self.assertTrue(dm.dark_sleep)
+        for pid, args in (("10", b"sshd: /usr/bin/sshd -D [listener] 0 of 10-100 startups"),
+                          ("11", b"sshd-session: root [priv]"), ("12", b"sshd-session: root@notty"),
+                          ("13", b"sshd: omk@pts/0")):
+            os.makedirs(os.path.join(D.PROC, pid))
+            with open(os.path.join(D.PROC, pid, "cmdline"), "wb") as f:
+                f.write(args + b"\0")
+        self.assertEqual(D.ssh_sessions(), 2)
+
+    def test_only_the_wifi_cards_interrupt_is_a_network_wake(self):
+        self.assertTrue(D.network_wake({"woke_by_wifi": True}))
+        for other in ({"woke_by_wifi": False}, {}, None, {"woke_by_wifi": "yes"}):
+            self.assertFalse(D.network_wake(other))
+
+    def test_grace_is_thirty_seconds(self):
+        self.assertEqual(self.dsaved[0], 30)
+
+
+class TheOwnersSleepWinsOverAnAppsWakeLock(unittest.TestCase):
+    """2026-12-29 23:52 and 23:55: "wake lock held, not suspending: koreader" refused two sleeps. The lock was
+    an agent lane's hold named after the lane (not KOReader: v2026.07.1 takes no kernel wake lock and enables
+    SDL's screensaver, so it sets no idle inhibitor either), but any app's lock did the same: the helper refused
+    the power key, the folio and `omarkable sleep` while ANY foreign lock was listed. Now the owner's request
+    always sleeps, and idle sleep waits for an app's lock only until it is APP_LOCK_CAP_S old."""
+
+    def setUp(self):
+        SleepLocksAndDimsTheLight.setUp(self)
+        self.wk = os.path.join(self.d, "class-wakeup")
+        os.makedirs(self.wk)
+        self.saved_wk = D.WAKEUP_CLASS if hasattr(D, "WAKEUP_CLASS") else None
+        D.WAKEUP_CLASS = self.wk
+        # the helper logs its arguments and refuses (exit 4) a foreign lock unless told otherwise
+        path = D.ROOT_HELPER[0]
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\n[ \"$1\" = suspend ] || exit 0\nshift\necho \"suspend $*\" >> %s\n"
+                    "echo '{\"slept_s\": 1}'\n" % self.log)
+        os.chmod(path, 0o755)
+
+    def tearDown(self):
+        if self.saved_wk is not None:
+            D.WAKEUP_CLASS = self.saved_wk
+        SleepLocksAndDimsTheLight.tearDown(self)
+
+    light = SleepLocksAndDimsTheLight.light
+    daemon = SleepLocksAndDimsTheLight.daemon
+    calls = SleepLocksAndDimsTheLight.calls
+
+    def app_lock(self, name="koreader", age_ms=None):
+        with open(D.WAKE_LOCKS, "w") as f:
+            f.write("omarkable-panel %s\n" % name)
+        if age_ms is not None:
+            w = os.path.join(self.wk, "wakeup7")
+            os.makedirs(w, exist_ok=True)
+            for k, v in (("name", name), ("active_time_ms", str(age_ms))):
+                with open(os.path.join(w, k), "w") as f:
+                    f.write(v + "\n")
+
+    def suspends(self):
+        return [c for c in self.calls() if c.startswith("suspend")]
+
+    def test_the_power_key_sleeps_whatever_app_holds_a_wake_lock(self):
+        self.app_lock(age_ms=5000)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --owner"])
+
+    def test_omarkable_sleep_sleeps_whatever_app_holds_a_wake_lock(self):
+        self.app_lock(age_ms=5000)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("sleep-now"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --owner"])
+
+    def test_closing_the_folio_sleeps_whatever_app_holds_a_wake_lock(self):
+        self.app_lock(age_ms=5000)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("folio"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --owner"])
+
+    def test_closing_the_folio_keeps_an_agents_deliberate_hold(self):
+        with open(D.STAY_AWAKE, "w") as f:
+            f.write("%d\n" % (time.time() + 3600))
+        dm = self.daemon()
+        self.assertTrue(dm.command("folio").startswith("held: "))
+        self.assertEqual(self.suspends(), [])
+
+    def test_closing_the_folio_while_the_system_goes_down_does_nothing(self):
+        dm = self.daemon()
+        saved = D.system_stopping
+        D.system_stopping = lambda: True
+        try:
+            self.assertIsNone(dm.command("folio"))
+        finally:
+            D.system_stopping = saved
+        self.assertEqual(self.calls(), [])
+
+    def test_the_folio_switch_runs_the_folio_sleep(self):
+        with open(os.path.join(REPO, "rootfs", "config", "sway", "config")) as f:
+            conf = f.read()
+        self.assertRegex(conf, r"(?m)^bindswitch --locked lid:on exec omarkable-display folio$")
+        self.assertIn("folio", D.LONG_COMMANDS)
+
+    def test_idle_sleep_waits_for_a_young_app_lock_only_until_the_cap(self):
+        self.assertEqual(D.APP_LOCK_CAP_S, 600)
+        self.app_lock(age_ms=120000)                 # taken two minutes ago (a download)
+        dm = self.daemon()
+        self.assertTrue(dm.command("sleep").startswith("held: "))
+        self.assertEqual(self.suspends(), [])
+        self.assertIn("swayidle -w timeout 481 omarkable-display sleep timeout 1 true resume "
+                      "omarkable-display idle-resume", self.calls(wait_for="swayidle"))
+        self.assertEqual(dm.idle_mode, "wait")
+        self.app_lock(age_ms=600000)                 # still held ten minutes on: sleep anyway
+        self.assertIsNone(dm.command("sleep"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --allow-lock koreader"])
+
+    def test_a_lock_whose_age_the_kernel_hides_still_ends_at_the_cap(self):
+        self.app_lock()                              # no class/wakeup entry: the daemon's own clock
+        dm = self.daemon()
+        self.assertTrue(dm.command("sleep").startswith("held: "))
+        dm.app_lock_seen["koreader"] -= 601
+        self.assertIsNone(dm.command("sleep"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --allow-lock koreader"])
+
+    def test_the_lock_screens_30_s_sleep_is_capped_the_same_way(self):
+        with open(os.path.join(self.d, "omarkable-locked"), "w") as f:
+            f.write("%d\n" % os.getpid())
+        self.app_lock(age_ms=599000)
+        dm = self.daemon()
+        self.assertTrue(dm.command("lock-idle").startswith("held: "))
+        self.assertIn("swayidle -w timeout 2 omarkable-display lock-idle timeout 1 true resume "
+                      "omarkable-display idle-resume", self.calls(wait_for="swayidle"))
+        self.app_lock(age_ms=601000)
+        self.assertIsNone(dm.command("lock-idle"))
+        self.assertEqual(self.suspends(), ["suspend --abortable --allow-lock koreader"])
+
+    def test_input_after_the_wait_puts_the_normal_idle_timer_back(self):
+        self.app_lock(age_ms=1000)
+        dm = self.daemon()
+        dm.command("sleep")
+        self.assertIsNone(dm.command("idle-resume"))
+        self.assertEqual(dm.idle_mode, "auto")
+        self.assertIn("swayidle -w timeout 1800 omarkable-display sleep",
+                      self.calls(wait_for="swayidle -w timeout 1800"))
+
+    def test_agents_and_the_sessions_own_locks_are_not_app_locks(self):
+        with open(D.WAKE_LOCKS, "w") as f:
+            f.write("omarkable omarkable-panel omk-agent-x\n")
+        self.assertEqual(D.app_wake_locks(), {})
+
+    def test_a_waiting_swayidle_an_earlier_daemon_left_is_found(self):
+        ps = ("41 swayidle -w timeout 481 omarkable-display sleep timeout 1 true resume omarkable-display idle-resume\n"
+              "42 swayidle -w timeout 1800 omarkable-display sleep\n")
+        self.assertEqual(D.stray_idles(ps), [41, 42])
+
+
+class TheHelperLetsTheOwnerSleep(unittest.TestCase):
+    """omarkable-settings-root suspend: refuses an app's wake lock by default (exit 4), never with --owner,
+    and not for a lock named by --allow-lock (the daemon's idle sleep after the cap)."""
+
+    def run_suspend(self, args, locks="omarkable-panel koreader"):
+        import contextlib
+        import io
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader(
+            "omk_settings_root_owner", os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(m)
+        writes = []
+        m.read = lambda path, default="": {"/sys/power/wake_lock": locks,
+                                           "/sys/power/state": "freeze mem"}.get(path, default)
+        m.write = lambda path, value: True
+        m.write_once = lambda path, value: writes.append(value) or True
+        m.epd_pmic_wait = lambda *a, **k: 0.0
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"OMK_SUSPEND_ANY": "1"}), mock.patch.object(m.subprocess, "run"), \
+                mock.patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            try:
+                m.cmd_suspend(list(args))
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, writes, err.getvalue()
+
+    def test_an_apps_lock_refuses_a_plain_suspend(self):
+        code, writes, err = self.run_suspend([])
+        self.assertEqual((code, writes), (4, []))
+        self.assertIn("koreader", err)
+
+    def test_the_owner_sleeps_whatever_lock_is_held(self):
+        for locks in ("omarkable-panel koreader", "omarkable-panel omk-agent-x koreader"):
+            code, writes, err = self.run_suspend(["--owner"], locks)
+            self.assertEqual((code, writes), (0, ["mem"]), err)
+
+    def test_an_allowed_lock_does_not_refuse_but_another_does(self):
+        self.assertEqual(self.run_suspend(["--allow-lock", "koreader"])[:2], (0, ["mem"]))
+        self.assertEqual(self.run_suspend(["--allow-lock", "other"])[:2], (4, []))
+        self.assertEqual(self.run_suspend(["--allow-lock", "koreader"], "koreader newer")[:2], (4, []))
+        self.assertEqual(self.run_suspend(["--allow-lock", "--wake-after", "30"])[0], 2)   # never a flag as a name
+
+
+class ChargeWake(DarkWake):
+    """A charger plugged into a sleeping tablet wakes it in the dark for a few seconds (the owner, 2026-12-30:
+    "should it wake if it has to to start one charge. Then sleep again?"): asleep nothing sets the charger's
+    input limit, which stays at the 50 mA safe value until the USB-C controller's driver reads the charger's
+    advertisement (1.5 or 3 A). The wake draws nothing (the Sleeping page stays, the bridge stays held, no
+    release, no corner icons), the light stays off, no lock; it waits until the charger's input limit leaves
+    50 mA (at least CHARGE_WAKE_MIN_S, at most CHARGE_WAKE_S) and suspends again. The power key during it is
+    the owner's wake. More than CHARGE_WAKES_MAX charger wakes in one sleep: the rest of the sleep without the
+    charger wake, so a charger that keeps waking it cannot keep it awake."""
+
+    def setUp(self):
+        super().setUp()
+        self.csaved = (D.CHARGE_WAKE_S, D.CHARGE_WAKE_MIN_S, D.POWER_SUPPLY)
+        D.CHARGE_WAKE_S, D.CHARGE_WAKE_MIN_S = 0.6, 0.1
+        D.POWER_SUPPLY = os.path.join(self.d, "power_supply")
+        os.makedirs(os.path.join(D.POWER_SUPPLY, "max77963-charger"))
+        os.makedirs(os.path.join(D.POWER_SUPPLY, "max1726x_battery"))
+        # the same chip's battery side has a current_max too: its fast-charge current, never the input limit
+        os.makedirs(os.path.join(D.POWER_SUPPLY, "max77963-bat"))
+        with open(os.path.join(D.POWER_SUPPLY, "max77963-bat", "current_max"), "w") as f:
+            f.write("2500000\n")
+        self.limit(50000)
+        L, B, n = self.log, os.path.join(self.fl, "brightness"), os.path.join(self.d, "charger-wakes")
+        with open(D.ROOT_HELPER[0], "w") as f:
+            f.write("#!/bin/sh\ncase \"$1 $2\" in\n"
+                    " suspend*) o=''; case \" $* \" in *' --no-charger-wake '*) o=' no-charger';; esac;"
+                    " echo \"suspend light=$(cat %s)$o\" >> %s; c=$(cat %s 2>/dev/null || echo 0);"
+                    " if [ -z \"$o\" ] && [ \"$c\" -gt 0 ]; then echo $((c - 1)) > %s;"
+                    " echo '{\"slept_s\": 1, \"charger_wake\": true}';"
+                    " else echo '{\"slept_s\": 1, \"charger_wake\": false}'; fi;;\n"
+                    " 'wakenet arm') echo '{\"armed\": true}';;\n"
+                    " 'wakenet disarm') echo '{\"woke_by\": \"rm_hwmon\", \"woke_by_wifi\": false}';;\nesac\n"
+                    % (B, L, n, n))
+
+    def tearDown(self):
+        D.CHARGE_WAKE_S, D.CHARGE_WAKE_MIN_S, D.POWER_SUPPLY = self.csaved
+        super().tearDown()
+
+    def limit(self, ua):
+        # max77963's charger reports CHGIN_ILIM as current_max (uA; the tablet has no input_current_limit:
+        # 2026-12-30 POWER_SUPPLY_CURRENT_MAX=3075000 on a 3 A charger; 50 mA reads back as 50000)
+        with open(os.path.join(D.POWER_SUPPLY, "max77963-charger", "current_max"), "w") as f:
+            f.write("%d\n" % ua)
+
+    def charger_wakes(self, n):
+        with open(os.path.join(self.d, "charger-wakes"), "w") as f:
+            f.write("%d\n" % n)
+
+    def charge_daemon(self, conf="OMK_WAKE_NET=off\n"):
+        dm = self.daemon(conf)
+        dm.srv = self.srv
+        dm.sent = []
+        dm.ctl = lambda *lines: dm.sent.extend(lines) or True
+        return dm
+
+    def displaylog(self):
+        try:
+            with open(D.LOG) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def test_a_charger_wake_draws_nothing_and_sleeps_again(self):
+        self.charger_wakes(1)
+        self.limit(1500000)
+        dm = self.charge_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = [c for c in self.calls(wait_for="swayidle") if not c.startswith("swayidle")]
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0", "suspend light=0",
+                                 "grid wake light=1234"], calls)
+        self.assertEqual(dm.sent, ["full", "hold 900", "release"], dm.sent)   # held through the charger wake
+        self.assertEqual(dm.last_sleep["charge_wakes"], 1)
+        self.assertIn("charge wake 1: input limit 1500 mA", self.displaylog())
+        self.assertFalse(dm.dark)
+
+    def test_a_charger_wake_needs_no_wake_on_lan(self):
+        self.charger_wakes(1)
+        self.limit(3000000)
+        dm = self.charge_daemon("OMK_WAKE_NET=on\n")
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.calls().count("suspend light=0"), 2, self.calls())
+
+    def test_the_wait_ends_at_its_cap_when_the_limit_stays_at_50_mA(self):
+        import time
+        self.charger_wakes(1)
+        dm = self.charge_daemon()
+        t0 = time.monotonic()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertGreaterEqual(time.monotonic() - t0, D.CHARGE_WAKE_S)
+        self.assertEqual(self.calls().count("suspend light=0"), 2, self.calls())
+        self.assertIn("charge wake 1: input limit still 50 mA after", self.displaylog())
+
+    def test_the_power_key_during_a_charger_wake_wakes_normally(self):
+        import socket
+        import threading
+        import time
+        self.charger_wakes(100)
+        D.CHARGE_WAKE_S = 20
+        dm = self.charge_daemon()
+        t = threading.Thread(target=dm.command, args=("power-key",), daemon=True)
+        t.start()
+        for _ in range(100):   # the charger wake has begun
+            if "charge wake 1: a charger was plugged in" in self.displaylog():
+                break
+            time.sleep(0.1)
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(os.path.join(self.d, "display.sock"))
+        c.sendall(b"power-key\n")
+        c.settimeout(10)
+        self.assertIn(b'"ok": true', c.recv(65536))
+        c.close()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        calls = self.calls()
+        self.assertEqual(calls.count("suspend light=0"), 1, calls)
+        self.assertIn("grid wake light=1234", calls)
+        self.assertEqual(self.light(), 1234)
+
+    def test_a_charger_that_keeps_waking_it_loses_the_charger_wake(self):
+        self.charger_wakes(100)
+        self.limit(1500000)
+        dm = self.charge_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        sus = [c for c in self.calls() if c.startswith("suspend")]
+        self.assertEqual(sus, ["suspend light=0"] * 3 + ["suspend light=0 no-charger"], sus)
+        self.assertEqual(dm.last_sleep["charge_wakes"], 3)
+
+    def test_omarkable_sleep_during_a_charger_wake_says_so(self):
+        dm = self.charge_daemon()
+        dm.srv = None          # no socket: the wait still runs (and a missing one is no crash)
+        dm.dark_owner = False
+        orig = D.charge_wait_done
+        D.charge_wait_done = lambda *a, **k: False
+        try:
+            dm.dark_sleep = True
+            import threading
+            def ask():
+                import time
+                time.sleep(0.3)
+                dm.dark_sleep = True
+            threading.Thread(target=ask, daemon=True).start()
+            why = dm.charge_wait()
+        finally:
+            D.charge_wait_done = orig
+        self.assertEqual(why, "asked to sleep (omarkable sleep)")
+        self.assertFalse(dm.dark)
+
+    def test_the_charger_wake_decision(self):
+        self.assertEqual(self.csaved[:2], (5.0, 2.0))
+        self.assertEqual((D.CHARGE_SAFE_UA, D.CHARGE_WAKES_MAX), (50000, 3))
+        done = D.charge_wait_done
+        for limit, t, want in ((50000, 0.5, False), (1500000, 0.5, False), (1500000, 2.0, True),
+                               (3000000, 2.5, True), (500000, 2.0, True), (50000, 4.9, False), (50000, 5.0, True),
+                               (None, 3.0, False), (None, 5.0, True)):
+            self.assertEqual(done(limit, t, min_s=2.0, cap_s=5.0), want, (limit, t))
+        self.assertTrue(D.charger_wake('note\n{"slept_s": 1, "charger_wake": true}\n'))
+        for out in ('{"slept_s": 1, "charger_wake": false}', '{"slept_s": 1}', "", "x", None,
+                    '{"charger_wake": "yes"}', "[1]"):
+            self.assertFalse(D.charger_wake(out), out)
+
+    def test_the_charger_input_limit_is_read_from_the_charger(self):
+        self.limit(1500000)
+        self.assertEqual(D.charger_input_limit(), 1500000)
+        self.limit(50000)
+        self.assertEqual(D.charger_input_limit(), 50000)
+        os.unlink(os.path.join(D.POWER_SUPPLY, "max77963-charger", "current_max"))
+        self.assertIsNone(D.charger_input_limit())
+
+
+class LowBatteryWake(DarkWake):
+    """A battery running empty while asleep wakes the tablet (rm_hwmon's low power alarm stays allowed) so
+    UPower's critical action powers it off cleanly: that wake, and any wake with the battery at UPower's
+    critical level, is the normal wake (the light back, the lock), never a dark or a charger wake, and the
+    tablet does not sleep again at the lock screen."""
+
+    def setUp(self):
+        super().setUp()
+        self.bsaved = (D.POWER_SUPPLY, D.UPOWER_CONF)
+        D.POWER_SUPPLY = os.path.join(self.d, "power_supply")
+        os.makedirs(os.path.join(D.POWER_SUPPLY, "max1726x_battery"))
+        self.battery(50, "Discharging")
+        D.UPOWER_CONF = os.path.join(self.d, "UPower.conf")
+        with open(D.UPOWER_CONF, "w") as f:
+            f.write("[UPower]\nUsePercentageForPolicy=true\nPercentageAction=3\n")
+        # the suspend helper says low_power_wake while the file low-power-wakes holds a count above 0
+        L, B, lp = self.log, os.path.join(self.fl, "brightness"), os.path.join(self.d, "low-power-wakes")
+        with open(D.ROOT_HELPER[0]) as f:
+            body = f.read()
+        old = " suspend*) echo \"suspend light=$(cat %s)\" >> %s; echo '{\"slept_s\": 1}';;" % (B, L)
+        self.assertIn(old, body)
+        body = body.replace(old, " suspend*) echo \"suspend light=$(cat %s)\" >> %s; c=$(cat %s 2>/dev/null || echo 0);"
+                            " if [ \"$c\" -gt 0 ]; then echo $((c - 1)) > %s;"
+                            " echo '{\"slept_s\": 1, \"low_power_wake\": true, \"charger_wake\": false}';"
+                            " else echo '{\"slept_s\": 1, \"low_power_wake\": false}'; fi;;" % (B, L, lp, lp))
+        with open(D.ROOT_HELPER[0], "w") as f:
+            f.write(body)
+
+    def tearDown(self):
+        D.POWER_SUPPLY, D.UPOWER_CONF = self.bsaved
+        super().tearDown()
+
+    def battery(self, capacity, status):
+        for name, v in (("capacity", str(capacity)), ("status", status)):
+            with open(os.path.join(D.POWER_SUPPLY, "max1726x_battery", name), "w") as f:
+                f.write(v + "\n")
+
+    def low_power_wakes(self, n):
+        with open(os.path.join(self.d, "low-power-wakes"), "w") as f:
+            f.write("%d\n" % n)
+
+    def lock_idle_spawned(self, dm):
+        return getattr(dm, "idle_mode", None) == "lock"
+
+    def test_the_low_power_alarm_wakes_normally_and_stays_awake(self):
+        self.low_power_wakes(1)
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = [c for c in self.calls() if not c.startswith("swayidle")]
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0", "grid wake light=1234"], calls)
+        self.assertEqual(self.light(), 1234)
+        self.assertTrue(dm.last_sleep.get("low_battery"))
+        self.assertFalse(self.lock_idle_spawned(dm))   # no sleep again at the lock screen: UPower powers off
+
+    def test_a_low_power_wake_through_the_network_flag_is_not_dark(self):
+        # the Wi-Fi card's interrupt may be pending too: the empty battery wins, no dark wake, no re-suspend
+        self.low_power_wakes(1)
+        self.net_wakes(1)
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = [c for c in self.calls() if not c.startswith("swayidle")]
+        self.assertEqual(calls.count("suspend light=0"), 1, calls)
+        self.assertNotIn("grid sleep wol light=0", calls)
+        self.assertIn("grid wake light=1234", calls)
+
+    def test_a_network_wake_at_the_critical_level_is_not_dark(self):
+        self.net_wakes(1)
+        self.battery(3, "Discharging")
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        calls = [c for c in self.calls() if not c.startswith("swayidle")]
+        self.assertEqual(calls.count("suspend light=0"), 1, calls)
+        self.assertNotIn("grid sleep wol light=0", calls)
+        self.assertIn("grid wake light=1234", calls)
+        self.assertFalse(self.lock_idle_spawned(dm))
+
+    def test_a_network_wake_above_the_critical_level_or_charging_stays_dark(self):
+        for cap, status in ((4, "Discharging"), (1, "Charging"), (1, "Full")):
+            self.battery(cap, status)
+            self.assertFalse(D.battery_critical(), (cap, status))
+        self.battery(3, "Discharging")
+        self.assertTrue(D.battery_critical())
+        self.net_wakes(1)
+        self.battery(50, "Discharging")
+        dm = self.dark_daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertIn("grid sleep wol light=0", self.calls())
+
+    def test_the_lock_screen_does_not_sleep_again_at_the_critical_level(self):
+        dm = self.dark_daemon()
+        with open(os.path.join(self.d, "omarkable-locked"), "w") as f:
+            f.write("%d\n" % os.getpid())
+        self.battery(2, "Discharging")
+        self.assertIn("battery", dm.command("lock-idle") or "")
+        self.assertNotIn("suspend light=0", self.calls())
+
+    def test_upowers_default_level_is_two_percent_and_no_battery_is_not_critical(self):
+        os.unlink(D.UPOWER_CONF)
+        self.battery(2, "Discharging")
+        self.assertTrue(D.battery_critical())
+        self.battery(3, "Discharging")
+        self.assertFalse(D.battery_critical())
+        import shutil
+        shutil.rmtree(os.path.join(D.POWER_SUPPLY, "max1726x_battery"))
+        self.assertFalse(D.battery_critical())
+
+    def test_the_low_battery_decision(self):
+        self.assertTrue(D.low_battery_wake('x\n{"slept_s": 1, "low_power_wake": true}\n'))
+        for out in ('{"slept_s": 1, "low_power_wake": false}', '{"slept_s": 1}', "", "x", None, "[1]",
+                    '{"low_power_wake": "yes"}'):
+            self.assertFalse(D.low_battery_wake(out), out)
+
+
+class DaemonRestartDuringASleep(DarkWake):
+    """A display daemon restarted during a sleep or a dark wake (a deploy over SSH during a Wake on LAN wake,
+    2026-12-30): the old one stopped with the Sleeping page up over an awake tablet, and the new one knew
+    nothing of it, so `omarkable-display wake` left the page saying Sleeping (only `omarkable-grid wake`
+    cleared it) and nothing put the tablet back to sleep. The daemon marks a sleep in progress
+    (SLEEP_MARK in the runtime folder, "sleep" or "dark"); a new daemon that finds the mark at its start
+    continues it as a dark wake: the Sleeping page with its corner icons, the light off, asleep again after
+    the quiet time, and `wake` or the power key end it with the normal wake. A daemon stopped mid-sleep
+    keeps the light off (the user's level is kept for the next wake)."""
+
+    def mark(self):
+        return os.path.join(self.d, D.SLEEP_MARK)
+
+    def test_a_new_daemon_continues_an_interrupted_sleep_as_a_dark_wake(self):
+        with open(self.mark(), "w") as f:
+            f.write("dark\n")
+        self.light(0)
+        D.light_user_save(1234)
+        dm = self.dark_daemon()
+        dm.reconcile_sleep()
+        calls = [c for c in self.calls() if not c.startswith("swayidle") and c != "lock"]
+        self.assertEqual(calls, ["grid sleep wol light=0", "grid sleep light=0", "suspend light=0",
+                                 "grid wake light=1234"], calls)
+        self.assertFalse(os.path.exists(self.mark()))
+        self.assertFalse(dm.sleeping)
+
+    def test_wake_ends_the_continued_dark_wake_with_the_normal_wake(self):
+        import threading
+        with open(self.mark(), "w") as f:
+            f.write("sleep\n")
+        self.light(0)
+        D.light_user_save(1234)
+        D.DARK_WAKE_S = 20
+        dm = self.dark_daemon()
+        orig = dm.dark_wait
+
+        def dark_wait():
+            threading.Timer(0.3, lambda: dm.command("wake")).start()
+            return orig()
+        dm.dark_wait = dark_wait
+        dm.reconcile_sleep()
+        calls = [c for c in self.calls() if not c.startswith("swayidle") and c != "lock"]
+        self.assertEqual(calls, ["grid sleep wol light=0", "grid wake light=1234"], calls)
+        self.assertEqual(self.light(), 1234)
+        self.assertFalse(os.path.exists(self.mark()))
+
+    def test_no_mark_no_change(self):
+        dm = self.dark_daemon()
+        dm.reconcile_sleep()
+        self.assertEqual(self.calls(), [])
+
+    def test_the_start_reconciles(self):
+        body = open(SRC, encoding="utf-8").read().split("    def run(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self.reconcile_sleep", body)
+
+    def test_a_sleep_is_marked_while_it_lasts(self):
+        self.net_wakes(1)
+        dm = self.dark_daemon()
+        seen = []
+        orig = dm.dark_wait
+
+        def dark_wait():
+            with open(self.mark()) as f:
+                seen.append(f.read().strip())
+            return orig()
+        dm.dark_wait = dark_wait
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(seen, ["dark"])
+        self.assertFalse(os.path.exists(self.mark()))
+
+    def test_a_daemon_stopped_during_a_dark_wake_keeps_the_light_off_and_the_mark(self):
+        self.net_wakes(1)
+        dm = self.dark_daemon()
+
+        def stopped():
+            raise SystemExit(0)
+        dm.dark_wait = stopped
+        with self.assertRaises(SystemExit):
+            dm.command("power-key")
+        self.assertEqual(self.light(), 0)
+        self.assertTrue(os.path.exists(self.mark()))
+        self.assertEqual(D.light_user(), 1234)
+
+
+# The classes above borrow their fixtures; their parents' tests run once, under the parents.
+for _cls, _base in ((WakeNetMmcHost, WakeNetHelper), (DarkWake, SleepLocksAndDimsTheLight),
+                    (ChargeWake, DarkWake), (ChargeWake, SleepLocksAndDimsTheLight),
+                    (LowBatteryWake, DarkWake), (LowBatteryWake, SleepLocksAndDimsTheLight),
+                    (DaemonRestartDuringASleep, DarkWake), (DaemonRestartDuringASleep, SleepLocksAndDimsTheLight)):
+    for _name in [n for n in vars(_base) if n.startswith("test_")]:
+        if _name not in vars(_cls):
+            setattr(_cls, _name, None)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

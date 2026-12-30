@@ -15,6 +15,7 @@
 #   omarkable pin restore            root only: undo the reset while no new PIN is set
 #   omarkable pin status             is a PIN set, or a reset waiting for a new one?
 #   omarkable keys list|remove N     the SSH keys that may log in as root (omarkable-keys)
+#   omarkable sleep                  sleep now the product's way, also over SSH (Wake on LAN wakes it)
 # Root runs the updater directly; the session user through sudo (it asks for the PIN where one is set).
 set -u
 here=$(dirname "$(readlink -f "$0")")
@@ -68,11 +69,19 @@ case ${1:-help} in
     esac
     exit 0 ;;
   keys) shift; exec sh "$here/omarkable-keys" "$@" ;;
+  sleep)
+    # The product's own sleep (the PIN lock, "Sleeping", the front light off, suspend), from SSH too: sent
+    # to the session's display daemon as the session user, detached, so this returns before the suspend.
+    pid=$(pgrep -o -x sway) || { echo "omarkable sleep: the desktop is not running" >&2; exit 1; }
+    uid=$(ps -o uid= -p "$pid" | tr -d ' ')
+    if [ "$(id -u)" = "$uid" ]; then run=""; else run="setpriv --reuid=$uid --regid=$(ps -o gid= -p "$pid" | tr -d ' ') --init-groups --"; fi
+    setsid -f $run env XDG_RUNTIME_DIR="/run/user/$uid" omarkable-display sleep-now </dev/null >/dev/null 2>&1
+    echo "omarkable sleep: the tablet sleeps in a few seconds (Wake on LAN, the power key or the folio wake it)" ;;
   -V | --version | version)
     shift
     # omarkable 1.0.N (the build number); --long: the whole version with its commit and -dirty.
     w=--pretty; [ "${1:-}" = --long ] && { w=--long; shift; }
     exec sh "$here/omarkable-version" "$w" "$@" ;;
-  -h | --help | help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) echo "omarkable: unknown command $1 (inside the root: update, pin, keys, --version; start and stop run on the reMarkable side)" >&2; exit 2 ;;
+  -h | --help | help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "omarkable: unknown command $1 (inside the root: update, pin, keys, sleep, --version; start and stop run on the reMarkable side)" >&2; exit 2 ;;
 esac

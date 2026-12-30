@@ -8,7 +8,7 @@ omarkable installs a small set of apps that suit a 2 GB e-ink tablet: terminal a
 | --- | --- | --- | --- |
 | Terminal | foot | The terminal. Fast on e-ink because it draws without a GPU. | Super+Return |
 | Omawrite | Omawrite | Omarchy's Markdown writing app, black on white. | |
-| KOReader | KOReader | Books and PDFs (EPUB, PDF, CBZ, DjVu, FB2, MOBI), built for e-ink. Tap with the pen to turn pages. | |
+| KOReader | KOReader | Books and PDFs (EPUB, PDF, CBZ, DjVu, FB2, MOBI), built for e-ink. Tap with the pen to turn pages. Hold your finger or the pen on a word to see its definition (English Wiktionary and WordNet, downloaded at the first start online). | |
 | Xournal++ | Xournal++ | Handwritten notes with pressure and the eraser end, and PDF annotation. | |
 | Brave | Brave | The web browser, for sign-ins and sites that need JavaScript. | Super+Shift+B |
 | Files | Folio, else yazi | Omarchy's own file manager (Folio) when it is installed; otherwise yazi, a file manager in the terminal. | Super+Shift+F |

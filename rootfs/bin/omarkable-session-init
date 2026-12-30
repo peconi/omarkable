@@ -30,6 +30,12 @@ log() { printf '%s session-init: %s\n' "$(date '+%F %T')" "$*" >> "$STATE/logs/u
 BOOKS_SH=${OMK_BOOKS_SH:-/usr/local/share/omarkable/pen/books.sh}
 [ -f "$BOOKS_SH" ] && { nice -n 10 bash "$BOOKS_SH" --deliver >> "$STATE/logs/user/books.log" 2>&1 & }
 
+# KOReader's English dictionaries: one missing from ~/.config/koreader/data/dict that the user never
+# deleted is downloaded (pinned by SHA-256; apps/pen/dicts.sh), so a tablet installed from the base
+# image gets them at its first start online. Nothing missing: no network request.
+DICTS_SH=${OMK_DICTS_SH:-/usr/local/share/omarkable/pen/dicts.sh}
+[ -f "$DICTS_SH" ] && { nice -n 10 bash "$DICTS_SH" --session >> "$STATE/logs/user/dicts.log" 2>&1 & }
+
 # The resident grid builds every tile when it starts (Python, GTK, the icons): seconds of CPU. In full
 # mode it waits until the panel shows the desktop (/run/omarkable/panel-ready, written by the session)
 # and then OMK_GRID_DELAY more seconds (8: the bar draws in that time), at most 60 s for the mark, so it

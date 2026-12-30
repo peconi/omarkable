@@ -12,12 +12,16 @@
 #   - KOReader's starter library: public-domain classics from Standard Ebooks (CC0), pinned by
 #     SHA-256 in books.txt and downloaded by books.sh into the user's ~/Documents/Books (never kept
 #     in the repo; offline it logs and skips, it never fails the install).
+#   - KOReader's English dictionaries (dicts.txt: the English Wiktionary and WordNet, from the hosts
+#     KOReader's own dictionary list names), pinned by SHA-256 and downloaded by dicts.sh into the
+#     user's ~/.config/koreader/data/dict, so holding a word in a book shows its definition.
 # Environment:
 #   OMK_DRY_RUN=1                  report only
 #   OMK_APP_CONFIGS_ONLY=1  configs only: no pacman, no download (an update reruns the installer so)
 #   OMK_KOREADER_TARBALL=/path     use this already downloaded release tarball (still checksum-checked)
 #   OMK_PEN_KOREADER=0             skip KOReader;  OMK_PEN_XOURNALPP=0  skip Xournal++
 #   OMK_PEN_BOOKS=0                skip the starter books;  OMK_USER=omk  the user who gets them
+#   OMK_PEN_DICTS=0                skip the dictionaries
 set -euo pipefail
 
 KO_VER=v2026.07.1
@@ -45,8 +49,9 @@ dry() { [ "$DRY" = 1 ]; }
 for f in bin/omarkable-pen config/xournalpp/settings.xml config/xournalpp/toolbar.ini \
          config/xournalpp/omarkable.gpl config/koreader/settings.reader.lua config/libinput-pen.quirks \
          config/koreader/omarkable-defaults.lua config/koreader/patches/2-omarkable-standardebooks.lua \
+         config/koreader/patches/2-omarkable-opds-search.lua \
          applications/rocks.koreader.KOReader.desktop applications/com.github.xournalpp.xournalpp.desktop \
-         books.sh books.txt; do
+         books.sh books.txt dicts.sh dicts.txt; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f"
 done
 dry && log "dry run: nothing will be changed"
@@ -144,7 +149,11 @@ put "$HERE/config/koreader/omarkable-defaults.lua" "$SHARE/koreader/omarkable-de
 # The starter library's step and list, for the session's delivery from the seed (books.sh --deliver).
 put "$HERE/books.sh" "$SHARE/books.sh" 0644
 put "$HERE/books.txt" "$SHARE/books.txt" 0644
+# The dictionaries' step and list, for the session start's download (dicts.sh --session).
+put "$HERE/dicts.sh" "$SHARE/dicts.sh" 0644
+put "$HERE/dicts.txt" "$SHARE/dicts.txt" 0644
 put "$HERE/config/koreader/patches/2-omarkable-standardebooks.lua" "$SHARE/koreader/patches/2-omarkable-standardebooks.lua" 0644
+put "$HERE/config/koreader/patches/2-omarkable-opds-search.lua" "$SHARE/koreader/patches/2-omarkable-opds-search.lua" 0644
 
 # 4. Desktop entries (same IDs as the upstream ones, so the launcher lists each app once and starts
 #    it through the wrapper).
@@ -170,6 +179,15 @@ rm -f "$new"
 #    session start still delivers from the seed); books.sh logs and skips what it cannot fetch.
 if [ "${OMK_PEN_KOREADER:-1}" != 0 ] && [ "${OMK_PEN_BOOKS:-1}" != 0 ] && ! skip_fetch "the starter books (books.txt)"; then
   OMK_DRY_RUN=$DRY bash "$HERE/books.sh" || log "starter books skipped (books.sh exit $?)"
+fi
+
+# 7. KOReader's English dictionaries (dicts.txt: the English Wiktionary, CC BY-SA 3.0 and GFDL, and
+#    Princeton's WordNet 1.7), into the user's ~/.config/koreader/data/dict: a dictionary is
+#    downloaded only when its folder is missing and the user never deleted it, checked against its
+#    SHA-256 before it is unpacked. Downloads, so configs-only runs skip it (the session start fetches
+#    what is missing: dicts.sh --session); dicts.sh logs and skips what it cannot fetch.
+if [ "${OMK_PEN_KOREADER:-1}" != 0 ] && [ "${OMK_PEN_DICTS:-1}" != 0 ] && ! skip_fetch "the dictionaries (dicts.txt)"; then
+  OMK_DRY_RUN=$DRY bash "$HERE/dicts.sh" || log "dictionaries skipped (dicts.sh exit $?)"
 fi
 
 if dry; then

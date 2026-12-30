@@ -4,8 +4,9 @@ omarkable-settings-root (`sudo -n omarkable-settings-root wakenet arm|disarm|sta
 display daemon calls right before and right after each suspend when Wake from the network is on.
 
   omarkable-wakenet arm      the Wi-Fi phy wakes the tablet on a magic packet (iw phy PHY wowlan
-                             enable magic-packet), and the SDIO host that carries the Wi-Fi card is
-                             a wakeup source (its power/wakeup set to enabled)
+                             enable magic-packet), the SDIO host that carries the Wi-Fi card is
+                             a wakeup source (its power/wakeup set to enabled), and the kernel's
+                             any-TCP switch follows Wake on LAN's choice (below)
   omarkable-wakenet disarm   both back to what they were before arm, and which interrupt woke the
                              tablet (/sys/power/pm_wakeup_irq, named from /proc/interrupts)
   omarkable-wakenet status   the Wi-Fi interface, phy, link, WoWLAN triggers and the host's wakeup
@@ -23,6 +24,25 @@ Why it is needed (docs/hardware.md, section 7, Wake-on-WLAN):
   omarkable-kernel's patch for that is on its branch wip/wowlan.
 - The card keeps power in suspend (keep-power-in-suspend in the device tree); its interrupt wakes
   the SoC only while the SDIO host's power/wakeup is enabled.
+- The firmware reports EVERY filter match as `iw61x: hs_wakeup_reason = MAGIC PATTERN`: a real
+  magic packet (omarkable-kernel patches/0007) and reMarkable's own any-TCP filter alike (driver
+  mlan_misc.c, wlan_generate_remarkable_custom_filter, appended to every filter table, so no
+  trigger iw can set removes it). A server closing an idle connection of an app (measured
+  2026-12-29: Signal's gurk, TLS close and FIN from its HTTPS server) therefore woke a sleeping
+  tablet every few minutes. disarm says woke_by_wifi, and the display daemon keeps such a wake
+  dark: the Sleeping screen stays, the front light off, no lock, and it sleeps again
+  (omarkable-display, dark wake).
+- Wake on LAN's choice (Settings > Network; OMK_WAKE_NET_FILTER in state/session.conf, read at
+  every arm, never written here): magic (the default) or any. Since omarkable-kernel v6.12.49-omk7
+  (patches/0009) the driver's host-sleep wake filters are a list of names in
+  /sys/module/iw61x_mlan/parameters/omk_wake_filters: magic (the Wake-on-LAN magic packet) and
+  tcp-any (reMarkable's any-TCP filter: an SSH attempt, an app's server). arm writes "magic" for
+  magic and "magic,tcp-any" for any, plus the names in the drop-in files /etc/omarkable/wake.d/*.conf
+  (one name per line, # comments; root-owned and not writable by others, or ignored; none by
+  default): the extension point for filters a later kernel adds (docs/hardware.md, section 7). The
+  kernel ignores names it does not know, with a log line. The list acts only in host sleep and stays
+  as written. Older kernels have no list: any TCP frame wakes them whatever the choice
+  (wake_filters null in the report).
 
 arm writes what it found to the state file before it changes anything, and disarm undoes only its
 own changes: a WoWLAN configuration that was already there stays as it was found.
@@ -37,7 +57,11 @@ SYS = os.environ.get("OMK_SYSFS", "/sys")
 PROC = os.environ.get("OMK_PROC", "/proc")
 IW = os.environ.get("OMK_IW", "iw")
 STATE = os.environ.get("OMK_WAKENET_STATE", "/run/omarkable/wakenet.json")
+CONF = os.path.join(os.environ.get("OMK_STATE_DIR", "/var/lib/omarkable/state"), "session.conf")
 TRIGGER = "magic-packet"        # iw's word; `iw phy PHY wowlan show` says "magic packet"
+FILTERS = ("magic", "any")      # OMK_WAKE_NET_FILTER: Magic packet (recommended), Any network traffic
+WAKE_D = os.environ.get("OMK_WAKE_D", "/etc/omarkable/wake.d")
+FILTER_NAME = r"[a-z0-9][a-z0-9:._-]{0,31}"
 
 
 def die(msg, code=1):
@@ -125,10 +149,59 @@ def save_state(st):
     os.replace(tmp, STATE)
 
 
+def wake_filter():
+    """Wake on LAN's choice from session.conf: "magic" (the default, also for a missing file or an
+    unknown value) or "any"."""
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k == "OMK_WAKE_NET_FILTER" and v in FILTERS:
+                    return v
+    except OSError:
+        pass
+    return FILTERS[0]
+
+
+def filters_switch():
+    """omarkable-kernel patch 0009's list of wake filter names (absent on older kernels and stock)."""
+    return os.path.join(SYS, "module", "iw61x_mlan", "parameters", "omk_wake_filters")
+
+
+def drop_in_filters():
+    """Filter names from WAKE_D/*.conf, one per line: only files owned by root (or by the user this
+    runs as, which is root on the tablet) and not writable by group or others."""
+    import glob
+    import re
+    import stat
+    names = []
+    for path in sorted(glob.glob(os.path.join(WAKE_D, "*.conf"))):
+        try:
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022:
+                continue
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            name = line.split("#", 1)[0].strip()
+            if re.fullmatch(FILTER_NAME, name):
+                names.append(name)
+    return names
+
+
+def wanted_filters():
+    """The kernel's list for this sleep: the setting's names, then the drop-ins', each once."""
+    want = ["magic"] + (["tcp-any"] if wake_filter() == "any" else []) + drop_in_filters()
+    return ",".join(dict.fromkeys(want))
+
+
 def report(iface, phy, host, **extra):
     out = {"iface": iface, "phy": phy, "connected": connected(iface), "triggers": triggers(phy),
            "host": os.path.basename(host) if host else None,
-           "host_wakeup": read(os.path.join(host, "power", "wakeup")) if host else None}
+           "host_wakeup": read(os.path.join(host, "power", "wakeup")) if host else None,
+           "wake_filter": wake_filter(), "wake_filters": read(filters_switch())}
     out.update(extra)
     print(json.dumps(out))
 
@@ -147,6 +220,17 @@ def arm():
     st.update({"iface": iface, "phy": phy, "host": host, "armed_at": int(time.time())})
     save_state(st)
     problems = []
+    # Wake on LAN's choice for this sleep: the driver reads the switch when it sends the filter
+    # table at the suspend, so writing it now is in time.
+    sw = filters_switch()
+    if os.path.exists(sw):
+        want = wanted_filters()
+        try:
+            write(sw, want)
+        except OSError as e:
+            problems.append("%s: %s" % (sw, e))
+        if read(sw) != want:
+            problems.append("the kernel's wake filter list did not take %s" % want)
     # A WoWLAN configuration someone else set (an agent, a test, the user with iw) already keeps the
     # association; it is not ours to replace, and disarm leaves it too.
     ours = not st["before"].get("triggers")
@@ -210,10 +294,23 @@ def disarm():
         os.unlink(STATE)
     except OSError:
         pass
-    host_name = os.path.basename(host) if host else ""
     print(json.dumps({"armed": False, "triggers": triggers(phy) if phy else None,
                       "host_wakeup": read(hw) if hw else None, "wakeup_irq": irq, "woke_by": name,
-                      "woke_by_wifi": bool(host_name) and name == host_name}))
+                      "woke_by_wifi": bool(name) and name in host_irq_names(host)}))
+
+
+def host_irq_names(host):
+    """The names /proc/interrupts may give the SDIO host's interrupt: the platform device
+    (30b50000.mmc) or, as the Paper Pro's kernel does, its MMC host (mmc1). The display daemon's
+    dark wake rests on this: a wake by the Wi-Fi card is a network wake, never the owner's."""
+    if not host:
+        return set()
+    names = {os.path.basename(host)}
+    try:
+        names.update(n for n in os.listdir(os.path.join(host, "mmc_host")) if n.startswith("mmc"))
+    except OSError:
+        pass
+    return names
 
 
 def status():

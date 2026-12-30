@@ -188,10 +188,14 @@ if [ "${1:-}" = --end-desktop-sessions ]; then end_leftover_desktop; stop_portal
 
 # Up to 2 s for the desktop to go after the TERM (sway, the bridge's engine shutdown, the session's
 # apps), checked every 0.2 s. A fixed 2 s here was on every restart's critical path: the home is
-# unmounted only after this unit stops (tablet, 2026-12-29).
+# unmounted only after this unit stops (tablet, 2026-12-29). While the system goes down (power off,
+# reboot, the power key's long press, the low-battery shutdown) up to 10 s: the bridge then draws the
+# panel white with one full refresh and waits for it (--clear-at-shutdown, about 2 to 4 s), and a KILL
+# in the middle would leave a half-drawn panel on the glass while the tablet is off.
+GONE_TICKS=10
 wait_gone() {
   n=0
-  while [ "$n" -lt 10 ]; do
+  while [ "$n" -lt "${GONE_TICKS:-10}" ]; do
     alive=
     for p in "$@"; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ -z "$alive" ] && [ -z "$(desktop_sessions)" ] && return 0
@@ -205,6 +209,7 @@ SEATD_PID=; SWAY_PID=; PANEL_PID=
 teardown() {
   trap - EXIT INT TERM HUP
   rm -f /run/omarkable/panel-ready
+  [ "$(timeout 3 systemctl is-system-running 2>/dev/null)" = stopping ] && GONE_TICKS=50
   stop_portals
   for p in $PANEL_PID $SWAY_PID $SEATD_PID $WARM_PID; do kill -TERM "$p" 2>/dev/null; done
   end_desktop_sessions TERM
@@ -357,7 +362,7 @@ before=$(lcdif_count)
 # shellcheck disable=SC2086
 /usr/bin/env -i PATH="$V/bin:/usr/bin" XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$sock" \
   "$V/lib/ld-linux-aarch64.so.1" --library-path "$V/lib" "$PANEL" --vendor "$V/lib" \
-  --rotate "$OMK_ROTATE" $OMK_PANEL_ARGS >> "$LOGS/panel.log" 2>&1 &
+  --rotate "$OMK_ROTATE" --clear-at-shutdown $OMK_PANEL_ARGS >> "$LOGS/panel.log" 2>&1 &
 PANEL_PID=$!
 log "panel bridge started at $(up) s (pid $PANEL_PID, lcdif interrupts so far $before)"
 
@@ -377,26 +382,41 @@ while [ "$i" -lt 300 ]; do
 done
 [ -e /run/omarkable/panel-ready ] || start_fail "the panel was not driven within 60 s (lcdif interrupts unchanged)"
 
-while :; do
-  kill -0 "$PANEL_PID" 2>/dev/null || { rc=0; wait "$PANEL_PID" || rc=$?; die "panel bridge exited ($rc)"; }
-  if ! kill -0 "$SWAY_PID" 2>/dev/null; then
-    rc=0; wait "$SWAY_PID" || rc=$?
-    log "sway exited ($rc)"
-    # Power off or Reboot chosen in the session: the panel keeps its last frame (the grid's
-    # goodbye artwork) while the tablet is off. Without a request, systemd restarts the desktop.
-    for req in poweroff reboot; do
-      if [ -e "$STATE/requests/$req" ]; then
-        rm -f "$STATE/requests/$req"
-        log "$req requested in the session"
-        sync
-        systemctl --no-block "$req"
-        exit 0
-      fi
-    done
-    exit 1
-  fi
-  kill -0 "$SEATD_PID" 2>/dev/null || die "seatd exited"
-  # In the background: a shell runs the TERM trap only after a foreground child returns, so a stop
-  # waited for this sleep, up to 2 s of every restart.
-  sleep 2 & wait $!
-done
+# Power off or Reboot chosen in the session (state/requests/): do it instead of restarting the desktop.
+# The panel keeps its last frame, the grid's goodbye page (white, full-refreshed, the light off), while
+# the tablet is off; every other way down gets its white page from the bridge (--clear-at-shutdown).
+power_request() {
+  for req in poweroff reboot; do
+    if [ -e "$STATE/requests/$req" ]; then
+      rm -f "$STATE/requests/$req"
+      log "$req requested in the session"
+      sync
+      systemctl --no-block "$req"
+      exit 0
+    fi
+  done
+  return 0
+}
+# Watches the desktop until something ends. sway's exit after Settings > Power off also ends the bridge
+# (its compositor is gone, about 1.5 s later), often before this loop sees runuser end: the request counts
+# whichever goes first. Without a request, systemd restarts the desktop.
+watch_desktop() {
+  while :; do
+    if ! kill -0 "$PANEL_PID" 2>/dev/null; then
+      rc=0; wait "$PANEL_PID" || rc=$?
+      power_request
+      die "panel bridge exited ($rc)"
+    fi
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+      rc=0; wait "$SWAY_PID" || rc=$?
+      log "sway exited ($rc)"
+      power_request
+      exit 1
+    fi
+    kill -0 "$SEATD_PID" 2>/dev/null || die "seatd exited"
+    # In the background: a shell runs the TERM trap only after a foreground child returns, so a stop
+    # waited for this sleep, up to 2 s of every restart.
+    sleep 2 & wait $!
+  done
+}
+watch_desktop

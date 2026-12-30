@@ -3,9 +3,11 @@
 -- files on exit):
 --   luajit omarkable-defaults.lua KOREADER_DIR HOME STATE_FILE
 -- 1. settings/opds.lua, KOReader's OPDS catalog list: missing, it is written with KOReader's own
---    catalogs (Standard Ebooks among them); present without Standard Ebooks, that one is added at
---    the end and nothing else changes. A catalog the user removed later is not added again: the
---    state file records that it was offered.
+--    catalogs at the addresses that answer (Standard Ebooks among them); present without Standard
+--    Ebooks, that one is added at the end. Once, KOReader's default catalogs that moved get their new
+--    address in it (matched by exact title and address);
+--    nothing else changes. A catalog the user removed or added back later is left as he has it:
+--    the state file records what was done.
 -- 2. settings.reader.lua: download_dir (where catalog downloads land) is set to ~/Documents/Books
 --    once when the user has none; a user's own choice stays.
 -- 3. settings.reader.lua: the global document defaults (Render mode book, L/R margins 20, top and
@@ -21,16 +23,31 @@ if not (kodir and home and state) then
 end
 
 local SE = { title = "Standard Ebooks", url = "https://standardebooks.org/feeds/opds" }
--- KOReader v2026.07.1's own list (plugins/opds.koplugin/main.lua, default_servers), the list a new
--- KOReader starts with; apps/pen/install.sh pins that release.
+-- The catalog list of a new install: KOReader v2026.07.1's own (plugins/opds.koplugin/main.lua,
+-- default_servers; apps/pen/install.sh pins that release) with its moved catalogs fixed, each checked
+-- from the tablet with KOReader's own HTTP stack on 2026-12-29 (apps/pen/tests/opds-live.lua).
 local KO_SERVERS = {
-    { title = "Project Gutenberg", url = "https://m.gutenberg.org/ebooks.opds/?format=opds" },
+    { title = "Project Gutenberg", url = "https://www.gutenberg.org/ebooks.opds/" },
     { title = "Standard Ebooks", url = "https://standardebooks.org/feeds/opds" },
     { title = "ManyBooks", url = "http://manybooks.net/opds/index.php" },
-    { title = "Internet Archive", url = "https://bookserver.archive.org/" },
+    { title = "Internet Archive", url = "https://archive.org/services/opds" },
     { title = "textos.info (Spanish)", url = "https://www.textos.info/catalogo.atom" },
     { title = "Gallica (French)", url = "https://gallica.bnf.fr/opds" },
 }
+-- KOReader's default catalogs that moved, by exact title and address (a catalog the user added
+-- under another title keeps its address, even an old one; one he added under KOReader's own title
+-- and old address cannot be told from the default and is moved too): the new address.
+-- Internet Archive's bookserver accepts no connection; its catalog is archive.org/services/opds.
+-- Project Gutenberg's mobile address only redirects to www (KOReader's own list changed it too).
+local MOVED = {
+    ["Project Gutenberg"] = { ["https://m.gutenberg.org/ebooks.opds/?format=opds"] = "https://www.gutenberg.org/ebooks.opds/" },
+    ["Internet Archive"] = {
+        ["https://bookserver.archive.org/"] = "https://archive.org/services/opds",
+        ["http://bookserver.archive.org/"] = "https://archive.org/services/opds",
+        ["https://bookserver.archive.org/catalog/"] = "https://archive.org/services/opds",
+    },
+}
+local FIX_KEY = "opds-moved-catalogs-2026-12"
 
 local function log(msg) io.stderr:write("omarkable-pen: KOReader defaults: " .. msg .. "\n") end
 
@@ -155,13 +172,50 @@ local function has_se(servers)
     end
     return false
 end
+-- KOReader's moved default catalogs fixed in place: the list in order, with whether anything changed.
+local function fix_moved(servers)
+    -- A list with holes or other keys (not KOReader's) is left alone.
+    local n = 0
+    for k in pairs(servers) do
+        if type(k) ~= "number" then return servers, false end
+        n = n + 1
+    end
+    if n ~= #servers then return servers, false end
+    local out, changed = {}, false
+    for _, s in ipairs(servers) do
+        local to = type(s) == "table" and type(s.url) == "string" and MOVED[s.title] and MOVED[s.title][s.url]
+        if to then
+            s.url = to
+            out[#out + 1] = s
+            changed = true
+        else
+            out[#out + 1] = s
+        end
+    end
+    return out, changed
+end
 local opds_path = kodir .. "/settings/opds.lua"
 local opds, why = read(opds_path)
+if opds and type(opds.servers) == "table" and not done[FIX_KEY] then
+    local fixed, changed = fix_moved(opds.servers)
+    if not changed then
+        record(FIX_KEY)
+    else
+        local before = {}
+        for _, s in ipairs(opds.servers) do before[#before + 1] = tostring(s.title) end
+        opds.servers = fixed
+        if write(opds_path, opds) then
+            record(FIX_KEY)
+            log("moved KOReader's OPDS catalogs to their new addresses (" .. table.concat(before, ", ") .. " -> " .. #fixed .. " catalogs)")
+        end
+        opds, why = read(opds_path)
+    end
+end
 if why == "absent" then
     local servers = {}
     for i, s in ipairs(KO_SERVERS) do servers[i] = { title = s.title, url = s.url } end
     if not has_se(servers) then servers[#servers + 1] = { title = SE.title, url = SE.url } end
-    if write(opds_path, { servers = servers }) then record("opds-standard-ebooks") end
+    if write(opds_path, { servers = servers }) then record("opds-standard-ebooks"); record(FIX_KEY) end
 elseif opds then
     if type(opds.servers) ~= "table" then opds.servers = nil end
     if has_se(opds.servers or {}) then

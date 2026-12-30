@@ -198,6 +198,8 @@ check "catalog: the merge script and the KOReader patch exist" '[ -f "$MERGE" ] 
 check "catalog: omarkable-pen runs the merge with KOReader's luajit and installs the patch" 'grep -q "lib/koreader/luajit\" \"\$SHARE/koreader/omarkable-defaults.lua\"" "$P/bin/omarkable-pen" && grep -q "patches/2-omarkable-standardebooks.lua" "$P/bin/omarkable-pen"'
 check "catalog: omarkable-pen leaves a running KOReader's settings alone" 'grep -q "pgrep .*luajit reader.lua" "$P/bin/omarkable-pen"'
 check "catalog: install.sh installs both files" 'grep -q "config/koreader/omarkable-defaults.lua" "$P/install.sh" && grep -q "patches/2-omarkable-standardebooks.lua" "$P/install.sh"'
+SEARCHF=$P/config/koreader/patches/2-omarkable-opds-search.lua
+check "catalog: the search patch exists and omarkable-pen and install.sh install it" '[ -f "$SEARCHF" ] && grep -q "2-omarkable-opds-search.lua" "$P/bin/omarkable-pen" && grep -q "patches/2-omarkable-opds-search.lua" "$P/install.sh"'
 LUA=$(command -v luajit || command -v lua || true)
 if [ -z "$LUA" ] || [ ! -f "$MERGE" ]; then
   echo "skip catalog merge and patch cases (no luajit or lua on this computer, or no merge script)"
@@ -210,7 +212,36 @@ else
   }
   rm -rf "$K" "$HH"; mkdir -p "$HH"
   merge
-  check "merge: no opds.lua yet: KOReader's own catalogs plus Standard Ebooks" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[1].title")" = "Project Gutenberg" ] && [ "$(luaget "$K/settings/opds.lua" "#t.servers")" = 6 ] && grep -q "https://standardebooks.org/feeds/opds" "$K/settings/opds.lua"' "$T/merge.out"
+  # shellcheck disable=SC2016  # expanded by luaget
+  urls='(function() local u = {} for i, s in ipairs(t.servers) do u[i] = s.title .. "=" .. s.url end return table.concat(u, " ") end)()'
+  check "merge: no opds.lua yet: KOReader's own catalogs at addresses that answer, Standard Ebooks among them" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds" ]' "$T/merge.out"
+  # KOReader v2026.07.1's own list as KOReader writes it, plus a catalog of the user's own and one he
+  # renamed: moved catalogs get their new address, his own and the rest stay as they are and in order.
+  cat > "$K/settings/opds.lua" <<'EOF'
+return {
+    ["servers"] = {
+        [1] = { ["title"] = "Project Gutenberg", ["url"] = "https://m.gutenberg.org/ebooks.opds/?format=opds" },
+        [2] = { ["title"] = "Standard Ebooks", ["url"] = "https://standardebooks.org/feeds/opds" },
+        [3] = { ["title"] = "ManyBooks", ["url"] = "http://manybooks.net/opds/index.php" },
+        [4] = { ["title"] = "My library", ["url"] = "https://books.example.org/opds", ["username"] = "me" },
+        [5] = { ["title"] = "Internet Archive", ["url"] = "https://bookserver.archive.org/" },
+        [6] = { ["title"] = "textos.info (Spanish)", ["url"] = "https://www.textos.info/catalogo.atom" },
+        [7] = { ["title"] = "Gallica (French)", ["url"] = "https://gallica.bnf.fr/opds" },
+        [8] = { ["title"] = "Project Gutenberg - Search results", ["url"] = "https://m.gutenberg.org/ebooks.opds/?format=opds" },
+    },
+    ["downloads"] = { [1] = { ["file"] = "/home/omk/Documents/Books/A.epub", ["url"] = "https://www.gutenberg.org/a.epub" } },
+}
+EOF
+  rm -f "$ST"
+  merge
+  check "merge: KOReader's moved catalogs in a user's list get their new address once; his own catalogs (one at an old address) and the rest stay in order" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php My library=https://books.example.org/opds Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds Project Gutenberg - Search results=https://m.gutenberg.org/ebooks.opds/?format=opds" ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[4].username .. t.downloads[1].file")" = "me/home/omk/Documents/Books/A.epub" ]' "$T/merge.out"
+  "$LUA" -e "local t = dofile('$K/settings/opds.lua'); t.servers[#t.servers + 1] = { title = 'Internet Archive', url = 'https://bookserver.archive.org/' }; local f = io.open('$K/settings/opds.lua', 'w'); local o = {} for i, s in ipairs(t.servers) do o[i] = string.format('{ title = %q, url = %q }', s.title, s.url) end f:write('return { servers = { ' .. table.concat(o, ', ') .. ' } }'); f:close()"
+  merge
+  check "merge: an old address the user adds back later is left as he has it" '[ $rc = 0 ] && grep -q bookserver.archive.org "$K/settings/opds.lua"' "$T/merge.out"
+  rm -f "$ST"; printf 'return { servers = { [1] = { title = "A", url = "https://bookserver.archive.org/" }, [3] = { title = "B", url = "https://b.example.org/opds" }, [4] = { title = "SE", url = "https://standardebooks.org/feeds/opds" } } }' > "$K/settings/opds.lua"; cp "$K/settings/opds.lua" "$T/opds.holes"
+  merge
+  check "merge: a catalog list that is not a plain list is left byte for byte" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.holes"' "$T/merge.out"
+  rm -f "$ST" "$K/settings/opds.lua"
   cat > "$K/settings/opds.lua" <<'EOF'
 -- ./settings/opds.lua
 return {
@@ -341,6 +372,49 @@ EOF
   check "patch: the token request failing, KOReader's saved thank-you page is followed to the book (never kept as the EPUB)" '[ "$(pr2 down)" = "$SEU $SET|true|PK|$T/book.epub" ]'
   check "patch: Standard Ebooks sending a page even for the token link: the page is deleted, no 'open it?' callback, false returned" '[ "$(pr2 "$T/thanks.html" 1)" = "$SET|false|gone|none" ] && [ "$(pr2 down 1)" = "$SEU $SET|false|gone|none" ]'
   check "patch: the token link answering with the book: one download, callback, true" '[ "$(pr2 "$T/thanks.html")" = "$SET|true|PK|$T/book.epub" ]'
+
+  # The search patch, with KOReader's modules stood in. KOReader's own getSearchTemplate shows a
+  # message (the "Catalog not found." of a missing description); a stood-in genItemTableFromCatalog
+  # sets search_url as KOReader v2026.07.1 does with no template (the catalog's own address).
+  # Prints: template from getSearchTemplate | messages shown | search_url after a catalog without a
+  # template | the same with the catalog's own {searchTerms} link.
+  printf '<?xml version="1.0"?>\n<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/"><Url type="application/atom+xml;profile=opds-catalog" template="https://books.example.org/search?q={searchTerms}"/></OpenSearchDescription>\n' > "$T/osd.xml"
+  cat > "$T/harness3.lua" <<'EOF'
+local page, osd = os.getenv("PAGE"), os.getenv("OSD")
+local shown = 0
+package.preload["opdsbrowser"] = function() return {
+  search_template_type = "application/atom%+xml",
+  getSearchTemplate = function(self, u) shown = shown + 1 end,
+  genItemTableFromCatalog = function(self, catalog, item_url) self.search_url = item_url; return {} end,
+} end
+package.preload["socket.http"] = function() return { request = function(req)
+  if page == "down" then return nil, "timeout" end
+  if page == "404" then req.sink("<html>404</html>"); return 1, 404, {}, "HTTP/1.1 404 Not Found" end
+  local f = io.open(page, "rb"); req.sink(f:read("*a")); f:close(); return 1, 200, {}, "HTTP/1.1 200 OK" end } end
+package.preload["socket.url"] = function() return { absolute = function(b, r) return r:match("^https?:") and r or b:match("^(https?://[^/]+)") .. r end } end
+package.preload["ltn12"] = function() return { sink = { table = function(t) return function(c) if c then t[#t + 1] = c end return 1 end end } } end
+package.preload["socket"] = function() return { skip = function(n, ...) return select(n + 1, ...) end } end
+package.preload["socketutil"] = function() return { set_timeout = function() end, reset_timeout = function() end } end
+package.preload["logger"] = function() return { dbg = function() end, info = function() end, warn = function() end } end
+package.preload["opdsparser"] = function() return { parse = function(self, x)
+  local tpl, ty = x:match('<Url type="([^"]+)" template="([^"]+)"')
+  if not tpl then return {} end
+  return { OpenSearchDescription = { Url = { { type = tpl, template = ty } } } } end } end
+dofile(arg[1])
+local B = require("opdsbrowser")
+local t = B.getSearchTemplate(B, osd)
+B:genItemTableFromCatalog({ feed = { link = {} } }, "https://books.example.org/opds")
+local plain = tostring(B.search_url)
+B:genItemTableFromCatalog({ feed = { link = { { type = "application/atom+xml", rel = "search", href = "/opds/search?q={searchTerms}" } } } }, "https://books.example.org/opds")
+io.write(tostring(t), "|", shown, "|", plain, "|", tostring(B.search_url))
+EOF
+  pr3() { env PAGE="$1" OSD="$2" "$LUA" "$T/harness3.lua" "$SEARCHF" 2>&1; }
+  # shellcheck disable=SC2034  # read inside the check strings
+  PGOSD=https://www.gutenberg.org/catalog/osd-books.xml
+  check "search: Project Gutenberg's description missing (404): its search address, and no 'Catalog not found.' message" '[ "$(pr3 404 "$PGOSD")" = "https://www.gutenberg.org/ebooks/search.opds/?query=%s|0|nil|https://books.example.org/opds/search?q=%s" ]'
+  check "search: Project Gutenberg unreachable: the same search address, no message" '[ "$(pr3 down "$PGOSD" | cut -d"|" -f1,2)" = "https://www.gutenberg.org/ebooks/search.opds/?query=%s|0" ]'
+  check "search: a description that answers is used as it is (also for Project Gutenberg)" '[ "$(pr3 "$T/osd.xml" https://books.example.org/osd.xml | cut -d"|" -f1,2)" = "https://books.example.org/search?q=%s|0" ] && [ "$(pr3 "$T/osd.xml" "$PGOSD" | cut -d"|" -f1)" = "https://books.example.org/search?q=%s" ]'
+  check "search: another catalog's missing description: no search address, no message, no Search entry that only reloads the catalog" '[ "$(pr3 404 https://books.example.org/osd.xml | cut -d"|" -f1,2,3)" = "nil|0|nil" ]'
 fi
 
 # --- 4. Optional: the real pins against standardebooks.org ---------------------------------------

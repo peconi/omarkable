@@ -67,6 +67,7 @@ SUITES=(
   "apps/signal/tests/test-signal.sh"
   "apps/whatsapp/tests/test-whatsapp.sh"
   "apps/pen/tests/test-books.sh"
+  "apps/pen/tests/test-dicts.sh"
   "python3 apps/tailscale/tests/test-tailscale.py"
   "apps/discord/tests/test-discord.sh"
   "apps/doom/tests/test-doom.sh"

@@ -14,6 +14,7 @@
 #include "colorzone.h"
 #include "cursor.h"
 #include "damage.h"
+#include "goodbye.h"
 #include "refresh.h"
 #include "wakelock.h"
 #include "wl.h"
@@ -35,7 +36,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.5.2"
+#define VERSION "0.5.3"
 
 enum policy { POLICY_AUTO, POLICY_FAST, POLICY_QUALITY };
 enum kind { KIND_FAST, KIND_GRAY, KIND_COLOR, KIND_PEN };
@@ -93,6 +94,15 @@ static int color_mode = OMK_MODE_CONTENT;
 static int hold_active;
 static long long hold_until;
 static int need_full; /* a full refresh at the next chance (rotation, output size change) */
+
+/* The last frame at shutdown (src/goodbye.h): --clear-at-shutdown (the full session) draws the panel white
+ * with one full refresh when the bridge ends while the system goes down. panel_white: the panel shows an
+ * all-white page cleaned by a full refresh, and nothing but white was drawn since (Settings > Power off's
+ * goodbye page), so the shutdown adds no second flash. goodbye_shown: the `goodbye` control command's white
+ * page is up (a dry run while the desktop runs); its release redraws the desktop with a full refresh. */
+static int clear_at_shutdown;
+static int panel_white;
+static int goodbye_shown;
 
 static struct { unsigned long fast, gray, color, full, pen; } stats;
 static unsigned long stats_written = ~0UL; /* sum of the counters at the last status write */
@@ -606,6 +616,7 @@ static void full_refresh(void) {
     if (omk_cz_any(&cz)) color_push((struct omk_rect){0, 0, src_w, src_h});
     omk_rf_reset(&rf);
     need_full = 0;
+    panel_white = shadow && omk_bye_rect_white(shadow, src_w, 0, 0, src_w, src_h);
 }
 
 /* ---- tiny 5x7 font for the test pattern ---- */
@@ -677,6 +688,47 @@ static long lcdif_frames(void) {
     }
     fclose(f);
     return total;
+}
+
+/* The whole panel white with one full refresh (the gray quality mode with the full flag, as full_refresh),
+ * then waits until the panel has finished it: the engine's sync(), or about 2 s of its events without one.
+ * Straight into the engine's framebuffer (B, G, R, 0xFF all 0xFF), so it needs no frame from the compositor
+ * and leaves the shadow image alone. */
+static void draw_goodbye(const char *why) {
+    long long t0 = now_us();
+    long f0 = lcdif_frames();
+    for (int y = 0; y < eng.height; y++) memset(eng.pixels + (size_t)y * (size_t)eng.stride, 0xFF, (size_t)eng.width * 4);
+    unsigned long token = omk_engine_swap(&eng, 0, 0, eng.width, eng.height, OMK_CONTENT_MONO, opt.quality_mode, OMK_FLAG_FULL);
+    stats.full++;
+    long waited = omk_engine_sync(&eng);
+    if (waited < 0)
+        for (int i = 0; i < 40; i++) {
+            omk_engine_pump(&eng);
+            usleep(50000);
+        }
+    omk_rf_reset(&rf);
+    panel_white = 1;
+    long f1 = lcdif_frames();
+    fprintf(stderr, "omarkable-panel: %s: the panel cleared to white with one full refresh (token %lu, %lld ms, "
+                    "%ld display frames)\n", why, token, (now_us() - t0) / 1000, f0 >= 0 && f1 >= 0 ? f1 - f0 : -1L);
+}
+
+/* On the way out: the white frame when the system is going down (src/goodbye.h). Asks systemd (at most
+ * 1.5 s); a restart of the session, a crash with the system running, or no answer leave the panel as it is. */
+static void goodbye_at_exit(void) {
+    if (!clear_at_shutdown) return;
+    char state[32];
+    long long t0 = now_us();
+    int q = omk_bye_query(OMK_BYE_SYSTEMCTL, state, sizeof state, 1500);
+    int stopping = q == 0 && omk_bye_stopping(state);
+    fprintf(stderr, "omarkable-panel: system %s (asked in %lld ms)%s\n", q == 0 ? state : "state unknown",
+            (now_us() - t0) / 1000,
+            !stopping ? ": the panel keeps its last frame"
+            : panel_white ? ": the panel already shows a full-refreshed white page" : ": clearing the panel");
+    if (!omk_bye_decide(clear_at_shutdown, stopping, panel_white)) return;
+    /* The engine must not hold the shutdown: the same watchdog as quiesce(), with room for the refresh. */
+    omk_wakelock_watchdog(10, "omarkable-panel: the white frame at shutdown took too long; exiting without it\n", 0);
+    draw_goodbye("system going down");
 }
 
 /* Draws the test pattern in compositor (source) coordinates, so it goes through the same
@@ -829,6 +881,10 @@ static void take_frame(const struct omk_frame *f) {
         }
         if (!changed) continue;
         if (hold_active && !resized) omk_rf_hold_changed(&rf);
+        /* Anything but white drawn over a full-refreshed white page: no longer a clean white panel. A held
+         * frame is not drawn, so the panel stays as it is (the `goodbye` dry run keeps its white page). */
+        if (panel_white && (resized || (!hold_active && !omk_bye_rect_white(shadow, src_w, t.x, t.y, t.w, t.h))))
+            panel_white = 0;
         rects[kept++] = t;
     }
     if (opt.verbose && kept != n)
@@ -891,6 +947,9 @@ static void take_frame(const struct omk_frame *f) {
  *   rotate 0|90|180|270                               compositor image onto the panel
  *   hold [SECS] | release                             draw nothing until release (or SECS, default
  *                                                     5), then one full refresh
+ *   goodbye [SECS]                                    the white frame of a shutdown now (a dry run): the
+ *                                                     panel white with one full refresh, held SECS
+ *                                                     (default 10) or until release, then the desktop
  *   pen on|off | pen-mode N | pen-hold-ms N | pen-max N | pen-stats on|off
  *                                                     the pen fast path at run time
  *   cursor on|off                                     the compositor's cursor in the frames (on only
@@ -1171,6 +1230,9 @@ static void end_hold(void) {
     /* A full refresh only when the image changed while held (a rotation sets need_full itself): a
      * sleep the system refused, or a wake to the same screen, flashes nothing. */
     if (omk_rf_release(&rf)) need_full = 1;
+    /* After the `goodbye` dry run the panel shows white, not the shadow image: redraw it all. */
+    if (goodbye_shown) need_full = 1;
+    goodbye_shown = 0;
 }
 
 static void control_line(char *line, enum policy *policy) {
@@ -1203,6 +1265,14 @@ static void control_line(char *line, enum policy *policy) {
     }
     else if (!strcmp(line, "hold")) begin_hold(*args && !parse_int(args, 1, 3600, &v) ? v : 5);
     else if (!strcmp(line, "release")) end_hold();
+    else if (!strcmp(line, "goodbye")) {
+        /* A dry run of the white frame at shutdown while the desktop runs: drawn now, held SECS (default
+         * 10) or until `release`, then the desktop again with a full refresh. */
+        int secs = *args && !parse_int(args, 1, 600, &v) ? v : 10;
+        draw_goodbye("goodbye (control)");
+        goodbye_shown = 1;
+        begin_hold(secs);
+    }
     else if (!strcmp(line, "dump")) dump_panel();
     else if (!strcmp(line, "pen") && (!strcmp(args, "on") || !strcmp(args, "off"))) {
         opt.pen = !strcmp(args, "on");
@@ -1433,11 +1503,15 @@ static void usage(FILE *o) {
             "                     refresh)\n"
             "  --fixed-waveforms  the engine's fixed waveforms for UI and Content instead of its automatic\n"
             "                     ones (sets EPFB_NO_AUTO_WF=1 for the engine; docs/bridge.md)\n"
+            "  --clear-at-shutdown  on exit while the system goes down (systemctl is-system-running says\n"
+            "                     stopping: power off, reboot, the power key's long press), the whole panel\n"
+            "                     white with one full refresh, waited for; a session restart keeps the frame\n"
+            "  --shutdown-check   print the system state and what --clear-at-shutdown would do now, then exit\n"
             "signals: SIGTERM/SIGINT exit 0, SIGUSR1 full refresh, SIGUSR2 cycle policy auto/fast/quality\n"
             "control: echo CMD > $XDG_RUNTIME_DIR/omarkable-panel.ctl, CMD one of full, clean, auto, fast,\n"
             "  quality, cycle, idle-ms N, max-age-ms N, full-after N, clean-after N, zones none|all|X,Y,W,H...,\n"
             "  wallpaper none|X,Y,W,H..., covers none|X,Y,W,H..., overlay none|X,Y,W,H..., color-mode N,\n"
-            "  rotate N, hold [SECS], release, status, dump, pen on|off, pen-mode N, pen-hold-ms N, pen-max N,\n"
+            "  rotate N, hold [SECS], release, goodbye [SECS], status, dump, pen on|off, pen-mode N, pen-hold-ms N, pen-max N,\n"
             "  pen-stats on|off (docs/bridge.md)\n",
             VERSION);
 }
@@ -1458,8 +1532,9 @@ int main(int argc, char **argv) {
         {"pen-max", required_argument, 0, 'x'},  {"pen-stats", no_argument, 0, 'S'},
         {"no-pen", no_argument, 0, 'N'},         {"clean-after", required_argument, 0, 'K'},
         {"no-touch", no_argument, 0, 'U'},        {"fixed-waveforms", no_argument, 0, 'W'},
+        {"clear-at-shutdown", no_argument, 0, 'Z'}, {"shutdown-check", no_argument, 0, 'Y'},
         {0, 0, 0, 0}};
-    int probe = 0, pattern = 0, c;
+    int probe = 0, pattern = 0, shutdown_check = 0, c;
     while ((c = getopt_long(argc, argv, "", longopts, NULL)) != -1) {
         switch (c) {
         case 'p': probe = 1; break;
@@ -1487,6 +1562,8 @@ int main(int argc, char **argv) {
         case 'K': opt.clean_after = atoi(optarg); break;
         case 'U': opt.touch = 0; break;
         case 'W': setenv("EPFB_NO_AUTO_WF", "1", 1); break; /* read once by the engine, before the first swap */
+        case 'Z': clear_at_shutdown = 1; break;
+        case 'Y': shutdown_check = 1; break;
         case 'h': usage(stdout); return 0;
         case 'n': printf("omarkable-panel %s\n", VERSION); return 0;
         default: usage(stderr); return 2;
@@ -1499,6 +1576,16 @@ int main(int argc, char **argv) {
         opt.clean_after < 1) {
         usage(stderr);
         return 2;
+    }
+    if (shutdown_check) {
+        /* What the bridge would decide if it ended now (no engine, nothing drawn): docs/bridge.md. */
+        char state[32];
+        int q = omk_bye_query(OMK_BYE_SYSTEMCTL, state, sizeof state, 1500);
+        int stopping = q == 0 && omk_bye_stopping(state);
+        printf("system: %s\nat exit with --clear-at-shutdown: %s\n", q == 0 ? state : "unknown",
+               omk_bye_decide(1, stopping, 0) ? "the panel is cleared to white (one full refresh)"
+                                              : "the panel keeps its last frame");
+        return 0;
     }
     if (opt.color) set_zones((char[]){"all"});
     if (!opt.vendor) opt.vendor = getenv("OMK_VENDOR_DIR");
@@ -1543,7 +1630,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (pattern) rc = test_pattern();
-    else rc = mirror();
+    else {
+        rc = mirror();
+        goodbye_at_exit(); /* the system going down: the panel white (--clear-at-shutdown) */
+    }
     quiesce();
     return rc;
 }

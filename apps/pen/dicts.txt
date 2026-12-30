@@ -1,0 +1,27 @@
+# KOReader's English dictionaries: StarDict dictionaries that apps/pen/dicts.sh downloads into the
+# session user's KOReader dictionary folder (~/.config/koreader/data/dict), so a word held in a book
+# (finger or pen) shows its definition. Both come from KOReader v2026.07.1's own "Download
+# dictionaries" list (frontend/ui/data/dictionaries.lua; apps/pen/install.sh pins that release), from
+# the host that list names, pinned to a fixed commit. They are never committed here: each archive is
+# downloaded and must match the SHA-256 below before it is unpacked into the folder.
+#
+# Format: <sha256> <URL of the .tar.gz> <the archive's one top folder = the folder in data/dict (rest of line)>
+#
+# 1. English-English Wiktionary (Vuizur, https://github.com/Vuizur/Wiktionary-Dictionaries): 462,079
+#    entries from the English Wiktionary (HTML definitions), the modern, complete one. Text from
+#    Wiktionary (https://en.wiktionary.org), dual-licensed under the Creative Commons
+#    Attribution-ShareAlike License 3.0 (CC BY-SA 3.0) and the GNU Free Documentation License (GFDL),
+#    as KOReader's list states; authors: the Wiktionary contributors. Commit 296bb74 (2022-11-09,
+#    the file's latest). Download 21.8 MB, unpacked 29.2 MB.
+# 2. WordNet (r) 1.7 (Princeton University, https://wordnet.princeton.edu), converted by the dictd and
+#    XDXF projects (https://gitlab.com/avsej/dicts-stardict-form-xdxf): 136,970 entries, a lexical
+#    database with short definitions, synonyms and examples. WordNet 1.7 Copyright 2001 by Princeton
+#    University. All rights reserved. Permission to use, copy, modify and distribute it for any purpose
+#    and without fee or royalty is granted, provided that the copyright notice, the statements and
+#    the disclaimer appear on all copies: they travel inside the dictionary itself (its .ifo
+#    description, shown by KOReader's dictionary info) and in NOTICE. Provided "AS IS", without
+#    warranties. Download 10.4 MB, unpacked 11.3 MB.
+# Pinned 2026-12-30. Total: 32.2 MB downloaded, 40.5 MB in the user's home (the data partition, not
+# the system slot). Check the pins: OMK_DICTS_ONLINE=1 apps/pen/tests/test-dicts.sh.
+2800f630d2975ea29a7b5763e7d79ed71dab9abcc6157534d75c7cd721e8b64b https://raw.githubusercontent.com/Vuizur/Wiktionary-Dictionaries/296bb74c5bd1b51dcdfa59cd38d092edc741a50f/English-English%20Wiktionary%20dictionary%20stardict.tar.gz English-English Wiktionary dictionary stardict
+f7570f98c18214d73210f67aba9b3daa1555ef74a10c02b42c2286a24292140c https://gitlab.com/avsej/dicts-stardict-form-xdxf/raw/d636cc5e8d4a47e22ac7466f4af6d435a8a3f650/001/stardict-comn_dictd03_wn-2.4.2.tar.gz stardict-comn_dictd03_wn-2.4.2

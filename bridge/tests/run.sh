@@ -11,6 +11,9 @@
 #                      session says a mouse is connected, and every change takes one whole frame
 #   test-pixfmt.c      the frame formats the bridge takes (src/pixfmt.c): XBGR8888 from sway's GLES2
 #                      renderer (Graphics acceleration on) with red and blue swapped in damaged rows
+#   test-goodbye.c     the white frame at shutdown (src/goodbye.c): only when the system goes down
+#                      (systemctl is-system-running = stopping), never on a session restart, no second
+#                      flash over a white page that is already full-refreshed
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/omk-bridge-test.XXXXXX")
@@ -29,8 +32,10 @@ trap 'rm -rf "$out"' EXIT
     "$here/test-cursor.c" "$here/../src/cursor.c"
 "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$here/../src" -o "$out/test-pixfmt" \
     "$here/test-pixfmt.c" "$here/../src/pixfmt.c"
+"${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$here/../src" -o "$out/test-goodbye" \
+    "$here/test-goodbye.c" "$here/../src/goodbye.c"
 p=0 f=0
-for t in test-refresh test-damage test-engine-sim test-wakelock test-colorzone test-cursor test-pixfmt; do
+for t in test-refresh test-damage test-engine-sim test-wakelock test-colorzone test-cursor test-pixfmt test-goodbye; do
     rc=0
     "$out/$t" > "$out/$t.log" 2>&1 || rc=$?
     grep -v -E '^[0-9]+ passed, [0-9]+ failed$' "$out/$t.log" || true

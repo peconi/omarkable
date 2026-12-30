@@ -11,11 +11,11 @@ CFLAGS ?= -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasin
 LDFLAGS ?= -rdynamic
 LDLIBS ?= -ldl -lpthread
 
-SRC = src/main.c src/engine.c src/wl.c src/refresh.c src/damage.c src/wakelock.c src/colorzone.c src/cursor.c src/pixfmt.c
-HDR = src/engine.h src/wl.h src/refresh.h src/damage.h src/wakelock.h src/colorzone.h src/cursor.h src/pixfmt.h
+SRC = src/main.c src/engine.c src/wl.c src/refresh.c src/damage.c src/wakelock.c src/colorzone.c src/cursor.c src/pixfmt.c src/goodbye.c
+HDR = src/engine.h src/wl.h src/refresh.h src/damage.h src/wakelock.h src/colorzone.h src/cursor.h src/pixfmt.h src/goodbye.h
 OUT = dist/aarch64/omarkable-panel
 
-SIM_SRC = src/main.c src/engine-sim.c src/wl.c src/refresh.c src/damage.c src/wakelock.c src/colorzone.c src/cursor.c src/pixfmt.c
+SIM_SRC = src/main.c src/engine-sim.c src/wl.c src/refresh.c src/damage.c src/wakelock.c src/colorzone.c src/cursor.c src/pixfmt.c src/goodbye.c
 SIM_OUT ?= build-sim/omarkable-panel-sim
 
 all: $(OUT)

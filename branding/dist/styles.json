@@ -41,7 +41,11 @@
         "sleep_landscape": "sleep-2160x1620.png",
         "sleep_landscape_svg": "sleep-2160x1620.svg",
         "sleep_portrait": "sleep.png",
-        "sleep_portrait_svg": "sleep.svg"
+        "sleep_portrait_svg": "sleep.svg",
+        "sleep_icon_wol": "sleep-icon-wol.png",
+        "sleep_icon_wol_svg": "sleep-icon-wol.svg",
+        "sleep_icon_ssh": "sleep-icon-ssh.png",
+        "sleep_icon_ssh_svg": "sleep-icon-ssh.svg"
       }
     },
     {
@@ -77,7 +81,11 @@
         "sleep_landscape": "sleep-2160x1620.png",
         "sleep_landscape_svg": "sleep-2160x1620.svg",
         "sleep_portrait": "sleep.png",
-        "sleep_portrait_svg": "sleep.svg"
+        "sleep_portrait_svg": "sleep.svg",
+        "sleep_icon_wol": "sleep-icon-wol.png",
+        "sleep_icon_wol_svg": "sleep-icon-wol.svg",
+        "sleep_icon_ssh": "sleep-icon-ssh.png",
+        "sleep_icon_ssh_svg": "sleep-icon-ssh.svg"
       }
     }
   ]

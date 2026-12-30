@@ -31,6 +31,7 @@ The time zone starts at the system's (/etc/localtime, OMK_TIMEZONE), America/New
 import ctypes
 import fcntl
 import hashlib
+import math
 import os
 import re
 import select
@@ -511,6 +512,99 @@ def sixel(rows, accent_rows=None, accent=None):
     return b"".join(out)
 
 
+# ---------------------------------------------------------------------------------- front light
+# The lock screen's sun (the owner, 2026-12-30: "lock screen has a single brightness button (maybe just
+# that sun) which when clicked cycles through off lower med full of the front screen. Top right corner of
+# lock screen so it's easy to find in dark."). The steps are the bar's front light panel's own
+# (rootfs/config/omarchy/plugins/omarkable.frontlight/Panel.qml: Off 0, Low 20, Medium 50, Full 100
+# percent). A tap sets the next step above the light's level, after Full Off again, through the product's
+# own command (omarkable-status light-set, the bar panel's path, which also keeps it as the user's level
+# for the next wake). It needs no PIN: it changes only the light.
+FRONTLIGHT = os.environ.get("OMK_FRONTLIGHT_DEV", "/sys/class/backlight/rm_frontlight")
+LIGHT_STEPS = (0, 20, 50, 100)
+# The touch area in the top right corner: 3 rows x 7 columns, about 16 x 16 mm at the panel's cell size
+# (a finger finds it in the dark); the picture takes its right 6 columns.
+SUN_ROWS, SUN_COLS, SUN_PIC_COLS = 3, 7, 6
+SUN_RAMP_S = 1.5  # the LED driver ramps for 640 ms: a read sooner gives a level on the way
+
+
+def light_percent(dev=None):
+    """The front light's level in percent, or None without a front light."""
+    try:
+        with open(os.path.join(dev or FRONTLIGHT, "actual_brightness")) as f:
+            b = int(f.read().split()[0])
+        with open(os.path.join(dev or FRONTLIGHT, "max_brightness")) as f:
+            m = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return round(b * 100 / m) if m > 0 else None
+
+
+def light_next(pct):
+    """The step after the light's level: Off, Low, Medium, Full, then Off; between two steps the one above."""
+    return next((s for s in LIGHT_STEPS if s > pct), LIGHT_STEPS[0])
+
+
+def light_fill(pct):
+    """The sun's middle by the bar's rule (omarkable.frontlight Light.js): solid ("full") while off, half
+    filled in between, hollow ("none") at full."""
+    return "full" if pct <= 0 else "none" if pct >= 100 else "half"
+
+
+def light_set(pct):
+    try:
+        return subprocess.run(["omarkable-status", "light-set", str(pct)], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sun_rows(w, h, fill):
+    """1-bit rows (a byte per pixel, 1 = ink) of a w x h picture: a sun in the middle, its round middle a
+    ring with 8 rays around it, like the bar's Material Design sun; fill "full" fills the middle, "half" its
+    right half (brightness-6), "none" leaves it hollow (brightness-5)."""
+    s = min(w, h)
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    ro2, ri2 = (0.25 * s) ** 2, (0.165 * s) ** 2
+    a2, b2, half = (0.34 * s) ** 2, (0.49 * s) ** 2, 0.06 * s
+    d = math.sqrt(0.5)
+    rays = ((1, 0), (0, 1), (-1, 0), (0, -1), (d, d), (-d, d), (d, -d), (-d, -d))
+    rows = []
+    for y in range(h):
+        dy = y - cy
+        row = bytearray(w)
+        for x in range(w):
+            dx = x - cx
+            q = dx * dx + dy * dy
+            if q <= ro2:
+                row[x] = q >= ri2 or fill == "full" or (fill == "half" and dx >= 0)
+            elif a2 <= q <= b2:
+                row[x] = any(dx * ux + dy * uy > 0 and abs(dx * uy - dy * ux) <= half for ux, uy in rays)
+        rows.append(bytes(row))
+    return rows
+
+
+def sun_sixel(w, h, fill, cache=None):
+    """The sun as sixel bytes, kept in the logo's cache folder (about 0.1 s to draw on the tablet, once)."""
+    path = os.path.join(cache, "sun-v1-%dx%d-%s.six" % (w, h, fill)) if cache else None
+    if path:
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+    data = sixel(sun_rows(w, h, fill))
+    if path:
+        try:
+            os.makedirs(cache, exist_ok=True)
+            with open(path + ".%d" % os.getpid(), "wb") as f:
+                f.write(data)
+            os.rename(path + ".%d" % os.getpid(), path)
+        except OSError:
+            pass
+    return data
+
+
 class Logo:
     def __init__(self):
         self.accent = theme_accent()
@@ -856,6 +950,10 @@ class App:
         self.poll_at = 0.0
         self.recheck = False  # the first frame came from omarkable-lock's status: ask the helper once after it
         self.mark = None
+        self.light = None          # the lock screen's sun: the front light's level (percent), None without one
+        self.light_at = 0.0        # when the sun last set it (the LED ramps; no read-back before SUN_RAMP_S)
+        self.sun_edge = None       # the sun's first column while it shows (text above SUN_ROWS stays left of it)
+        self.sun_drawn = None      # the sun picture on the screen now: (row, col, w, h, fill)
 
     # ------------------------------------------------------------------ flow
     def go(self, step):
@@ -899,6 +997,7 @@ class App:
                 self.rc, self.finished = 0, True
                 return
             self.mark = self.mark_state()
+            self.light = light_percent()
             if kind == "reset":
                 self.begin_reset()
                 return
@@ -961,6 +1060,11 @@ class App:
         if self.mode != "lock" or (now < self.poll_at and not recheck):
             return
         self.poll_at = now + 2.0
+        if self.light is not None and now - self.light_at >= SUN_RAMP_S:
+            # the light changed elsewhere (a wake put it back, the keys): the sun follows
+            p = light_percent()
+            if p is not None:
+                self.light = p
         mark = self.mark_state()
         if mark != self.mark or recheck:
             self.mark = mark
@@ -1247,6 +1351,14 @@ class App:
             self.hint = not self.hint
             if self.hint:
                 self.addrs, self.usb, self.addrs_at = wifi_addresses(), usb_up(), time.monotonic() + 10.0
+        elif name == "light":  # the sun: the front light's next step; no PIN, no other state changes
+            if self.mode == "lock" and self.light is not None:
+                now = time.monotonic()
+                # during the LED's ramp the level just set, not the one on the way, decides the next step
+                cur = self.light if now - self.light_at < SUN_RAMP_S else light_percent()
+                nxt = light_next(self.light if cur is None else cur)
+                if light_set(nxt):
+                    self.light, self.light_at = nxt, now
         elif name == "finish":
             self.rc, self.finished = 0, True
 
@@ -1361,10 +1473,15 @@ class App:
         else:
             pw -= 3
         lock = self.step == "lock"
+        # The sun (the lock screen and its Set a new PIN steps): the top right corner, whichever hand.
+        sun = self.mode == "lock" and self.light is not None
+        self.sun_edge = cols - SUN_COLS if sun else None
         # The lock screen: Forgot PIN? at the bottom under the logo; a tap puts its two lines in its
         # place, the whole width, and a tap on them (or any key) brings the button back.
         low = 3 if lock else 0
         logo_box = (2, lc + 5, rows - 6 - low, lw - 10)
+        if sun and self.hand == "left":  # the logo's half has the sun's corner: the logo starts below it
+            logo_box = (SUN_ROWS + 1, lc + 5, rows - 5 - low - SUN_ROWS, lw - 10)
         avail = rows - (low if lock else 1)
         if self.step in ("pin", "pin2", "lock", "current"):
             self.draw_entry(cv, pc, pw, avail)
@@ -1383,8 +1500,16 @@ class App:
                 bw = 26
                 cv.button(rows - 3, lc + max(1, (lw - bw) // 2), bw,
                           "Forgot %s?" % ("PIN" if self.kind == "pin" else "passphrase"), ("hint",))
+        if sun:
+            # the last target, so it wins; the picture comes from render() (a sixel, its own partial
+            # update), or without the terminal's cell size the bar's glyph as text
+            c0 = cols - SUN_COLS
+            if not self.cell:
+                fill = light_fill(self.light)
+                cv.put(1, c0 + 3, "\U000f00df" if fill == "half" else "\u25cf" if fill == "full" else "\U000f00de", BOLD)
+            cv.hit(0, c0, SUN_ROWS, SUN_COLS, ("light",))
         # the lock screen and its Set a new PIN steps are whole redraws apart (the logo box moves)
-        return ("side", self.hand, rows, cols, lock, lock and self.hint), logo_box
+        return ("side", self.hand, rows, cols, lock, lock and self.hint, sun), logo_box
 
     def draw_welcome(self, cv):
         """Like a tablet's first start: the lock screen artwork, one line, one button."""
@@ -1400,8 +1525,17 @@ class App:
         return ("welcome", rows, cols), logo_box
 
     def head(self, cv, r, pc, pw, title, sub, max_sub=3):
-        cv.center(r, pc, pw, title, BOLD)
-        n = cv.wrap(r + 1, pc + 2, pw - 4, sub, max_lines=max_sub) if sub else 0
+        # rows beside the sun's corner end left of it: the title centered in what is left, the lines
+        # under it wrapped shorter (the Set a new PIN step's reason, narrow screens)
+        edge = self.sun_edge
+        tw = pw
+        if edge is not None and r < SUN_ROWS and pc + (pw + len(title)) // 2 >= edge - 1:
+            tw = max(10, edge - 1 - pc)
+        cv.center(r, pc, tw, title, BOLD)
+        sw = pw - 4
+        if edge is not None and sub and r + 1 < SUN_ROWS and pc + 2 + sw >= edge - 1:
+            sw = max(10, edge - 2 - (pc + 2))
+        n = cv.wrap(r + 1, pc + 2, sw, sub, max_lines=max_sub) if sub else 0
         return 1 + n
 
     def entry_texts(self):
@@ -1762,6 +1896,22 @@ class App:
                     c += 1
         if cur not in (None, NORMAL):
             out.append(SGR[NORMAL])
+        # The sun: its picture again only when it changed (a tap, the light changed elsewhere) or after a
+        # whole redraw; spaces over its cells first, which takes the old picture off in the terminal, so
+        # the panel gets a partial update of the corner alone.
+        sun = None
+        if self.mode == "lock" and self.light is not None and self.cell and self.cell[0] and self.cell[1]:
+            cw, ch = self.cell
+            sun = (cols - SUN_PIC_COLS, int(SUN_PIC_COLS * cw), int(SUN_ROWS * ch), light_fill(self.light))
+        if sun and (full or sun != self.sun_drawn):
+            c0, sw, sh, fill = sun
+            if not full:
+                out.append(SGR[NORMAL])
+                for r in range(SUN_ROWS):
+                    out.append("\x1b[%d;%dH" % (r + 1, c0 + 1) + " " * SUN_PIC_COLS)
+            out.append("\x1b[1;%dH" % (c0 + 1))
+            out.append(sun_sixel(sw, sh, fill, self.logo.cache))
+        self.sun_drawn = sun
         self.term.write("".join(x if isinstance(x, str) else x.decode("latin-1") for x in out))
         self.prev, self.layout = cv, layout
         if self.mode == "lock" and not getattr(self, "lock_drawn", False):

@@ -27,6 +27,8 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
         OMK_SCALE              1.5 | 1.75 | 2 (Interface size: sway's output scale)
         OMK_MENU_TEXT          small | medium | large (Omarchy Shell's font base: menus and panels)
         OMK_WAKE_NET           off | on (Wake from the network: Wake-on-WLAN armed for each sleep)
+        OMK_WAKE_NET_FILTER    magic | any (what wakes it: a Wake-on-LAN magic packet only, or also
+                               any TCP frame; omarkable-wakenet writes the kernel's switch)
         OMK_PALM               auto | on (palm rejection: touch paused while the pen is near, or
                                touch off)
         OMK_BAR_BACKGROUND     transparent | solid (Status bar: the wallpaper shows through, or the
@@ -38,10 +40,14 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                                (JSON report on stdout)
   omarkable-settings-root sensor read|watch    the motion sensor's orientation: one reading, or one
                                                line per change from its orientation (4D) events
-  omarkable-settings-root suspend [--wake-after SECS]
+  omarkable-settings-root suspend [--abortable] [--no-charger-wake] [--owner | --allow-lock NAME...] [--wake-after SECS]
                                                suspend to RAM (full mode only) once the panel's power
                                                IC is off; refuses while a wake lock other than the
-                                               session's own is held; SECS arms the RTC wake (tests)
+                                               session's own is held, except with --owner (the owner
+                                               asked: the power key, the folio, `omarkable sleep`; no
+                                               app's lock stops that) and for each --allow-lock NAME
+                                               (an app's lock the idle sleep waited out: at most
+                                               10 minutes); SECS arms the RTC wake (tests)
   omarkable-settings-root poweroff-request     ask the stock side to power off when the session
                                                ends (state/requests/poweroff; the session then
                                                leaves with `swaymsg exit`)
@@ -81,6 +87,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -113,7 +120,8 @@ def allowed():
             "OMK_ROTATION_LOCKED": orients, "OMK_KEYBOARD_LANDSCAPE": ["on", "off"],
             "OMK_POWER_PROFILE": list(PROFILES), "OMK_AUTOSLEEP": ["5", "15", "30", "45", "60", "off", "10"],
             "OMK_SCALE": ["1.5", "1.75", "2"], "OMK_MENU_TEXT": ["small", "medium", "large"],
-            "OMK_WAKE_NET": ["off", "on"], "OMK_PALM": ["auto", "on"],
+            "OMK_WAKE_NET": ["off", "on"],
+            "OMK_WAKE_NET_FILTER": ["magic", "any"], "OMK_PALM": ["auto", "on"],
             "OMK_BAR_BACKGROUND": ["transparent", "solid"],
             "OMK_BAR_BATTERY_PCT": ["on", "off"], "OMK_BAR_LIGHT_PCT": ["on", "off"]}
 
@@ -843,6 +851,36 @@ def pmic_wakeup_source(timer):
     return None
 
 
+class SuspendAborted(Exception):
+    pass
+
+
+_ABORT = {"fd": None, "buf": b""}
+
+
+def abort_wait(secs):
+    """Sleep secs, or less: with `suspend --abortable` (omarkable-display) stdin is a pipe, and the line
+    "abort" on it, written when the owner presses the power key (or opens the folio) while this waits for
+    the panel's power IC, raises SuspendAborted, so the press wakes the tablet instead of being lost. Other
+    text, or the pipe's end, only ends this wait early (the callers look at the timer again and loop)."""
+    fd = _ABORT["fd"]
+    if fd is None:
+        time.sleep(max(0.0, secs))
+        return
+    try:
+        r, _, _ = select.select([fd], [], [], max(0.0, secs))
+        data = os.read(fd, 256) if r else None
+    except (OSError, ValueError):
+        data = b""
+    if data == b"":
+        _ABORT["fd"] = None   # the pipe ended: plain sleeps from now on
+        return
+    if data:
+        _ABORT["buf"] = (_ABORT["buf"] + data)[-64:]
+        if b"abort" in _ABORT["buf"].split():
+            raise SuspendAborted()
+
+
 def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None, seen=None):
     """Wait until the e-paper power IC has powered down. After every panel update reMarkable's
     engine keeps its rails up for the power-down delay (vpdd_length, 30 s), and the G2194 driver
@@ -880,7 +918,7 @@ def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None
             except ValueError:
                 firing = False
             if firing and now - zero_at < PMIC_FIRE_SLACK_S and now - t0 < limit_s:
-                time.sleep(min(0.02, max(0.0, limit_s - (now - t0))))
+                abort_wait(min(0.02, max(0.0, limit_s - (now - t0))))
                 continue
             if seen is not None:
                 seen["off"] = True
@@ -892,7 +930,7 @@ def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None
         prev = left
         if now >= limit_s:
             return None
-        time.sleep(min(0.05 if left <= 1000 else min(2.0, left / 1000.0 - 0.9), limit_s - now))
+        abort_wait(min(0.05 if left <= 1000 else min(2.0, left / 1000.0 - 0.9), limit_s - now))
     return round(time.monotonic() - t0, 1)
 
 
@@ -913,24 +951,183 @@ def write_once(path, value):
         os.close(fd)
 
 
+# Asleep, only Wake on LAN and the owner's hand wake the tablet (the owner, 2026-12-29: "nothing can wake it
+# other than WOL ... No app. No incoming connection. Nothing. Like when remarkable sleeps. Dead."). Kept:
+# the power key, the folio's Hall sensor (gpio-keys) and the SDIO host of the Wi-Fi card (omarkable-wakenet
+# arms it for a magic packet only, omarkable-kernel patch 0009); the RTC (and with it every alarm timer an
+# app or a systemd timer with WakeSystem= may set) only for an agent's `suspend --wake-after`; reMarkable's
+# hardware monitor (rm_hwmon: keyboard, pen dock, taps, motion, charger, accessories, low power) limited
+# to the folio, a charger plugged in and the low power alarm (a battery running empty while asleep wakes
+# it; omarkable-display makes that wake the normal one and does not sleep again, so UPower's critical
+# action powers it off cleanly). Every other enabled source is turned off for the sleep (the
+# accelerometer, the USB-C port controller, the Bluetooth host wake) and put back after the wake. Power
+# supply nodes are not interrupts and stay as they are (docs/guide/display-and-power.md).
+# The charger wake (the owner, 2026-12-30: "should it wake if it has to to start one charge. Then sleep
+# again?"): asleep, nothing sets the charger's input limit, which stays at the 50 mA safe value until the
+# USB-C controller's driver reads the charger's advertisement (fusb303b, usb-safe-current-ma in the device
+# tree). rm_hwmon's bit 6 fires on a connect only (unplugging wakes nothing); the suspend's answer says
+# "charger_wake" and the display daemon keeps that wake dark until the limit is set, then suspends again.
+# `suspend --no-charger-wake` keeps the folio and the low power alarm only (a charger that keeps waking it).
+SYSFS = os.environ.get("OMK_SYSFS", "/sys")
+WAKE_KEEP = ("30370000.snvs:snvs-powerkey", "gpio-hall-sensors")
+WAKE_RTC_DRIVERS = ("snvs_rtc", "alarmtimer")
+# rm_hwmon allowed_wakeup (its own format, "0x%04x"), bit n = wake reason n of rm_hwmon.h (from
+# RM_HWMON_WS_KEYBOARD_PRESS = 0): bit 6 RM_HWMON_WS_CHARGER_CONNECTED, bit 7 RM_HWMON_WS_FOLIO_OPENED,
+# bit 10 RM_HWMON_WS_LOW_POWER_DETECTED. --no-charger-wake drops bit 6 only.
+HWMON_SLEEP_WAKE = "0x04c0"
+HWMON_NO_CHARGER = "0x0480"
+# rm_hwmon reports the reason of its wake as an event of the wakeup source named after it; the owner's hand
+# (the power key, the folio's sensor, the folio bit) rising in the same wake makes it the owner's wake.
+CHARGER_WS = "RM_HWMON_WS_CHARGER_CONNECTED"
+LOW_POWER_WS = "RM_HWMON_WS_LOW_POWER_DETECTED"
+OWNER_WS = ("30370000.snvs:snvs-powerkey", "gpio-hall-sensors", "RM_HWMON_WS_FOLIO_OPENED")
+
+
+def wake_counts(sysfs):
+    """{wakeup source name: event_count} of every wakeup source (class/wakeup), read before and after the
+    suspend to tell what woke the tablet."""
+    import glob
+    out = {}
+    for w in glob.glob(os.path.join(sysfs, "class", "wakeup", "wakeup*")):
+        name = read(os.path.join(w, "name"))
+        try:
+            n = int(read(os.path.join(w, "event_count")))
+        except ValueError:
+            continue
+        if name:
+            out[name] = out.get(name, 0) + n
+    return out
+
+
+def wake_rose(before, after, name):
+    """Whether the wakeup source NAME counted an event across the sleep (known before it)."""
+    return name in before and after.get(name, 0) > before[name]
+
+
+def woke_by_charger(before, after):
+    """Whether a charger plugged in ended the sleep: its wakeup source counted an event and none of the
+    owner's did, nor the low power alarm (an empty battery wins)."""
+    return wake_rose(before, after, CHARGER_WS) and not any(wake_rose(before, after, n)
+                                                            for n in OWNER_WS + (LOW_POWER_WS,))
+
+
+def woke_by_low_power(before, after):
+    """Whether the battery running empty woke the tablet: rm_hwmon's low power alarm counted an event,
+    whatever else rose in the same wake."""
+    return wake_rose(before, after, LOW_POWER_WS)
+
+
+def wake_sources(sysfs):
+    """{device dir: driver name} of every device whose power/wakeup is enabled (from class/wakeup)."""
+    import glob
+    found = {}
+    for w in sorted(glob.glob(os.path.join(sysfs, "class", "wakeup", "wakeup*"))):
+        dev = os.path.realpath(os.path.join(w, "device"))
+        if dev in found or "/virtual/" in dev or "/power_supply/" in dev:
+            continue
+        if read(os.path.join(dev, "power", "wakeup")) == "enabled":
+            drv = os.path.join(dev, "driver")
+            found[dev] = os.path.basename(os.path.realpath(drv)) if os.path.islink(drv) else ""
+    return found
+
+
+def wake_guard(sysfs, rtc=False, charger=True):
+    """Turn off every wake source but the kept ones (above); returns [(file, old value)] for wake_restore.
+    charger: rm_hwmon's charger-connected wake too (HWMON_SLEEP_WAKE), else the folio and the low power
+    alarm only (HWMON_NO_CHARGER)."""
+    hwmon = HWMON_SLEEP_WAKE if charger else HWMON_NO_CHARGER
+    changes = []
+    for dev, drv in wake_sources(sysfs).items():
+        name = os.path.basename(dev)
+        if name in WAKE_KEEP or os.path.isdir(os.path.join(dev, "mmc_host")):
+            continue
+        if rtc and (drv in WAKE_RTC_DRIVERS or name.startswith("alarmtimer")):
+            continue
+        aw = os.path.join(dev, "allowed_wakeup")
+        if drv == "rm_hwmon" and os.path.exists(aw):
+            old = read(aw)
+            if old != hwmon and write(aw, hwmon):
+                changes.append((aw, old))
+            continue
+        f = os.path.join(dev, "power", "wakeup")
+        if write(f, "disabled"):
+            changes.append((f, "enabled"))
+    return changes
+
+
+def wake_restore(changes):
+    for path, old in reversed(changes):
+        write(path, old)
+
+
+def blocking_locks(text, owner=False, allowed=()):
+    """The wake locks in TEXT (/sys/power/wake_lock) that stop this suspend: none when the owner asked
+    (the power key, the folio, `omarkable sleep`: his request wins over any app's lock), else every
+    lock but the session's own and the ALLOWED ones (app locks the idle sleep already waited out)."""
+    if owner:
+        return set()
+    return set(text.split()) - OWN_LOCKS - set(allowed)
+
+
+_SUSPEND_LOCKS = {"owner": False, "allowed": ()}
+
+
 def cmd_suspend(args):
-    """suspend [--wake-after SECS]: SECS arms the RTC alarm right before the suspend (tests)."""
+    """suspend [--abortable] [--no-charger-wake] [--owner | --allow-lock NAME...] [--wake-after SECS]: SECS
+    arms the RTC alarm right before the suspend (tests); --abortable: the line "abort" on stdin stops the wait
+    before the suspend (exit 5, abort_wait); --no-charger-wake: plugging a charger in does not wake it
+    (HWMON_NO_CHARGER); --owner: the owner asked, no wake lock refuses it; --allow-lock NAME: that lock does
+    not refuse it (the display daemon's idle sleep after an app's lock outlived its cap)."""
     full = os.path.exists("/usr/lib/omarkable/full/boot-ok") and not os.path.exists("/home/root/omarkable")
     if not full and os.environ.get("OMK_SUSPEND_ANY") != "1":
         die("suspend is supported in full mode only (light mode: the reMarkable OS owns sleep)", 3)
     wake_after = 0
+    if "--abortable" in args:
+        args = [x for x in args if x != "--abortable"]
+        try:
+            _ABORT["fd"] = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            pass
+    charger = "--no-charger-wake" not in args
+    args = [x for x in args if x != "--no-charger-wake"]
+    owner = "--owner" in args
+    args = [x for x in args if x != "--owner"]
+    allowed, rest = [], []
+    while args:
+        a = args.pop(0)
+        if a == "--allow-lock" and args and re.fullmatch(r"[^\s-][^\s]{0,63}", args[0]):
+            allowed.append(args.pop(0))
+        else:
+            rest.append(a)
+    args = rest
     if args[:1] == ["--wake-after"] and len(args) == 2 and args[1].isdigit():
         wake_after = int(args[1])
     elif args:
-        die("usage: suspend [--wake-after SECS]", 2)
-    locks = set(read("/sys/power/wake_lock").split()) - OWN_LOCKS
+        die("usage: suspend [--abortable] [--no-charger-wake] [--owner | --allow-lock NAME...] [--wake-after SECS]",
+            2)
+    _SUSPEND_LOCKS.update(owner=owner, allowed=tuple(allowed))
+    held = set(read("/sys/power/wake_lock").split()) - OWN_LOCKS
+    locks = blocking_locks(read("/sys/power/wake_lock"), owner, allowed)
     if locks:
         die("wake lock held, not suspending: %s" % " ".join(sorted(locks)), 4)
+    if held:
+        print("wake lock held, suspending anyway (%s): %s" % (
+            "the owner asked" if owner else "held past the idle cap", " ".join(sorted(held))), file=sys.stderr)
     if "mem" not in read("/sys/power/state").split():
         die("the kernel offers no suspend to RAM", 3)
     subprocess.run(["sync"], timeout=30)  # before the wait: nothing between the timer's 0 and the write
+    guard = wake_guard(SYSFS, rtc=bool(wake_after), charger=charger)
+    try:
+        suspend_guarded(wake_after, guard)
+    except SuspendAborted:
+        die("the owner woke it before the suspend (power key or folio): not suspending", 5)
+    finally:
+        wake_restore(guard)
+
+
+def suspend_guarded(wake_after, guard):
     start = time.monotonic()
-    tries, ok, waits, rearms, t0, off = 0, False, [], [], time.time(), False
+    tries, ok, waits, rearms, t0, off, counts = 0, False, [], [], time.time(), False, {}
     while tries < PMIC_TRIES and not ok:
         # Never write while the panel's power IC is still on: it refuses at once. After a refusal
         # (the timer started again during the suspend) wait for its whole run again, not a fixed time.
@@ -941,24 +1138,31 @@ def cmd_suspend(args):
         waits.append(waited)
         if waited is None:
             break
-        if set(read("/sys/power/wake_lock").split()) - OWN_LOCKS:
+        if blocking_locks(read("/sys/power/wake_lock"), **_SUSPEND_LOCKS):
             die("a wake lock appeared, not suspending", 4)
+        abort_wait(0)   # a press that came during the last step of the wait: no suspend either
         tries += 1
         if wake_after:
             write("/sys/class/rtc/rtc0/wakealarm", "0")
             write("/sys/class/rtc/rtc0/wakealarm", "+%d" % wake_after)
+        counts = wake_counts(SYSFS)   # what woke it: the event counts that rose across the sleep
         t0 = time.time()
         ok = write_once("/sys/power/state", "mem")  # returns after the wake
         if not ok:
-            time.sleep(1.0)  # another device refused, or the timer re-armed: look at the timer again
+            abort_wait(1.0)  # another device refused, or the timer re-armed: look at the timer again
     if not ok:
         if waits and waits[-1] is None:
             die("suspend failed: the e-paper power IC stayed on for %d s (vpdd timer re-armed %d times), %d tries"
                 % (PMIC_BUDGET_S, len(rearms), tries), 1)
         die("suspend failed %d times (kernel log: PM: ... failed to suspend)" % tries, 1)
+    after = wake_counts(SYSFS)
     print(json.dumps({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waits[0], "pmic_waits": waits,
                       "pmic_rearms": len(rearms), "pmic_rearm_at": rearms, "tries": tries,
-                      "wakeup_irq": read("/sys/power/pm_wakeup_irq"), "mem_sleep": read("/sys/power/mem_sleep")}))
+                      "wakeup_irq": read("/sys/power/pm_wakeup_irq"), "mem_sleep": read("/sys/power/mem_sleep"),
+                      "charger_wake": woke_by_charger(counts, after),
+                      "low_power_wake": woke_by_low_power(counts, after),
+                      "wake_guard": [os.path.basename(os.path.dirname(os.path.dirname(f))) if f.endswith("/power/wakeup")
+                                     else "%s:%s" % (os.path.basename(os.path.dirname(f)), read(f)) for f, _old in guard]}))
 
 
 def cmd_wakenet(what):

@@ -31,6 +31,7 @@ Status: v0, in progress. This file is the interface other parts build against; s
   | `color-mode N` | engine screen mode for color regions (default 4, Content) |
   | `rotate 0\|90\|180\|270` | how the compositor image turns onto the panel, at run time (auto-rotation); a full refresh follows |
   | `hold [SECS]`, `release` | draw nothing until `release` (or SECS, default 5, counted on the monotonic clock, so time asleep does not count), only mirror into the shadow image, then one full refresh if the image or the color zones changed while held (0.4.0; a rotation always): a rotation or another whole-screen change reaches the panel once instead of step by step; the session also holds the panel while the tablet sleeps, and a sleep the system refused (a wake lock) or a wake to the same screen costs no flash |
+  | `goodbye [SECS]` | a dry run of the white frame at shutdown (0.5.3): the whole panel white with one full refresh now (the engine's sync waited for), held SECS (default 10) or until `release`, then the desktop again with a full refresh. For testing the shutdown frame on the tablet without powering it off |
   | `status` | rewrite the status file now |
   | `dump` | write the panel image (the engine framebuffer, portrait 1620x2160) as `$XDG_RUNTIME_DIR/omarkable-panel.ppm`: what the panel shows, color included, for tests without a camera |
 
@@ -73,7 +74,13 @@ omarkable-panel [options]
   --no-pen           no pen fast path (the bridge as before 0.3.0)
   --no-touch         do not watch the touch screen (by default a finger down holds cleanups and the full refresh)
   --fixed-waveforms  the engine's fixed waveforms for UI (5) and Content (2) instead of its automatic ones (EPFB_NO_AUTO_WF=1)
+  --clear-at-shutdown  on exit while the system goes down, the whole panel white with one full refresh (below)
+  --shutdown-check   print the system state and what --clear-at-shutdown would do now, then exit (no engine)
 ```
+
+### The last frame at shutdown (0.5.3)
+
+E-ink keeps its last image with no power. Settings > Power off draws its own white page (the grid's goodbye, one full refresh, the light off) before the session ends, but a long press of the power key (logind's `HandlePowerKeyLongPress=poweroff`), `systemctl poweroff` or `reboot` from a terminal, Reboot and Reboot into reMarkable from the menu, and UPower's low-battery power off all stop the session from systemd, and the panel kept the desktop. With `--clear-at-shutdown` (the full session passes it) the bridge, once its mirror loop ends (a TERM, or the compositor gone), asks `/usr/bin/systemctl is-system-running` (empty environment, at most 1.5 s) and, when the answer is `stopping` (a power off, reboot, halt or kexec is queued or running), writes white into the whole engine framebuffer, swaps it in the quality mode with the full flag (one flash) and waits for the engine's `sync()`; a 10 s watchdog keeps a stuck engine from holding the shutdown. Any other answer (a session restart: `running` or `degraded`; no answer) leaves the panel as it is. A panel that already shows an all-white page cleaned by a full refresh, with nothing but white drawn since (the grid's goodbye), gets no second flash. Logged in `panel.log` as `system stopping (asked in N ms): clearing the panel` and `system going down: the panel cleared to white with one full refresh (token, ms, display frames)`. The session's teardown waits up to 10 s for the bridge while the system goes down (2 s on a restart), so no KILL lands mid-refresh. A reboot clears too: the reMarkable OS draws its own boot screen, and omarkable's start replaces the white page with the desktop. `src/goodbye.c`, tested by `tests/test-goodbye.c`; `goodbye [SECS]` on the control FIFO draws the same page as a dry run.
 
 ## Refresh policy (auto)
 

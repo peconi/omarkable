@@ -17,6 +17,8 @@ on the 2160x1620 scale-2 output, measured on the tablet) and a smaller one, and 
     the lock asks for a new PIN at once and that is the unlock; the root helper's reset and restore
   - the lock logo's cache: an update that installs the same artwork anew (new mtime) keeps it, new
     artwork is decoded again
+  - the lock screen's sun: a 12 mm target in the top right corner, a tap sets the front light's next step
+    (Off, Low, Medium, Full) through omarkable-status light-set without the PIN, a partial update
 Host only (python3 3.9+ with zoneinfo and a tz database). Exit 0 when every check passed.
   device/tests/test-firstrun-screens.py [--show STEP]   (--show prints that screen as text)
 """
@@ -862,4 +864,131 @@ if first and again == first and len(decodes) == 2 and decodes[1] == b"artwork tw
        "new artwork is decoded again")
 else:
     bad("lock logo cache: %d decodes %r, same image after the update %s" % (len(decodes), decodes, again == first))
+
+# The lock screen's sun (the owner, 2026-12-30: "lock screen has a single brightness button (maybe just that
+# sun) which when clicked cycles through off lower med full of the front screen. Top right corner of lock
+# screen so it's easy to find in dark."): one tap target in the top right corner, about 12 mm or more both
+# ways; a tap sets the next of the front light panel's own steps (Off 0, Low 20, Medium 50, Full 100) through
+# omarkable-status light-set at once, without the PIN; the PIN typed so far, the message and the Forgot PIN?
+# lines stay as they were; the sun shows the bar's rule (solid while off, half filled in between, hollow at
+# full); a tap redraws only the sun (a partial update, never a whole-screen one); every size and both hands.
+fl = tempfile.mkdtemp(prefix="omk-fr-light.")
+atexit.register(shutil.rmtree, fl, True)
+with open(os.path.join(fl, "max_brightness"), "w") as f:
+    f.write("2047\n")
+with open(os.path.join(fl, "actual_brightness"), "w") as f:
+    f.write("0\n")
+fbin = os.path.join(fl, "bin")
+os.mkdir(fbin)
+calls_log = os.path.join(fl, "calls")
+with open(os.path.join(fbin, "omarkable-status"), "w") as f:  # the product's command, writing the fake light
+    f.write("#!/bin/sh\necho \"$*\" >> '%s'\n[ \"$1\" = light-set ] && echo $(( $2 * 2047 / 100 )) > '%s/actual_brightness'\n"
+            % (calls_log, fl))
+os.chmod(os.path.join(fbin, "omarkable-status"), 0o755)
+os.environ["PATH"] = fbin + os.pathsep + os.environ["PATH"]
+sun_bad = []
+if not hasattr(fui, "FRONTLIGHT"):
+    sun_bad.append("no front light in the lock screen (FRONTLIGHT)")
+else:
+    fui.FRONTLIGHT = fl
+    sizes = ((34, 102), (28, 90), (45, 76), (40, 68), (31, 90), (26, 80), (38, 114))
+    for size in sizes:
+        for hand in ("right", "left"):
+            for st in ("lock", "pin"):  # the lock screen and its Set a new PIN step (after a reset by root)
+                a, fake = pin_app("lock", "pin")
+                a.hand = hand
+                a.cell = cell  # the terminal told its cell size: the sun is a picture, no text under it
+                if st == "pin":
+                    a.begin_reset()
+                where = "%s %s %dx%d" % (st, hand, size[0], size[1])
+                cv = render(a, *size)
+                sh = [h for h in cv.hits if h[4][0] == "light"]
+                if len(sh) != 1:
+                    sun_bad.append("%s: %d sun targets" % (where, len(sh)))
+                    continue
+                h = sh[0]
+                if h[0] != 0 or h[3] != size[1] or (h[2] - h[0]) * cell[1] * MM < 12 or (h[3] - h[1]) * cell[0] * MM < 12:
+                    sun_bad.append("%s: not a 12 mm target in the top right corner: %s" % (where, h[:4]))
+                if overlaps(cv):
+                    sun_bad.append("%s: overlapping targets %s" % (where, overlaps(cv)[:2]))
+                ink = [(r, c) for r in range(h[0], h[2]) for c in range(h[1], h[3]) if cv.cells[r][c][0] != " "]
+                if ink and a.cell is not None:
+                    sun_bad.append("%s: text drawn under the sun %s" % (where, ink[:3]))
+                if cv.hits[-1] is not h and any(x[0] <= h[0] < x[2] and x[1] <= h[1] < x[3] for x in cv.hits if x is not h):
+                    sun_bad.append("%s: another target wins over the sun" % where)
+    # the cycle, from off: Low, Medium, Full, Off; each at once through the product's command, no PIN
+    open(calls_log, "w").close()
+    with open(os.path.join(fl, "actual_brightness"), "w") as f:
+        f.write("0\n")
+    a, fake = pin_app("lock", "pin")
+    type_pin(a, "12")
+    a.msg = "Wrong PIN. Try again."
+    a.hint = True
+    before = (a.step, a.entry, a.msg, a.hint, a.finished, a.kind)
+    cv = render(a)
+    a.hits = cv.hits  # what the screen's render() keeps for the taps
+    sun = next(h for h in cv.hits if h[4][0] == "light")
+    fills = [fui.light_fill(a.light)]
+    for _ in range(4):
+        a.click(sun[0] + 1, sun[1] + 2)
+        fills.append(fui.light_fill(a.light))
+    with open(calls_log) as f:
+        got = f.read().split("\n")[:-1]
+    if got != ["light-set 20", "light-set 50", "light-set 100", "light-set 0"]:
+        sun_bad.append("cycle from off: %s (want Low 20, Medium 50, Full 100, Off 0)" % got)
+    if fills != ["full", "half", "half", "none", "full"]:
+        sun_bad.append("sun fill per level: %s (solid off, half in between, hollow at full)" % fills)
+    if (a.step, a.entry, a.msg, a.hint, a.finished, a.kind) != before or [c[0] for c in fake.calls] != ["status"]:
+        sun_bad.append("a tap changed the PIN screen: %s -> %s, helper %s" % (before, (a.step, a.entry, a.msg, a.hint,
+                       a.finished, a.kind), fake.calls))
+    # a level between two steps goes to the step above it; full goes back to off
+    nexts = [fui.light_next(p) for p in (0, 1, 19, 20, 35, 50, 99, 100)]
+    if nexts != [20, 20, 20, 50, 50, 100, 100, 0]:
+        sun_bad.append("next step after 0,1,19,20,35,50,99,100: %s" % nexts)
+    # a tap draws only the sun: no whole-screen clear, every cursor move inside the sun's corner
+    class FakeTerm:
+        def __init__(self):
+            self.out = []
+
+        def size(self):
+            return 34, 102, 2160, 1620
+
+        def write(self, d):
+            self.out.append(d if isinstance(d, str) else d.decode("latin-1"))
+    os.environ["XDG_RUNTIME_DIR"] = state
+    os.environ["XDG_CACHE_HOME"] = state  # the sun's picture cache: never the real home's
+    a, fake = pin_app("lock", "pin")
+    del a.render
+    a.term = FakeTerm()
+    a.render(force=True)
+    first = "".join(a.term.out)
+    a.term.out = []
+    sun = next(h for h in a.hits if h[4][0] == "light")
+    a.click(sun[0] + 1, sun[1] + 2)
+    a.render()
+    tap = "".join(a.term.out)
+    import re as _re
+    moves = [(int(m.group(1)) - 1, int(m.group(2)) - 1) for m in _re.finditer(r"\x1b\[(\d+);(\d+)H", tap)]
+    if "\x1bP" not in first:
+        sun_bad.append("the first frame has no sun picture")
+    if "\x1b[2J" in tap or "\x1bP" not in tap or not moves or \
+            any(not (sun[0] <= r < sun[2] and sun[1] <= c < sun[3]) for r, c in moves):
+        sun_bad.append("a tap is not a partial update of the sun alone: clear %s, sixel %s, moves %s"
+                       % ("\x1b[2J" in tap, "\x1bP" in tap, moves[:4]))
+    a.term.out = []
+    a.render()
+    if "".join(a.term.out).strip():
+        sun_bad.append("a frame without a change redrew something: %r" % "".join(a.term.out)[:60])
+    # no front light (no such device): no sun
+    fui.FRONTLIGHT = os.path.join(fl, "none")
+    a, fake = pin_app("lock", "pin")
+    if [h for h in render(a).hits if h[4][0] == "light"]:
+        sun_bad.append("a sun without a front light")
+    fui.FRONTLIGHT = fl
+if sun_bad:
+    bad("lock screen sun: " + "; ".join(sun_bad[:6]))
+else:
+    ok("lock screen sun: one 12 mm target in the top right corner (every size, both hands, the reset steps too), "
+       "a tap sets Low, Medium, Full, Off through omarkable-status light-set without the PIN, the PIN entry untouched, "
+       "solid/half/hollow as the bar, a partial update of the sun alone; no front light, no sun")
 sys.exit(failed)

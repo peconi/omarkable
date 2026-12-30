@@ -933,21 +933,22 @@ shas_ok=1
 for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MODULES_SHA256 OMK_KERNEL_SHA256SUMS_SHA256; do
   pv "$k" | grep -Eqx '[0-9a-f]{64}' || shas_ok=0
 done
-if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_TAG)" = v6.12.49-omk6 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
+if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_TAG)" = v6.12.49-omk7 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
    && [ "$(pv OMK_KERNEL_RELEASE)" = "$KREL" ] && [ "$(pv OMK_KERNEL_STOCK_RELEASE)" = "$SREL" ] && [ "$(pv OMK_KERNEL_FITIMAGE_BYTES)" -gt 1000000 ] \
    && ! (cd "$full/.." && git ls-files 2>/dev/null | grep -Eq '(^|/)fitImage[^/]*$|\.ko(\.zst|\.xz|\.gz)?$|modules-.*\.tar\.gz$'); then
-  ok "kernel pin: v6.12.49-omk6 of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
+  ok "kernel pin: v6.12.49-omk7 of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
 else bad "kernel pin or tracked kernel files"; fi
 
-# 63b. the pin's sums are the release of omarkable-kernel docs/build-log.md build 7: omk6 built on the native
-#      arm64 build host with GCC 16.1.1 (the owner's choice: the newer compiler; the GCC-13 build is the tested
-#      alternative), the release's SHA256SUMS by its own sha256; docs/full-mode.md names the pinned files by the same prefixes
+# 63b. the pin's sums are the release of omarkable-kernel docs/build-log.md build 8: omk7 (patch 0009, Wake on
+#      LAN on a magic packet only unless asked) built on the native arm64 build host with GCC 16.1.1 like omk6
+#      (fitImage and fitImage-gpu byte-identical to omk6's: the Wi-Fi driver is a module), the release's
+#      SHA256SUMS by its own sha256; docs/full-mode.md names the pinned files by the same prefixes
 rc_ok=1
-for kv in OMK_KERNEL_COMMIT=f207a3e33d09f6e4863082f5571a38d0897735e6 \
+for kv in OMK_KERNEL_COMMIT=ec151795b8cf34a7803974474b6e9819372f1873 \
   OMK_KERNEL_FITIMAGE_SHA256=686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6 OMK_KERNEL_FITIMAGE_BYTES=14001632 \
   OMK_KERNEL_GPU_FITIMAGE_SHA256=fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090 OMK_KERNEL_GPU_FITIMAGE_BYTES=14000280 \
-  OMK_KERNEL_MODULES_SHA256=4f3ec0f389b0c954f1d9049b69c806581a6766853a096a12b118934f1f5983f6 OMK_KERNEL_MODULES_BYTES=3895350 \
-  OMK_KERNEL_SHA256SUMS_SHA256=63e83dfe9778e9e58be262d45c5654ac87a2ebe8e2e4d974fb9fe6bfcb376867; do
+  OMK_KERNEL_MODULES_SHA256=a53fc4c6acda2608beb5d6871caefe5da6a70d95238e5bd94c7fd28523a9e9bc OMK_KERNEL_MODULES_BYTES=3896256 \
+  OMK_KERNEL_SHA256SUMS_SHA256=c6ff2b6a9c235ccf680658a1990ada747a912c14c7428cba91bcfb1610d970a7; do
   [ "$(pv "${kv%%=*}")" = "${kv#*=}" ] || { rc_ok=0; echo "     | pin ${kv%%=*}=$(pv "${kv%%=*}"), want ${kv#*=}"; }
 done
 fm=$full/../docs/full-mode.md
@@ -956,8 +957,8 @@ for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MO
   grep -q "\`$pre\.\.\.\`" "$fm" || { rc_ok=0; echo "     | docs/full-mode.md does not name $k by its prefix $pre..."; }
 done
 if [ "$rc_ok" = 1 ]; then
-  ok "kernel pin: the sums of the GCC-16 omk6 release (SHA256SUMS 63e83dfe...), named the same in docs/full-mode.md"
-else bad "kernel pin sums are not the omk6 release's, or docs/full-mode.md names other files"; fi
+  ok "kernel pin: the sums of the omk7 release (SHA256SUMS c6ff2b6a...), named the same in docs/full-mode.md"
+else bad "kernel pin sums are not the omk7 release's, or docs/full-mode.md names other files"; fi
 
 # ---------------------------------------------------------------- the GPU kernel (omarkable-gpu)
 # The same kernel and modules as omarkable, started with the device trees that enable the Vivante
