@@ -161,6 +161,7 @@ EXCLUDED = {
     "rootfs/bin/omarkable-apps": "an older name of the app grid; omarkable-grid apps is the command",
     "rootfs/bin/omarkable-brand": "internal: the branding files the bar, the lock screen and the wallpaper read",
     "rootfs/bin/omarkable-folio-patch": "root-only: the update's apply step and a pacman hook run it (Folio's temporary touch patch, docs/app-integration.md)",
+    "rootfs/bin/omarkable-wvkbd-pkg": "root-only: the update's apply step and setup-chroot.sh run it (the prebuilt on-screen keyboard, packages/wvkbd-omarkable/README.md)",
     "rootfs/bin/omarkable-firstrun-root": "root-only helper of the first-run wizard and the lock screen, through its sudo rule",
     "rootfs/bin/omarkable-firstrun-ui": "internal: the wizard's and lock screen's screens, started by omarkable-firstrun and omarkable-lock",
     "rootfs/bin/omarkable-gestures": "a daemon sway starts (pen and finger gestures; docs/pen.md lists them)",

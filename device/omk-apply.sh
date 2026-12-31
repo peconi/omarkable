@@ -105,6 +105,8 @@ need_for() { # MODE CHANGED-FILE
   # light mode's bridge runs from the reMarkable side (omk-light-refresh.sh puts the new one there)
   elif [ "$1" = light ] && grep -Eq '^share/stock/omarkable-panel$' "$2"; then echo session
   elif grep -Eq '^share/(config/(sway|firstrun)/|libexec/|branding/|bin/omarkable-(keyboard|brand|session-init|firstrun|lock|osk))' "$2"; then echo reload
+  # a keyboard program step 3c installed (the reload restarts the keyboard)
+  elif grep -Eq '^usr/local/bin/wvkbd-' "$2"; then echo reload
   elif grep -Eq '^share/(config/(omarchy|waybar)/|shims/|fonts/|bin/omarkable-(bar|shell-profile|status|weather))' "$2"; then echo shell
   elif grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$2"; then echo grid
   elif grep -Eq '^share/bin/omarkable-(gestures|display)$' "$2"; then echo helpers
@@ -307,6 +309,11 @@ do_restart() { # $RESTART, $MODE, $CHANGED
       fi
       if grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$CHANGED"; then
         pkill -u $U -f 'omarkable-grid --daemon' && echo "done: resident grid restarted"
+      fi
+      # a new keyboard program (step 3c): the running wvkbd keeps the old one until it restarts
+      # (omarkable-osk restart: the switches' program, shown again if it was shown)
+      if grep -Eq '^usr/local/bin/wvkbd-' "$CHANGED"; then
+        as_session swaymsg exec 'omarkable-osk restart' >/dev/null && echo "done: keyboard restarted"
       fi ;;
     shell) as_session swaymsg exec 'omarkable-bar restart' >/dev/null && echo "done: bar restarted" || echo "done: none (no session)"
       if grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$CHANGED"; then
@@ -358,7 +365,7 @@ manifest() { # dir
   done)
 }
 CHANGED=$(mktemp)
-trap 'rm -f "$CHANGED" "$CHANGED.units"' EXIT
+trap 'rm -f "$CHANGED" "$CHANGED.units" "$CHANGED.wvkbd"' EXIT
 diff_into() { # label old-manifest new-manifest: changed, added and removed paths
   join -j 2 -v 1 -v 2 -o 0 <(sort -k2 "$2") <(sort -k2 "$3") 2>/dev/null | sed "s|^|$1|" >> "$CHANGED" || true
   join -j 2 -o 0,1.1,2.1 <(sort -k2 "$2") <(sort -k2 "$3") 2>/dev/null | awk -v p="$1" '$2 != $3 { print p $1 }' >> "$CHANGED" || true
@@ -423,6 +430,19 @@ fi
   # fails the update: an offline device or a refused build only logs.
   if [ -f "$S/bin/omarkable-folio-patch" ]; then
     bash "$S/bin/omarkable-folio-patch" apply || log "warning: omarkable-folio-patch apply: exit $? (/var/log/omarkable-folio-patch.log)"
+  fi
+  # --- 3c. the on-screen keyboard (wvkbd with omarkable's layout and patches), both modes: an update
+  # does not compile, so the prebuilt, sha256-pinned package goes in when a keyboard program is
+  # missing, older than the shipped layout and patches, or re-pinned (rootfs/bin/omarkable-wvkbd-pkg;
+  # a download only then). Its "installed: PATH" lines join the changed list, so step 5 restarts the
+  # keyboard. Never fails the update: an offline device or a refused package only logs.
+  if [ -f "$S/bin/omarkable-wvkbd-pkg" ]; then
+    # (this script runs under set -e and pipefail: the exit code is caught, never a bare pipeline)
+    wvkbd_rc=0
+    bash "$S/bin/omarkable-wvkbd-pkg" apply > "$CHANGED.wvkbd" || wvkbd_rc=$?
+    sed -n 's/^installed: //p' "$CHANGED.wvkbd" >> "$CHANGED" || true
+    rm -f "$CHANGED.wvkbd"
+    [ "$wvkbd_rc" = 0 ] || log "warning: omarkable-wvkbd-pkg apply: exit $wvkbd_rc (/var/log/omarkable-wvkbd-pkg.log)"
   fi
   # --- 4. full mode: overlay, slot library, units ---
   if [ "$MODE" = full ] && [ -d "$SRC/full/overlay" ]; then

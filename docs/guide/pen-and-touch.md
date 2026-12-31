@@ -134,6 +134,6 @@ On a new install the keyboard looks and works like the reMarkable's own:
 - hold a letter for a moment to see its accents, then tap the one you want; hold Shift for Caps Lock;
 - in KOReader, Xournal++ and the viewer the keyboard lies over the page instead of making the window smaller.
 
-An install from an earlier version keeps the white keyboard until you turn these on ([Developer switches](display-and-power.md#developer-switches)). After `omarkable update`, `osk-dark` and `osk-compact` work at once; the layout with its shortcut keys, the long press and the keyboard over the page also need the keyboard program built again on the tablet, which an update does not do (docs/development.md, Developer switches, has the steps). Until then those switches change nothing.
+An install from an earlier version keeps the white keyboard until you turn these on ([Developer switches](display-and-power.md#developer-switches)). After `omarkable update` they all work: the update installs omarkable's prebuilt keyboard program (the layout with its shortcut keys, the long press and the keyboard over the page) when the tablet does not have it yet, with nothing to build on the tablet, and restarts the keyboard.
 
 Settings > Network uses it for Wi-Fi passwords. On the lock screen the PIN pad works by touch, but a passphrase needs the Type Folio.

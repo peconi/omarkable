@@ -1521,5 +1521,6 @@ These files ship with omarkable but are not commands to type: helpers, services 
 | `rootfs/bin/omarkable-status` | internal: the status bar's fields |
 | `rootfs/bin/omarkable-wakenet` | root-only helper of Wake from the network, run by omarkable-settings-root |
 | `rootfs/bin/omarkable-weather` | internal: the status bar's weather line |
+| `rootfs/bin/omarkable-wvkbd-pkg` | root-only: the update's apply step and setup-chroot.sh run it (the prebuilt on-screen keyboard, packages/wvkbd-omarkable/README.md) |
 
 Developer and test tools (`tools/`, the tests) are in [AGENTS.md](../AGENTS.md).

@@ -1,0 +1,281 @@
+#!/usr/bin/bash
+# omarkable-wvkbd-pkg: the on-screen keyboard (wvkbd) as omarkable's prebuilt, sha256-pinned package,
+# so an UPDATED tablet gets the keyboard of its version without a compiler. docs/app-integration.md
+# (the wvkbd row) and docs/development.md (Developer switches) explain it.
+#
+# wvkbd is not packaged for aarch64; a new install builds it from the pinned tarball with omarkable's
+# layout and TEMPORARY patches (setup-chroot.sh, rootfs/wvkbd/build-wvkbd.sh), but the configs-only
+# update path does not compile, so a tablet updated past a change of the layout or the patches kept
+# its old keyboard (no wvkbd-omarkable, no long press, no overlay). The package holds exactly what
+# that build installs (wvkbd-mobintl, wvkbd-omarkable, the patch list, the layout stamp) plus wvkbd's
+# GPL-3.0 license and the source notice; it is built on an aarch64 Arch Linux ARM root
+# (packages/wvkbd-omarkable/build-package.sh) and pinned in config/wvkbd-pkg.env.
+#
+#   omarkable-wvkbd-pkg apply     install the package when a keyboard program is missing, when the
+#                                 installed build is older than the shipped layout and patches, or
+#                                 when the pin moved past the package this tool installed; leave a
+#                                 current build alone (also one built from source); keep the files it
+#                                 replaces for rollback; print "installed: PATH" per changed program
+#   omarkable-wvkbd-pkg status    print the state
+#   omarkable-wvkbd-pkg rollback  put the kept files back and stop applying the package
+#   omarkable-wvkbd-pkg enable    apply it again at the next apply (undoes rollback's stop)
+#   omarkable-wvkbd-pkg stamp     print the layout stamp of the shipped sources (setup-chroot.sh's)
+#
+# The package drops itself: it is made for one wvkbd version and one set of layout files and patches
+# (the stamp). When setup-chroot.sh pins another wvkbd, or the layout or a patch changes without a
+# new package, it is stale: apply installs nothing and deletes its cached copy (a full setup run
+# builds from source, as before).
+#
+# Exit: 0 fine (installed now, current, built locally, stale, disabled); 4 failed or refused (a
+# download, a sha256 that is not the pinned one, a package that is not exactly the pinned files, a
+# program that does not run here); 2 usage. The update path ignores the code after logging it.
+set -u
+
+S=${OMK_SHARE:-/usr/local/share/omarkable}
+PIN=${OMK_WVKBD_PIN:-$S/config/wvkbd-pkg.env}
+SETUP=${OMK_WVKBD_SETUP:-$S/setup-chroot.sh}
+ROOT=${OMK_WVKBD_ROOT:-}
+STATE_DIR=${OMK_WVKBD_STATE:-$ROOT/var/lib/omarkable/wvkbd-pkg}
+LOG=${OMK_WVKBD_LOG:-$ROOT/var/log/omarkable-wvkbd-pkg.log}
+FLOCK=${OMK_WVKBD_FLOCK:-flock}
+STATE=$STATE_DIR/state
+# The package's files (paths below /), in install order; the first four are the keyboard itself and
+# are kept for rollback, the last two are wvkbd's license and the source notice.
+BINS=(usr/local/bin/wvkbd-mobintl usr/local/bin/wvkbd-omarkable)
+KEEP=("${BINS[@]}" usr/local/lib/omarkable/wvkbd-patches usr/local/lib/omarkable/wvkbd-omarkable.sha256)
+FILES=("${KEEP[@]}" usr/local/share/licenses/wvkbd-omarkable/LICENSE
+  usr/local/share/licenses/wvkbd-omarkable/NOTICE)
+PATCHES_F=usr/local/lib/omarkable/wvkbd-patches
+STAMP_F=usr/local/lib/omarkable/wvkbd-omarkable.sha256
+
+log() {
+  printf 'omarkable-wvkbd-pkg: %s\n' "$*" >&2
+  { mkdir -p "$(dirname "$LOG")" && printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$LOG"; } 2>/dev/null || true
+}
+
+sha_of() {   # file -> sha256, empty when missing
+  [ -f "$1" ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1
+  else shasum -a 256 < "$1" | cut -d' ' -f1; fi
+}
+sha_stdin() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+
+pin() { sed -n "s/^$1=//p" "$PIN" 2>/dev/null | tail -n 1; }
+
+# The wvkbd version the product builds (setup-chroot.sh's WVKBD_VER) and its layout stamp: the same
+# sum setup-chroot.sh's wvkbd_layout_sha() keeps beside wvkbd-omarkable.
+want_ver() { sed -n 's/^WVKBD_VER=//p' "$SETUP" 2>/dev/null | head -n 1; }
+want_stamp() {
+  cat "$S/wvkbd/layout.omarkable.h" "$S/wvkbd/keymap.omarkable.h" "$S/wvkbd/config.omarkable.h" \
+    "$S/wvkbd/patches/$1"/*.patch 2>/dev/null | sha_stdin
+}
+want_patches() {   # the patch list build-wvkbd.sh writes for version $1, one name per line
+  local p
+  for p in "$S/wvkbd/patches/$1"/*.patch; do [ -f "$p" ] && basename "$p" .patch; done
+  return 0
+}
+
+if [ "${1:-}" = stamp ]; then want_stamp "$(want_ver)"; echo; exit 0; fi
+
+[ -f "$PIN" ] || { log "no pin file $PIN"; exit 4; }
+P_FOR=$(pin WVKBD_PKG_FOR)
+P_STAMP=$(pin WVKBD_PKG_STAMP)
+P_VER=$(pin WVKBD_PKG_VERSION)
+P_FILE=$(pin WVKBD_PKG_FILE)
+P_URL=$(pin WVKBD_PKG_URL)
+P_SHA=$(pin WVKBD_PKG_SHA256)
+P_MOB=$(pin WVKBD_PKG_MOBINTL_SHA256)
+P_OMK=$(pin WVKBD_PKG_OMARKABLE_SHA256)
+for v in P_FOR P_STAMP P_VER P_FILE P_URL P_SHA P_MOB P_OMK; do
+  [ -n "${!v}" ] || { log "pin file $PIN lacks $v"; exit 4; }
+done
+case $P_FILE in */* | .*) log "pin file $PIN: bad WVKBD_PKG_FILE $P_FILE"; exit 4 ;; esac
+
+st_get() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n 1; }
+
+# classify: sets ST (stale missing outdated current local) and WHY
+classify() {
+  local v; v=$(want_ver)
+  WANT_PATCHES=$(want_patches "$P_FOR")
+  if [ "$v" != "$P_FOR" ]; then ST=stale WHY="the product builds wvkbd ${v:-?}, the package is $P_FOR"; return; fi
+  if [ "$(want_stamp "$v")" != "$P_STAMP" ]; then
+    ST=stale WHY="the shipped layout or patches are not the package's (stamp $P_STAMP)"; return
+  fi
+  local b
+  for b in "${BINS[@]}"; do
+    [ -f "$ROOT/$b" ] || { ST=missing WHY="/$b is missing"; return; }
+  done
+  if [ "$(cat "$ROOT/$STAMP_F" 2>/dev/null)" != "$P_STAMP" ]; then
+    ST=outdated WHY="the installed build is of other layout files or patches"; return
+  fi
+  if [ "$(cat "$ROOT/$PATCHES_F" 2>/dev/null)" != "$WANT_PATCHES" ]; then
+    ST=outdated WHY="the installed patch list is not ${WANT_PATCHES//$'\n'/ }"; return
+  fi
+  if [ "$(sha_of "$ROOT/${BINS[0]}")" = "$P_MOB" ] && [ "$(sha_of "$ROOT/${BINS[1]}")" = "$P_OMK" ]; then
+    ST=current WHY="package $P_VER"; return
+  fi
+  local had; had=$(st_get pkg_sha)
+  if [ -n "$had" ] && [ "$had" != "$P_SHA" ]; then
+    ST=outdated WHY="the pin moved past the package installed before"; return
+  fi
+  ST=local WHY="a build of the same sources (from source): left alone"
+}
+ST='' WHY='' WANT_PATCHES=''
+
+state_dir() {
+  mkdir -p "$STATE_DIR" 2>/dev/null && [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ] && return 0
+  log "cannot create the state directory $STATE_DIR: nothing recorded"
+  return 1
+}
+
+write_state() {   # STATE-WORD [PKG-SHA]: the state file, replaced whole
+  local tmp pkg=${2-$(st_get pkg_sha)}
+  tmp=$(mktemp "$STATE_DIR/.state.XXXXXX" 2>/dev/null) || { log "cannot write the state in $STATE_DIR"; return 1; }
+  if printf 'state=%s\npackage=%s\npkg_sha=%s\ntime=%s\n' "$1" "$P_VER" "$pkg" "$(date -u +%FT%TZ)" > "$tmp" \
+    && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE"; then return 0; fi
+  rm -f "$tmp"; log "cannot write the state file $STATE"; return 1
+}
+
+one_at_a_time() {   # hold $STATE_DIR/lock for the rest of this run (fd 9), as omarkable-folio-patch
+  command -v "$FLOCK" >/dev/null 2>&1 || { log "no flock: running unlocked"; return 0; }
+  exec 9>> "$STATE_DIR/lock" || { log "cannot open the lock $STATE_DIR/lock: running unlocked"; return 0; }
+  "$FLOCK" -w "${OMK_WVKBD_LOCK_WAIT:-600}" 9 && return 0
+  log "another omarkable-wvkbd-pkg is running: gave up (the next update tries again)"
+  return 1
+}
+
+fetch() {   # URL DEST SHA256: download and check, atomically; a cached file with the sha is kept
+  local url=$1 dest=$2 want=$3
+  [ "$(sha_of "$dest")" = "$want" ] && return 0
+  rm -f "$dest" "$dest.part"
+  if ! curl -fsSL --connect-timeout 20 --max-time 300 -o "$dest.part" "$url" 2>/dev/null; then
+    rm -f "$dest.part"; log "download failed: $url"; return 1
+  fi
+  if [ "$(sha_of "$dest.part")" != "$want" ]; then
+    rm -f "$dest.part"; log "REFUSED $url: its sha256 is not the pinned $want"; return 1
+  fi
+  mv -f "$dest.part" "$dest"
+}
+
+runs_here() {   # PROGRAM: it starts on this system and prints wvkbd's usage (libraries, CPU)
+  local out
+  if command -v timeout >/dev/null 2>&1; then out=$(timeout 10 "$1" -h 2>&1)
+  else out=$("$1" -h 2>&1); fi
+  printf '%s\n' "$out" | grep -qi 'usage'
+}
+
+drop_new() { local f; for f in "${FILES[@]}"; do rm -f "$ROOT/$f.omk-new"; done; }
+
+put_back() {   # the kept files over the installed ones, each by a rename
+  local f ok=0
+  for f in "${KEEP[@]}"; do
+    [ -f "$STATE_DIR/prev/$f" ] || continue
+    mkdir -p "$(dirname "$ROOT/$f")" &&
+      cp -p "$STATE_DIR/prev/$f" "$ROOT/$f.omk-old" && mv -f "$ROOT/$f.omk-old" "$ROOT/$f" || ok=1
+  done
+  return $ok
+}
+
+install_pkg() {
+  local pkg=$STATE_DIR/$P_FILE x f list want_list before_mob before_omk
+  if ! fetch "$P_URL" "$pkg" "$P_SHA"; then
+    log "could not get the package $P_FILE: the keyboard stays as it is (the next update tries again)"
+    return 1
+  fi
+  # exactly the pinned files, nothing else (no other path, no link, no device)
+  list=$(tar -tzf "$pkg" 2>/dev/null | sed 's|^\./||' | grep -v '/$' | grep -v '^$' | LC_ALL=C sort)
+  want_list=$(printf '%s\n' "${FILES[@]}" | LC_ALL=C sort)
+  if [ "$list" != "$want_list" ]; then
+    log "REFUSED $P_FILE: its files are not exactly the package's ($(printf '%s' "$list" | tr '\n' ' '))"
+    return 1
+  fi
+  x=$(mktemp -d "$STATE_DIR/new.XXXXXX") || { log "cannot unpack into $STATE_DIR"; return 1; }
+  if ! tar -xzf "$pkg" -C "$x" --no-same-owner 2>/dev/null; then rm -rf "$x"; log "cannot unpack $P_FILE"; return 1; fi
+  for f in "${FILES[@]}"; do
+    if [ ! -f "$x/$f" ] || [ -L "$x/$f" ]; then rm -rf "$x"; log "REFUSED $P_FILE: $f is not a plain file"; return 1; fi
+  done
+  if [ "$(sha_of "$x/${BINS[0]}")" != "$P_MOB" ] || [ "$(sha_of "$x/${BINS[1]}")" != "$P_OMK" ]; then
+    rm -rf "$x"; log "REFUSED $P_FILE: its programs are not the pinned builds"; return 1
+  fi
+  if [ "$(cat "$x/$STAMP_F")" != "$P_STAMP" ] || [ "$(cat "$x/$PATCHES_F")" != "$WANT_PATCHES" ]; then
+    rm -rf "$x"; log "REFUSED $P_FILE: its stamp or patch list is not the shipped one"; return 1
+  fi
+  # next to each target (same filesystem: the rename is atomic; an executable mount for the check)
+  for f in "${FILES[@]}"; do
+    mkdir -p "$(dirname "$ROOT/$f")" && cp "$x/$f" "$ROOT/$f.omk-new" || { rm -rf "$x"; drop_new; log "cannot write /$f"; return 1; }
+    case $f in usr/local/bin/*) chmod 0755 "$ROOT/$f.omk-new" ;; *) chmod 0644 "$ROOT/$f.omk-new" ;; esac
+  done
+  rm -rf "$x"
+  for f in "${BINS[@]}"; do
+    if ! runs_here "$ROOT/$f.omk-new"; then
+      drop_new; log "REFUSED $P_FILE: /$f does not run on this system; the keyboard stays as it is"; return 1
+    fi
+  done
+  # keep what is replaced (rollback); a missing file is simply not kept
+  rm -rf "$STATE_DIR/prev.new" && mkdir -p "$STATE_DIR/prev.new" || { drop_new; return 1; }
+  for f in "${KEEP[@]}"; do
+    [ -f "$ROOT/$f" ] || continue
+    mkdir -p "$(dirname "$STATE_DIR/prev.new/$f")" && cp -p "$ROOT/$f" "$STATE_DIR/prev.new/$f" ||
+      { drop_new; rm -rf "$STATE_DIR/prev.new"; log "cannot keep /$f for rollback: not installing"; return 1; }
+  done
+  if [ -n "$(find "$STATE_DIR/prev.new" -type f 2>/dev/null | head -n 1)" ]; then
+    rm -rf "$STATE_DIR/prev" && mv "$STATE_DIR/prev.new" "$STATE_DIR/prev"
+  else
+    rm -rf "$STATE_DIR/prev.new"
+  fi
+  before_mob=$(sha_of "$ROOT/${BINS[0]}") before_omk=$(sha_of "$ROOT/${BINS[1]}")
+  for f in "${FILES[@]}"; do
+    if ! mv -f "$ROOT/$f.omk-new" "$ROOT/$f"; then
+      log "cannot install /$f: putting the kept files back"; put_back; drop_new; return 1
+    fi
+  done
+  [ "$before_mob" = "$P_MOB" ] || echo "installed: ${BINS[0]}"
+  [ "$before_omk" = "$P_OMK" ] || echo "installed: ${BINS[1]}"
+  return 0
+}
+
+cmd=${1:-}
+case $cmd in
+  apply | rollback | enable) state_dir || exit 4; one_at_a_time "$cmd" || exit 4 ;;
+esac
+case $cmd in
+  apply)
+    classify
+    case $ST in
+      stale)
+        rm -f "$STATE_DIR/$P_FILE" "$STATE_DIR/$P_FILE.part"; write_state stale ""
+        log "package $P_VER not used: $WHY (a full setup run builds wvkbd from source)"; exit 0 ;;
+      current | local) write_state "$ST"; log "$ST: $WHY"; exit 0 ;;
+    esac
+    if [ -e "$STATE_DIR/disabled" ]; then
+      log "disabled (omarkable-wvkbd-pkg rollback): $WHY, not installed; 'omarkable-wvkbd-pkg enable' to apply it again"
+      exit 0
+    fi
+    log "installing $P_FILE: $WHY"
+    if ! install_pkg; then classify; write_state "$ST"; exit 4; fi
+    classify
+    if [ "$ST" != current ]; then write_state "$ST"; log "after the install the keyboard is $ST ($WHY), not the pinned package"; exit 4; fi
+    write_state current "$P_SHA"
+    log "installed: wvkbd $P_VER (wvkbd-mobintl, wvkbd-omarkable, patches $(printf '%s' "$WANT_PATCHES" | tr '\n' ' '| sed 's/ $//')); the files it replaced are kept in $STATE_DIR/prev"
+    exit 0 ;;
+  status)
+    classify
+    echo "state=$ST package=$P_VER installed_by_pkg=$(st_get pkg_sha | cut -c1-12) disabled=$([ -e "$STATE_DIR/disabled" ] && echo yes || echo no) ($WHY)"
+    exit 0 ;;
+  rollback)
+    : > "$STATE_DIR/disabled"
+    if [ -z "$(find "$STATE_DIR/prev" -type f 2>/dev/null | head -n 1)" ]; then
+      log "rollback: nothing kept to put back (the package stays disabled)"; exit 4
+    fi
+    if ! put_back; then log "rollback: could not put every kept file back"; exit 4; fi
+    classify; write_state "$ST" ""
+    log "rolled back: the keyboard files from before the package are back ($ST); the package stays disabled until 'omarkable-wvkbd-pkg enable'"
+    exit 0 ;;
+  enable)
+    rm -f "$STATE_DIR/disabled"
+    log "enabled: the next apply installs the package where it is needed"
+    exit 0 ;;
+  *)
+    echo "usage: omarkable-wvkbd-pkg apply|status|rollback|enable|stamp" >&2
+    exit 2 ;;
+esac

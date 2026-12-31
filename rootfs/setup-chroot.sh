@@ -116,8 +116,9 @@ if ! pacman -Q sway >/dev/null 2>&1; then
 fi
 pacman -Su --needed --noconfirm "${avail[@]}"
 
-# 4b. wvkbd (touch keyboard) is not in the Arch Linux ARM repos: build the pinned release from
-# source into /usr/local, then remove the build tools again. Optional: a failure only warns.
+# 4b. wvkbd (touch keyboard) is not in the Arch Linux ARM repos: omarkable's prebuilt package of it
+# (below), else build the pinned release from source into /usr/local, then remove the build tools
+# again. Optional: a failure only warns.
 # $S/wvkbd/build-wvkbd.sh builds wvkbd's own layout (wvkbd-mobintl, the keyboard by default) and
 # omarkable's (wvkbd-omarkable, the developer switch osk-layout: rootfs/wvkbd) from the same tarball;
 # wvkbd-omarkable is built again when its three layout files changed (their sha256 kept beside it).
@@ -150,8 +151,16 @@ build_wvkbd() {
 }
 if ! command -v wvkbd-mobintl >/dev/null 2>&1 || ! command -v wvkbd-omarkable >/dev/null 2>&1 ||
    [ "$(cat "$WVKBD_STAMP" 2>/dev/null)" != "$(wvkbd_layout_sha)" ]; then
-  log "building wvkbd $WVKBD_VER from source (not packaged for aarch64): wvkbd-mobintl and wvkbd-omarkable"
-  build_wvkbd || log "warning: wvkbd build failed; the on-screen keyboard is unavailable"
+  # omarkable's prebuilt package of exactly this build first (rootfs/bin/omarkable-wvkbd-pkg, the one
+  # the update path installs: sha256-pinned, no compiler); built from source when it cannot be had
+  # or no longer matches the layout files and patches here
+  if [ -f "$S/bin/omarkable-wvkbd-pkg" ] && bash "$S/bin/omarkable-wvkbd-pkg" apply >/dev/null &&
+     command -v wvkbd-omarkable >/dev/null 2>&1 && [ "$(cat "$WVKBD_STAMP" 2>/dev/null)" = "$(wvkbd_layout_sha)" ]; then
+    log "wvkbd $WVKBD_VER: omarkable's prebuilt package (wvkbd-mobintl and wvkbd-omarkable)"
+  else
+    log "building wvkbd $WVKBD_VER from source (not packaged for aarch64): wvkbd-mobintl and wvkbd-omarkable"
+    build_wvkbd || log "warning: wvkbd build failed; the on-screen keyboard is unavailable"
+  fi
 fi
 # Drop the downloaded packages. 'pacman -Scc --noconfirm' keeps them all: that prompt defaults to no.
 yes | pacman -Scc >/dev/null 2>&1 || true

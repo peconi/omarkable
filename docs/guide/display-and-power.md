@@ -159,9 +159,8 @@ so these stay off there until you turn them on. To get what new installs have, r
 for f in draw-once flash-on-view direct-ink osk-dark osk-compact osk-layout osk-shortcuts osk-longpress osk-overlay; do omarkable-display feature on $f; done
 ```
 
-On an updated tablet `osk-layout`, `osk-shortcuts`, `osk-longpress` and `osk-overlay` need the keyboard
-program built again first ([the on-screen keyboard](pen-and-touch.md#on-screen-keyboard)); until then they
-change nothing.
+On an updated tablet `osk-layout`, `osk-shortcuts`, `osk-longpress` and `osk-overlay` work too: the update
+installs the keyboard program they need ([the on-screen keyboard](pen-and-touch.md#on-screen-keyboard)).
 
 Each one can be changed at run time from a terminal:
 

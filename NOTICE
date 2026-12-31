@@ -15,10 +15,15 @@ Please keep these credits as a courtesy, not a license requirement.
 Both names and logos are trademarks of their respective owners
 and are excluded from the MIT License.
 
-wvkbd, built on the device (its source is never part of this repository)
--------------------------------------------------------------------------
+wvkbd, built on the device or prebuilt (its source is never part of this repository)
+------------------------------------------------------------------------------------
 rootfs/setup-chroot.sh downloads wvkbd 0.21.1 (https://github.com/jjsullivan5196/wvkbd,
 the tarball pinned by sha256) and builds the on-screen keyboard on the device.
+The same build also ships prebuilt for aarch64 (packages/wvkbd-omarkable,
+installed by rootfs/bin/omarkable-wvkbd-pkg, so an update needs no compiler):
+the package carries wvkbd's GPL-3.0 license and a notice naming the
+corresponding source, an archive published next to it (wvkbd's tarball,
+omarkable's patches, layout files and build scripts).
 wvkbd is licensed under the GNU General Public License, version 3 (GPL-3.0).
 omarkable carries two temporary patches to exactly that version,
 rootfs/wvkbd/patches/0.21.1/0001-longpress.patch and

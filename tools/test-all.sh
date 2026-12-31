@@ -62,6 +62,7 @@ SUITES=(
   "python3 device/tests/test-gestures.py"
   "python3 device/tests/test-priority.py"
   "bash device/tests/test-folio-patch.sh"
+  "bash device/tests/test-wvkbd-pkg.sh"
   "python3 device/tests/test-grid-drag.py"
   "python3 device/tests/test-light-parity.py"
   "python3 device/tests/test-power-quickwins.py"
