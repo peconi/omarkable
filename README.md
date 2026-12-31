@@ -24,13 +24,13 @@ It is an independent, MIT-licensed community project. Home page: [omarkable.org]
 > [!IMPORTANT]
 > Turning on Developer Mode erases the tablet once. Sync your notebooks to the reMarkable cloud or export them before you begin. Full mode changes how your tablet starts: read the [Disclaimer](docs/disclaimer.md) and [Recovery](docs/recovery.md) first.
 
-![The omarkable desktop: Omarchy Shell's bar across the top of a paper-toned page with the omarkable mark and lettering](docs/img/readme/desktop.png)
+![About this tablet (fastfetch) in color over Kanagawa's Great Wave: the omarkable mark beside the Paper Pro's hardware and software](docs/img/readme/about.jpg)
 
-| The app grid | About this tablet |
+| The desktop | The app grid |
 | --- | --- |
-| ![The touch app grid: 1Password, About this tablet, Bluetui, Brave, btop++, Document Viewer, DOOM, Files, Impala, KOReader, LocalSend, Mail, Media Viewer, Music, Neovim, Omawrite, Print Settings, Radio Atlas, reMarkable, Settings and more](docs/img/readme/app-grid.png) | ![About this tablet in color over Kanagawa's Great Wave: the omarkable mark beside the Paper Pro's hardware and software](docs/img/readme/about.jpg) |
+| ![The omarkable desktop in the Kanagawa theme with color on: Omarchy Shell's bar across the top of Hokusai's Great Wave](docs/img/readme/desktop-kanagawa.jpg) | ![The touch app grid: 1Password, About this tablet, Bluetui, Brave, btop++, Document Viewer, DOOM, Files, Impala, KOReader, LocalSend, Mail, Media Viewer, Music, Neovim, Omawrite, Print Settings, Radio Atlas, reMarkable, Settings and more](docs/img/readme/app-grid.png) |
 
-Screenshots taken inside the session on a Paper Pro in full mode, shown the way [omarkable.org](https://omarkable.org) shows them by default: muted toward the Paper Pro's color e-ink, with a faint paper grain. The captures themselves are as bright as an LCD would show them.
+Screenshots taken inside the session on a Paper Pro in full mode, shown the way [omarkable.org](https://omarkable.org) shows them by default: muted toward the Paper Pro's color e-ink, with a faint paper grain. About this tablet and the desktop are in the Kanagawa theme with color on ([Themes](docs/guide/themes.md)); the app grid is drawn in black and white. The captures themselves are as bright as an LCD would show them.
 
 ## What you get
 
