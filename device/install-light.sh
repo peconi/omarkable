@@ -163,16 +163,8 @@ OMK_COLOR=off                # new installs: color in the apps only (Settings > 
 #OMK_BRAND_STYLE=omarchy     # omarchy (Omarchy's own lettering) or main: bar, wallpaper, lock screen
 #OMK_WALLPAPER=""            # image path, empty = the style's wallpaper, none = plain white
 #OMK_SWAY_ARGS=""            # extra sway arguments, e.g. -d for a debug log
-# New installs start with these switches on (omarkable-display feature list; each measured alone first)
-OMK_FEAT_DRAW_ONCE=on        # a menu, window or page turn drawn once in its final gray or color
-OMK_FEAT_FLASH_ON_VIEW=on    # the full refresh right after a view change you made, never while you read
-OMK_FEAT_DIRECT_INK=on       # Xournal++ ink drawn from the pen's own reports
-OMK_FEAT_OSK_DARK=on         # the on-screen keyboard: black keys, white letters, as the reMarkable's
-OMK_FEAT_OSK_COMPACT=on      # its height fixed: about 62 mm portrait, 49 mm landscape
-OMK_FEAT_OSK_LAYOUT=on       # omarkable's layout with a shortcut row
-OMK_FEAT_OSK_SHORTCUTS=on    # the row's Undo, Redo, Copy, Paste act per app; its Hide key
-OMK_FEAT_OSK_LONGPRESS=on    # hold a letter for its accents; hold Shift for Caps Lock
-OMK_FEAT_OSK_OVERLAY=on      # the keyboard lies over KOReader, Xournal++ and the viewer
+# Developer switches (omarkable-display feature list): draw-once, flash-on-view, direct-ink and the
+# six osk-* are on with no line (an off line turns one off); these two are off with no line
 #OMK_FEAT_COLOR_INK_FINAL=off
 #OMK_FEAT_SLUMBER=off
 EOF

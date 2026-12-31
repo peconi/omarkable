@@ -87,6 +87,28 @@ if MODE is None:
     sys.exit(2)
 
 
+# Launch boost (rootfs/bin/omarkable-launchboost, off unless OMK_FEAT_LAUNCH_BOOST=on): the memory bus held at
+# full speed while a page opens; a `swaymsg exec` or a script start gets no input boost from the kernel.
+LAUNCH_BOOST = os.environ.get("OMK_LAUNCHBOOST_FIFO", "/run/omarkable/launchboost")
+BOOST_PAGES = ("apps", "settings", "wifi", "power", "bluetooth", "usb", "general", "update")
+
+
+def launch_boost(ms):
+    """Ask the root service for a boost of ms: one non-blocking write to its FIFO, nothing without it."""
+    try:
+        fd = os.open(LAUNCH_BOOST, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        import stat
+        if stat.S_ISFIFO(os.fstat(fd).st_mode):
+            os.write(fd, b"boost %d\n" % ms)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def ask_daemon(msg):
     """Send a page name to the resident grid; True when it took it."""
     import socket
@@ -128,6 +150,8 @@ if DAEMON:
     if ask_daemon("ping"):
         sys.exit(0)  # one resident grid per session
 else:
+    if MODE in BOOST_PAGES:
+        launch_boost(1500 if MODE == "apps" else 2500)
     if ask_daemon(MODE):
         sys.exit(0)
     if MODE.startswith("palm "):

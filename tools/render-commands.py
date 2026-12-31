@@ -173,6 +173,8 @@ EXCLUDED = {
     "rootfs/bin/omarkable-reopen": "helper of the dev loop's and the updater's session restart (device/omk-apply.sh): brings KOReader back on the book it had open",
     "rootfs/bin/omarkable-wakenet": "root-only helper of Wake from the network, run by omarkable-settings-root",
     "rootfs/bin/omarkable-slumber": "root-only service: slumber's guard (omarkable-slumber.service), off by default",
+    "rootfs/bin/omarkable-launchboost": "root-only service: the launch boost (omarkable-launchboost.service), off by "
+                                        "default; the grid, menus and the uwsm-app shim write to its FIFO",
     "rootfs/bin/omarkable-weather": "internal: the status bar's weather line",
     "apps/barpanels/bin/omarchy-battery-status": "stands in for upstream Omarchy's script of the same name (its options are upstream's)",
     "apps/barpanels/bin/omarkable-iwd-netconfig": "run by iwd.service before each start, as root",

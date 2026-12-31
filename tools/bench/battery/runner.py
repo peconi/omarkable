@@ -433,6 +433,33 @@ def dev_wifi_ps(value):
     os.replace(DEV_WIFI_PS + ".new", DEV_WIFI_PS)
 
 
+# The sleep gap hooks (plan.SLEEP_HOOKS; lane sleepgap2): developer files the product's sleep reads only while
+# they exist (omarkable-settings-root dev-bt-sleep, omarkable-display dev-wakenet-sleep and dev-kblight-sleep;
+# the runner runs as root, so they are root's, as the product requires). Written for a sleep, removed after it
+# and by restore().
+DEV_SLEEP_HOOKS = {"bt": os.environ.get("OMK_BT_SLEEP_DEV", "/run/omarkable/dev-bt-sleep"),
+                   "wakenet": os.environ.get("OMK_WAKENET_SLEEP_DEV", "/run/omarkable/dev-wakenet-sleep"),
+                   "kblight": os.environ.get("OMK_KBLIGHT_SLEEP_DEV", "/run/omarkable/dev-kblight-sleep")}
+
+
+def dev_sleep_hooks(ph):
+    """The phase PH's non-product hook values written to their files; PH None: every hook file removed.
+    Returns the names written."""
+    done = []
+    for k, path in sorted(DEV_SLEEP_HOOKS.items()):
+        v = None if ph is None else ph.get(k, "product")
+        if v in (None, "product"):
+            if os.path.exists(path):
+                os.remove(path)
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "w") as f:
+            f.write(v + "\n")
+        os.replace(path + ".new", path)
+        done.append(k)
+    return done
+
+
 def take_lock(t, secs):
     t.wr("power/wake_lock", "%s %d" % (LOCK, int(secs * 1e9)))
 
@@ -442,14 +469,21 @@ def drop_lock(t):
         t.wr("power/wake_unlock", LOCK)
 
 
+# omarkable-display's DEFAULT_ON (test_battbench checks the two agree): on while session.conf has no line,
+# for when the daemon cannot say (defaultson)
+FEATURE_DEFAULT_ON = ("OMK_FEAT_DRAW_ONCE", "OMK_FEAT_FLASH_ON_VIEW", "OMK_FEAT_DIRECT_INK", "OMK_FEAT_OSK_DARK",
+                      "OMK_FEAT_OSK_COMPACT", "OMK_FEAT_OSK_LAYOUT", "OMK_FEAT_OSK_SHORTCUTS",
+                      "OMK_FEAT_OSK_LONGPRESS", "OMK_FEAT_OSK_OVERLAY")
+
+
 def feature_conf_key(name):
     k = name.upper().replace("-", "_")
     return k if k.startswith("OMK_FEAT_") else "OMK_FEAT_" + k
 
 
 def switch_value(t, sw):
-    """The A/B switch's value now: a developer switch from session.conf (absent = off; a name the tablet does
-    not list is None), a display setting from omarkable-display status (None when it does not report it)."""
+    """The A/B switch's value now: a developer switch from session.conf (absent: the daemon's status, which
+    gives its default; a name the tablet does not list is None), a display setting from omarkable-display status (None when it does not report it)."""
     if sw["kind"] == "feature":
         key = feature_conf_key(sw["key"])
         conf = features(t)
@@ -458,7 +492,7 @@ def switch_value(t, sw):
         listed = status(t).get("features")
         if isinstance(listed, dict) and listed and key not in listed:
             return None
-        return (listed or {}).get(key, "off")
+        return (listed or {}).get(key, "on" if key in FEATURE_DEFAULT_ON else "off")
     v = status(t).get(sw["key"].replace("-", "_"))
     return None if v is None else str(v)
 
@@ -523,6 +557,7 @@ def restore(t, found, ctx):
     if found.get("marker_active"):
         step(MARKER_UNIT, lambda: nfc_release(t, found))
     step("wifi power save developer file", lambda: dev_wifi_ps(None))
+    step("sleep gap developer files", lambda: dev_sleep_hooks(None) and None)
     if LOCK not in found.get("wake_lock", []):
         step("wake lock", lambda: drop_lock(t))
     for p in ctx.get("scratch", []):
@@ -896,8 +931,11 @@ class Run:
         wps = ph.get("wifi_ps", "product")
         if wps in ("on", "off"):
             dev_wifi_ps(wps)   # the A/B's Wi-Fi power save for this sleep (removed below and by restore())
+        hooks = {k: ph.get(k, "product") for k in sorted(DEV_SLEEP_HOOKS)}
+        dev_sleep_hooks(ph)    # the sleep gap hooks for this sleep (removed below and by restore())
         t_s = time.time()
-        self.evt("sleep", ph["name"], "pen=%s" % ph["pen"], "wifi_ps=%s" % wps, "secs=%d" % secs)
+        self.evt("sleep", ph["name"], "pen=%s" % ph["pen"], "wifi_ps=%s" % wps,
+                 *["%s=%s" % kv for kv in hooks.items() if kv[1] != "product"] + ["secs=%d" % secs])
         w = None
         if ph["pen"] == "on" and rf:
             w = threading.Thread(target=keep_pen_charger_on, daemon=True)
@@ -919,13 +957,16 @@ class Run:
                 t.wr("class/rfkill/%s/soft" % rf, "0")
             if wps in ("on", "off"):
                 dev_wifi_ps(None)
+            dev_sleep_hooks(None)
             take_lock(t, 6 * 3600)
         time.sleep(10)          # gauge samples after the wake
         rc, out, err = t.root("journalctl", "-k", "-o", "short-unix", "--no-pager", "--since",
                               "@%d" % int(t_s - 5), timeout=60)
-        susp, wakes, entry = [], [], None
+        susp, wakes, entry, bt_ps = [], [], None, []
         for line in out.splitlines():
             w = line.split()
+            if "ps_state" in line:   # btnxpuart's power save steps: the Bluetooth core asleep or awake
+                bt_ps.append(line.split(":", 3)[-1].strip()[:120])
             if "PM: suspend entry" in line:
                 entry = float(w[0])
             elif "PM: suspend exit" in line and entry is not None:
@@ -934,7 +975,8 @@ class Run:
             elif "hs_wakeup_reason" in line or "Triggering wakeup" in line:
                 wakes.append(line.split(":", 3)[-1].strip()[:120])
         self.record({"name": ph["name"], "profile": ph["profile"], "light_value": 0, "workload": "sleep",
-                     "pen": ph["pen"], "wifi_ps": wps, "secs": secs, "t_start": t_s, "t_end": time.time(),
+                     "pen": ph["pen"], "wifi_ps": wps, "bt": hooks["bt"], "wakenet": hooks["wakenet"],
+                     "kblight": hooks["kblight"], "bt_ps": bt_ps[:20], "secs": secs, "t_start": t_s, "t_end": time.time(),
                      "suspends": susp,
                      "wakes": wakes, "pen_switch_rewrites": len(rewrites), "min_steps": ph.get("min_steps", 10),
                      "expect_mw": ph.get("expect_mw")})
@@ -1063,9 +1105,17 @@ def found_public(found):
 
 
 def features(t):
-    """The developer switches as found (OMK_FEAT_<NAME>=on|off in session.conf, an absent one is off), so a
-    run says which of them were on: each is measured on its own against the baseline."""
+    """The developer switches as found, so a run says which of them were on: each is measured on its own
+    against the baseline. Every switch the display daemon's status lists (with its built-in default: draw-once,
+    direct ink and the keyboard's are on without a line), session.conf's own OMK_FEAT_<NAME>=on|off lines on
+    top."""
     out = {}
+    try:
+        listed = status(t).get("features")
+    except Exception:  # noqa: BLE001 - the metadata never stops a run
+        listed = None
+    if isinstance(listed, dict):
+        out.update({k: v for k, v in listed.items() if v in ("on", "off")})
     try:
         with open(os.environ.get("OMK_STATE_CONF", "/var/lib/omarkable/state/session.conf"), encoding="utf-8") as f:
             for line in f:

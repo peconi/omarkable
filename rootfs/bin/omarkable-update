@@ -22,7 +22,9 @@
 #   omarkable-update check [--quiet]       is there a newer version? exit 0 yes, 1 no, 2 the check failed
 #                                  (also `omarkable update check`). Only a newer build of the channel is
 #                                  offered: when the installed build is newer (a branch build), it says
-#                                  so; going back takes `omarkable update --channel C` or --rollback
+#                                  so; going back takes `omarkable update --channel C` or --rollback. A
+#                                  head with the same build number whose commits change no file the
+#                                  tablet installs (README, docs/, tools/: a docs-only publish) is no update
 #   omarkable-update status [--json]       installed version, channel, last check, rollback (no network)
 #   omarkable-update changelog             the changes the last check found
 #   omarkable-update channel [NAME]        show, or switch to NAME (checked against the repository)
@@ -218,7 +220,9 @@ fetch_channel() { # CHANNEL: fetch and check out its head; sets NEW_SHA, NEW_VER
     if [ "$REF_KIND" = branch ]; then refspec="+refs/heads/$ch:refs/omk/channel"; else refspec="+refs/tags/$ch:refs/omk/channel"; fi
     err=$(mktemp)
     rc=0
-    gr fetch -q --no-tags --filter=blob:none origin "$refspec" 2> "$err" || rc=$?
+    # --no-recurse-submodules: the tablet needs no submodule (upstream/omarchy, never initialized here);
+    # git's default recursion fails the fetch when a fetched commit moves one ("Could not access submodule").
+    gr fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$refspec" 2> "$err" || rc=$?
     if [ "$rc" != 0 ]; then NET_REASON=$(classify_git_error "$err"); sed 's/^/  git: /' "$err" | tail -n 3 >&2; rm -f "$err"; return 4; fi
     rm -f "$err"
     NEW_SHA=$(gr rev-parse --verify -q "refs/omk/channel^{commit}") || { log "the fetched channel has no commit"; return 1; }
@@ -250,7 +254,12 @@ write_changelog() { # FILE CHANNEL
         echo "No changes: the installed version is the head of $ch."
       elif gr merge-base --is-ancestor "$isha" "$NEW_SHA"; then
         n=$(gr rev-list --count --first-parent "$isha..$NEW_SHA")
-        echo "$n change(s) on $ch since $inst:"
+        if [ "${REL:-}" = same ] && [ "$UNCHANGED_SHA" = "$isha" ]; then
+          echo "No update: the $n change(s) on $ch since $inst change no file this tablet installs"
+          echo "(README, docs or tools only); omarkable $(ver_short "$inst") stays:"
+        else
+          echo "$n change(s) on $ch since $inst:"
+        fi
         gr log --first-parent --format='  %h %s' "$isha..$NEW_SHA" | head -n 200
       elif gr merge-base --is-ancestor "$NEW_SHA" "$isha"; then
         n=$(gr rev-list --count --first-parent "$NEW_SHA..$isha")
@@ -274,9 +283,24 @@ write_changelog() { # FILE CHANNEL
 #   aside   another line of development whose version number is not lower than the head's (a newer
 #           branch build that the channel does not have)
 # Only newer is offered as an update; a downgrade takes an explicit --channel (or --rollback).
+# A head that has the installed commit in its history is newer only when its release is newer (the
+# train or the build number) or a file the tablet installs differs: a commit that changes only
+# README.md, docs/, tools/ or NBASE (tools/publish-public.sh --docs-only keeps the build number) is
+# same, and UNCHANGED_SHA is that installed commit (else empty).
+UNCHANGED_SHA=""
+# The folders a tablet's tree is built from (device/omk-tree.sh: rootfs, apps, branding/dist,
+# bridge/dist, device, full) and TRAIN; README.md, docs/, tools/, host/ and NBASE are never installed.
+TABLET_PATHS="rootfs apps branding/dist bridge/dist device full TRAIN"
+tablet_files_same() { # OLD NEW: 0 when no file under TABLET_PATHS differs between the two commits
+  local out
+  # trees only (the cache has every tree, blobs on demand); any failure counts as a difference
+  # shellcheck disable=SC2086  # the path list, split on purpose
+  out=$(gr diff-tree -r --no-renames --name-only "$1" "$2" -- $TABLET_PATHS 2>/dev/null) || return 1
+  [ -z "$out" ]
+}
 channel_relation() { # INSTALLED
   local inst=$1 isha
-  REL=newer
+  REL=newer UNCHANGED_SHA=""
   [ "$NEW_VER" = "$inst" ] && { REL=same; return 0; }
   ver_ok "$inst" || return 0
   isha=$(ver_sha "$inst")
@@ -284,7 +308,15 @@ channel_relation() { # INSTALLED
     isha=$(gr rev-parse "$isha^{commit}")
     # the same commit with another version string (a -dirty build): the clean build is offered
     [ "$isha" = "$NEW_SHA" ] && return 0
-    gr merge-base --is-ancestor "$isha" "$NEW_SHA" 2>/dev/null && return 0
+    if gr merge-base --is-ancestor "$isha" "$NEW_SHA" 2>/dev/null; then
+      # (an installed -dirty build has files its commit does not: the head is offered)
+      case $inst in *-dirty) return 0 ;; esac
+      if ! ver_higher "$NEW_VER" "$inst" && [ "$(ver_num "$NEW_VER")" = "$(ver_num "$inst")" ] &&
+        tablet_files_same "$isha" "$NEW_SHA"; then
+        REL=same UNCHANGED_SHA=$isha
+      fi
+      return 0
+    fi
     gr merge-base --is-ancestor "$NEW_SHA" "$isha" 2>/dev/null && { REL=ahead; return 0; }
   fi
   ver_higher "$NEW_VER" "$inst" || REL=aside
@@ -553,8 +585,8 @@ cmd_check() { # [--quiet] [--auto]
     [ "$auto" = 1 ] && [ "$prev" != "$res" ] && history_add "automatic check: $res (channel $ch); checks again in a day"
     return 2
   fi
-  write_changelog "$UPD/changelog.txt" "$ch"
   channel_relation "$inst"
+  write_changelog "$UPD/changelog.txt" "$ch"
   if [ "$REL" = same ]; then
     kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_RESULT=current" "LAST_CHECK_CHANNEL=$ch" "AVAILABLE=" "AVAILABLE_SHA="
     [ "$quiet" = 1 ] || echo "up to date: omarkable $(ver_short "$inst") (channel $ch)"
@@ -604,9 +636,9 @@ cmd_apply() {
       *) die 1 "fetching channel $ch failed" ;;
     esac
     [ -f "$UPD/repo/device/omk-tree.sh" ] || die 3 "channel $ch predates the tablet's updater (no device/omk-tree.sh); install it from a computer"
+    channel_relation "$inst"
     write_changelog "$UPD/changelog.txt" "$ch"
     FROM_CHANGELOG=$UPD/changelog.txt
-    channel_relation "$inst"
     case $REL in same) res=current ;; newer) res=available ;; *) res=ahead ;; esac
     kv_set "$STATE" "LAST_CHECK=$(now_utc)" "LAST_CHECK_EPOCH=$(date +%s)" "LAST_CHECK_CHANNEL=$ch" "LAST_CHECK_RESULT=$res" \
       "AVAILABLE=$([ "$res" = available ] && echo "$NEW_VER")" "AVAILABLE_SHA=$([ "$res" = available ] && echo "$NEW_SHA")"
@@ -617,6 +649,15 @@ cmd_apply() {
       echo "Details:   $inst, $NEW_VER"
       explain_not_newer "$inst" "$ch"
       rm -rf "$UPD/incoming.d"
+      return 0
+    fi
+    # A head whose newer commits change no file this tablet installs (README, docs, tools): nothing to
+    # install, the version shown stays the installed one; --reinstall installs the head anyway.
+    if [ "$res" = current ] && [ "$NEW_VER" != "$inst" ] && [ "$reinstall" = 0 ]; then
+      echo "Installed: omarkable $(ver_short "$inst")"
+      echo "Channel:   omarkable $(ver_short "$NEW_VER") ($FROM_DESC)"
+      echo "Details:   $inst, $NEW_VER"
+      echo "Already up to date: the newer commits on $ch change no file this tablet installs (README, docs or tools)."
       return 0
     fi
   fi

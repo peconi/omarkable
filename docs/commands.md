@@ -463,11 +463,13 @@ omarkable-display: the tablet's display and power settings, live in the running 
                                   default), any = also any network connection to it (an SSH attempt,
                                   an app's server); kernels before omk7 always wake on any
   omarkable-display feature [list] | feature on|off NAME
-                                  developer switches (OMK_FEAT_<NAME> in session.conf; no line = off),
-                                  each turned on alone to be measured: direct-ink = the pen's own
+                                  the screen, pen and keyboard switches (OMK_FEAT_<NAME> in session.conf;
+                                  list: each one's state, its default and whether it was changed),
+                                  each turned on or off alone, also to be measured: direct-ink = the pen's own
                                   reports draw provisional ink in Xournal++'s page; slumber = suspend
-                                  on a still reading page (docs/slumber.md). New installs start with
-                                  draw-once, flash-on-view, direct-ink and the six osk-* on
+                                  on a still reading page (docs/slumber.md). With no line, draw-once,
+                                  flash-on-view, direct-ink and the six osk-* are on (only an off line
+                                  turns one off), slumber and color-ink-final off
   omarkable-display palm auto|on|next
                                   palm rejection: auto = touch pauses while the pen is near (libinput's
                                   own pen and touch arbitration), on = touch off (pen and keys only);
@@ -477,7 +479,12 @@ omarkable-display: the tablet's display and power settings, live in the running 
                                   "Sleeping" under it), the front light off, then suspend to RAM; wakes on
                                   the power key and on opening the folio (SECS: also on the RTC alarm after
                                   that many seconds, for tests) with the front light back at its level and
-                                  the lock screen up; left alone at the lock for 30 s it sleeps again
+                                  the lock screen up; left alone at the lock for 30 s it sleeps again.
+                                  The command answers after the wake (it waits up to SECS + 300 s,
+                                  at least 900 s). SECS during a dark wake: that wake ends and the
+                                  tablet sleeps again with the alarm (the answer comes after that wake;
+                                  the power key or the folio first: an error); while a sleep is on its
+                                  way: an error
   omarkable-display power-key     the power key: lock and sleep at once in full mode (a held tablet
                                   too), else the lock screen; nothing while the system goes down (a
                                   long press powers off)
@@ -884,7 +891,9 @@ omarkable root (the booted slot, or the light chroot through `omarkable update` 
   omarkable-update check [--quiet]       is there a newer version? exit 0 yes, 1 no, 2 the check failed
                                  (also `omarkable update check`). Only a newer build of the channel is
                                  offered: when the installed build is newer (a branch build), it says
-                                 so; going back takes `omarkable update --channel C` or --rollback
+                                 so; going back takes `omarkable update --channel C` or --rollback. A
+                                 head with the same build number whose commits change no file the
+                                 tablet installs (README, docs/, tools/: a docs-only publish) is no update
   omarkable-update status [--json]       installed version, channel, last check, rollback (no network)
   omarkable-update changelog             the changes the last check found
   omarkable-update channel [NAME]        show, or switch to NAME (checked against the repository)
@@ -1512,6 +1521,7 @@ These files ship with omarkable but are not commands to type: helpers, services 
 | `rootfs/bin/omarkable-firstrun-ui` | internal: the wizard's and lock screen's screens, started by omarkable-firstrun and omarkable-lock |
 | `rootfs/bin/omarkable-folio-patch` | root-only: the update's apply step and a pacman hook run it (Folio's temporary touch patch, docs/app-integration.md) |
 | `rootfs/bin/omarkable-gestures` | a daemon sway starts (pen and finger gestures; docs/pen.md lists them) |
+| `rootfs/bin/omarkable-launchboost` | root-only service: the launch boost (omarkable-launchboost.service), off by default; the grid, menus and the uwsm-app shim write to its FIFO |
 | `rootfs/bin/omarkable-menu-system` | internal: the system menu of the waybar fallback bar (Super+Escape there) |
 | `rootfs/bin/omarkable-reopen` | helper of the dev loop's and the updater's session restart (device/omk-apply.sh): brings KOReader back on the book it had open |
 | `rootfs/bin/omarkable-session-init` | runs once when the session starts |

@@ -1,0 +1,17 @@
+# sleepgap: what the IW612 and the folio's key light cost through a sleep (lane sleepgap2, 2026-12-31; claude
+# research SLEEPGAP.md). Saver (Bluetooth soft-blocked, as in the 89 mW sleep of 2026-12-30), light off, the
+# Marker off its charger (pen=off), the Type Folio attached, Wake on LAN On. Interleaved so temperature and gauge
+# drift cancel: as found, bt=up (Bluetooth unblocked and powered on for the sleep, so its core can sleep),
+# wakenet=off (Wake on LAN not armed for that sleep: both radio drivers out, stock's state), kblight=0 (the key
+# light 0), as found, bt=up. Reading: as-found minus bt-up = the Bluetooth core awake; bt-up minus wol-skip =
+# Wake on LAN with Bluetooth asleep; wol-skip = our floor plus the folio. docs/battery-tests.md, "Sleep gap",
+# is the runbook. About 4 h 20 min.
+# NAME PROFILE LIGHT WORKLOAD SETTLE MEASURE [options]; tools/bench/battery/plan.py says what each column means.
+
+idle-saver-off            saver  off  none   25    90 max=150
+sleep-asfound-1           saver  off  sleep   0  2400 pen=off                  expect_mw=90
+sleep-btup-1              saver  off  sleep   0  2400 pen=off bt=up            expect_mw=60
+sleep-wolskip-1           saver  off  sleep   0  2400 pen=off wakenet=off      expect_mw=30
+sleep-kblight0-1          saver  off  sleep   0  2400 pen=off kblight=0        expect_mw=88
+sleep-asfound-2           saver  off  sleep   0  2400 pen=off                  expect_mw=90
+sleep-btup-2              saver  off  sleep   0  2400 pen=off bt=up            expect_mw=60

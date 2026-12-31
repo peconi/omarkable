@@ -189,6 +189,20 @@ Runbook (an unplugged session of about 1 h 25 min; the tablet is not usable mean
 
 A third sleep worth one more night: plugged in at the start with power save on, unplugged mid-sleep (last night's other difference: the charger's detach is handled only at the wake).
 
+## Sleep gap (plan `sleepgap`)
+
+What it settles: where the 89 mW sleep goes (claude research SLEEPGAP.md). Six 40 min sleeps, interleaved so temperature and gauge drift cancel: as found, `bt=up` (Bluetooth unblocked and powered on for the sleep so the IW612's Bluetooth core can sleep), `wakenet=off` (Wake on LAN not armed for that sleep: both radio drivers out, stock's state), `kblight=0` (the folio's key light 0), as found, `bt=up`. Each option is a developer file the runner writes for its sleep and removes after it and in its restore (docs/development.md, "Key light off for a sleep and the sleep gap hooks"). Reading: as found minus `bt=up` = the Bluetooth core awake; `bt=up` minus `wakenet=off` = Wake on LAN with Bluetooth asleep; `wakenet=off` = our floor plus the folio (above about 40 mW the rest is outside the radios: the next arm is the folio detached); `kblight=0` needs a second pair for a step of a few mW (the gauge's offset, 0.78 mA, is about 6 mW).
+
+Runbook (an unplugged session of about 4 h 20 min; the tablet is not usable meanwhile):
+
+1. On the tablet, before: Saver (Bluetooth soft-blocked, as in the 89 mW sleep), Settings > Network > Wake on LAN: On, the Marker off its charger strip, the Type Folio attached with its key light as he uses it, the tablet unplugged and at least 50 % charged, no agent session open. The build must have lane sleepgap2 (`grep -c bt_sleep_up /usr/local/share/omarkable/bin/omarkable-settings-root` prints a number above 0).
+2. From the computer: `tools/bench/battery/run.sh --plan sleepgap --no-wait --wifi`. Note the run ID.
+3. Wait; the RTC wakes each sleep. Do not wake it by hand.
+4. `tools/bench/battery/run.sh --fetch ID` once `--status ID` says done.
+5. Each sleep's record has `bt`, `wakenet`, `kblight` and `bt_ps` (btnxpuart's `ps_state` lines from the kernel log during it: with `bt=up` the core's sleep should show there). The display log has, per sleep, `wake-net armed` or `wake-net not armed for this sleep ... says off`, `key light off (was N, bench file dev-kblight-sleep)` and the helper's answer with `"bt_sleep": {"want": "up", "done": "powered on", ...}`.
+6. Afterwards: `ls /run/omarkable/dev-*-sleep` lists nothing, `rfkill` shows Bluetooth as he had it, Wake on LAN still On, the key light at his level.
+7. Put the numbers into docs/hardware.md, section 7, and SLEEPGAP.md's table (replace the ESTIMATEs); `kblight-sleep-off` and a kernel fix for the closed controller (SLEEPGAP.md C1) go to the owner with them.
+
 ## Pitfalls
 
 - A run on the USB cable measures the charger, not the battery: every earlier figure taken that way (docs/hardware.md section 8) is the input power, not the draw.

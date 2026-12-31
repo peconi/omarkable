@@ -29,6 +29,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -gt 0 ] || { echo "uwsm-app (omarkable shim): no command" >&2; exit 2; }
+# Launch boost (omarkable-launchboost, off unless OMK_FEAT_LAUNCH_BOOST=on): the memory bus at full speed while
+# the app starts; a key binding's or a menu row's start is no input event. One write, never waits.
+lb=${OMK_LAUNCHBOOST_FIFO:-/run/omarkable/launchboost}
+[ -p "$lb" ] && [ -w "$lb" ] && { printf 'boost 3000\n' 1<>"$lb"; } 2>/dev/null
 case $1 in
   *.desktop|*.desktop:*)
     id=${1%%:*}   # gtk-launch has no desktop actions: the entry's main command

@@ -496,6 +496,14 @@ fi
           systemctl restart omarkable-slumber.service && log "restarted omarkable-slumber.service" || log "warning: could not start omarkable-slumber.service"
         fi
       fi
+      # The launch boost's service (omarkable-launchboost, root): started when it is not running, restarted when
+      # its code or unit changed (it does nothing while OMK_FEAT_LAUNCH_BOOST is off; a stop lets go of a hold).
+      if systemctl is-enabled -q omarkable-launchboost.service 2>/dev/null; then
+        if ! systemctl is-active -q omarkable-launchboost.service ||
+          grep -Eq '^(share/bin/omarkable-launchboost|full/overlay/etc/systemd/system/omarkable-launchboost\.service(\.d/.*)?)$' "$CHANGED"; then
+          systemctl restart omarkable-launchboost.service && log "restarted omarkable-launchboost.service" || log "warning: could not start omarkable-launchboost.service"
+        fi
+      fi
       # A newly enabled oneshot (the front light) runs now rather than at the next start.
       for u in $OMK_ENABLE_IN_FULL; do
         case $u in *.service) ;; *) continue ;; esac

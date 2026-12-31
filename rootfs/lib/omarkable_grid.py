@@ -9,6 +9,7 @@ more with the memory bus at its Low point on battery).
 import os
 import shutil
 import signal
+import stat
 import sys
 import time
 
@@ -879,6 +880,26 @@ def light_off(fl=None):
         return False
 
 
+LAUNCH_BOOST = os.environ.get("OMK_LAUNCHBOOST_FIFO", "/run/omarkable/launchboost")
+
+
+def launch_boost(ms):
+    """The memory bus at full speed for ms while something opens (rootfs/bin/omarkable-launchboost, off unless
+    the launch-boost switch is on; the client's twin in rootfs/bin/omarkable-grid): one non-blocking write to the
+    root service's FIFO, nothing when it is not there."""
+    try:
+        fd = os.open(LAUNCH_BOOST, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        if stat.S_ISFIFO(os.fstat(fd).st_mode):
+            os.write(fd, b"boost %d\n" % ms)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def spawn(argv):
     """Start a program detached from the grid (it stays in the session)."""
     subprocess.Popen(argv, cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1545,9 +1566,11 @@ class Grid:
     def launch(self, a):
         argv = a.command()
         if argv == ["@settings"]:
+            launch_boost(2500)
             self.show("settings")
             return
         if argv:
+            launch_boost(3000)
             spawn(argv)
         self.quit()
 

@@ -19,20 +19,25 @@
 # OMK_REAL_OMARCHY_SHELL (default /usr/bin/omarchy-shell) names upstream's (tests).
 real=${OMK_REAL_OMARCHY_SHELL:-/usr/bin/omarchy-shell}
 marker=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarkable-locked
-if [[ -f $marker ]]; then
+quiet=0
+args=("$@")
+if [[ ${args[0]:-} == -q ]]; then quiet=1; args=("${args[@]:1}"); fi
+target=${args[0]:-} method=${args[1]:-}
+[[ $target == shell && $method == call ]] && method=${args[3]:-}
+opens=0
+case $method in summon* | open* | show* | launch* | toggle | togglePanel*) opens=1 ;; esac
+if (( opens )) && [[ -f $marker ]]; then
   pid=""
   read -r pid < "$marker" 2>/dev/null
   if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    quiet=0
-    args=("$@")
-    if [[ ${args[0]:-} == -q ]]; then quiet=1; args=("${args[@]:1}"); fi
-    target=${args[0]:-} method=${args[1]:-}
-    [[ $target == shell && $method == call ]] && method=${args[3]:-}
-    case $method in
-      summon* | open* | show* | launch* | toggle | togglePanel*)
-        (( quiet )) || echo "omarchy-shell: the screen is locked; not opening ${args[*]:0:2}" >&2
-        exit $(( quiet ? 0 : 1 )) ;;
-    esac
+    (( quiet )) || echo "omarchy-shell: the screen is locked; not opening ${args[*]:0:2}" >&2
+    exit $(( quiet ? 0 : 1 ))
   fi
+fi
+# Launch boost (omarkable-launchboost, off unless OMK_FEAT_LAUNCH_BOOST=on): the memory bus at full speed while
+# a menu or panel opens (a key binding's or a script's call is no input event). One write, never waits.
+if (( opens )); then
+  lb=${OMK_LAUNCHBOOST_FIFO:-/run/omarkable/launchboost}
+  [ -p "$lb" ] && [ -w "$lb" ] && { printf 'boost 1500\n' 1<>"$lb"; } 2>/dev/null
 fi
 exec "$real" "$@"

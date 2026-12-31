@@ -111,7 +111,8 @@ The power key, closing the folio and `omarkable sleep` always put the tablet to 
 
 ### Slumber (off by default)
 
-A feature switch, not a Settings row yet: `omarkable-display feature on slumber` (and `off`). With it on, the
+Still being measured, so it is off and not in Settings yet; to try it, `omarkable-display feature on slumber`
+([Change it from the command line](#change-it-from-the-command-line)). With it on, the
 tablet suspends between page turns the way the reMarkable OS does, but only while you read: KOReader or a
 document viewer in front (or the lock screen), on battery, in Saver or Balanced (never Performance), after 30 s
 (Saver) or 60 s (Balanced) with no input and no screen change. Anything else that matters keeps it awake: a
@@ -140,48 +141,63 @@ The tablet's graphics chip is switched off in the reMarkable OS. omarkable's own
 
 The numbers: [hardware notes, section 2.3](../hardware.md#23-can-we-use-the-graphics-hardware).
 
-## Developer switches
+## How the screen draws
 
-Changes to how the screen, the pen and the on-screen keyboard behave sit behind switches of their own,
-never shown in Settings. Each one is turned on alone and measured against the baseline (the battery
-bench in `tools/bench/battery` records every switch in each run's metadata), so a problem points at one
-switch. Each is a line `OMK_FEAT_<NAME>=on|off` in `state/session.conf`; a switch with no line is off.
+omarkable draws its screens the way the reMarkable OS draws its own, on every tablet: a new install and a tablet
+updated from an earlier version work the same way. Nothing to turn on, and nothing in Settings for it.
 
-New installs start with these on, because each one made the tablet better when it was measured alone:
-`DRAW_ONCE` (reading took about half the power, 2.53 W down to 1.29 W, and the app grid settles in
-3.7 s instead of 9 s), `FLASH_ON_VIEW`, `DIRECT_INK` (ink appears under the pen in about 0.4 ms instead
-of 75 ms) and the six keyboard switches (`OSK_DARK`, `OSK_COMPACT`, `OSK_LAYOUT`, `OSK_SHORTCUTS`,
-`OSK_LONGPRESS`, `OSK_OVERLAY`, see [the on-screen keyboard](pen-and-touch.md#on-screen-keyboard)).
-`COLOR_INK_FINAL` and `SLUMBER` stay off. An install from an earlier version keeps the settings it has,
-so these stay off there until you turn them on. To get what new installs have, run this in a terminal:
+- Menus, windows, dialogs and page turns are drawn once, in their final gray or color, instead of a fast black
+  and white pass first and a gray or color pass a few seconds later. The fast pass stays while you type, scroll
+  or write (while the pen writes, a finger is down or the same spot keeps changing), and for 0.3 s after that.
+  A page turned by a key (Page Up or Down, the arrows, space, Home or End) is drawn once too; a key that types
+  or moves the cursor keeps the fast pass. Measured on a tablet: reading took about half the power (2.53 W
+  down to 1.29 W), and the app grid settles in 3.7 s instead of 9 s.
+- The full refresh (the flash that clears ghosting) comes about 0.6 s after a change you made: a window opened
+  or closed, a workspace switch, the unlock. At most one every 3 s, never under a finger or the pen, and never
+  at a quiet moment while you read.
+- In Xournal++ the line appears under the pen tip at once (in about 0.4 ms instead of 75 ms), drawn from the
+  pen's own reports inside the page; the app's own drawing replaces it a moment later.
+- The on-screen keyboard looks and works like the reMarkable's own ([the on-screen keyboard](pen-and-touch.md#on-screen-keyboard)).
+
+Each of these can be turned off, or back on, from the command line ([below](#change-it-from-the-command-line)).
+
+## Change it from the command line
+
+omarkable ships with the settings that measured best, and Settings holds the choices most people want. The
+screen, pen and keyboard behaviors can each be changed in a terminal, if you want to compare or one does not
+suit you:
 
 ```
-for f in draw-once flash-on-view direct-ink osk-dark osk-compact osk-layout osk-shortcuts osk-longpress osk-overlay; do omarkable-display feature on $f; done
+omarkable-display feature list               each one: on or off now, its default, and whether you changed it
+omarkable-display feature off draw-once      off now and at every session start
+omarkable-display feature on draw-once       on again
 ```
 
-On an updated tablet `osk-layout`, `osk-shortcuts`, `osk-longpress` and `osk-overlay` work too: the update
-installs the keyboard program they need ([the on-screen keyboard](pen-and-touch.md#on-screen-keyboard)).
+On by default:
 
-Each one can be changed at run time from a terminal:
-
-```
-omarkable-display feature list                  every switch, on or off, and what it does
-omarkable-display feature on DRAW_ONCE          on now and at every session start
-omarkable-display feature off DRAW_ONCE
-```
-
-| Switch | What it changes |
+| Name | What it does |
 | --- | --- |
-| `OMK_FEAT_DRAW_ONCE` | One-off changes (a menu, a new window, a dialog, a page turned by a tap, a status row) are drawn once in their final gray or color mode, the way the reMarkable OS draws its own screens, instead of a fast black-and-white pass first and a gray or color pass a few seconds later. The fast pass stays while you type, scroll or write: while the pen writes, a finger is down, or the same spot keeps changing (an animation, terminal output, typing), and for 0.3 s after that. A page turned by a key (Page Up or Down, the arrows, space, Home or End) is a one-off too, like a page turned by a tap; a key that types or moves the cursor keeps the fast pass. |
-| `OMK_FEAT_FLASH_ON_VIEW` | The full refresh (the flash that clears ghosting) comes about 0.6 s after a view change you caused: a window opened or closed, a workspace switch, the unlock, within 3 s of a tap, the pen or a key. At most one every 3 s, never under a finger or the pen, and skipped when the new view keeps changing. The automatic full refresh at a quiet moment (after enough partial updates) is off while this is on, so the screen never flashes while you read. It uses the display engine's own ghost removal where the engine has it. |
-| `OMK_FEAT_COLOR_INK_FINAL` | Pen strokes in color (in a color app, or where the screen shows color) are drawn in their color at once with the engine's color-ink pen path, instead of black first and their color 1 to 3 s after the pen lifts. Xournal++ redraws each stroke right after the pen lifts; that redraw counts as the same ink, so no color pass follows the lift. |
-| `OMK_FEAT_DIRECT_INK` | In Xournal++ the line appears under the pen tip at once, drawn from the pen's own reports inside the page, and the app's own drawing replaces it a moment later. |
-| `OMK_FEAT_OSK_DARK`, `OMK_FEAT_OSK_COMPACT`, `OMK_FEAT_OSK_LAYOUT`, `OMK_FEAT_OSK_SHORTCUTS`, `OMK_FEAT_OSK_LONGPRESS`, `OMK_FEAT_OSK_OVERLAY` | The on-screen keyboard as on the reMarkable: black keys with white letters, a fixed height, omarkable's layout with a row of shortcuts, a long press for accents, and the keyboard over the page of a reading or writing app ([Pen and touch](pen-and-touch.md#on-screen-keyboard)). |
-| `OMK_FEAT_SLUMBER` | Slumber: the tablet suspends between page turns while you read (KOReader or a document viewer in front, or the lock screen), on battery, in Saver or Balanced, after 30 s (Saver) or 60 s (Balanced) with no input and no screen change; Wi-Fi stays connected and anything in use keeps it awake ([Slumber](../slumber.md), and Sleep above). Read by its own root service, `omarkable-slumber.service`. |
+| `draw-once` | Menus, windows, dialogs and page turns are drawn once, in their final gray or color. |
+| `flash-on-view` | The flash that clears ghosting comes right after a change you made, never while you read. |
+| `direct-ink` | In Xournal++ the line appears under the pen tip at once. |
+| `osk-dark` | The on-screen keyboard is black with white letters, like the reMarkable's. |
+| `osk-compact` | The keyboard has the same height at every Interface size. |
+| `osk-layout` | omarkable's keyboard layout: Super next to Space and a row of shortcut keys. |
+| `osk-shortcuts` | The shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all) act in each app, and the Hide key replaces the round X. |
+| `osk-longpress` | Hold a letter to see its accents; hold Shift for Caps Lock. |
+| `osk-overlay` | In KOReader, Xournal++ and the viewer the keyboard lies over the page instead of making the window smaller. |
 
-Without a running session, `feature on` and `feature off` only save the choice; the next session starts
-with it. One-off changes still wait for the screen to be quiet (about 50 ms) first, so a window that draws in
-steps appears once.
+Optional experiments, off by default:
+
+| Name | What it does |
+| --- | --- |
+| `slumber` | The tablet suspends between page turns while you read ([Slumber](#slumber-off-by-default)). |
+| `color-ink-final` | Pen strokes in color are drawn in their color at once instead of black first. |
+| `launch-boost` | On battery, apps, the app grid, menus and Settings open faster: the memory runs at full speed for 1.5 to 3 seconds while they open. Off until it is measured on battery. |
+| `kblight-sleep-off` | The Type Folio's key light switches off for each sleep and comes back when you wake the tablet. Off until it is measured on battery. |
+
+A change works at once (a keyboard change restarts the keyboard); without a running session it is saved for
+the next one. What you change stays as you set it, through updates too; the others follow omarkable's defaults.
 
 ## Front light
 

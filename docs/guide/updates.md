@@ -12,14 +12,14 @@ How to keep omarkable current. On the tablet, an update pushed from a computer o
 ## From the tablet
 
 1. Open the Omarchy menu (the omarkable mark at the top left of the bar), then **Update** > **omarkable** (second row, with the omarkable mark, right below Omarchy's own row with Omarchy's logo). Settings > Update > **Update now** opens the same menu.
-2. Tap **Check for updates**. Expected: "update available: vOLD -> vNEW" or "up to date".
+2. Tap **Check for updates**. Expected: "update available: vOLD -> vNEW" or "up to date". Changes to the README and the guides alone (published between releases) are not updates: the check says "up to date" and the version stays.
 3. Tap **Changelog** to read what changed, then **Update now to vNEW**. Type your PIN if you set one. Expected: "Updated to vNEW". If the desktop needs a restart, it restarts by itself (full mode). The restart closes open windows; KOReader comes back by itself on the book it had open (at its saved page), or at its library when no book was open.
 
 From a terminal, the same: `omarkable update` (add `--yes` to skip the question).
 
 If the tablet cannot reach the repository (no internet, or GitHub asks for a login), the check says so: update from a computer instead (below).
 
-An update also installs the on-screen keyboard's program, a ready-made build of wvkbd, when the tablet does not have it yet: it is downloaded from omarkable's releases and checked against the sha256 the update carries, and nothing is compiled on the tablet. An updated tablet keeps the keyboard and screen settings it had; [Developer switches](display-and-power.md#developer-switches) turns on the new keyboard and the smoother screen that new installs have.
+An update also installs the on-screen keyboard's program, a ready-made build of wvkbd, when the tablet does not have it yet: it is downloaded from omarkable's releases and checked against the sha256 the update carries, and nothing is compiled on the tablet. An updated tablet gets the new keyboard, the smoother screen and direct ink in Xournal++ just as a new install has them ([How the screen draws](display-and-power.md#how-the-screen-draws)); nothing to turn on.
 
 ## Settings > Update
 

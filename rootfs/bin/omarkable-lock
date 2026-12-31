@@ -34,6 +34,9 @@ run=${XDG_RUNTIME_DIR:-/tmp}
 guard=$run/omarkable-locked
 dndmark=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/lock-dnd
 watch_every=${OMK_LOCK_WATCH_SECS:-2}
+uid=$(id -u)   # once: cover_off ran it twice more before the window
+# rm -f only for what is there: a fork for a file that is not there cost the lock screen too
+rmf() { for f; do { [ -e "$f" ] || [ -L "$f" ]; } && rm -f "$f"; done; return 0; }
 # Never the caller's folder: started from a folder the session user cannot enter (an agent's relock
 # from /root over ssh), foot could not start the screen there and the lock looped with nothing on the
 # screen. The lock works from the user's home, whoever starts it.
@@ -44,7 +47,7 @@ cd "${HOME:-/}" 2>/dev/null || cd /
 # starting the UI's Python for it: that cost about 1.5 s of the lock screen at every start (the UI's
 # status took 3.5 s while the session's programs start, tablet 2026-12-29). No answer: locked.
 helper=$bin/omarkable-firstrun-root
-if [ "$(id -u)" = 0 ]; then st=$("$helper" status 2>/dev/null)
+if [ "$uid" = 0 ]; then st=$("$helper" status 2>/dev/null)
 else
   st=$(sudo -n ${OMK_STATE_DIR:+"OMK_STATE_DIR=$OMK_STATE_DIR"} \
     ${OMK_FIRSTRUN_SYSTEM:+"OMK_FIRSTRUN_SYSTEM=$OMK_FIRSTRUN_SYSTEM"} "$helper" status 2>/dev/null)
@@ -81,9 +84,10 @@ fi
 # Omarchy Shell only while it runs: without it nothing of it is open, and upstream's omarchy-shell then
 # falls back to `qs ipc`, about 0.6 s per call while the session starts (twice before the lock screen
 # showed, tablet 2026-12-29).
+shell_up() { pgrep -u "$uid" -x 'quickshell|qs' >/dev/null 2>&1; }
 cover_off() {
-  pgrep -u "$(id -u)" -x 'quickshell|qs' >/dev/null 2>&1 && omarchy-shell -q shell hideAll >/dev/null 2>&1 9>&-
-  pkill -x fuzzel 2>/dev/null; pkill -x wmenu 2>/dev/null
+  shell_up && omarchy-shell -q shell hideAll >/dev/null 2>&1 9>&-
+  pkill -x 'fuzzel|wmenu' 2>/dev/null
   return 0
 }
 # The on-screen keyboard (wvkbd, a layer surface sway draws over the lock window) away while a PIN is asked:
@@ -138,13 +142,14 @@ termed=0
 gone() { termed=1; swaymsg -t get_version >/dev/null 2>&1 || exit 0; }
 trap 'gone' INT TERM HUP
 
-rm -f "$run/omarkable-lock-drawn"   # this lock's first frame is still to come (omarkable-bar waits for it)
+rmf "$run/omarkable-lock-drawn"   # this lock's first frame is still to come (omarkable-bar waits for it)
 echo "$$" > "$guard"
 osk_off keep
 # Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
 # live lock; this covers a lock that comes up before the daemon).
 swaymsg -q input type:touch events enabled 2>/dev/null || true
-cover_off
+# What is open over the screen is closed right before each window (the loop below): once before the first
+# window, not twice (tablet 2026-12-29: each fork about 0.1 s while the session's programs start).
 # The watcher: Do Not Disturb once the shell answers (at the session's start the lock comes up before
 # Omarchy Shell does), then every few seconds whatever took the keyboard is closed.
 (
@@ -155,14 +160,16 @@ cover_off
       # The lock died without the PIN (its guard still names it): close its orphaned window and
       # start the lock again, never the unlocked desktop.
       if [ "$(cat "$guard" 2>/dev/null)" = "$$" ]; then
-        pkill -u "$(id -u)" -f -- '-a omarkable-lock -T omarkable locked' 2>/dev/null
+        pkill -u "$uid" -f -- '-a omarkable-lock -T omarkable locked' 2>/dev/null
         exec "$self"
       fi
       exit 0
     fi
     if [ "$dnd" = 0 ]; then
       if [ -e "$dndmark" ]; then dnd=1
-      else
+      # Only once Omarchy Shell runs (at the session's start it comes after the lock's first frame): without
+      # it upstream's omarchy-shell falls back to `qs ipc`, about 0.6 s per call beside the lock's first frame
+      elif shell_up; then
         # without -q: upstream's -q drops the reply, and isDnd's answer is the reply
         case $(omarchy-shell notifications isDnd 2>/dev/null) in
           off) mkdir -p "${dndmark%/*}" && : > "$dndmark" &&
@@ -200,7 +207,7 @@ swaymsg -q mode omarkable-locked 2>/dev/null ||
 result=$run/omarkable-lock.result.$$
 tries=0
 while :; do
-  rm -f "$result"
+  rmf "$result"
   cover_off
   OMK_LOCK_STATUS=$st OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
     -T "omarkable locked" -- "$ui" lock 9>&-

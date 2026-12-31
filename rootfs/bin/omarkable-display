@@ -57,11 +57,13 @@
                                   default), any = also any network connection to it (an SSH attempt,
                                   an app's server); kernels before omk7 always wake on any
   omarkable-display feature [list] | feature on|off NAME
-                                  developer switches (OMK_FEAT_<NAME> in session.conf; no line = off),
-                                  each turned on alone to be measured: direct-ink = the pen's own
+                                  the screen, pen and keyboard switches (OMK_FEAT_<NAME> in session.conf;
+                                  list: each one's state, its default and whether it was changed),
+                                  each turned on or off alone, also to be measured: direct-ink = the pen's own
                                   reports draw provisional ink in Xournal++'s page; slumber = suspend
-                                  on a still reading page (docs/slumber.md). New installs start with
-                                  draw-once, flash-on-view, direct-ink and the six osk-* on
+                                  on a still reading page (docs/slumber.md). With no line, draw-once,
+                                  flash-on-view, direct-ink and the six osk-* are on (only an off line
+                                  turns one off), slumber and color-ink-final off
   omarkable-display palm auto|on|next
                                   palm rejection: auto = touch pauses while the pen is near (libinput's
                                   own pen and touch arbitration), on = touch off (pen and keys only);
@@ -71,7 +73,12 @@
                                   "Sleeping" under it), the front light off, then suspend to RAM; wakes on
                                   the power key and on opening the folio (SECS: also on the RTC alarm after
                                   that many seconds, for tests) with the front light back at its level and
-                                  the lock screen up; left alone at the lock for 30 s it sleeps again
+                                  the lock screen up; left alone at the lock for 30 s it sleeps again.
+                                  The command answers after the wake (it waits up to SECS + 300 s,
+                                  at least 900 s). SECS during a dark wake: that wake ends and the
+                                  tablet sleeps again with the alarm (the answer comes after that wake;
+                                  the power key or the folio first: an error); while a sleep is on its
+                                  way: an error
   omarkable-display power-key     the power key: lock and sleep at once in full mode (a held tablet
                                   too), else the lock screen; nothing while the system goes down (a
                                   long press powers off)
@@ -137,6 +144,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import struct
 import shutil
 import subprocess
@@ -504,6 +512,99 @@ def wake_light(before, woke, run=None):
     return light_default() if woke else 0
 
 
+# The sleep gap bench's developer hooks (lane sleepgap2; claude research SLEEPGAP.md; tools/bench/battery
+# wakenet=, kblight=): root-owned files on the /run tmpfs, read at each sleep only when they exist (without them
+# each sleep is today's). dev-wakenet-sleep "off": this sleep does not arm Wake on LAN (the setting stays On; the
+# root helper then unloads both radio drivers, stock's deep sleep), so a sleep pair gives the IW612's whole cost.
+# dev-kblight-sleep "0": the Type Folio's key light 0 for this sleep, as the switch kblight-sleep-off does for
+# every sleep. Not for daily use; the root helper reads dev-bt-sleep.
+DEV_HOOK_DIR = os.environ.get("OMK_DEV_HOOK_DIR", "/run/omarkable")
+DEV_HOOK_UIDS = (0,)   # who may own a hook file: root only
+DEV_WAKENET_SLEEP = "dev-wakenet-sleep"
+DEV_KBLIGHT_SLEEP = "dev-kblight-sleep"
+
+
+def dev_hook(name, words):
+    """The word of the developer hook file NAME in DEV_HOOK_DIR: one of WORDS, from a regular file owned by
+    root; else None."""
+    path = os.path.join(DEV_HOOK_DIR, name)
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in DEV_HOOK_UIDS:
+            return None
+        with open(path) as f:
+            v = f.read(64).strip()
+    except OSError:
+        return None
+    return v if v in words else None
+
+
+# The Type Folio's key light across a sleep (rm_keyboard_backlight, 0 to 255; the session user may write it,
+# 70-omarkable-backlight.rules): the kernel never switches it off for a suspend (its backlight ops have no
+# suspend hook). With kblight-sleep-off on (or the bench's dev-kblight-sleep 0) a sleep keeps its level in RUN
+# (a daemon stopped during the sleep leaves it there for the next one) and writes 0; the wake that ends the
+# sleep puts that level back; a dark wake keeps it 0.
+KBLIGHT = os.environ.get("OMK_KBLIGHT_DEV", "/sys/class/backlight/rm_keyboard_backlight")
+KBLIGHT_SAVED = "omarkable-kblight-sleep"
+
+
+def kblight_write(value):
+    try:
+        with open(os.path.join(KBLIGHT, "brightness"), "w") as f:
+            f.write("%d\n" % value)
+        return True
+    except OSError as e:
+        log("key light %d: %s" % (value, e))
+        return False
+
+
+def kblight_sleep_reason(conf):
+    if feature_on(conf, FEATURES["kblight-sleep-off"][0]):
+        return "switch kblight-sleep-off"
+    if dev_hook(DEV_KBLIGHT_SLEEP, ("product", "0")) == "0":
+        return "bench file " + DEV_KBLIGHT_SLEEP
+    return ""
+
+
+def kblight_sleep_off(conf, run=None):
+    """At the start of a sleep, with the front light: the key light 0 when kblight_sleep_reason says so. Returns
+    the log's words, or None (nothing done: today's sleep)."""
+    why = kblight_sleep_reason(conf)
+    if not why:
+        return None
+    level = light_level(KBLIGHT)
+    if level is None:
+        return "key light: none to switch off (%s)" % why
+    path = os.path.join(run or RUN, KBLIGHT_SAVED)
+    kept = (read_text(path) or "").strip()
+    if not kept.isdigit():   # an earlier sleep's level (its daemon stopped before the wake) wins over this 0
+        kept = str(level)
+        try:
+            with open(path + ".new", "w") as f:
+                f.write(kept + "\n")
+            os.replace(path + ".new", path)
+        except OSError as e:
+            return "key light: level %d not kept, left on: %s" % (level, e)
+    if level and not kblight_write(0):
+        return "key light: could not switch it off (was %s, %s)" % (kept, why)
+    return "key light off (was %s, %s)" % (kept, why)
+
+
+def kblight_wake(run=None):
+    """At the end of the sleep: the level kblight_sleep_off kept, back. None when it kept none (nothing written)."""
+    path = os.path.join(run or RUN, KBLIGHT_SAVED)
+    kept = (read_text(path) or "").strip()
+    if not kept.isdigit():
+        return None
+    if light_level(KBLIGHT) not in (None, int(kept)):
+        kblight_write(int(kept))
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return int(kept)
+
+
 # swayidle: exactly one at a time, the daemon's own (the auto-sleep one, or the lock screen's 30 s one in its
 # place after a wake). A daemon that died (sway closed its IPC socket at a reload) left its swayidle running,
 # and the next daemon added one: three ran at once on the owner's tablet.
@@ -695,12 +796,15 @@ def screen_windows(tree, ws_name, names, all_apps=False):
 
 
 # Developer switches (owner's ruling 2026-12-30): a feature that changes what the panel or the pen does is
-# built behind its own switch, OMK_FEAT_<NAME>=on|off in state/session.conf, off when the line is missing, so
-# each one can be turned on alone and measured against the battery and latency baseline (a breakage then
-# points at one switch). New installs start with the measured ones on (owner 2026-12-31: draw-once,
-# flash-on-view, direct-ink and the six osk-*; the installers' new session.conf, install-light.sh and
-# install-full.sh new_session_conf); an existing session.conf is never rewritten. `omarkable-display feature list | feature on NAME | feature off NAME`; NAME as listed, or its
-# key. Not a Settings choice: developers and the parent's measurement runs flip them.
+# built behind its own switch, OMK_FEAT_<NAME>=on|off in state/session.conf, so each one can be turned on or
+# off alone and measured against the battery and latency baseline (a breakage then points at one switch).
+# The measured ones are on by default (DEFAULT_ON: owner 2026-12-31, defaultson): with no line they are on,
+# so an updated tablet gets them with the update just as a new install does (whose session.conf has no line
+# either), and only an explicit off line keeps one off; the others are off unless a line says on.
+# `omarkable-display feature list | feature on NAME | feature off NAME`; NAME as listed, or its key. Not a
+# Settings choice: developers and the parent's measurement runs flip them, off is the kill switch, and users
+# may change a default from a terminal too (owner 2026-12-31: a tinkerer's project; the user guide's "Change it
+# from the command line").
 FEATURES = {
     "direct-ink": ("OMK_FEAT_DIRECT_INK",
                    "provisional ink from the pen's own reports in Xournal++'s page (bridge direct ink)"),
@@ -716,6 +820,16 @@ FEATURES = {
     "slumber": ("OMK_FEAT_SLUMBER",
                 "suspend on a still reading page (KOReader, document viewers, the lock), on battery, Saver or "
                 "Balanced, Wi-Fi kept; anything in use keeps it awake (docs/slumber.md)"),
+    # read by its own root service (omarkable-launchboost.service reads session.conf at every request), not the
+    # bridge; off until the battery measurement (docs/development.md, Launch boost)
+    "launch-boost": ("OMK_FEAT_LAUNCH_BOOST",
+                     "the memory bus held at full speed for 1.5 to 3 s while an app, the app grid, a menu or Settings "
+                     "opens (on battery it otherwise idles about 17 times slower until the panel draws)"),
+    # read by this daemon at each sleep (kblight_sleep_off); off until the sleep gap bench measures it
+    # (tools/bench/battery/plans/sleepgap.plan, docs/development.md, Key light off for a sleep)
+    "kblight-sleep-off": ("OMK_FEAT_KBLIGHT_SLEEP_OFF",
+                          "the Type Folio's key light off for each sleep and back at the wake (the kernel leaves "
+                          "it lit through a sleep)"),
     # read by omarkable-osk at each keyboard start; a change restarts the keyboard (Daemon.osk_restart).
     # docs/development.md, Developer switches.
     "osk-dark": ("OMK_FEAT_OSK_DARK",
@@ -743,11 +857,18 @@ FEATURES = {
 # Interface size too (compact heights and the dark font are computed from OMK_SCALE).
 OSK_FEATURES = tuple(FEATURES[n][0] for n in ("osk-dark", "osk-compact", "osk-layout", "osk-shortcuts",
                                                 "osk-longpress", "osk-overlay"))
+# On while session.conf has no line for them (only `OMK_FEAT_<NAME>=off` turns one off): every reader takes
+# this default through feature_on (the status, `feature list`, the bridge's lines at every bridge start, direct
+# ink); omarkable-osk has the same rule for the six osk-* (test-display.py NewInstallSwitches checks both).
+DEFAULT_ON = frozenset(FEATURES[n][0] for n in ("draw-once", "flash-on-view", "direct-ink", "osk-dark",
+                                                "osk-compact", "osk-layout", "osk-shortcuts", "osk-longpress",
+                                                "osk-overlay"))
 # how long a keyboard restart waits for the root helper to write the switch it follows
 OSK_SAVE_WAIT_S = 5
 OSK_SCALED = ("OMK_FEAT_OSK_DARK", "OMK_FEAT_OSK_COMPACT")
 # The switches the panel bridge takes as `feature NAME on|off` (bridge/src/feat.h): sent at every bridge start
-# (a new bridge starts with them off) and when one changes.
+# (a new bridge starts with them off; it reads no session.conf, so these lines carry the default) and when one
+# changes.
 BRIDGE_FEATURES = ("draw-once", "flash-on-view", "color-ink-final")
 
 
@@ -766,12 +887,21 @@ def feature_key(name):
 
 
 def feature_on(conf, key):
-    return (conf or {}).get(key) == "on"
+    """Is the switch key on: a DEFAULT_ON one unless its line says off, any other only when its line says on."""
+    v = (conf or {}).get(key)
+    return v != "off" if key in DEFAULT_ON else v == "on"
 
 
 def feature_lines(conf):
-    return ["%-12s %-3s  %s  %s" % (short, "on" if feature_on(conf, key) else "off", key, desc)
-            for short, (key, desc) in FEATURES.items()]
+    """`feature list`: each switch, on or off now, its key, its default and whether that was changed (a line
+    equal to the default is no change), and what it does (owner 2026-12-31: users may change them too)."""
+    out = []
+    for short, (key, desc) in FEATURES.items():
+        now = "on" if feature_on(conf, key) else "off"
+        dflt = "on" if key in DEFAULT_ON else "off"
+        out.append("%-15s %-3s  %-24s  %-22s  %s" % (short, now, key, "(default %s%s)" % (
+            dflt, ", changed" if now != dflt else ""), desc))
+    return out
 
 
 # Direct ink (OMK_FEAT_DIRECT_INK): the bridge draws the pen's own reports as provisional ink only inside
@@ -1376,11 +1506,20 @@ def ask_or_save(argv):
         return subprocess.run(ROOT_HELPER + ["set"] + [x for k, v in kv.items() for x in (k, v)]).returncode
 
 
+LONG_WAIT = 900          # s the client waits for a sleep's answer (it comes after the wake)
+TEST_SLEEP_MARGIN = 300  # s on top of `sleep SECS`: the panel wait before the suspend, the resume, the lock
+
+
 def client_timeout(argv):
     """Seconds the client waits for the daemon's answer: a sleep answers after the wake. The power key's
     8 s ran out mid-sleep, and sway's `|| omarkable-lock` fallback then started the lock while the
-    tablet was going to sleep."""
-    return 900 if argv[:1] and argv[0] in LONG_COMMANDS else 8
+    tablet was going to sleep. A test sleep (`sleep SECS`) answers after its RTC wake, so the client
+    waits SECS plus a margin (never less than LONG_WAIT): a flat 900 s ran out before `sleep 900` woke."""
+    if not (argv[:1] and argv[0] in LONG_COMMANDS):
+        return 8
+    if argv[0] == "sleep" and len(argv) > 1 and argv[1].isdigit():
+        return max(LONG_WAIT, int(argv[1]) + TEST_SLEEP_MARGIN)
+    return LONG_WAIT
 
 
 def client(argv):
@@ -2099,6 +2238,7 @@ class Daemon:
         self.sleeping = True
         self.lock_idle_stop()
         light, stopping = None, False
+        outcome = "the sleep did not finish"   # what a client kept for the wake (answer_wake_clients) hears
         try:
             sleep_mark("sleep")
             if resume:
@@ -2119,6 +2259,9 @@ class Daemon:
                     light_write(0)
                 log("sleep: lock %s, front light %s" % (locked, "off (was %d)" % light if light else
                                                          "already off (your level %s)" % light_user()))
+                kb = kblight_sleep_off(self.conf)
+                if kb:
+                    log("sleep: " + kb)
                 self.sleep_page_full_refresh(mark)
             dark = charges = 0
             low = owner_wake = False
@@ -2135,6 +2278,8 @@ class Daemon:
                     why, ": the normal wake" if owner_wake else ": sleeping again"))
                 if not owner_wake:
                     self.dark_page(())
+                    wake_after = self.dark_test_sleep()
+                    owner = owner or wake_after is not None
             while not owner_wake:
                 t0 = time.time()
                 extra = ["--wake-after", str(wake_after)] if wake_after else []
@@ -2170,7 +2315,8 @@ class Daemon:
                         log("charge wake %d: the owner woke it: the normal wake" % charges)
                         break
                     log("charge wake %d: %s: sleeping again" % (charges, why))
-                    wake_after = None
+                    wake_after = self.dark_test_sleep()
+                    owner = owner or wake_after is not None   # a test sleep is the agent's: no app's lock stops it
                     continue
                 if not (wake_net.startswith("armed") and network_wake(woke)):
                     break
@@ -2188,7 +2334,8 @@ class Daemon:
                     break
                 log("dark wake %d: %s: sleeping again" % (dark, why))
                 self.dark_page(())
-                wake_after = None
+                wake_after = self.dark_test_sleep()
+                owner = owner or wake_after is not None   # a test sleep is the agent's: no app's lock stops it
             self.dark = False
             self.woke_at = time.monotonic()
             # The owner woke it (the power key, the folio, the end of a dark wake, or a press during the wait
@@ -2217,13 +2364,16 @@ class Daemon:
                     # No lock screen (no PIN): the auto-sleep timer from before the sleep kept the idle time
                     # it had counted then (sway's timers stop while suspended), so it starts again now.
                     self.restart_idle()
+                outcome = None
                 return None
-            return (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
+            outcome = (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
+            return outcome
         except SystemExit:
             # The daemon is being stopped during the sleep (a deploy, a session restart): the page stays
             # Sleeping and the light off; the mark tells the next daemon (reconcile_sleep), and the user's
             # level (light_user) comes back at the wake that ends it.
             stopping, light = True, None
+            outcome = "the display daemon stopped during the sleep"
             raise
         finally:
             if light:
@@ -2231,9 +2381,21 @@ class Daemon:
             if not stopping:
                 self.panel_hold("restore")   # nothing to do when the wake above restored it
                 sleep_mark(None)
+                kb = kblight_wake()   # a key light the sleep turned off (kblight-sleep-off) back
+                if kb is not None:
+                    log("sleep: key light back at %d" % kb)
             self.sleeping = False
             self.dark = False
             self.write_state()
+            alarm = self.dark_test_sleep()   # still there: the owner's wake came before the test sleep
+            self.answer_wake_clients("the owner woke it before its test sleep of %d s" % alarm
+                                     if alarm is not None and not stopping else outcome)
+
+    def dark_test_sleep(self):
+        """The RTC alarm (seconds) a `sleep SECS` asked for during the dark or charge wake that just ended, or
+        None; taken once."""
+        alarm, self.dark_alarm = getattr(self, "dark_alarm", None), None
+        return alarm
 
     def reconcile_sleep(self):
         """At the start: an earlier daemon stopped during a sleep or a dark wake (its SLEEP_MARK is still
@@ -2312,14 +2474,14 @@ class Daemon:
         """A charger wake: serve clients (the power key or `omarkable-display wake` makes it "owner", the
         normal wake; `omarkable sleep` ends it) until the charger's input limit (charger_input_limit) has
         left the 50 mA safe value, or CHARGE_WAKE_S. Nothing here touches the panel, the bridge or the front light."""
-        self.dark, self.dark_owner, self.dark_sleep = True, False, False
+        self.dark, self.dark_owner, self.dark_sleep, self.dark_alarm = True, False, False, None
         t0 = time.monotonic()
         try:
             while True:
                 if self.dark_owner:
                     return "owner"
                 if self.dark_sleep:
-                    return "asked to sleep (omarkable sleep)"
+                    return self.asked_to_sleep()
                 elapsed = time.monotonic() - t0
                 limit = charger_input_limit()
                 if charge_wait_done(limit, elapsed):
@@ -2340,18 +2502,23 @@ class Daemon:
         finally:
             self.dark = False
 
+    def asked_to_sleep(self):
+        """Why a dark or charge wake ends early: `omarkable sleep`, or an agent's test sleep (`sleep SECS`)."""
+        alarm = getattr(self, "dark_alarm", None)
+        return "asked to sleep (%s)" % ("a test sleep of %d s" % alarm if alarm is not None else "omarkable sleep")
+
     def dark_wait(self):
         """A dark wake's grace: stay awake DARK_WAKE_S after the wake, and for as long as an SSH session
         is open or an agent's hold is set (an agent sent the magic packet to work on the tablet), then
         "quiet". Clients keep being served meanwhile; the power key (or `omarkable-display wake`) makes
         it "owner", the normal wake. Nothing here touches the panel or the front light."""
-        self.dark, self.dark_owner, self.dark_sleep = True, False, False
+        self.dark, self.dark_owner, self.dark_sleep, self.dark_alarm = True, False, False, None
         busy_until = time.monotonic() + DARK_WAKE_S
         while True:
             if self.dark_owner:
                 return "owner"
             if self.dark_sleep:
-                return "asked to sleep (omarkable sleep)"
+                return self.asked_to_sleep()
             now = time.monotonic()
             ssh = ssh_sessions()
             icons = dark_icons(ssh)
@@ -2419,6 +2586,9 @@ class Daemon:
         never stops the sleep: the tablet then sleeps as before, reachable by its keys only."""
         why = wake_net_reason(self.conf, stay_awake_hold())
         if not why:
+            return "off"
+        if dev_hook(DEV_WAKENET_SLEEP, ("product", "off")) == "off":
+            log("wake-net not armed for this sleep (%s): bench file %s says off" % (why, DEV_WAKENET_SLEEP))
             return "off"
         try:
             p = subprocess.run(ROOT_HELPER + ["wakenet", "arm"], capture_output=True, text=True, timeout=30)
@@ -2631,6 +2801,15 @@ class Daemon:
             return None
         if cmd == "sleep":
             if arg.isdigit():
+                if getattr(self, "dark", False):
+                    # A test sleep during a dark or charge wake: that wake ends, the tablet sleeps again with
+                    # the RTC alarm, and the client's answer waits for that wake (on_client keeps it), as it
+                    # does for a test sleep started awake. It used to answer at once with no sleep at all.
+                    self.dark_alarm, self.dark_sleep, self.answer_at_wake = int(arg), True, True
+                    log("dark wake: a test sleep of %s s asked: sleeping again with the RTC alarm" % arg)
+                    return None
+                if getattr(self, "sleeping", False):
+                    return "a sleep is already on its way: no test sleep now (ask again after the wake)"
                 return self.do_sleep(int(arg), owner=True)   # tests: the RTC wakes it after ARG seconds
             hold = stay_awake_hold()
             if hold:
@@ -2718,10 +2897,17 @@ class Daemon:
         return "unknown command %s" % cmd
 
     def on_client(self, c):
+        keep = False
         try:
             data = c.recv(4096).decode(errors="replace").strip()
+            self.answer_at_wake = False
             err = self.command(data.splitlines()[0] if data else "")
             self.write_state()
+            if err is None and self.answer_at_wake:
+                # The test sleep a dark wake took: answered after that sleep's wake (answer_wake_clients).
+                self.answer_at_wake, keep = False, True
+                self.wake_clients = getattr(self, "wake_clients", []) + [c]
+                return
             reply = {"ok": err is None, "state": self.state()}
             if err:
                 reply["error"] = err
@@ -2729,7 +2915,22 @@ class Daemon:
         except OSError:
             pass
         finally:
-            c.close()
+            if not keep:
+                c.close()
+
+    def answer_wake_clients(self, err):
+        """Answer the clients whose test sleep a dark wake took (on_client kept them): the sleep is over."""
+        waiting, self.wake_clients = getattr(self, "wake_clients", []), []
+        for c in waiting:
+            try:
+                reply = {"ok": err is None, "state": self.state()}
+                if err:
+                    reply["error"] = err
+                c.sendall((json.dumps(reply) + "\n").encode())
+            except OSError:
+                pass
+            finally:
+                c.close()
 
     def on_event(self):
         t, ev = self.events.recv()

@@ -334,6 +334,16 @@ check("a page that is never drawn: the window is mapped again", getattr(g, "rema
       "remaps %r" % getattr(g, "remaps", None))
 spin(SLOW * 2 + 1)
 
+# 9. no switch rows (defaultson, owner 2026-12-31): the smoother screen, direct ink and the new keyboard are how
+# omarkable works on every tablet, an updated one too, so Settings shows nothing for them; `omarkable-display
+# feature on|off NAME` stays a terminal-only developer switch.
+for tab in ("display", "general"):
+    open_tab(tab)
+    spin(0.5)
+    found = [x for x in labels(g) if x in ("Smoother screen", "New keyboard")]
+    check("%s has no Smoother screen or New keyboard row" % tab, found == [], repr(found))
+spin(SLOW * 2 + 1)
+
 g.show = real_show
 shutil.rmtree(TMP, ignore_errors=True)
 if fails:

@@ -24,7 +24,12 @@ Options   awake: max=S (measure at least MEASURE, stop once the 95 % interval of
           switch blocked for the sleep; on = its switch put back on whenever the sleep blocks it), expect_mw=N,
           min_steps=N (default 10), wifi_ps=product|on|off (Wi-Fi power save through a Wake-on-LAN sleep:
           product = on, as the sleep helper sets it; on or off through the helper's developer file
-          /run/omarkable/dev-wifi-ps-sleep, removed after the sleep: the A/B of plans/wifips.plan).
+          /run/omarkable/dev-wifi-ps-sleep, removed after the sleep: the A/B of plans/wifips.plan);
+          the sleep gap hooks (plans/sleepgap.plan, lane sleepgap2), each a developer file the runner writes for
+          the sleep and removes after it: bt=product|up (/run/omarkable/dev-bt-sleep: up = Bluetooth unblocked
+          and powered on for a Wake-on-LAN sleep, so its core can sleep, blocked again at the wake),
+          wakenet=product|off (/run/omarkable/dev-wakenet-sleep: off = Wake on LAN not armed for that sleep, the
+          setting stays On), kblight=product|0 (/run/omarkable/dev-kblight-sleep: the folio's key light 0).
 Lines starting with # are comments. A sleep wakes at the PIN lock, so nothing but idle phases and
 sleeps may follow the first sleep.
 
@@ -48,6 +53,8 @@ GAUGE_STEP_UAH_1S = 5000          # charge_now moves in 5000 uAh steps, 1S-equiv
 GAUGE_STEP_PACK_MAH = GAUGE_STEP_UAH_1S / 2 / 1000   # 2.5 mAh of the 2S pack
 SLEEP_PACK_V = 8.0                # pack voltage used to turn an expected sleep draw into mA (about 75 %)
 MIN_STEPS = 10
+# The sleep gap hooks (option: the words it takes, product first = no file, the product's own sleep)
+SLEEP_HOOKS = {"bt": ("product", "up"), "wakenet": ("product", "off"), "kblight": ("product", "0")}
 # Overheads the estimate adds (measured by the battery2 lane: an app window up, the sleep path, a profile)
 OPEN_S, CLOSE_S, PROFILE_S, SLEEP_EXTRA_S, PROBE_S = 45, 10, 5, 90, 35
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
@@ -117,7 +124,8 @@ def parse_line(line, lineno=0):
         if "=" not in w:
             raise PlanError("line %d: option %r is not key=value" % (lineno, w))
         k, v = w.split("=", 1)
-        if k not in ("pen", "expect_mw", "min_steps", "max", "target_mw", "nfc", "wifi_ps", "period", "lock"):
+        if k not in ("pen", "expect_mw", "min_steps", "max", "target_mw", "nfc", "wifi_ps", "period", "lock") + tuple(
+                SLEEP_HOOKS):
             raise PlanError("line %d: unknown option %r" % (lineno, k))
         opts[k] = v
     if not NAME_RE.match(name):
@@ -152,6 +160,11 @@ def parse_line(line, lineno=0):
         if wps not in ("product", "on", "off"):
             raise PlanError("line %d: wifi_ps %r: product, on or off" % (lineno, wps))
         ph.update(pen=pen, min_steps=int(min_steps), expect_mw=int(expect) if expect else None, wifi_ps=wps)
+        for k, words in SLEEP_HOOKS.items():
+            v = opts.get(k, "product")
+            if v not in words:
+                raise PlanError("line %d: %s %r: %s" % (lineno, k, v, " or ".join(words)))
+            ph[k] = v
         if measure == "auto":
             if not expect:
                 raise PlanError("line %d: measure auto needs expect_mw=N" % lineno)
@@ -166,7 +179,7 @@ def parse_line(line, lineno=0):
         if light_v != 0:
             raise PlanError("line %d: a sleep turns the light off; write 0" % lineno)
     else:
-        for k in ("pen", "expect_mw", "min_steps", "wifi_ps"):
+        for k in ("pen", "expect_mw", "min_steps", "wifi_ps") + tuple(SLEEP_HOOKS):
             if k in opts:
                 raise PlanError("line %d: %s= only for a sleep" % (lineno, k))
         if "period" in opts:
@@ -382,6 +395,9 @@ def describe(plan):
             extra = "pen=%s" % ph["pen"]
             if ph.get("wifi_ps", "product") != "product":
                 extra += " wifi_ps=%s" % ph["wifi_ps"]
+            for k in SLEEP_HOOKS:
+                if ph.get(k, "product") != "product":
+                    extra += " %s=%s" % (k, ph[k])
             if ph.get("expect_mw"):
                 extra += " %.1f steps at %d mW" % (expected_steps(ph["expect_mw"], ph["measure"]), ph["expect_mw"])
         rows.append((ph["name"], ph["profile"], "%d" % ph["light"], ph["workload"], "%d" % ph["settle"],

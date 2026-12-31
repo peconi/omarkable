@@ -1460,5 +1460,82 @@ out=$(U update --rollback --yes 2>&1 </dev/null); rc=$?
 eq "the rollback from a release tag works (exit 0)" "$rc" 0
 eq "the rollback brings the older build back" "$(cat "$S/VERSION")" "$VOLD"
 has "the rollback names the build by number" "$out" "Now at omarkable $(short "$VOLD")."
+
+echo "--- a commit that changes no file a tablet installs is never offered (a docs-only publish keeps the build number)"
+# tools/publish-public.sh --docs-only: README.md and docs/ on top of the release, NBASE one less so the
+# build number stays (public 1.0.1215 tablets were offered "1.0.1215 -> 1.0.1215" for its README commit).
+g checkout -q main 2>/dev/null
+echo 100 > "$SRC/NBASE" && echo r2 > "$SRC/rootfs/config/omk-release" && g add -A && g commit -q -m "Release: NBASE" && pushall main
+VD0=$(ver)
+install_root "$VD0"
+: > "$W/apply.log"
+docs_commit() { # NBASE-DELTA MESSAGE PATH...: one commit changing PATH(s), NBASE moved by DELTA
+  local d=$1 m=$2 p; shift 2
+  for p in "$@"; do mkdir -p "$SRC/$(dirname "$p")"; echo "$m" >> "$SRC/$p"; done
+  echo $(($(cat "$SRC/NBASE") + d)) > "$SRC/NBASE"
+  g add -A && g commit -q -m "$m" && pushall main
+}
+docs_commit -1 "Documentation for the release" README.md docs/guide/updates.md docs/img/readme/x.png
+VD1=$(ver)
+eq "a docs-only publish keeps the build number" "$(short "$VD1")" "$(short "$VD0")"
+out=$(U check 2>&1); rc=$?
+eq "check: a docs-only head is no update (exit 1)" "$rc" 1
+hasnt "check: no 'update available' for a docs-only head" "$out" "update available"
+has "check: up to date, the installed version as it is" "$out" "up to date: omarkable $(short "$VD0") (channel main)"
+infile "check: records current" "LAST_CHECK_RESULT=current" "$UPD/state.env"
+eq "check: nothing is recorded as available" "$(sed -n 's/^AVAILABLE=//p' "$UPD/state.env")" ""
+eq "bar: no notice" "$(U bar 2>&1)" ""
+has "status --json: up to date, nothing available" "$(U status --json)" "\"last_result\":\"current\",\"available\":\"\""
+infile "the changelog says the commits change no file the tablet installs" "change no file this tablet installs" "$UPD/changelog.txt"
+infile "the changelog still lists them" "Documentation for the release" "$UPD/changelog.txt"
+out=$(printf 'Close\n' | U tui 2>&1)
+hasnt "TUI: no Update now for a docs-only head" "$out" "Update now to"
+hasnt "TUI: nothing is ready to install" "$out" "ready to install"
+has "TUI: the last check says up to date" "$out" "up to date"
+out=$(U update --yes 2>&1 </dev/null); rc=$?
+eq "update --yes on a docs-only head: exit 0" "$rc" 0
+has "update --yes: already up to date" "$out" "Already up to date"
+eq "update --yes: the installed version stays (the version shown is the release's)" "$(cat "$S/VERSION")" "$VD0"
+eq "update --yes: nothing applied" "$(cat "$W/apply.log")" ""
+[ ! -d "$UPD/rollback" ] && ok "update --yes: the kept rollback is not replaced" || bad "update --yes: the kept rollback is not replaced"
+docs_commit -1 "Tools: a publishing note" tools/publish-note.txt host/note.txt
+out=$(U check 2>&1); rc=$?
+eq "check: tools/ and host/ changes are no update either (exit 1)" "$rc" 1
+# a file the tablet installs (the kernel pin) with the build number kept: offered
+docs_commit -1 "Kernel: a new pin" full/kernel-pin.env
+VD2=$(ver)
+out=$(U check 2>&1); rc=$?
+eq "check: a kernel pin change is offered (exit 0)" "$rc" 0
+has "check: names the versions" "$out" "update available: $(short "$VD0") -> $(short "$VD2") (channel main)"
+U update --yes >/dev/null 2>&1 </dev/null
+eq "the kernel pin change installs" "$(cat "$S/VERSION")" "$VD2"
+# a newer build number is a new release: offered even when it changes no installed file
+docs_commit 0 "Documentation, next build" docs/more.md
+VD3=$(ver)
+out=$(U check 2>&1); rc=$?
+eq "check: a newer build number is offered (exit 0)" "$rc" 0
+has "check: names the newer build" "$out" "update available: $(short "$VD2") -> $(short "$VD3") (channel main)"
+# the check, the update and the changelog agree with the updater's own function
+fn_of "$UPD_BIN" tablet_files_same | head -n 1 | grep -q '^tablet_files_same()' && ok "omarkable-update defines tablet_files_same()" || bad "omarkable-update defines tablet_files_same()"
+
+echo "--- a head that moves a submodule (upstream/omarchy: an Omarchy bump) is fetched on the first try"
+# The repository pins Omarchy as a submodule, and the cache's checkout has .gitmodules (cone mode
+# keeps top-level files). git fetch's default submodule recursion then tried the never-initialized
+# submodule for every fetched commit that moved its gitlink, and failed the fetch ("Could not access
+# submodule"): the first check after such a release failed (seen on the tablet, 2026-12-31).
+printf '[submodule "upstream/omarchy"]\n\tpath = upstream/omarchy\n\turl = https://example.invalid/omarchy.git\n' > "$SRC/.gitmodules"
+mkdir -p "$SRC/upstream/omarchy"
+# the submodule's commits live only in Omarchy's repository (never in this one, nor in the cache)
+om1=$(printf 'omarchy one\n' | git hash-object --stdin) om2=$(printf 'omarchy two\n' | git hash-object --stdin)
+g update-index --add --cacheinfo 160000,"$om1",upstream/omarchy && g add .gitmodules && g commit -q -m "Upstream: Omarchy as a submodule" && pushall main
+U check >/dev/null 2>&1
+[ -f "$UPD/repo/.gitmodules" ] && ok "the cache's checkout has .gitmodules (as on a tablet)" || bad "the cache's checkout has .gitmodules (as on a tablet)"
+g update-index --cacheinfo 160000,"$om2",upstream/omarchy && echo r3 >> "$SRC/rootfs/config/omk-release" &&
+  g add rootfs/config/omk-release && g commit -q -m "Upstream: Omarchy bumped" && pushall main
+VS=$(ver)
+out=$(U check 2>&1); rc=$?
+eq "check: a head that moves the submodule's commit is fetched (exit 0)" "$rc" 0
+hasnt "check: no submodule error" "$out" "Could not access submodule"
+has "check: the head is offered" "$out" "update available: $(short "$VD2") -> $(short "$VS") (channel main)"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

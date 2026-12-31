@@ -477,6 +477,40 @@ def bus_restore(path, word):
     return False
 
 
+LAUNCH_BOOST = os.environ.get("OMK_LAUNCHBOOST", "/usr/local/share/omarkable/bin/omarkable-launchboost")
+LAUNCH_BOOST_HELD = os.environ.get("OMK_LAUNCHBOOST_HELD", "/run/omarkable/launchboost.held")
+LAUNCH_BOOST_FIFO = os.environ.get("OMK_LAUNCHBOOST_FIFO", "/run/omarkable/launchboost")
+
+
+def launch_boost_release():
+    """A launch boost holding the bus now (omarkable-launchboost, OMK_FEAT_LAUNCH_BOOST) lets go first, so
+    --bus high reads and later puts back the switch's own value, and the boost's end cannot undo --bus high
+    (a request while the bench holds enable 0 is not taken: the boost takes only a 1 it finds)."""
+    if os.path.exists(LAUNCH_BOOST_HELD) and os.path.exists(LAUNCH_BOOST):
+        try:
+            subprocess.run(["bash", LAUNCH_BOOST, "release"], timeout=10, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def launch_boost_request(ms):
+    """An app start the way the session's launchers make it (the grid's app tile, the uwsm-app shim): ask the
+    launch boost's service for ms first (one non-blocking FIFO write; the service takes it only while
+    OMK_FEAT_LAUNCH_BOOST is on, so with the switch off a run is the same as before). The grid and Settings
+    pages ask by themselves (their client)."""
+    try:
+        fd = os.open(LAUNCH_BOOST_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"boost %d\n" % ms)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def bus_forced(mode):
     """`high`: busfreq enable 0 (the bus held High) while the runs go, the value found put back
@@ -486,6 +520,7 @@ def bus_forced(mode):
         yield False
         return
     path = BUSFREQ + "/enable"
+    launch_boost_release()  # a launch boost's own hold is not the value found: it would be put back as 0
     old = readf(path)
     if old is None:
         sys.exit("perf-tablet.py: --bus high needs %s (omarkable's kernel)" % path)
@@ -530,7 +565,8 @@ def conditions(bus_mode):
             "cpu_max_khz": readf("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"),
             "power_profile": session_conf(("OMK_POWER_PROFILE",)).get("OMK_POWER_PROFILE"),
             "busfreq_enable": readf(BUSFREQ + "/enable"), "bus_input_boosts": readf(BUSFREQ + "/input_boosts"),
-            "bus_forced_high": bus_mode == "high"}
+            "bus_forced_high": bus_mode == "high",
+            "launch_boost": session_conf(("OMK_FEAT_LAUNCH_BOOST",)).get("OMK_FEAT_LAUNCH_BOOST") or "off"}
 
 
 def launch_opts(args):
@@ -580,6 +616,8 @@ def launch_runs(app, runs, warmup, cmd, page, appid, style, ev):
         k0 = len(ev.events)
         b0 = bus_now()
         t0 = mono()
+        if cmd:
+            launch_boost_request(3000)   # what the grid's app tile asks first; taken only with the switch on
         swaymsg("exec", cmd if cmd else "omarkable-grid " + page)
         first = last = t_win = None
         b_first = None

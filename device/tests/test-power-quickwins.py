@@ -262,6 +262,7 @@ case "%(name)s $1" in
               "get power_save") echo "Power save: $(cat "$QW_LOG.ps" 2>/dev/null || echo on)" ;;
             esac ;;
   "systemd-run "*) exit 1 ;;
+  "btmgmt --index") echo "hci0 Set Powered complete, settings: $([ "$3 $4" = "power on" ] && echo 'powered ')bondable ssp" ;;
 esac
 exit 0
 '''
@@ -323,7 +324,7 @@ class RadiosAroundTheSleep(unittest.TestCase):
         put(self.wowlan, "WoWLAN is disabled.\n")
         put(os.path.join(self.d, "state", "session.conf"), "OMK_POWER_PROFILE=performance\n")
         self.bin = os.path.join(self.d, "bin")
-        for name in ("rmmod", "modprobe", "ip", "iw", "systemd-run"):
+        for name in ("rmmod", "modprobe", "ip", "iw", "systemd-run", "btmgmt"):
             put(os.path.join(self.bin, name), FAKE_CMDS % {"name": name})
             os.chmod(os.path.join(self.bin, name), 0o755)
         self.env = {"OMK_SYSFS": self.sys, "OMK_PROC": self.proc, "OMK_RADIOS_STATE": os.path.join(self.d, "radios.json"),
@@ -331,7 +332,8 @@ class RadiosAroundTheSleep(unittest.TestCase):
                     "QW_WOWLAN": self.wowlan, "PATH": self.bin + os.pathsep + os.environ.get("PATH", ""),
                     "OMK_WIFI_PS_LOCK": os.path.join(self.d, "omarchy-wifi-powersave.lock"),
                     "OMK_WIFI_PS_SLEEP": os.path.join(self.d, "run", "wifi-ps-sleep.json"),
-                    "OMK_WIFI_PS_DEV": os.path.join(self.d, "run", "dev-wifi-ps-sleep")}
+                    "OMK_WIFI_PS_DEV": os.path.join(self.d, "run", "dev-wifi-ps-sleep"),
+                    "OMK_BT_SLEEP_DEV": os.path.join(self.d, "run", "dev-bt-sleep")}
         self.ps("off")   # Performance's value (setUp's profile)
         self.patch = mock.patch.dict(os.environ, self.env)
         self.patch.start()
@@ -358,8 +360,9 @@ class RadiosAroundTheSleep(unittest.TestCase):
     def profile(self, name):
         put(os.path.join(self.d, "state", "session.conf"), "OMK_POWER_PROFILE=%s\n" % name)
 
-    def suspend(self):
-        """cmd_suspend with the sleep itself faked: the log gets SUSPEND where the kernel would sleep."""
+    def suspend(self, at_suspend=None):
+        """cmd_suspend with the sleep itself faked: the log gets SUSPEND where the kernel would sleep (and
+        AT_SUSPEND, a function, runs there)."""
         m = self.m
         real_read = m.read
         fixed = {"/sys/power/state": "freeze mem", "/sys/power/wake_lock": ""}
@@ -373,6 +376,8 @@ class RadiosAroundTheSleep(unittest.TestCase):
         def fake_loop(wake_after, guard):
             with open(self.log, "a") as f:
                 f.write("SUSPEND\n")
+            if at_suspend:
+                at_suspend()
             return {}
         m.suspend_loop = fake_loop
         out = io.StringIO()
@@ -451,6 +456,80 @@ class RadiosAroundTheSleep(unittest.TestCase):
         put(self.env["OMK_WIFI_PS_DEV"], "off\n")
         self.suspend()
         self.assertEqual(self.calls(), ["iw dev wlan0 set power_save off", "SUSPEND", "iw dev wlan0 set power_save on"])
+
+    # --- the sleep gap bench's Bluetooth hook (lane sleepgap2): /run/omarkable/dev-bt-sleep product|up ---
+    def bt_soft(self):
+        return get(os.path.join(self.sys, "class", "rfkill", "rfkill1", "soft"))
+
+    def bt_hook(self, word):
+        put(self.env["OMK_BT_SLEEP_DEV"], word + "\n")
+        self.m.DEV_HOOK_UIDS = (0, os.getuid())   # the test's own files count as root's
+
+    def test_no_bt_hook_is_todays_sleep(self):
+        """Without the file (or with product) a Wake-on-LAN sleep is today's: no Bluetooth command, no new key."""
+        put(self.wowlan, "WoWLAN is enabled:\n * wake up on magic packet\n")
+        for word in (None, "product"):
+            if word:
+                self.bt_hook(word)
+            os.path.exists(self.log) and os.unlink(self.log)
+            res = self.suspend()
+            self.assertEqual(self.calls(), ["iw dev wlan0 set power_save on", "SUSPEND", "iw dev wlan0 set power_save off"])
+            self.assertNotIn("bt_sleep", res)
+            self.assertEqual(self.bt_soft(), "1")
+
+    def test_bt_hook_up_powers_the_controller_for_the_sleep_and_blocks_it_again(self):
+        """up: with Wake on LAN armed and Bluetooth soft-blocked, unblocked and powered on right before the
+        sleep, so btnxpuart's own suspend step can sleep the core; blocked again at the wake."""
+        put(self.wowlan, "WoWLAN is enabled:\n * wake up on magic packet\n")
+        self.bt_hook("up")
+        seen = []
+        res = self.suspend(at_suspend=lambda: seen.append(self.bt_soft()))
+        self.assertEqual(seen, ["0"])
+        self.assertEqual(self.calls(), ["iw dev wlan0 set power_save on", "btmgmt --index 0 power on", "SUSPEND",
+                                        "iw dev wlan0 set power_save off"])
+        self.assertEqual(self.bt_soft(), "1")
+        self.assertEqual(res["bt_sleep"]["done"], "powered on")
+        self.assertEqual(res["bt_sleep"]["back"], {"rfkill1": "1"})
+        self.assertEqual(res["radios"]["unloaded"], [])
+
+    def test_bt_hook_is_put_back_when_the_sleep_fails(self):
+        put(self.wowlan, "WoWLAN is enabled:\n * wake up on magic packet\n")
+        self.bt_hook("up")
+
+        def boom():
+            raise SystemExit(1)
+        with self.assertRaises(SystemExit):
+            self.suspend(at_suspend=boom)
+        self.assertEqual(self.bt_soft(), "1")
+
+    def test_bt_hook_leaves_bluetooth_he_has_on_alone(self):
+        put(self.wowlan, "WoWLAN is enabled:\n * wake up on magic packet\n")
+        put(os.path.join(self.sys, "class", "rfkill", "rfkill1", "soft"), "0\n")
+        self.bt_hook("up")
+        res = self.suspend()
+        self.assertNotIn("btmgmt --index 0 power on", self.calls())
+        self.assertEqual(self.bt_soft(), "0")
+        self.assertEqual(res["bt_sleep"]["done"], "skipped: bluetooth already on")
+
+    def test_bt_hook_with_wake_on_lan_off_is_stocks_unload_only(self):
+        self.bt_hook("up")
+        res = self.suspend()
+        calls = self.calls()
+        self.assertEqual(calls[:4], ["rmmod btnxpuart", "ip link set wlan0 down", "rmmod iw61x_sdw61x", "SUSPEND"])
+        self.assertFalse([c for c in calls if c.startswith("btmgmt")], calls)
+        self.assertTrue(res["bt_sleep"]["done"].startswith("skipped"))
+
+    def test_bt_hook_must_be_roots_and_a_known_word(self):
+        put(self.wowlan, "WoWLAN is enabled:\n * wake up on magic packet\n")
+        self.bt_hook("on")   # not a word of the hook
+        self.assertNotIn("bt_sleep", self.suspend())
+        if os.getuid() != 0:
+            self.bt_hook("up")
+            self.m.DEV_HOOK_UIDS = (0,)   # the file is the test user's, not root's
+            os.unlink(self.log)
+            self.assertNotIn("bt_sleep", self.suspend())
+            self.assertNotIn("btmgmt --index 0 power on", self.calls())
+        self.assertEqual(self.bt_soft(), "1")
 
     def test_upstreams_rule_during_the_sleep_is_undone_right_before_the_suspend(self):
         """A charger change during the panel's wait (or a dark wake for the Marker or the battery care) runs

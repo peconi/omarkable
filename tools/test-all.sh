@@ -42,6 +42,7 @@ SUITES=(
   "sh full/tests/test-ttyleak.sh"
   "sh full/stock-launcher/tests/test-stock-launcher.sh"
   "device/tests/test-grid-client.sh"
+  "device/tests/test-launchboost.sh"
   "sh device/tests/test-gpu.sh"
   "device/tests/test-omarchy-profile.sh"
   "bash device/tests/test-update.sh"

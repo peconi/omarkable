@@ -50,6 +50,11 @@ G = importlib.util.module_from_spec(spec)
 loader.exec_module(G)
 
 LAND = (239.6, 179.7)   # output size in mm, landscape (bridge rotate 90 or 270)
+# The six keyboard switches are on while session.conf has no line (defaultson, omarkable-display DEFAULT_ON):
+# these tests turn each one on alone over the keyboard of before, so their session.conf starts with all six
+# off (the last line wins) and the test's own lines follow.
+OSK_ALL_OFF = "".join("OMK_FEAT_OSK_%s=off\n" % n for n in ("DARK", "COMPACT", "LAYOUT", "SHORTCUTS", "LONGPRESS",
+                                                             "OVERLAY"))
 
 
 def swipe(r, pts, t0=0.0, dt=0.02, slot=0, pen=False):
@@ -743,8 +748,10 @@ class MenuOpeners(unittest.TestCase):
         # the X's fallback heights are omarkable-osk's own with every switch off
         import subprocess
         with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "off"), "w") as f:
+                f.write(OSK_ALL_OFF)  # every switch off: they are on without a line (defaultson)
             start = " ".join(subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-osk"), "args"],
-                                            env=dict(os.environ, OMK_STATE_CONF=os.path.join(d, "none")),
+                                            env=dict(os.environ, OMK_STATE_CONF=os.path.join(d, "off")),
                                             capture_output=True, text=True, check=True).stdout.split("\n"))
         m = re.search(r"-L (\d+) -H (\d+)", start)
         self.assertIn("property int geomPortrait: %s" % m.group(2), qml)
@@ -814,7 +821,7 @@ class OskRework(unittest.TestCase):
                 f.write("#!/bin/bash\n%s\n" % body)
             os.chmod(os.path.join(b, name), 0o755)
         with open(os.path.join(d, "session.conf"), "w") as f:
-            f.write("".join(l + "\n" for l in conf))
+            f.write(OSK_ALL_OFF + "".join(l + "\n" for l in conf))
         env = {k: v for k, v in os.environ.items() if k not in ("OMK_OSK_BIN", "FONTCONFIG_FILE")}
         env.update(XDG_RUNTIME_DIR=d, OMK_SHARE=os.path.join(REPO, "rootfs"), OMK_STATE_CONF=os.path.join(d, "session.conf"),
                    PATH=b + os.pathsep + "/usr/bin:/bin")
@@ -909,7 +916,7 @@ class OskRework(unittest.TestCase):
                 f.write("#!/bin/bash\n%s\n" % body)
             os.chmod(os.path.join(d, name), 0o755)
         with open(os.path.join(d, "session.conf"), "w") as f:
-            f.write("OMK_FEAT_OSK_LAYOUT=on\n")
+            f.write(OSK_ALL_OFF + "OMK_FEAT_OSK_LAYOUT=on\n")
         with open(os.path.join(d, "omarkable-osk.state"), "w") as f:
             f.write("shown\n")
         env = {k: v for k, v in os.environ.items() if k != "OMK_OSK_BIN"}
@@ -935,7 +942,8 @@ class OskRework(unittest.TestCase):
         for name in ("osk-dark", "osk-compact", "osk-layout", "osk-shortcuts"):
             self.assertEqual(D.FEATURES[name][0], "OMK_FEAT_" + name.upper().replace("-", "_"))
             self.assertEqual(D.feature_key(name), D.FEATURES[name][0])
-        self.assertNotIn("on", [D.feature_on({}, k) for k in D.OSK_FEATURES])  # off by default
+        self.assertTrue(all(D.feature_on({}, k) for k in D.OSK_FEATURES))   # on without a line (defaultson)
+        self.assertFalse(any(D.feature_on({k: "off"}, k) for k in D.OSK_FEATURES))
         d = D.Daemon.__new__(D.Daemon)
         d.conf, calls = dict(D.DEFAULTS), []
         d.reload_conf = lambda: None
@@ -1088,7 +1096,7 @@ class OskPatches(unittest.TestCase):
 
     def env(self, d, b, conf, patches):
         with open(os.path.join(d, "session.conf"), "w") as f:
-            f.write("".join(l + "\n" for l in conf))
+            f.write(OSK_ALL_OFF + "".join(l + "\n" for l in conf))
         stamp = os.path.join(d, "wvkbd-patches")
         if patches is not None:
             with open(stamp, "w") as f:
@@ -1177,7 +1185,8 @@ class OskPatches(unittest.TestCase):
             key = "OMK_FEAT_" + name.upper().replace("-", "_")
             self.assertEqual(D.FEATURES[name][0], key)
             self.assertIn(key, D.OSK_FEATURES)
-            self.assertFalse(D.feature_on({}, key))                    # off by default
+            self.assertTrue(D.feature_on({}, key))                     # on without a line (defaultson)
+            self.assertFalse(D.feature_on({key: "off"}, key))          # an explicit off stays off
 
     def display(self):
         src = os.path.join(REPO, "rootfs", "bin", "omarkable-display")

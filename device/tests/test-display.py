@@ -4125,7 +4125,7 @@ class LockScreenOnTop(unittest.TestCase):
         self.fake("pgrep", '#!/bin/sh\necho "pgrep $*" >> "%s"\nexit %d\n' % (L, 0 if shell_up else 1))
 
     def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None, kind="pin", shell_up=True,
-                 foot=None, background=False, uptime=None, status=None):
+                 foot=None, background=False, uptime=None, status=None, focus=0):
         lbin = os.path.join(self.tmp, "lockbin")
         os.makedirs(lbin, exist_ok=True)
         import shutil
@@ -4142,7 +4142,7 @@ class LockScreenOnTop(unittest.TestCase):
         # only (what hideAll closes), then the lock window's id
         seats = '[ { "name": "seat0", "focus": %s, "devices": [] } ]'
         if focus_after is None:
-            ans = "echo '%s'" % (seats % 0)
+            ans = "echo '%s'" % (seats % focus)
         else:
             n = os.path.join(self.tmp, "seats.n")
             ans = ('if [ -e "%s" ]; then echo \'%s\'; else : > "%s"; echo \'%s\'; fi'
@@ -4354,12 +4354,46 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertFalse(os.path.exists(guard))
 
     def test_lock_without_omarchy_shell_skips_its_hideall(self):
-        # No quickshell yet (the session's start): nothing of the shell to close, no qs ipc fallback.
-        r, guard, mark = self.run_lock(shell_up=False)
+        # No quickshell yet (the session's start): nothing of the shell to close, no qs ipc fallback. The
+        # watcher's Do Not Disturb question waits for the shell too: without it upstream's omarchy-shell
+        # falls back to `qs ipc` (about 0.6 s per call while the session starts), every round, beside the
+        # lock's first frame.
+        foot = ('#!/bin/sh\necho "foot $*" >> "%s"\ni=0; while [ $i -lt 50 ]; do\n'
+                '  [ "$(grep -c get_seats "%s")" -ge 3 ] && break; sleep 0.1; i=$((i + 1)); done\n'
+                'echo ok > "$OMK_UI_RESULT_FILE"\n' % (self.log, self.log))
+        r, guard, mark = self.run_lock(shell_up=False, foot=foot)
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.calls()
         self.assertNotIn("omarchy-shell -q shell hideAll", calls)
-        self.assertIn("pkill -x fuzzel", calls)
+        self.assertTrue(any(c.startswith("pkill -x ") and "fuzzel" in c and "wmenu" in c for c in calls), calls)
+        self.assertGreaterEqual(sum(c.startswith("swaymsg -t get_seats") for c in calls), 3, calls)
+        self.assertFalse(any("isDnd" in c or "setDnd" in c for c in calls), calls)
+
+    def test_lock_forks_little_between_its_answer_and_its_window(self):
+        # While the session's programs start each fork took about 0.1 s of the lock screen (tablet
+        # 2026-12-29). From the helper's answer to the first window the lock ran `id -u` twice more, closed
+        # what was open twice (pgrep and two pkill each time) and removed two files that were not there.
+        for tool, real in (("id", shutil.which("id")), ("rm", shutil.which("rm"))):
+            self.fake(tool, '#!/bin/sh\necho "%s $*" >> "%s"\nexec %s "$@"\n' % (tool, self.log, real))
+        foot = '#!/bin/sh\necho "foot $*" >> "%s"\necho ok > "$OMK_UI_RESULT_FILE"\n' % self.log
+        r, guard, mark = self.run_lock(foot=foot, shell_up=False, focus=7)   # the watcher closes nothing
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        first = next(i for i, c in enumerate(calls) if c.startswith("foot "))
+        after = next(i for i, c in enumerate(calls) if c.startswith("sudo "))
+        before = [c.split()[0] for c in calls[after:first]]
+        self.assertEqual(before.count("id"), 0, calls)       # once, before the helper's answer
+        self.assertNotIn("rm", before, calls)                 # nothing there to remove
+        self.assertEqual(before.count("pkill"), 1, calls)     # what is open closed once, right before it
+        self.assertLessEqual(before.count("pgrep"), 2, calls)  # that once, and the watcher's is-the-shell-up
+        self.assertNotIn("omarchy-shell", before, calls)       # no shell yet: no qs ipc fallback either
+        self.assertEqual([c.split()[0] for c in calls[:after]], ["id"], calls)
+        # still closed after the locked mode and before the window (the watcher's own swaymsg calls may land
+        # between the two in the log: no exact neighbour)
+        mode_i = next(i for i, c in enumerate(calls) if c.startswith("swaymsg -q mode omarkable-locked"))
+        pkill_i = next(i for i, c in enumerate(calls) if c.startswith("pkill "))
+        self.assertLess(mode_i, pkill_i, calls)
+        self.assertLess(pkill_i, first, calls)
 
     # the lock window: ends on TERM, and cannot open once sway is gone
     def blocking_foot(self):
@@ -4423,7 +4457,7 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertRegex(foot[0], r"^foot guard=[0-9]+ ")             # the shim's marker names the lock
         before = calls[:calls.index(foot[0])]
         self.assertIn("omarchy-shell -q shell hideAll", before)       # what was open is closed first
-        self.assertIn("pkill -x fuzzel", before)
+        self.assertIn("pkill -x fuzzel|wmenu", before)                # one pkill for both menus
         self.assertIn("swaymsg -q mode omarkable-locked", before)
         # the watcher: a layer surface holding the keyboard (seat focus 0) is closed while locked
         self.assertGreaterEqual(sum(c == "omarchy-shell -q shell hideAll" for c in calls), 3, calls)
@@ -5784,6 +5818,29 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
             self.assertGreaterEqual(D.client_timeout([cmd]), 600, cmd)
         self.assertEqual(D.client_timeout(["status"]), 8)
 
+    def test_the_client_waits_out_a_test_sleep_longer_than_its_floor(self):
+        # `sleep 900` answers only after the RTC wake 900 s later, plus the panel wait before the suspend and
+        # the resume: a flat 900 s client wait ran out first. The client waits SECS plus a margin, never less
+        # than the plain sleep's floor.
+        floor = D.client_timeout(["sleep"])
+        self.assertGreaterEqual(floor, 600)
+        self.assertEqual(D.client_timeout(["sleep", "10"]), floor)
+        for secs in (900, 3600, 86400):
+            t = D.client_timeout(["sleep", str(secs)])
+            self.assertGreaterEqual(t, secs + 120, secs)
+            self.assertLessEqual(t, secs + 900, secs)
+        self.assertEqual(D.client_timeout(["sleep", "soon"]), floor)   # not a number: the plain sleep
+        # The client really asks with that wait.
+        from unittest import mock
+        seen = []
+
+        def ask(line, timeout=8):
+            seen.append((line, timeout))
+            return {"ok": True, "state": {}}
+        with mock.patch.object(D, "ask_daemon", ask), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(D.client(["sleep", "3600"]), 0)
+        self.assertEqual(seen, [("sleep 3600", D.client_timeout(["sleep", "3600"]))])
+
 
 class ThePowerKeyAlwaysWakes(unittest.TestCase):
     """The owner, 2026-12-30 00:15: "i am trying to wake the tablet now with a button and no luck. It keeps
@@ -6019,6 +6076,140 @@ class PowerOffClearsThePanel(unittest.TestCase):
         def boom(*a, **k):
             raise OSError("no systemctl")
         self.assertFalse(D.system_stopping(run=boom))
+
+class SleepGapHooks(unittest.TestCase):
+    """The sleep gap bench's hooks in the display daemon (lane sleepgap2, SLEEPGAP.md): root-owned files in
+    /run/omarkable, read only when they exist. dev-wakenet-sleep off: that sleep does not arm Wake on LAN (the
+    setting stays On); dev-kblight-sleep 0, or the switch kblight-sleep-off: the folio's key light 0 for the
+    sleep and back at the wake. Without them each sleep is today's."""
+    setUp_base = SleepLocksAndDimsTheLight.setUp
+    tearDown_base = SleepLocksAndDimsTheLight.tearDown
+    light = SleepLocksAndDimsTheLight.light
+    daemon = SleepLocksAndDimsTheLight.daemon
+    calls = SleepLocksAndDimsTheLight.calls
+
+    def setUp(self):
+        self.setUp_base()
+        self.kept = (D.KBLIGHT, D.DEV_HOOK_DIR, D.DEV_HOOK_UIDS)
+        self.kb = os.path.join(self.d, "rm_keyboard_backlight")
+        os.makedirs(self.kb)
+        self.kblight(2)   # his level 2 of 255
+        D.KBLIGHT, D.DEV_HOOK_DIR, D.DEV_HOOK_UIDS = self.kb, os.path.join(self.d, "hooks"), (0, os.getuid())
+        os.makedirs(D.DEV_HOOK_DIR)
+        fl, kb = os.path.join(self.fl, "brightness"), os.path.join(self.kb, "brightness")
+        with open(D.ROOT_HELPER[0], "w") as f:
+            f.write("#!/bin/sh\ncase \"$1\" in suspend) echo \"suspend light=$(cat %s) kb=$(cat %s)\" >> %s;"
+                    " echo '{\"slept_s\": 1}';; wakenet) echo \"wakenet $2\" >> %s; echo '{}';; esac\n"
+                    % (fl, kb, self.log, self.log))
+
+    def tearDown(self):
+        D.KBLIGHT, D.DEV_HOOK_DIR, D.DEV_HOOK_UIDS = self.kept
+        os.chmod(os.path.join(self.kb, "brightness"), 0o644)
+        self.tearDown_base()
+
+    def kblight(self, v=None):
+        p = os.path.join(self.kb, "brightness")
+        if v is not None:
+            with open(p, "w") as f:
+                f.write("%d\n" % v)
+        with open(p) as f:
+            return int(f.read().strip())
+
+    def hook(self, name, word):
+        with open(os.path.join(D.DEV_HOOK_DIR, name), "w") as f:
+            f.write(word + "\n")
+
+    def sleep(self, conf):
+        dm = self.daemon(conf)
+        self.assertIsNone(dm.command("power-key"))
+        return dm, [c for c in self.calls(wait_for="swayidle") if not c.startswith(("lock", "swayidle"))]
+
+    def displaylog(self):
+        with open(D.LOG) as f:
+            return f.read()
+
+    def test_no_hook_no_switch_is_todays_sleep(self):
+        os.chmod(os.path.join(self.kb, "brightness"), 0o444)   # any write would fail and be logged
+        dm, calls = self.sleep("OMK_WAKE_NET=on\n")
+        self.assertEqual(calls, ["grid sleep light=1234", "wakenet arm", "suspend light=0 kb=2", "wakenet disarm",
+                                 "grid wake light=1234"])
+        self.assertEqual(self.kblight(), 2)
+        self.assertEqual(dm.last_sleep["wake_net"], "armed (setting)")
+        self.assertFalse(os.path.exists(os.path.join(self.d, D.KBLIGHT_SAVED)))
+        self.assertNotIn("key light", self.displaylog())
+
+    def test_kblight_hook_0_turns_the_key_light_off_for_the_sleep_and_back(self):
+        self.hook("dev-kblight-sleep", "0")
+        dm, calls = self.sleep("OMK_WAKE_NET=on\n")
+        self.assertEqual(calls, ["grid sleep light=1234", "wakenet arm", "suspend light=0 kb=0", "wakenet disarm",
+                                 "grid wake light=1234"])
+        self.assertEqual(self.kblight(), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.d, D.KBLIGHT_SAVED)))
+        self.assertIn("key light off (was 2, bench file dev-kblight-sleep)", self.displaylog())
+
+    def test_kblight_sleep_off_switch_does_it_for_every_sleep(self):
+        key = D.feature_key("kblight-sleep-off")
+        self.assertEqual(key, "OMK_FEAT_KBLIGHT_SLEEP_OFF")
+        self.assertNotIn(key, D.DEFAULT_ON)   # off until measured
+        self.assertFalse(D.feature_on({}, key))
+        self.assertTrue(any(ln.startswith("kblight-sleep-off") for ln in D.feature_lines({})))
+        for _ in range(2):
+            dm, calls = self.sleep("OMK_FEAT_KBLIGHT_SLEEP_OFF=on\n")
+            self.assertIn("suspend light=0 kb=0", calls)
+            self.assertEqual(self.kblight(), 2)
+            os.unlink(self.log)
+            dm.woke_at = -100.0
+        self.assertIn("key light off (was 2, switch kblight-sleep-off)", self.displaylog())
+
+    def test_the_key_light_kept_by_a_stopped_daemon_is_the_one_given_back(self):
+        """A daemon stopped during the sleep leaves the saved level: the next sleep start keeps it, never the 0."""
+        conf = {"OMK_FEAT_KBLIGHT_SLEEP_OFF": "on"}
+        self.assertTrue(D.kblight_sleep_off(conf).startswith("key light off (was 2"))
+        self.assertEqual(self.kblight(), 0)
+        self.assertTrue(D.kblight_sleep_off(conf).startswith("key light off (was 2"))
+        self.assertEqual(D.kblight_wake(), 2)
+        self.assertEqual(self.kblight(), 2)
+        self.assertIsNone(D.kblight_wake())   # nothing kept: nothing written
+        self.assertIsNone(D.kblight_sleep_off({}))
+
+    @unittest.skipIf(os.getuid() == 0, "root writes a read-only file anyway")
+    def test_a_key_light_that_cannot_be_switched_off_is_not_logged_as_off(self):
+        """Review (low): a failed write of the 0 says so; the level stays kept and the wake writes nothing."""
+        os.chmod(os.path.join(self.kb, "brightness"), 0o444)
+        got = D.kblight_sleep_off({"OMK_FEAT_KBLIGHT_SLEEP_OFF": "on"})
+        self.assertEqual(got, "key light: could not switch it off (was 2, switch kblight-sleep-off)")
+        self.assertEqual(self.kblight(), 2)
+        self.assertEqual(D.kblight_wake(), 2)
+        self.assertFalse(os.path.exists(os.path.join(D.RUN, D.KBLIGHT_SAVED)))
+
+    def test_wakenet_hook_off_skips_the_arm_for_that_sleep_only(self):
+        self.hook("dev-wakenet-sleep", "off")
+        dm, calls = self.sleep("OMK_WAKE_NET=on\n")
+        self.assertEqual(calls, ["grid sleep light=1234", "suspend light=0 kb=2", "grid wake light=1234"])
+        self.assertEqual(dm.last_sleep["wake_net"], "off")
+        self.assertEqual(dm.conf["OMK_WAKE_NET"], "on")   # the setting stays On
+        self.assertIn("wake-net not armed for this sleep (setting): bench file dev-wakenet-sleep says off",
+                      self.displaylog())
+        os.unlink(os.path.join(D.DEV_HOOK_DIR, "dev-wakenet-sleep"))
+        os.unlink(self.log)
+        dm.woke_at = -100.0
+        self.assertIsNone(dm.command("power-key"))
+        self.assertIn("wakenet arm", self.calls(wait_for="wakenet disarm"))
+
+    def test_hooks_must_be_root_owned_files_with_a_known_word(self):
+        self.hook("dev-kblight-sleep", "1")
+        self.hook("dev-wakenet-sleep", "on")
+        self.assertIsNone(D.dev_hook("dev-kblight-sleep", ("product", "0")))
+        self.assertIsNone(D.dev_hook("dev-wakenet-sleep", ("product", "off")))
+        os.makedirs(os.path.join(D.DEV_HOOK_DIR, "dev-x-sleep"))
+        self.assertIsNone(D.dev_hook("dev-x-sleep", ("product", "0")))
+        self.hook("dev-kblight-sleep", "0")
+        self.assertEqual(D.dev_hook("dev-kblight-sleep", ("product", "0")), "0")
+        if os.getuid() != 0:
+            D.DEV_HOOK_UIDS = (0,)   # the test user's file is not root's
+            self.assertIsNone(D.dev_hook("dev-kblight-sleep", ("product", "0")))
+            self.assertIsNone(D.kblight_sleep_off({}))
+
 
 class SleepScreen(unittest.TestCase):
     """The sleep screen is the omarkable mark with "Sleeping" hand-lettered under it (Caveat glyphs as paths,
@@ -6796,6 +6987,137 @@ class DarkWake(SleepLocksAndDimsTheLight):
             with open(os.path.join(D.PROC, pid, "cmdline"), "wb") as f:
                 f.write(args + b"\0")
         self.assertEqual(D.ssh_sessions(), 2)
+
+    def test_a_test_sleep_during_a_dark_wake_sleeps_with_the_alarm_and_answers_after_its_wake(self):
+        # chargeproof, 2026-12-31: `omarkable-display sleep 900` sent during a dark wake printed the status at
+        # once and no RTC test sleep followed. Now it ends the dark wake; the next suspend has the alarm and is
+        # the agent's own, like a test sleep started awake (--owner: no app's lock stops it); the answer comes
+        # after that sleep's wake (a bench reads the journal then); the RTC's wake leaves the light off.
+        import socket
+        import threading
+        self.net_wakes(1)
+        D.DARK_WAKE_S = 20
+        dm = self.dark_daemon()
+        argv, run = [], dm.run_suspend
+
+        def suspend(a):
+            argv.append(list(a[len(D.ROOT_HELPER):]))
+            p = run(a)
+            if "--wake-after" in a:   # the helper's answer when the RTC alarm ended the sleep
+                p = subprocess.CompletedProcess(a, p.returncode, '{"slept_s": 1, "rtc_wake": true}\n', p.stderr)
+            return p
+        dm.run_suspend = suspend
+        t = threading.Thread(target=dm.do_sleep, daemon=True)   # an idle sleep: not the owner's
+        t.start()
+        try:
+            self.calls(wait_for="grid sleep wol")
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(os.path.join(self.d, "display.sock"))
+            c.sendall(b"sleep 900\n")
+            c.settimeout(10)
+            reply = c.recv(65536)
+            at_reply = [x for x in self.calls() if x.startswith("suspend")]
+            c.close()
+            self.assertIn(b'"ok": true', reply)
+            self.assertEqual(len(at_reply), 2, "answered before the test sleep: %s" % at_reply)
+        finally:
+            dm.dark_owner = True
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(argv, [["suspend", "--abortable"],
+                                ["suspend", "--abortable", "--owner", "--wake-after", "900"]], argv)
+        self.assertTrue(dm.last_sleep.get("rtc_wake"), dm.last_sleep)
+        self.assertEqual(self.light(), 0)
+        self.assertFalse(dm.dark)
+        self.assertIsNone(getattr(dm, "dark_alarm", None))
+
+    def test_a_test_sleep_while_a_sleep_is_on_its_way_says_so(self):
+        dm = self.dark_daemon()
+        dm.sleeping, dm.dark = True, False
+        err = dm.command("sleep 60")
+        self.assertIn("a sleep is already on its way", err or "", err)
+
+    def test_only_the_test_sleeps_client_waits_for_the_wake(self):
+        # The dark wake's test sleep keeps its own client for the wake; the next client is answered at once.
+        import socket
+        dm = self.dark_daemon()
+        dm.dark = True
+        self.assertIsNone(dm.command("sleep 60"))   # not through a client: nothing to keep
+        a, b = socket.socketpair()
+        b.sendall(b"status\n")
+        b.settimeout(5)
+        dm.on_client(a)
+        self.assertIn(b'"ok": true', b.recv(65536))
+        b.close()
+        self.assertEqual(getattr(dm, "wake_clients", []), [])
+        self.assertEqual(dm.dark_alarm, 60)
+
+    def test_the_owners_wake_before_the_test_sleep_tells_its_client(self):
+        import socket
+        import threading
+        self.net_wakes(1)
+        D.DARK_WAKE_S = 20
+        dm = self.dark_daemon()
+        started = threading.Event()
+
+        def dark_wait():   # the test sleep's request, then the power key before the wait ends
+            dm.dark = True
+            started.set()
+            dm.on_client(self.srv.accept()[0])
+            return "owner"
+        dm.dark_wait = dark_wait
+        t = threading.Thread(target=dm.do_sleep, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(10))
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(os.path.join(self.d, "display.sock"))
+        c.sendall(b"sleep 900\n")
+        c.settimeout(10)
+        reply = json.loads(c.recv(65536).decode())
+        c.close()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(reply["ok"], reply)
+        self.assertIn("the owner woke it before its test sleep of 900 s", reply.get("error", ""))
+        self.assertEqual([x for x in self.calls() if x.startswith("suspend")], ["suspend light=0"])
+        self.assertEqual(self.light(), 1234)
+
+    def test_a_daemon_stopped_before_the_test_sleep_says_so_and_sleep_0_is_named(self):
+        # Review lows: a stop (a deploy) is not the owner's wake; `sleep 0` is a test sleep without an alarm.
+        import socket
+        import threading
+        for secs in (7, 0):
+            self.net_wakes(1)
+            dm = self.dark_daemon()
+            started, out = threading.Event(), []
+
+            def dark_wait(dm=dm, started=started, out=out):
+                dm.dark = True
+                started.set()
+                dm.on_client(self.srv.accept()[0])
+                out.append(dm.asked_to_sleep())
+                raise SystemExit(0)
+            dm.dark_wait = dark_wait
+
+            def run(dm=dm):
+                try:
+                    dm.do_sleep()
+                except SystemExit:
+                    pass
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.assertTrue(started.wait(10))
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(os.path.join(self.d, "display.sock"))
+            c.sendall(b"sleep %d\n" % secs)
+            c.settimeout(10)
+            reply = json.loads(c.recv(65536).decode())
+            c.close()
+            t.join(10)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(reply["ok"], reply)
+            self.assertEqual(reply.get("error"), "the display daemon stopped during the sleep", secs)
+            self.assertEqual(out, ["asked to sleep (a test sleep of %d s)" % secs])
 
     def test_only_the_wifi_cards_interrupt_is_a_network_wake(self):
         self.assertTrue(D.network_wake({"woke_by_wifi": True}))
@@ -8048,9 +8370,10 @@ del _cls, _base  # an alias left here is one more TestCase for unittest to run w
 # is in exactly one group: a new class goes into the group of its subject (or "rest"), or every
 # group's run fails and names it. Seconds per group measured on the Mac, 2026-12-30.
 class DeveloperSwitches(unittest.TestCase):
-    """The display switches in the developer switch registry (FEATURES): draw-once, flash-on-view and
-    color-ink-final, off by default, sent to the bridge as `feature NAME on|off` at its start and when one
-    changes, and flash-on-view's view lines only while that switch is on."""
+    """The display switches in the developer switch registry (FEATURES): draw-once and flash-on-view on unless
+    session.conf says off, color-ink-final off unless it says on (defaultson, owner 2026-12-31), sent to the bridge
+    as `feature NAME on|off` at its start and when one changes, and flash-on-view's view lines only while that
+    switch is on."""
 
     def daemon(self, text=""):
         dm = D.Daemon.__new__(D.Daemon)
@@ -8078,17 +8401,25 @@ class DeveloperSwitches(unittest.TestCase):
                 self.assertEqual(D.feature_key(spelling), key, spelling)
         self.assertNotIn("direct-ink", D.BRIDGE_FEATURES)  # it has its own bridge command
 
-    def test_off_by_default_and_sent_to_every_new_bridge(self):
-        off = ["feature draw-once off", "feature flash-on-view off", "feature color-ink-final off"]
-        self.assertEqual(D.bridge_feature_lines(conf_from("")), off)
-        self.assertEqual(D.bridge_feature_lines(conf_from("OMK_FEAT_FLASH_ON_VIEW=on\nOMK_FEAT_DRAW_ONCE=off\n")),
-                         ["feature draw-once off", "feature flash-on-view on", "feature color-ink-final off"])
+    def test_defaults_sent_to_every_new_bridge(self):
+        # the bridge reads no session.conf and starts with its switches off: the daemon's lines at every
+        # bridge start carry the default, so an updated tablet (no lines) gets the same bridge as a new install
+        self.assertEqual(D.bridge_feature_lines(conf_from("")),
+                         ["feature draw-once on", "feature flash-on-view on", "feature color-ink-final off"])
+        self.assertEqual(D.bridge_feature_lines(conf_from("OMK_FEAT_FLASH_ON_VIEW=off\nOMK_FEAT_DRAW_ONCE=off\n")),
+                         ["feature draw-once off", "feature flash-on-view off", "feature color-ink-final off"])
         dm = self.daemon("OMK_FEAT_COLOR_INK_FINAL=on\n")
         dm.apply_level = lambda: None
         dm.send_cursor = lambda: None
         dm.bridge_settle()
         self.assertIn("feature color-ink-final on", dm.sent)
+        self.assertIn("feature draw-once on", dm.sent)
+        dm = self.daemon("OMK_FEAT_DRAW_ONCE=off\n")
+        dm.apply_level = lambda: None
+        dm.send_cursor = lambda: None
+        dm.bridge_settle()
         self.assertIn("feature draw-once off", dm.sent)
+        self.assertIn("feature flash-on-view on", dm.sent)
 
     def test_on_and_off_save_and_reach_the_bridge(self):
         dm = self.daemon()
@@ -8124,23 +8455,72 @@ class DeveloperSwitches(unittest.TestCase):
                 self.assertEqual(views, [want] if on == "on" and want else [], (on, ev))
 
     def test_documented_as_developer_switches_not_in_settings(self):
+        # defaultson (owner 2026-12-31): the switches are developer and kill switches, documented in the
+        # developer docs only; the guide names no switch and Settings has no row for them
+        with open(os.path.join(REPO, "docs", "development.md")) as f:
+            dev = f.read()
+        self.assertIn("## Developer switches", dev)
+        for n in D.FEATURES:
+            self.assertIn(D.FEATURES[n][0], dev)
+        for name in ("display-and-power.md", "pen-and-touch.md", "updates.md"):
+            with open(os.path.join(REPO, "docs", "guide", name)) as f:
+                guide = f.read()
+            for bad in ("Developer switches", "developer-switches"):
+                self.assertNotIn(bad, guide, name)
+        # the owner (16:35): a tinkerer's project, so the user guide has the command line too: every switch
+        # with one plain line, slumber and color-ink-final as optional experiments, default off
         with open(os.path.join(REPO, "docs", "guide", "display-and-power.md")) as f:
             guide = f.read()
-        self.assertIn("## Developer switches", guide)
-        for n in D.BRIDGE_FEATURES:
-            self.assertIn(D.FEATURES[n][0], guide)
+        sec = guide.split("## Change it from the command line\n", 1)
+        self.assertEqual(len(sec), 2, "the guide's command line section")
+        sec = sec[1].split("\n## ", 1)[0]
+        for cmd in ("omarkable-display feature list", "omarkable-display feature off", "omarkable-display feature on"):
+            self.assertIn(cmd, sec)
+        on_part, off_part = sec.split("off by default", 1)
+        for n in D.FEATURES:
+            self.assertEqual(len(re.findall(r"(?m)^\| `%s` \| " % re.escape(n), sec)), 1, n)
+            self.assertIn("| `%s` |" % n, off_part if n in NewInstallSwitches.OFF else on_part, n)
         with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
-            self.assertNotIn("OMK_FEAT_", f.read())  # not shown in Settings
+            grid = f.read()
+        for bad in ("OMK_FEAT_", "FEATURE_GROUPS", "Smoother screen", "New keyboard", "feature_row"):
+            self.assertNotIn(bad, grid)  # not shown in Settings
+
+    def test_the_list_shows_each_default_and_a_change(self):
+        # the owner (16:35): users may change a switch from the command line, so `feature list` says for each
+        # one what it is now, its default, and whether it was changed (a line equal to the default is no change)
+        conf = conf_from("OMK_FEAT_DRAW_ONCE=off\nOMK_FEAT_SLUMBER=on\nOMK_FEAT_OSK_DARK=on\n")
+        rows = {l.split()[0]: l for l in D.feature_lines(conf)}
+        self.assertEqual(set(rows), set(D.FEATURES))
+        self.assertEqual(rows["draw-once"].split()[:3], ["draw-once", "off", "OMK_FEAT_DRAW_ONCE"])
+        self.assertIn("(default on, changed)", rows["draw-once"])
+        self.assertIn("(default off, changed)", rows["slumber"])
+        self.assertIn("(default on)", rows["osk-dark"])
+        self.assertNotIn("changed", rows["osk-dark"])
+        self.assertIn("(default off)", rows["color-ink-final"])
+        self.assertIn("(default on)", rows["flash-on-view"])
+        for n, (key, desc) in D.FEATURES.items():
+            self.assertTrue(rows[n].endswith(desc), n)
+
+    def test_no_groups(self):
+        # the Settings rows' groups went with the rows: `feature on|off NAME` takes one switch
+        self.assertFalse(hasattr(D, "FEATURE_GROUPS"))
+        dm = self.daemon()
+        for bad in ("feature on smoother-screen", "feature off new-keyboard"):
+            self.assertIsNotNone(dm.command(bad), bad)
+            self.assertEqual(dm.saved, {}, bad)
 
 class NewInstallSwitches(unittest.TestCase):
     """The owner's ruling of 2026-12-31: new installs start with the developer switches that were each
     measured alone on his tablet turned on (draw-once: reading 2.53 W -> 1.29 W; flash-on-view; direct-ink:
     ink 75 ms -> 0.4 ms; the keyboard's osk-dark, osk-compact, osk-layout, osk-shortcuts, osk-longpress and
-    osk-overlay); slumber and color-ink-final stay off. Both installers write them only into a NEW
-    session.conf, so an existing install keeps its own lines (no line is off, as before)."""
+    osk-overlay); slumber and color-ink-final stay off. Since defaultson (the owner, 2026-12-31: "no one other
+    than us has installed this") the nine are on while session.conf has no line for them, so an updated tablet
+    gets them with the update, and a new install's session.conf needs no line: the installers write none, and
+    the default is decided in one place. Only an explicit off line keeps one off."""
     ON = ("draw-once", "flash-on-view", "direct-ink", "osk-dark", "osk-compact", "osk-layout", "osk-shortcuts",
           "osk-longpress", "osk-overlay")
-    OFF = ("slumber", "color-ink-final")
+    # launch-boost, kblight-sleep-off: off until measured on battery
+    OFF = ("slumber", "color-ink-final", "launch-boost", "kblight-sleep-off")
 
     def light_template(self):
         with open(os.path.join(REPO, "device", "install-light.sh"), encoding="utf-8") as f:
@@ -8163,6 +8543,7 @@ class NewInstallSwitches(unittest.TestCase):
 
     def check(self, text, where):
         self.assertEqual(set(self.ON) | set(self.OFF), set(D.FEATURES), "every switch decided for new installs")
+        self.assertNotRegex(text, r"(?m)^\s*OMK_FEAT_", "%s: no switch line, the built-in default decides" % where)
         conf = conf_from(text)
         for n in self.ON:
             self.assertTrue(D.feature_on(conf, D.FEATURES[n][0]), "%s: %s on" % (where, n))
@@ -8194,16 +8575,54 @@ class NewInstallSwitches(unittest.TestCase):
     def test_full_mode_installer(self):
         self.check(self.full_template(), "install-full.sh")
 
-    def test_existing_installs_keep_their_values(self):
-        # an install from before: no switch line, so every switch stays off (nothing rewrites the file)
+    def test_updated_tablets_get_them_too(self):
+        # an install from before: no switch line, so the nine are on and slumber and color-ink-final off;
+        # the switch list and the status say the same
+        self.check("OMK_COLOR=off\n", "an updated tablet's session.conf")
         conf = conf_from("OMK_COLOR=off\n")
-        for n in D.FEATURES:
-            self.assertFalse(D.feature_on(conf, D.FEATURES[n][0]), n)
-        # a switch the owner turned off after the install stays off (the helper's later line wins)
-        conf = conf_from(self.light_template() + "OMK_FEAT_DRAW_ONCE=off\nOMK_FEAT_OSK_DARK=off\n")
-        self.assertFalse(D.feature_on(conf, "OMK_FEAT_DRAW_ONCE"))
-        self.assertFalse(D.feature_on(conf, "OMK_FEAT_OSK_DARK"))
-        self.assertTrue(D.feature_on(conf, "OMK_FEAT_FLASH_ON_VIEW"))
+        lines = {l.split()[0]: l.split()[1] for l in D.feature_lines(conf)}
+        self.assertEqual(lines, dict([(n, "on") for n in self.ON] + [(n, "off") for n in self.OFF]))
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf, dm.zones, dm.orient, dm.fake, dm.sensor = conf, {}, "landscape", None, "landscape"
+        dm.keyboard, dm.last_sleep = False, None
+        try:
+            st = dm.state()
+        except AttributeError as e:  # a field this test does not set up
+            self.fail("Daemon.state: %s" % e)
+        self.assertEqual(st["features"], dict([(D.FEATURES[n][0], "on") for n in self.ON] +
+                                              [(D.FEATURES[n][0], "off") for n in self.OFF]))
+        self.assertNotIn("feature_groups", st)
+
+    def test_an_explicit_off_stays_off(self):
+        # a switch turned off on purpose (omarkable-display feature off NAME writes the line) stays off; an
+        # explicit on of slumber or color-ink-final turns that one on; anything but off keeps a default-on one on
+        conf = conf_from("OMK_FEAT_DRAW_ONCE=off\nOMK_FEAT_OSK_DARK=off\nOMK_FEAT_DIRECT_INK=off\n"
+                         "OMK_FEAT_SLUMBER=on\nOMK_FEAT_COLOR_INK_FINAL=on\nOMK_FEAT_OSK_LAYOUT=on\n")
+        for key in ("OMK_FEAT_DRAW_ONCE", "OMK_FEAT_OSK_DARK", "OMK_FEAT_DIRECT_INK"):
+            self.assertFalse(D.feature_on(conf, key), key)
+        for key in ("OMK_FEAT_FLASH_ON_VIEW", "OMK_FEAT_OSK_LAYOUT", "OMK_FEAT_OSK_COMPACT", "OMK_FEAT_SLUMBER",
+                    "OMK_FEAT_COLOR_INK_FINAL"):
+            self.assertTrue(D.feature_on(conf, key), key)
+        self.assertEqual(D.bridge_feature_lines(conf),
+                         ["feature draw-once off", "feature flash-on-view on", "feature color-ink-final on"])
+        # the keyboard: all six off explicitly = the white keyboard of before (no dark colors, no long press)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "session.conf"), "w") as f:
+            f.write("".join("OMK_FEAT_%s=off\n" % n.upper().replace("-", "_") for n in self.ON if n.startswith("osk")))
+        with open(os.path.join(d, "patches"), "w") as f:
+            f.write("0001-longpress\n0002-overlay-signals\n")
+        env = dict(os.environ, OMK_STATE_CONF=os.path.join(d, "session.conf"),
+                   OMK_WVKBD_PATCHES=os.path.join(d, "patches"), XDG_RUNTIME_DIR=d)
+        r = subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-osk"), "args"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = r.stdout.split("\n")
+        self.assertNotIn("--longpress", args)
+        self.assertNotEqual(args[args.index("--bg") + 1] if "--bg" in args else None, "000000")
+        # slumber's own guard reads the same file: absent = off
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-slumber")) as f:
+            self.assertRegex(f.read(), r'SWITCH = "OMK_FEAT_SLUMBER"')
 
     def test_documented(self):
         with open(os.path.join(REPO, "docs", "guide", "display-and-power.md"), encoding="utf-8") as f:
@@ -8212,14 +8631,15 @@ class NewInstallSwitches(unittest.TestCase):
             dev = f.read()
         for n in self.ON:
             self.assertTrue("`%s`" % n in dev, "docs/development.md names %s" % n)
-        self.assertTrue("New installs start with" in guide, "the guide says what new installs start with")
-        self.assertTrue("New installs start with" in dev, "docs/development.md says it too")
-        self.assertTrue("| `color-ink-final`, `slumber` | off |" in dev, "docs/development.md: the two that stay off")
-        self.assertTrue("`COLOR_INK_FINAL` and `SLUMBER` stay off" in guide, "the guide: the two that stay off")
+        self.assertTrue("| `color-ink-final`, `slumber`, `launch-boost`, `kblight-sleep-off` | off |" in dev,
+                        "docs/development.md: the four that stay off")
+        self.assertTrue("no line = on" in dev, "docs/development.md: a missing line is on for the nine")
+        # the guide: how omarkable works, nothing to turn on
+        self.assertIn("Nothing to turn on", guide)
 
 
 class DirectInkSwitch(unittest.TestCase):
-    """Direct ink behind its own developer switch (OMK_FEAT_DIRECT_INK, off by default): the switch registry
+    """Direct ink behind its own developer switch (OMK_FEAT_DIRECT_INK, on by default since defaultson): the switch registry
     (`omarkable-display feature list|on|off`, any OMK_FEAT_<NAME> on|off through the root helper) and the
     ink zone the daemon sends the bridge: Xournal++'s page area while it has the focus, nothing otherwise."""
     OUT = {"x": 0, "y": 0, "width": 1234, "height": 925}
@@ -8234,11 +8654,11 @@ class DirectInkSwitch(unittest.TestCase):
         ws = {"type": "workspace", "name": "1", "nodes": [leaf, other], "floating_nodes": []}
         return {"type": "root", "nodes": [{"type": "output", "nodes": [ws], "floating_nodes": []}], "floating_nodes": []}
 
-    def test_off_by_default(self):
+    def test_on_by_default(self):
         conf = conf_from("OMK_SCALE=1.75\n")
-        self.assertFalse(D.feature_on(conf, "OMK_FEAT_DIRECT_INK"))
-        self.assertEqual(D.feature_lines(conf)[0].split()[:3], ["direct-ink", "off", "OMK_FEAT_DIRECT_INK"])
-        self.assertEqual(D.feature_lines(conf_from("OMK_FEAT_DIRECT_INK=on\n"))[0].split()[:2], ["direct-ink", "on"])
+        self.assertTrue(D.feature_on(conf, "OMK_FEAT_DIRECT_INK"))
+        self.assertEqual(D.feature_lines(conf)[0].split()[:3], ["direct-ink", "on", "OMK_FEAT_DIRECT_INK"])
+        self.assertEqual(D.feature_lines(conf_from("OMK_FEAT_DIRECT_INK=off\n"))[0].split()[:2], ["direct-ink", "off"])
 
     def test_names(self):
         for n in ("direct-ink", "DIRECT_INK", "OMK_FEAT_DIRECT_INK", "direct_ink"):
@@ -8357,9 +8777,13 @@ class DirectInkSwitch(unittest.TestCase):
                              round((D.INK_COLUMN + 150 + D.INK_SIDEBAR_HANDLE) * 2))
 
     def test_daemon_off_sends_off(self):
-        dm, sent = self.daemon(conf_from("OMK_SCALE=1.75\n"), self.tree())
+        # only an explicit off line turns direct ink off (defaultson); no line is on
+        dm, sent = self.daemon(conf_from("OMK_SCALE=1.75\nOMK_FEAT_DIRECT_INK=off\n"), self.tree())
         dm.apply_ink(force=True)
         self.assertEqual(sent, ["ink-zone none", "ink off"])
+        dm, sent = self.daemon(conf_from("OMK_SCALE=1.75\n"), self.tree())
+        dm.apply_ink(force=True)
+        self.assertEqual(sent[-1], "ink on")
 
     def test_root_helper_takes_feature_switches_on_off_only(self):
         with tempfile.TemporaryDirectory() as d:
@@ -8392,7 +8816,8 @@ GROUPS = {
     "power": ["TheOwnersSleepWinsOverAnAppsWakeLock", "TheHelperLetsTheOwnerSleep", "ThePowerKeyAlwaysWakes",
               "PowerOffClearsThePanel", "SleepScreen", "PenChargerAsleep", "PenSmartAsleep", "MarkerStockRule",
               "SuspendFollowsThePanelTimer",
-              "SuspendWritesOnce", "AutoSleepChoices", "StayAwake", "FrontLightOffAtStart", "WakeGuard"],
+              "SuspendWritesOnce", "AutoSleepChoices", "StayAwake", "FrontLightOffAtStart", "WakeGuard",
+              "SleepGapHooks"],
     # about 65 s: the lock screen on top, touch, the pen, palm rejection, the chord, the mouse cursor
     "lock": ["LockScreenOnTop", "TouchOnLockAndFirstRun", "PenNeverVanishes", "PalmRejection",
              "SettingsPalmRefresh", "RemarkableChord", "MouseCursor", "CursorCheckMethod"],

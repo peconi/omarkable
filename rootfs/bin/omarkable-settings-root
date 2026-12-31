@@ -42,7 +42,7 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
         OMK_CHARGE_LIMIT       80 | 90 (Limit to; charging again 5 points below it)
         OMK_CHARGE_OVERNIGHT   off | on (under Full: on a wall charger hold at 80 % from 00:00, full by 07:00)
         OMK_FEAT_<NAME>        on | off (a developer switch from omarkable-display's FEATURES registry,
-                               off by default, not in Settings: omarkable-display feature)
+                               not in Settings: omarkable-display feature; no line = its default)
   omarkable-settings-root profile NAME [--start]
                                                apply a power profile's system part: CPU governor and
                                                limits, Wi-Fi power save, Bluetooth off when unused and
@@ -123,6 +123,7 @@ import math
 import os
 import re
 import select
+import stat
 import struct
 import subprocess
 import sys
@@ -1241,6 +1242,92 @@ def wifi_ps_wake():
         _WIFI_PS["wake"] = wifi_ps_set(PROFILES[power_profile()]["wifi_powersave"])
     finally:
         wifi_ps_unlock(fd)
+
+
+# The sleep gap bench's Bluetooth hook (lane sleepgap2; claude research SLEEPGAP.md, change C1's stopgap;
+# tools/bench/battery bt=up). With Bluetooth soft-blocked (Saver, or Balanced with nothing paired) hci0 is
+# closed, but while Wake on LAN keeps the IW612 powered its Bluetooth core keeps running its firmware, and
+# btnxpuart's suspend step (ps_control) does nothing for a closed UART: the wake GPIO stays at awake (data sheet
+# 9.8 mA at 1.8 V against 0.25 mA asleep). "up": right before such a sleep, unblock and power the controller on,
+# so the driver's own suspend step puts the core to sleep; blocked again at the wake (the user's state). Only
+# while the file exists: a root-owned file on the /run tmpfs (a restart forgets it). Not for daily use: the radio
+# is on for the sleep and may reconnect a paired device.
+BT_SLEEP_DEV = os.environ.get("OMK_BT_SLEEP_DEV", "/run/omarkable/dev-bt-sleep")
+DEV_HOOK_UIDS = (0,)   # who may own a developer hook file: root only
+_BT_SLEEP = {}         # this sleep's record (cmd_suspend); empty without the hook: the output is today's
+
+
+def dev_hook(path, words):
+    """The word of the developer hook file PATH: one of WORDS, from a regular file owned by root; else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in DEV_HOOK_UIDS:
+        return None
+    v = read(path)
+    return v if v in words else None
+
+
+def bt_hci_index():
+    """The Bluetooth controller's index for btmgmt (hci0 -> 0): the first in sysfs, else 0."""
+    try:
+        names = sorted(n for n in os.listdir(os.path.join(SYSFS, "class", "bluetooth")) if re.fullmatch(r"hci\d+", n))
+    except OSError:
+        names = []
+    return names[0][3:] if names else "0"
+
+
+def bt_power_on():
+    """btmgmt power on (the kernel's management interface, no bluetoothd needed); True when it says powered."""
+    try:
+        p = subprocess.run(["btmgmt", "--index", bt_hci_index(), "power", "on"], capture_output=True, text=True,
+                           timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    tail = p.stdout.rsplit("settings:", 1)
+    return p.returncode == 0 and len(tail) == 2 and "powered" in tail[1].split()
+
+
+def bt_sleep_up(radios):
+    """Right before the sleep, with dev-bt-sleep up: see BT_SLEEP_DEV. Records what it did in _BT_SLEEP."""
+    _BT_SLEEP.clear()
+    if dev_hook(BT_SLEEP_DEV, ("product", "up")) != "up":
+        return
+    _BT_SLEEP["want"] = "up"
+    if not isinstance(radios, dict) or radios.get("kept") != "wake on lan armed":
+        _BT_SLEEP["done"] = "skipped: wake on lan not armed (the radios are out for this sleep)"
+        return
+    rf = bt_rfkill()
+    if not rf or not module_loaded(BT_MODULE):
+        _BT_SLEEP["done"] = "skipped: no bluetooth radio"
+        return
+    if any(read(os.path.join(r, "soft")) != "1" for r in rf):
+        _BT_SLEEP["done"] = "skipped: bluetooth already on"
+        return
+    _BT_SLEEP["blocked"] = list(rf)
+    for r in rf:
+        write(os.path.join(r, "soft"), "0")
+    ok = False
+    for _ in range(3):   # the controller's index may take a moment to come back after the unblock
+        ok = bt_power_on()
+        if ok:
+            break
+        time.sleep(1)
+    _BT_SLEEP["done"] = "powered on" if ok else "unblocked, power on failed"
+
+
+def bt_sleep_back():
+    """At the wake (also on the way out of an aborted or stopped sleep): the soft block put back."""
+    back = {}
+    for r in _BT_SLEEP.pop("blocked", []):
+        try:
+            write(os.path.join(r, "soft"), "1")
+        except OSError as e:
+            print("bluetooth hook: %s: %s" % (r, e), file=sys.stderr)
+        back[os.path.basename(r)] = read(os.path.join(r, "soft"))
+    if back:
+        _BT_SLEEP["back"] = back
 
 
 def radios_reload(rec):
@@ -2689,6 +2776,10 @@ def cmd_suspend(args):
             wifi_ps_sleep_on(radios)   # Wake on LAN armed: Wi-Fi power save on for this sleep
         except Exception as e:   # never a reason not to sleep
             print("wifi power save: %s" % e, file=sys.stderr)
+        try:
+            bt_sleep_up(radios)   # the bench's dev-bt-sleep only: the Bluetooth core asleep for this sleep
+        except Exception as e:   # never a reason not to sleep
+            print("bluetooth hook: %s" % e, file=sys.stderr)
         pen_charger_guard(SYSFS, guard)
         _CHG.clear()
         if lk is not None:   # without the lock its holder (the awake daemon, another helper) decides the charger
@@ -2703,6 +2794,10 @@ def cmd_suspend(args):
             wifi_ps_wake()   # the profile's Wi-Fi power save back
         except Exception as e:
             print("wifi power save: %s" % e, file=sys.stderr)
+        try:
+            bt_sleep_back()   # the bench's dev-bt-sleep: Bluetooth blocked again as it was
+        except Exception as e:
+            print("bluetooth hook: %s" % e, file=sys.stderr)
         try:   # under the Marker's lock, which serializes the sleeps: the next one never reads a stale record
             usb_sleep_back(SYSFS)
         except Exception as e:
@@ -2718,6 +2813,8 @@ def cmd_suspend(args):
     res["host_idle"] = idle
     res["charge"] = _CHG.get("start")
     res["wifi_ps"] = dict(_WIFI_PS) or None
+    if _BT_SLEEP:   # only with the bench's hook: without it the answer is today's
+        res["bt_sleep"] = dict(_BT_SLEEP)
     print(json.dumps(res))
 
 
@@ -2779,6 +2876,22 @@ def suspend_loop(wake_after, guard):
     return res
 
 
+LAUNCH_BOOST = os.environ.get("OMK_LAUNCHBOOST", "/usr/local/share/omarkable/bin/omarkable-launchboost")
+
+
+def launch_boost(word):
+    """The launch boost (omarkable-launchboost, OMK_FEAT_LAUNCH_BOOST) around a sleep: \"sleep\" lets go of a boost
+    holding the memory bus and refuses new ones (release --sleep), \"awake\" allows them again. Never stops a
+    suspend: a missing or failing helper is skipped."""
+    if not os.path.exists(LAUNCH_BOOST):
+        return
+    try:
+        subprocess.run(["bash", LAUNCH_BOOST] + (["release", "--sleep"] if word == "sleep" else ["awake"]),
+                       timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def suspend_guarded(wake_after, guard):
     """One suspend after the panel's power IC is off; WAKE_AFTER (seconds) arms the RTC alarm. Returns (answer,
     wake counts before, after)."""
@@ -2804,8 +2917,10 @@ def suspend_guarded(wake_after, guard):
             write("/sys/class/rtc/rtc0/wakealarm", "0")
             write("/sys/class/rtc/rtc0/wakealarm", "+%d" % wake_after)
         counts = wake_counts(SYSFS)   # what woke it: the event counts that rose across the sleep
+        launch_boost("sleep")   # never asleep with the memory bus held by a launch boost
         t0 = time.time()
         ok = write_once("/sys/power/state", "mem")  # returns after the wake
+        launch_boost("awake")
         if not ok:
             usb_sleep_back(SYSFS)   # the gadget back on the bus for the next wait: no sleep, no link drop
             abort_wait(1.0)  # another device refused, or the timer re-armed: look at the timer again

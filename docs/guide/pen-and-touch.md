@@ -127,13 +127,13 @@ The bar's keyboard button shows or hides the keyboard (with a menu or panel open
 
 To keep it from showing by itself, set `OMK_OSK_AUTO=off` in `state/session.conf`.
 
-On a new install the keyboard looks and works like the reMarkable's own:
+The keyboard looks and works like the reMarkable's own, on a new install and on a tablet updated from an earlier version alike (nothing to turn on; each part can be turned off from the command line, [Display and power](display-and-power.md#change-it-from-the-command-line)):
 
 - black keys with white letters, the same height at every Interface size (about 62 mm upright, 49 mm on its side);
 - Super next to Space, and shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all): a row of them when the tablet is upright, columns at the sides when it lies on its side. Each app gets the shortcut it understands; in a terminal only Copy and Paste act. The Hide key puts the keyboard away (in place of the round X);
 - hold a letter for a moment to see its accents, then tap the one you want; hold Shift for Caps Lock;
 - in KOReader, Xournal++ and the viewer the keyboard lies over the page instead of making the window smaller.
 
-An install from an earlier version keeps the white keyboard until you turn these on ([Developer switches](display-and-power.md#developer-switches)). After `omarkable update` they all work: the update installs omarkable's prebuilt keyboard program (the layout with its shortcut keys, the long press and the keyboard over the page) when the tablet does not have it yet, with nothing to build on the tablet, and restarts the keyboard.
+On a tablet updated from an earlier version, `omarkable update` installs omarkable's prebuilt keyboard program (the layout with its shortcut keys, the long press and the keyboard over the page) when the tablet does not have it yet, with nothing to build on the tablet, and restarts the keyboard.
 
 Settings > Network uses it for Wi-Fi passwords. On the lock screen the PIN pad works by touch, but a passphrase needs the Type Folio.

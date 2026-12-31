@@ -4,6 +4,10 @@
 S=/usr/local/share/omarkable
 items=("Apps" "Settings" "Refresh screen" "Refresh mode: next" "On-screen keyboard" "Key bindings" "Screenshot" "Keyboard mapping" "Restart bar" "Lock" "Reboot" "Go to reMarkable" "Power off")
 if pkill -x fuzzel 2>/dev/null; then exit 0; fi
+# Launch boost (omarkable-launchboost, off unless OMK_FEAT_LAUNCH_BOOST=on): the memory bus at full speed while
+# the menu opens. One write, never waits.
+lb=${OMK_LAUNCHBOOST_FIFO:-/run/omarkable/launchboost}
+[ -p "$lb" ] && [ -w "$lb" ] && { printf 'boost 1500\n' 1<>"$lb"; } 2>/dev/null
 if command -v fuzzel >/dev/null 2>&1; then
   cfg=$HOME/.config/fuzzel/fuzzel.ini; [ -f "$cfg" ] || cfg=$S/config/fuzzel/fuzzel.ini
   choice=$(printf '%s\n' "${items[@]}" | fuzzel --config "$cfg" --dmenu --prompt "omarkable  " --placeholder "" --lines ${#items[@]} --width 28) || exit 0

@@ -20,9 +20,9 @@
 # preview shows in the press color; on e-ink it read as a gray band across the X's row and left a
 # dark blob beside the X.
 #
-# Developer switches (omarkable-display feature on|off NAME, OMK_FEAT_<NAME> in session.conf, off
-# when the line is missing; all off = the arguments and layout as before, byte for byte; new installs
-# start with all six on); docs/development.md, Developer switches.
+# Developer switches (omarkable-display feature on|off NAME, OMK_FEAT_<NAME> in session.conf, ON
+# when the line is missing, as omarkable-display's DEFAULT_ON: only an off line turns one off; all
+# six off = the arguments and layout as before, byte for byte); docs/development.md, Developer switches.
 #   osk-dark       stock reMarkable's colors: black base, white glyphs, a pressed key white with a black
 #                  glyph, no gray; a bold font of stock's size (a 40 px em on the panel) at every
 #                  Interface size, drawn without antialiasing (rootfs/wvkbd/fonts-mono.conf)
@@ -53,7 +53,7 @@ conf_get() {
   v=$(sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\1/p" "$conf" 2>/dev/null | tail -n 1)
   printf '%s\n' "${v:-$2}"
 }
-feat() { [[ $(conf_get "OMK_FEAT_$1" off) == on ]]; }
+feat() { [[ $(conf_get "OMK_FEAT_$1" on) != off ]]; }   # the six OSK_* only: on unless a line says off
 patches=${OMK_WVKBD_PATCHES:-/usr/local/lib/omarkable/wvkbd-patches}
 patched() { grep -qx "$1" "$patches" 2>/dev/null; }
 longpress_on() { feat OSK_LONGPRESS && patched 0001-longpress; }

@@ -3,7 +3,8 @@
 # a bare fake public remote (no network, no GitHub): the first publish, a dry run that pushes nothing,
 # NBASE keeping the version, a second publish on top, no development commit ever reaching the public
 # repository, the refusals (a leak-scan finding, a private key, a shared history, an AI attribution, no
-# scanner) and a public pull request brought back with `incoming`. Runs under bash 3.2 and 4+.
+# scanner), a public pull request brought back with `incoming` and a documentation-only publish. Runs
+# under bash 3.2 and 4+.
 set -u
 export LC_ALL=C
 REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -207,6 +208,55 @@ rc=$(run --execute); eq "once the tag exists: nothing to publish, exit 0" "$rc" 
 [ -n "$nf" ] && [ ! -e "$nf" ] && ok "the kept notes are removed once the release exists" || bad "the kept notes are removed once the release exists" "$nf"
 has "and says nothing to publish" "nothing to publish" "$T/out"
 eq "the made tag is recorded" "$(git -C "$D" config publish.public.lastTag)" "$nr"
+
+# 9 a documentation-only publish (--docs-only): README.md and docs/ of main on top of the public main, every
+# other file the public main's (an unreleased code change stays private), the build number kept, no tag or
+# release, every check and the scan as for a release; the next release still lists every change since the last
+git -C "$T/c1" pull -q --ff-only
+pubn0=$(cd "$T/c1" && bash tools/version.sh --n)
+before=$(git -C "$T/public.git" rev-parse main)
+last0=$(git -C "$D" config publish.public.lastSource)
+tags0=$(git -C "$T/public.git" tag | wc -l | tr -d ' ')
+commit g.txt seven "a code change, not released yet"
+mkdir -p "$D/docs" && commit docs/guide.md "how to" "a guide"
+commit README.md "readme" "the readme"
+: > "$T/gh.calls"
+rc=$(run --docs-only --release); eq "--docs-only with --release: exit 2" "$rc" 2
+rc=$(run --docs-only --version v1.0.5000); eq "--docs-only with --version: exit 2" "$rc" 2
+rc=$(run --docs-only); eq "a docs-only dry run: exit 0" "$rc" 0
+has "the dry run says documentation only" "documentation only: README.md and docs/" "$T/out"
+has "it keeps the build number" "the build number stays $pubn0" "$T/out"
+has "it checks that only the documentation changes" "it changes only README.md, docs/ and NBASE" "$T/out"
+has "the scan runs on it" "leak scan: 0 findings" "$T/out"
+has "check-no-keys runs on it" "check-no-keys.sh" "$T/out"
+eq "the dry run pushed nothing" "$(git -C "$T/public.git" rev-parse main)" "$before"
+rc=$(run --docs-only --execute); eq "a docs-only publish: exit 0" "$rc" 0
+eq "one commit on top of the public main" "$(git -C "$T/public.git" rev-parse main^)" "$before"
+eq "the guide is public" "$(git -C "$T/public.git" show main:docs/guide.md 2>/dev/null)" "how to"
+eq "the README is public" "$(git -C "$T/public.git" show main:README.md 2>/dev/null)" "readme"
+git -C "$T/public.git" cat-file -e main:g.txt 2>/dev/null && bad "the unreleased code change went public" || ok "the unreleased code change stays private"
+eq "only README.md, docs/ and NBASE changed" "$(git -C "$T/public.git" diff --name-only main^ main | tr '\n' ' ')" "NBASE README.md docs/guide.md "
+eq "no tag" "$(git -C "$T/public.git" tag | wc -l | tr -d ' ')" "$tags0"
+grep -q '^release create' "$T/gh.calls" 2>/dev/null && bad "a docs-only publish created a release" || ok "a docs-only publish creates no release"
+eq "its subject says documentation" "$(git -C "$T/public.git" log -1 --format=%s main)" "Documentation for public $(cat "$REPO/TRAIN").$pubn0"
+git -C "$T/c1" pull -q --ff-only
+eq "a fresh clone keeps the build number" "$(cd "$T/c1" && bash tools/version.sh --n)" "$pubn0"
+eq "the last release's source is kept for the next changelog" "$(git -C "$D" config publish.public.lastSource)" "$last0"
+(cd "$D" && bash tools/publish-public.sh incoming) > "$T/out" 2>&1
+has "incoming does not list it as a pull request" "nothing incoming" "$T/out"
+rc=$(run --docs-only --execute); eq "the same documentation again: exit 0" "$rc" 0
+has "says nothing to publish" "already has main's documentation" "$T/out"
+before=$(git -C "$T/public.git" rev-parse main)
+commit docs/leak.md "PLANTED" "a page with a leak"
+rc=$(run --docs-only --execute); eq "a leak in the documentation: exit 1" "$rc" 1
+eq "nothing pushed after the finding" "$(git -C "$T/public.git" rev-parse main)" "$before"
+git -C "$D" rm -q docs/leak.md && git -C "$D" commit -q -m "drop the page"
+rc=$(run --execute); eq "the next release after a docs-only publish: exit 0" "$rc" 0
+git -C "$T/public.git" log -1 --format=%B main > "$T/msg"
+has "its changelog lists the code change" "^- a code change, not released yet" "$T/msg"
+eq "the code change is public with the release" "$(git -C "$T/public.git" show main:g.txt 2>/dev/null)" "seven"
+git -C "$T/c1" pull -q --ff-only
+eq "the version follows the development one again" "$(cd "$T/c1" && bash tools/version.sh --n)" "$(cd "$D" && bash tools/version.sh --n)"
 
 # 8 the push is a plain fast-forward: no force anywhere in the script
 eq "one push in the script, a plain fast-forward" "$(grep -E '^([^#]*[^a-z])?g(it)? push ' "$P" | grep -v -c -E ' -f( |$)|--force|\+')" 1

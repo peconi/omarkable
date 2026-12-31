@@ -1,0 +1,20 @@
+# omarkable full mode: the launch boost's root service (rootfs/bin/omarkable-launchboost, docs/development.md,
+# Launch boost). It holds the memory bus at full speed (busfreq enable 0) for 1.5 to 3 s when the app grid, a
+# menu, Settings or an app asks through its FIFO, and does nothing at all while OMK_FEAT_LAUNCH_BOOST is off
+# (the default; `omarkable-display feature on launch-boost`). Skipped where the kernel has no busfreq switch.
+[Unit]
+Description=omarkable: launch boost (the memory bus at full speed while something opens; off by default)
+After=local-fs.target
+ConditionPathExists=/sys/devices/platform/busfreq/enable
+ConditionPathExists=/usr/local/share/omarkable/bin/omarkable-launchboost
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bash /usr/local/share/omarkable/bin/omarkable-launchboost daemon
+# A stop or a crash: a boost it held lets go (busfreq back to scaling only when the boost set it).
+ExecStopPost=-/usr/bin/bash /usr/local/share/omarkable/bin/omarkable-launchboost release
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

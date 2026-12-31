@@ -4,6 +4,7 @@ raw data (their reported numbers within 1 %), the compare marks, and the runner'
 a fake sysfs and fake commands.   python3 tools/bench/battery/tests/test_battbench.py"""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -124,6 +125,30 @@ class Plans(unittest.TestCase):
         for bad in ("x saver off sleep 0 600 wifi_ps=maybe", "x saver off none 30 90 wifi_ps=on"):
             with self.assertRaises(planmod.PlanError):
                 planmod.parse_line(bad, 1)
+
+    def test_sleepgap(self):
+        """The sleep gap bench (lane sleepgap2, SLEEPGAP.md): as found, Bluetooth up, Wake on LAN skipped, the key
+        light 0, as found, Bluetooth up; 40 min each, Saver, the Marker off its charger."""
+        pl = self.load("sleepgap")
+        sleeps = [p for p in pl["phases"] if p["workload"] == "sleep"]
+        self.assertEqual([(p["name"], p["bt"], p["wakenet"], p["kblight"]) for p in sleeps],
+                         [("sleep-asfound-1", "product", "product", "product"),
+                          ("sleep-btup-1", "up", "product", "product"),
+                          ("sleep-wolskip-1", "product", "off", "product"),
+                          ("sleep-kblight0-1", "product", "product", "0"),
+                          ("sleep-asfound-2", "product", "product", "product"),
+                          ("sleep-btup-2", "up", "product", "product")])
+        for p in sleeps:
+            self.assertEqual((p["profile"], p["measure"], p["pen"], p["wifi_ps"]), ("saver", 2400, "off", "product"))
+        self.assertLessEqual(planmod.estimate(pl) / 3600, 5.0)
+        self.assertIn("bt=up", planmod.describe(pl))
+        for bad in ("x saver off sleep 0 600 bt=on", "x saver off sleep 0 600 wakenet=on",
+                    "x saver off sleep 0 600 kblight=5", "x saver off none 30 90 bt=up",
+                    "x saver off none 30 90 wakenet=off", "x saver off none 30 90 kblight=0"):
+            with self.assertRaises(planmod.PlanError, msg=bad):
+                planmod.parse_line(bad, 1)
+        ph = planmod.parse_line("x saver off sleep 0 600", 1)   # no option: the product's own sleep
+        self.assertEqual((ph["bt"], ph["wakenet"], ph["kblight"]), ("product", "product", "product"))
 
     def test_sleep(self):
         pl = self.load("sleep")
@@ -331,6 +356,11 @@ class FakeCmd:
             with open(soft) as f:
                 self.charger_on_asleep = f.read().strip() == "0"
             self.t_sleep = time.time()
+            self.hooks_asleep = {}
+            for k, p in sorted(runner.DEV_SLEEP_HOOKS.items()):
+                if os.path.exists(p):
+                    with open(p) as f:
+                        self.hooks_asleep[k] = f.read()
             succ = os.path.join(self.root, "sys/power/suspend_stats/success")
             with open(succ) as f:
                 n = int(f.read())
@@ -576,6 +606,56 @@ class Restore(unittest.TestCase):
         self.assertEqual(rc, 0, state)
         self.assertEqual(meta["features"], {"OMK_FEAT_DIRECT_INK": "on", "OMK_FEAT_OTHER": "off"})
 
+    def test_a_switch_without_a_line_is_recorded_as_the_daemon_reports_it(self):
+        # defaultson (2026-12-31): draw-once, direct ink and the new keyboard are on while session.conf has no
+        # line for them, so a run records every switch the display daemon's status lists (its built-in
+        # defaults), with session.conf's own lines on top
+        conf = os.path.join(self.tmp, "session.conf")
+        write(conf, "OMK_SCALE=1.75\nOMK_FEAT_OSK_DARK=off\n")
+
+        class T:
+            def user(self, *argv, **kw):
+                return 0, json.dumps({"features": {"OMK_FEAT_DRAW_ONCE": "on", "OMK_FEAT_OSK_DARK": "on",
+                                                   "OMK_FEAT_SLUMBER": "off"}}), ""
+        old = os.environ.get("OMK_STATE_CONF")
+        os.environ["OMK_STATE_CONF"] = conf
+        try:
+            got = runner.features(T())
+        finally:
+            if old is None:
+                os.environ.pop("OMK_STATE_CONF", None)
+            else:
+                os.environ["OMK_STATE_CONF"] = old
+        self.assertEqual(got, {"OMK_FEAT_DRAW_ONCE": "on", "OMK_FEAT_OSK_DARK": "off", "OMK_FEAT_SLUMBER": "off"})
+
+    def test_a_switch_without_a_line_and_no_daemon_reads_its_default(self):
+        # review low (defaultson): with the daemon down and no line, a default-on switch read "off", so putting
+        # back a found "on" wrote a line for nothing; the bench keeps omarkable-display's DEFAULT_ON
+        conf = os.path.join(self.tmp, "session.conf")
+        write(conf, "OMK_SCALE=1.75\n")
+
+        class T:
+            def user(self, *argv, **kw):
+                return 1, "", "omarkable-display: no daemon"
+        old = os.environ.get("OMK_STATE_CONF")
+        os.environ["OMK_STATE_CONF"] = conf
+        try:
+            self.assertEqual(runner.switch_value(T(), {"kind": "feature", "key": "draw-once"}), "on")
+            self.assertEqual(runner.switch_value(T(), {"kind": "feature", "key": "osk-overlay"}), "on")
+            self.assertEqual(runner.switch_value(T(), {"kind": "feature", "key": "slumber"}), "off")
+        finally:
+            if old is None:
+                os.environ.pop("OMK_STATE_CONF", None)
+            else:
+                os.environ["OMK_STATE_CONF"] = old
+        src = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))))), "rootfs", "bin", "omarkable-display")
+        with open(src) as f:
+            m = re.search(r"DEFAULT_ON = frozenset\(FEATURES\[n\]\[0\] for n in \(([^)]*)\)\)", f.read())
+        self.assertIsNotNone(m, "omarkable-display's DEFAULT_ON")
+        names = re.findall(r'"([a-z-]+)"', m.group(1))
+        self.assertEqual(sorted(runner.feature_conf_key(n) for n in names), sorted(runner.FEATURE_DEFAULT_ON))
+
     def test_sleep_pen_on_keeps_the_charger_switch_on(self):
         for pen, want in (("on", True), ("off", False), ("product", False)):
             t, cmd = fake_tablet(tempfile.mkdtemp(dir=self.tmp))
@@ -589,6 +669,39 @@ class Restore(unittest.TestCase):
             self.assertEqual(len(rec["suspends"]), 1)
             self.assertEqual(t.rd("class/rfkill/rfkill2/soft"), "0")       # the guard put it back
             self.assertEqual(t.rd("power/wake_lock"), "omarkable-panel")
+
+    def hook_paths(self):
+        saved = dict(runner.DEV_SLEEP_HOOKS)
+        self.addCleanup(lambda: runner.DEV_SLEEP_HOOKS.update(saved))
+        d = os.path.join(self.tmp, "hooks")
+        for k in runner.DEV_SLEEP_HOOKS:
+            runner.DEV_SLEEP_HOOKS[k] = os.path.join(d, "dev-%s-sleep" % k)
+        return runner.DEV_SLEEP_HOOKS
+
+    def test_sleep_hooks_are_written_for_the_sleep_and_removed_after(self):
+        """bt=, wakenet=, kblight= (lane sleepgap2): each writes its developer file for its sleep only."""
+        paths = self.hook_paths()
+        for opts, want in (("bt=up wakenet=off kblight=0", {"bt": "up\n", "kblight": "0\n", "wakenet": "off\n"}),
+                           ("bt=up", {"bt": "up\n"}), ("kblight=0", {"kblight": "0\n"}), ("", {})):
+            t, cmd = fake_tablet(tempfile.mkdtemp(dir=self.tmp))
+            rc, meta, state, out = self.run_plan(t, cmd, "s saver off sleep 0 600 pen=off %s\n" % opts)
+            self.assertEqual(rc, 0, state)
+            self.assertEqual(cmd.hooks_asleep, want, opts)
+            self.assertEqual([k for k, p in paths.items() if os.path.exists(p)], [], opts)
+            with open(os.path.join(out, "phases.jsonl")) as f:
+                rec = json.loads(f.readline())
+            self.assertEqual({k: rec[k] for k in ("bt", "wakenet", "kblight")},
+                             {k: want.get(k, "product\n").strip() for k in ("bt", "wakenet", "kblight")})
+
+    def test_restore_removes_a_left_sleep_hook(self):
+        paths = self.hook_paths()
+        for p in paths.values():
+            write(p, "up\n")
+        t, cmd = fake_tablet(self.tmp)
+        found = runner.capture(t)
+        back = runner.restore(t, found, {"windows": [], "scratch": []})
+        self.assertTrue(all(v == "ok" for k, v in back), back)
+        self.assertEqual([p for p in paths.values() if os.path.exists(p)], [])
 
     def test_nfc_phases_hold_the_switch_and_put_back_what_they_found(self):
         # the penstock lane: the NFC chip's awake cost, blocked then unblocked; the Marker rule's daemon

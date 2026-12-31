@@ -33,6 +33,9 @@
 #   --initial         the public repository is empty: the first commit, without a parent
 #   --execute         push the commit: git push REMOTE SHA:refs/heads/BRANCH, a plain fast-forward
 #   --keep DIR        leave the scanned candidate clone in DIR (default: removed)
+#   --docs-only       publish only the documentation (README.md and docs/) of REF on top of the public
+#                     main: every other file stays the public main's, the build number stays the same
+#                     (NBASE), no tag, no release; every check and the scan run as for a release
 #
 # NBASE: tools/version.sh counts commits (N in vTRAIN.N), and the public history has far fewer than the
 # development one. When the tree's tools/version.sh reads NBASE, the published tree gets an NBASE that
@@ -57,7 +60,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 CMD=publish
 case ${1:-} in publish | incoming) CMD=$1; shift ;; esac
 REPO="" REF=main REMOTE=public BRANCH=main NAME="" VERSION="" CHANGELOG="" SCANNER=${OMK_PUBLISH_SCANNER:-}
-SCAN_OPTS="" INITIAL=0 EXECUTE=0 KEEP="" TAG="" TITLE="" RELEASE="" GHREPO=${OMK_PUBLISH_GH_REPO:-} GH=${OMK_PUBLISH_GH:-gh}
+SCAN_OPTS="" INITIAL=0 DOCS_ONLY=0 EXECUTE=0 KEEP="" TAG="" TITLE="" RELEASE="" GHREPO=${OMK_PUBLISH_GH_REPO:-} GH=${OMK_PUBLISH_GH:-gh}
 while [ $# -gt 0 ]; do
   case $1 in
     --repo | --ref | --remote | --branch | --name | --version | --changelog | --scanner | --scan-opts | --keep | \
@@ -71,10 +74,11 @@ while [ $# -gt 0 ]; do
       esac
       shift ;;
     --initial) INITIAL=1 ;;
+    --docs-only) DOCS_ONLY=1 ;;
     --release) RELEASE=1 ;;
     --no-release) RELEASE=0 ;;
     --execute) EXECUTE=1 ;;
-    -h | --help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -136,6 +140,29 @@ if [ "$INITIAL" = 1 ]; then
 else
   [ -n "$PUB" ] || die "the public $BRANCH does not exist: the first publish takes --initial"
 fi
+# --docs-only: the public main's tree with the documentation paths (README.md, docs/) taken from REF.
+# Nothing else of REF goes out (code merged since the last release stays private until its release).
+DOCS_PATHS="README.md docs"
+CODE=$SRC
+if [ "$DOCS_ONLY" = 1 ]; then
+  [ "$INITIAL" = 0 ] || die "--docs-only and --initial do not go together: the first publish is a release"
+  [ "$RELEASE" != 1 ] || die "--docs-only publishes no release (drop --release)"
+  [ -z "$VERSION$TAG" ] || die "--docs-only takes no --version or --tag: the build number stays the public main's"
+  RELEASE=0 CODE=$PUB
+  didx=$(mktemp "${TMPDIR:-/tmp}/publish-docs.XXXXXX") || die "mktemp failed"
+  # shellcheck disable=SC2086  # the path list, split on purpose
+  { GIT_INDEX_FILE=$didx g read-tree "$PUB^{tree}" &&
+    GIT_INDEX_FILE=$didx g ls-files -z -- $DOCS_PATHS | GIT_INDEX_FILE=$didx g update-index -z --force-remove --stdin &&
+    g ls-tree -r "$SRC" -- $DOCS_PATHS | GIT_INDEX_FILE=$didx g update-index --index-info &&
+    TREE=$(GIT_INDEX_FILE=$didx g write-tree); } || { rm -f "$didx"; die "could not build the documentation tree"; }
+  rm -f "$didx"
+  if [ "$TREE" = "$(g rev-parse "$PUB^{tree}")" ]; then
+    say "nothing to publish: the public $BRANCH ($(g rev-parse --short=7 "$PUB")) already has $REF's documentation"
+    exit 0
+  fi
+  say "documentation only: README.md and docs/ from $REF ($(g rev-parse --short=7 "$SRC")), every other file the public $BRANCH's"
+  g diff --stat "$PUB^{tree}" "$TREE" | sed 's/^/  | /'
+fi
 say "publish-public: $([ "$EXECUTE" = 1 ] && echo "PUBLISH" || echo "DRY RUN") $REPO $REF ($(g rev-parse --short=7 "$SRC")) to $url $BRANCH"
 
 # never on top of development history: the public main must share no commit with it
@@ -151,12 +178,14 @@ fi
 blob_of() { g rev-parse -q --verify "$1:$2" 2>/dev/null; }
 num_in() { local b; b=$(blob_of "$1" "$2") || { echo 0; return; }; g cat-file blob "$b" | tr -d ' \t\r\n'; }
 PTREE=$TREE NBASE_NEW="" PUBN=""
-vs=$(blob_of "$SRC" tools/version.sh || true)
+vs=$(blob_of "$CODE" tools/version.sh || true)
 if [ -n "$vs" ] && g cat-file blob "$vs" | grep -q NBASE; then
   devn=$(( $(g rev-list --count "$SRC") + $(num_in "$SRC" NBASE) ))
   pubc=1 pubn=0
   if [ -n "$PUB" ]; then pubc=$(( $(g rev-list --count "$PUB") + 1 )); pubn=$(( $(g rev-list --count "$PUB") + $(num_in "$PUB" NBASE) )); fi
   target=$devn; [ "$target" -gt "$pubn" ] || target=$((pubn + 1))
+  # documentation is not a build: the public N stays the public main's (the latest release's number)
+  [ "$DOCS_ONLY" = 1 ] && target=$pubn
   NBASE_NEW=$((target - pubc)); PUBN=$target
   idx=$(mktemp "${TMPDIR:-/tmp}/publish-index.XXXXXX") || die "mktemp failed"
   nb=$(printf '%s\n' "$NBASE_NEW" | g hash-object -w --stdin)
@@ -207,6 +236,7 @@ if [ -z "$VERSION" ] && [ -n "$PUBN" ]; then
   train=$(g cat-file blob "$(blob_of "$SRC" TRAIN || echo none)" 2>/dev/null | tr -d ' \t\r\n')
   [ -n "$train" ] && VERSION=v$train.$PUBN AUTO=1
 fi
+[ "$DOCS_ONLY" = 1 ] && VERSION=${VERSION:-docs}
 [ -n "$VERSION" ] || die "no version (--version VER): the tree has no tools/version.sh with NBASE and TRAIN"
 # The release: a product version (v<TRAIN>.<N>) is tagged as it is and shown without its v
 # ("omarkable 1.0.870", what the tablet shows); any other given version keeps its name.
@@ -214,6 +244,7 @@ fi
 [ -n "$TAG" ] || TAG=$VERSION
 SHOWN=$VERSION
 case ${VERSION#v} in [0-9]*.[0-9]*.[0-9]*) case ${VERSION#v} in *[!0-9.]*) ;; *) SHOWN=${VERSION#v} ;; esac ;; esac
+[ -n "$TITLE" ] || [ "$DOCS_ONLY" = 0 ] || TITLE="Documentation for $NAME $SHOWN"
 [ -n "$TITLE" ] || TITLE="$NAME $SHOWN"
 
 # vkey TAG: a key that sorts numbered tags in version order as plain strings (v1.0.870 above v1.0.7,
@@ -238,6 +269,9 @@ trap cleanup EXIT
 if [ -n "$CHANGELOG" ]; then
   [ -f "$CHANGELOG" ] || die "no such changelog file: $CHANGELOG"
   cp "$CHANGELOG" "$T/body"
+elif [ "$DOCS_ONLY" = 1 ] && [ -n "$last" ] && g merge-base --is-ancestor "$last" "$SRC" 2>/dev/null; then
+  # shellcheck disable=SC2086  # the path list, split on purpose
+  g log --no-merges --reverse --format='- %s' "$last..$SRC" -- $DOCS_PATHS > "$T/body"
 elif [ -n "$last" ] && g merge-base --is-ancestor "$last" "$SRC" 2>/dev/null; then
   g log --no-merges --reverse --format='- %s' "$last..$SRC" > "$T/body"
 else
@@ -297,7 +331,17 @@ g update-ref -d "$CAND_REF"
 want=1; [ -n "$PUB" ] && want=$(( $(g rev-list --count "$PUB") + 1 ))
 n=$(git -C "$T/cand" rev-list --count --all)
 [ "$n" = "$want" ] && okl "the candidate holds $n commit(s): the public history and one new commit" || bad "the candidate holds $n commits, expected $want"
-[ "$(git -C "$T/cand" rev-parse 'HEAD^{tree}')" = "$PTREE" ] && okl "its tree is $REF's tree$([ -n "$NBASE_NEW" ] && echo " plus NBASE")" || bad "its tree is not $REF's"
+if [ "$DOCS_ONLY" = 1 ]; then
+  [ "$(git -C "$T/cand" rev-parse 'HEAD^{tree}')" = "$PTREE" ] && okl "its tree is the public $BRANCH's with $REF's documentation$([ -n "$NBASE_NEW" ] && echo " plus NBASE")" || bad "its tree is not the documentation tree"
+  other=$(git -C "$T/cand" diff --name-only HEAD^ HEAD | grep -v -E '^(README\.md|docs/.*|NBASE)$')
+  [ -z "$other" ] && okl "it changes only README.md, docs/ and NBASE" || bad "--docs-only, but it changes other files: $(printf '%s\n' "$other" | tr '\n' ' ' | cut -c1-300)"
+  if [ -n "$PUBN" ]; then
+    cn=$(cd "$T/cand" && bash tools/version.sh --n 2>/dev/null)
+    [ "$cn" = "$PUBN" ] && okl "the build number stays $PUBN" || bad "the build number would change: $cn, not $PUBN"
+  fi
+else
+  [ "$(git -C "$T/cand" rev-parse 'HEAD^{tree}')" = "$PTREE" ] && okl "its tree is $REF's tree$([ -n "$NBASE_NEW" ] && echo " plus NBASE")" || bad "its tree is not $REF's"
+fi
 [ -z "$(g merge-base "$NEW" "$SRC" 2>/dev/null)" ] && okl "it shares no commit with $REF (no development history is pushed)" || bad "the new commit shares history with $REF"
 [ "$(git -C "$T/cand" log -1 --format='%an <%ae>|%cn <%ce>')" = "$an <$ae>|$an <$ae>" ] && okl "author and committer: $an <$ae>" || bad "unexpected identity"
 git -C "$T/cand" cat-file commit HEAD | grep -q '^gpgsig' && bad "the commit is signed"
@@ -327,7 +371,8 @@ if [ "$EXECUTE" != 1 ]; then
   exit 0
 fi
 g push -q "$REMOTE" "$NEW:refs/heads/$BRANCH" || { say "push refused (did the public $BRANCH move? run again)"; exit 1; }
-g config "publish.$REMOTE.lastSource" "$SRC"
+# a documentation-only publish is no release: the next release's changelog still starts at the last release
+if [ "$DOCS_ONLY" = 1 ]; then g config "publish.$REMOTE.lastDocs" "$SRC"; else g config "publish.$REMOTE.lastSource" "$SRC"; fi
 g config "publish.$REMOTE.lastPublic" "$NEW"
 g fetch -q --no-tags "$REMOTE" "refs/heads/$BRANCH" 2>/dev/null
 say "published: $url $BRANCH is now $(g rev-parse --short=7 "$NEW") ($TITLE)"

@@ -207,7 +207,7 @@ OMK_USER_MASK_IN_FULL=""
 # lets D-Bus start it where the running kernel has FUSE and skips it, with no failed unit, where it has
 # none (docs/app-integration.md).
 OMK_USER_UNMASK_IN_FULL="xdg-document-portal.service"
-OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service omarkable-marker.service omarkable-slumber.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
+OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service omarkable-marker.service omarkable-slumber.service omarkable-launchboost.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
 
 cmd=plan; execute=0; plan_id_given=${OMK_FULL_PLAN_ID:-}; confirm_given=${OMK_FULL_CONFIRM:-}; backup_arg=; auto_update_decision=
 backup_choice=keep
@@ -949,19 +949,15 @@ stock_zone() {
   echo "$z"
 }
 
-# A new install's session.conf (no light-mode settings copied): color in the apps only, and the
-# developer switches measured on the owner's tablet on (the owner's ruling of 2026-12-31; slumber and
-# color-ink-final stay off). The same switch lines as install-light.sh's template (its commented-out
-# off lines and per-line notes are left out here). A session.conf that exists is never rewritten, so an
-# install from before keeps its own switches (no line = off).
+# A new install's session.conf (no light-mode settings copied): color in the apps only. No developer
+# switch line: the measured ones (draw-once, flash-on-view, direct-ink, the six osk-*) are on while
+# their line is missing, on new and updated tablets alike (omarkable-display DEFAULT_ON, the owner's
+# ruling of 2026-12-31), and slumber and color-ink-final off. A session.conf that exists is never
+# rewritten, so a switch turned off on purpose stays off.
 new_session_conf() {
   printf '%s\n' \
     '# Color: the apps only for new installs (Settings > Display & power > Color)' \
-    'OMK_COLOR=off' \
-    '# New installs start with these switches on (omarkable-display feature list)' \
-    'OMK_FEAT_DRAW_ONCE=on' 'OMK_FEAT_FLASH_ON_VIEW=on' 'OMK_FEAT_DIRECT_INK=on' \
-    'OMK_FEAT_OSK_DARK=on' 'OMK_FEAT_OSK_COMPACT=on' 'OMK_FEAT_OSK_LAYOUT=on' 'OMK_FEAT_OSK_SHORTCUTS=on' \
-    'OMK_FEAT_OSK_LONGPRESS=on' 'OMK_FEAT_OSK_OVERLAY=on'
+    'OMK_COLOR=off'
 }
 
 do_keys_and_state() {   # target

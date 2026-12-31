@@ -1,0 +1,178 @@
+#!/usr/bin/bash
+# omarkable-launchboost: the memory bus held at full speed for a moment while an app, the app grid, a menu
+# or Settings opens (full mode). Off by default: switch OMK_FEAT_LAUNCH_BOOST in state/session.conf
+# (`omarkable-display feature on|off launch-boost`), read again at every request.
+#
+#   omarkable-launchboost daemon            the root service (omarkable-launchboost.service): reads requests
+#                                           from its FIFO, sets and lets go of the bus; does nothing while
+#                                           the switch is off
+#   omarkable-launchboost request [MS]      ask for a boost of MS ms (default 1500): one write to the FIFO,
+#                                           never waits, does nothing when the service is not there
+#   omarkable-launchboost release [--sleep] (root) let go of a boost now (through the service while it runs):
+#                                           the unit's stop, the suspend path, the bench; --sleep also refuses
+#                                           boosts until `awake` (or 120 s)
+#   omarkable-launchboost awake             (root) boosts allowed again after a sleep
+#   omarkable-launchboost status            switch=on|off held=yes|no enable=0|1|none
+#
+# Why: on battery nothing holds the bus while the panel is still, so it idles at 100 MT/s, about 17 times
+# slower memory than its 3000 MT/s (docs/hardware.md, section 8.3). The kernel raises it for a second on
+# each input event (omarkable-kernel patch 0005), but an open started by a script (swaymsg exec, the grid
+# client, a menu row, a key binding's command) gets no event, so the whole start before the first frame
+# runs at the low speed: 3 to 13 s for the grid and Settings against 0.4 to 1 s with the bus high.
+#
+# How: the kernel has no devfreq device for the bus, only busfreq's `enable` switch (0 = held at High, 1 =
+# scaling). A request writes 0 when it reads 1 (a 0 that someone else wrote, such as the bench's
+# `--bus high`, is never taken over or put back), and puts 1 back when its time is up. Requests do not
+# stack: each one moves the end to max(end, now + MS); MS is clamped to 100..5000; one hold lasts at most
+# 10 s, then no boost for 2 s. Time is the boot clock (/proc/uptime counts a suspend), so a boost never
+# outlives a sleep; the suspend path also lets go before it writes /sys/power/state. A stop of the unit
+# (a crash too) puts the bus back through its ExecStopPost.
+#
+# Test hooks: OMK_BUSFREQ (the busfreq directory), OMK_LAUNCHBOOST_RUN (the runtime directory),
+# OMK_LAUNCHBOOST_FIFO, OMK_STATE_CONF, OMK_LAUNCHBOOST_CLOCK (a file read as /proc/uptime),
+# OMK_LAUNCHBOOST_USER (the FIFO's owner).
+set -u
+BUS=${OMK_BUSFREQ:-/sys/devices/platform/busfreq}
+RUN=${OMK_LAUNCHBOOST_RUN:-/run/omarkable}
+FIFO=${OMK_LAUNCHBOOST_FIFO:-$RUN/launchboost}
+HELD=$RUN/launchboost.held       # exists while the boost holds the bus (its start, boot-clock ms)
+ASLEEP=$RUN/launchboost.asleep   # written by `release --sleep`: no boost until `awake` or ASLEEP_STALE_MS
+CONF=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+CLOCK=${OMK_LAUNCHBOOST_CLOCK:-/proc/uptime}
+OWNER=${OMK_LAUNCHBOOST_USER:-omk}
+DEFAULT_MS=1500 MIN_MS=100 MAX_MS=5000 HOLD_CAP_MS=10000 COOLDOWN_MS=2000 ASLEEP_STALE_MS=120000
+SLICE_MS=250   # while held, the clock is read again at least this often (a resume ends a boost at once)
+
+now_ms() {  # the boot clock in ms (centiseconds from /proc/uptime), no fork
+  local up _
+  read -r up _ < "$CLOCK" || { NOW=0; return 1; }
+  up=${up%%.*}${up#*.}   # "123.45" -> "12345"
+  NOW=$(( 10#$up * 10 ))
+}
+
+switch_on() {  # OMK_FEAT_LAUNCH_BOOST=on in session.conf (the last line wins; no line = off)
+  local l v=
+  [ -r "$CONF" ] || return 1
+  while IFS= read -r l || [ -n "$l" ]; do
+    case $l in OMK_FEAT_LAUNCH_BOOST=*) v=${l#*=} ;; esac
+  done < "$CONF"
+  v=${v%\"}; v=${v#\"}
+  [ "$v" = on ]
+}
+
+bus_enable() {  # busfreq's switch now: 0, 1 or none. The kernel shows "Bus frequency scaling is enabled"
+  local v=        # (or disabled) and takes only 1 or 0 (tools/bench/perf/perf-tablet.py bus_enable_word)
+  [ -r "$BUS/enable" ] && read -r v < "$BUS/enable"
+  case $v in
+    0|*disabled) ENABLE=0 ;;
+    1|*enabled) ENABLE=1 ;;
+    *) ENABLE=none ;;
+  esac
+}
+
+asleep() {  # a sleep is on its way (release --sleep), unless its marker is stale
+  local t=
+  [ -e "$ASLEEP" ] || return 1
+  read -r t < "$ASLEEP" 2>/dev/null
+  [[ $t =~ ^[0-9]+$ ]] || return 0
+  now_ms
+  (( NOW - t < ASLEEP_STALE_MS ))
+}
+
+let_go() {  # the boost's hold ended: the bus back to scaling, only when this boost set it
+  [ -e "$HELD" ] || return 0
+  bus_enable
+  [ "$ENABLE" = 0 ] && echo 1 > "$BUS/enable"
+  rm -f "$HELD"
+}
+
+case ${1:-} in
+  request)
+    ms=${2:-$DEFAULT_MS}
+    [[ $ms =~ ^[0-9]{1,5}$ ]] || { echo "usage: omarkable-launchboost request [MS]" >&2; exit 2; }
+    # O_RDWR on a FIFO never blocks on open; a write with no reader is dropped when it closes.
+    [ -p "$FIFO" ] && [ -w "$FIFO" ] && { printf 'boost %s\n' "$ms" 1<>"$FIFO"; } 2>/dev/null
+    exit 0 ;;
+  release)
+    [ "${2:-}" = --sleep ] && { now_ms; mkdir -p "$RUN"; echo "$NOW" > "$ASLEEP"; }
+    # One writer: while the service runs it lets go itself (between its marker and its write a release of
+    # our own would read 1, write nothing, and the service's 0 would stay). Only when it does not answer
+    # within 1 s (stopped: the unit's ExecStopPost; hung) the bus is put back from here.
+    if [ -e "$HELD" ] && [ -p "$FIFO" ] && [ -w "$FIFO" ]; then
+      { printf 'release\n' 1<>"$FIFO"; } 2>/dev/null
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ -e "$HELD" ] || exit 0
+        sleep 0.05
+      done
+    fi
+    let_go
+    exit 0 ;;
+  awake)
+    rm -f "$ASLEEP"
+    exit 0 ;;
+  status)
+    bus_enable
+    if switch_on; then s=on; else s=off; fi
+    if [ -e "$HELD" ]; then h=yes; else h=no; fi
+    echo "switch=$s held=$h enable=$ENABLE"
+    exit 0 ;;
+  daemon) ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+# --- the service ---
+mkdir -p "$RUN"
+let_go   # a hold a killed service left behind
+rm -f "$FIFO"
+mkfifo -m 0600 "$FIFO" || exit 1
+[ "$(id -u)" = 0 ] && { chown -h "$OWNER" "$FIFO" || exit 1; }
+exec 3<> "$FIFO"   # read and write: the read end stays open, so requests never block and no EOF comes
+held=0 start=0 end=0 cool=0 part=
+while :; do
+  if (( held )); then
+    now_ms
+    if [ ! -e "$HELD" ]; then   # released from outside: the suspend path (or the bench) let go first
+      # a release --sleep that ran between our marker and our write saw 1 and wrote nothing: finish it
+      bus_enable; [ "$ENABLE" = 0 ] && [ -e "$ASLEEP" ] && echo 1 > "$BUS/enable"
+      held=0; continue
+    fi
+    if (( NOW >= end )); then
+      let_go; held=0
+      (( end >= start + HOLD_CAP_MS )) && cool=$(( NOW + COOLDOWN_MS ))
+      continue
+    fi
+    left=$(( end - NOW )); (( left > SLICE_MS )) && left=$SLICE_MS
+    printf -v t '%d.%03d' $(( left / 1000 )) $(( left % 1000 ))
+    # a timeout hands back what it read of a line so far (often its first byte, when the slice ends as the line
+    # comes in): keep it for the next read, or the request (or a release) is lost
+    IFS= read -r -t "$t" line <&3 || { part+=$line; (( ${#part} > 64 )) && part=; continue; }
+  else
+    IFS= read -r line <&3 || { part+=$line; (( ${#part} > 64 )) && part=; continue; }
+  fi
+  line=$part$line part=
+  case $line in
+    release) let_go; held=0; continue ;;
+    "boost "*) ms=${line#boost } ;;
+    *) continue ;;
+  esac
+  [[ $ms =~ ^[0-9]{1,5}$ ]] || continue
+  ms=$(( 10#$ms )); (( ms < MIN_MS )) && ms=$MIN_MS; (( ms > MAX_MS )) && ms=$MAX_MS
+  switch_on || continue
+  asleep && continue
+  now_ms || continue
+  if (( held && NOW >= end )); then   # a request read before the clock check: the old hold is over first
+    let_go; held=0
+    (( end >= start + HOLD_CAP_MS )) && cool=$(( NOW + COOLDOWN_MS ))
+  fi
+  (( NOW < cool )) && continue
+  if (( ! held )); then
+    bus_enable
+    [ "$ENABLE" = 1 ] || continue   # scaling off already (someone else's 0) or no busfreq: not ours
+    echo "$NOW" > "$HELD"
+    echo 0 > "$BUS/enable" || { rm -f "$HELD"; continue; }
+    held=1 start=$NOW end=$NOW
+  fi
+  want=$(( NOW + ms )); cap=$(( start + HOLD_CAP_MS ))
+  (( want > cap )) && want=$cap
+  (( want > end )) && end=$want
+done

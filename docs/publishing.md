@@ -56,6 +56,20 @@ commit that `--execute` pushes. The kernel repository is published the same way:
 the version is given; a given version keeps its name, `omarkable-kernel v6.12.49-omkN`, and gets no GitHub
 release from this script unless `--release`).
 
+## A documentation-only publish
+
+The README and the guides can go out between releases (new screenshots, a corrected step) without a
+release: `tools/publish-public.sh --docs-only --changelog FILE` (dry run), then the same with `--execute`.
+It takes `README.md` and `docs/` from the gated development `main` and everything else from the public
+`main`, so code merged since the last release stays private until its release. The build number stays the
+public `main`'s (NBASE), a fresh clone still says the latest release's number, and it makes no tag and no
+GitHub release. Every check of a release runs on it (check-no-keys, the vendor files, the size limit, the
+full leak scan, the identity, the AI-attribution check) plus one of its own: the new commit changes nothing
+but `README.md`, `docs/` and `NBASE`. The next release's changelog still lists every development change
+since the last release. Read the dry run's file list: a page that describes a command or setting not yet
+released waits for that release. Tablets on the latest release see the new public `main` as an update
+with the same number (it changes no file a tablet installs), until the next release.
+
 ## A release that ships a base image
 
 Base images go to the two mirrors with `tools/image/publish.sh` (docs/images.md). A release that ships a
