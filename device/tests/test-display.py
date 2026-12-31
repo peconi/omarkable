@@ -2,6 +2,9 @@
 """test-display.py: off-device checks of omarkable-display's pure logic (rootfs/bin/omarkable-display).
 
   python3 device/tests/test-display.py      -> "OK"
+  python3 device/tests/test-display.py --group NAME   -> one group of classes, as tools/test-all.sh
+                                                         runs it (--groups lists them, --check-groups
+                                                         checks that every class is in one)
 
 - color zones per level: off and all as the bridge's words, the bar's strip from the workspace's
   usable area, the wallpaper level's free pieces around tiled and floating windows, the fallback to
@@ -26,9 +29,11 @@
 """
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,7 +77,7 @@ class ColorApps(unittest.TestCase):
         # Settings and the theme read session.conf themselves: with no OMK_COLOR line they must show
         # the same level the daemon applies (they still said "bar" after the default moved).
         root = os.path.join(HERE, "..", "..", "rootfs", "bin")
-        grid = open(os.path.join(root, "omarkable-grid"), encoding="utf-8").read()
+        grid = open(os.path.join(root, "..", "lib", "omarkable_grid.py"), encoding="utf-8").read()
         theme = open(os.path.join(root, "omarkable-theme"), encoding="utf-8").read()
         want = D.DEFAULTS["OMK_COLOR"]
         self.assertEqual(re.findall(r'c\.get\("OMK_COLOR", "(\w+)"\)', grid), [want])
@@ -517,7 +522,7 @@ class InterfaceSize(unittest.TestCase):
         self.assertIn("output HEADLESS-1 mode 2160x1620 scale 1.75", p.stdout)
 
     def test_settings_rows(self):
-        with open(os.path.join(self.ROOT, "bin", "omarkable-grid")) as f:
+        with open(os.path.join(self.ROOT, "lib", "omarkable_grid.py")) as f:
             src = f.read()
         self.assertIn('dseg("size", "size", [("compact", "Compact"), ("medium", "Medium"),', src)
         self.assertIn('dseg("menu_text", "menu-text", [("small", "Small"), ("medium", "Medium"),', src)
@@ -548,7 +553,7 @@ class MediumByDefault(unittest.TestCase):
         self.assertRegex(self.read("full", "overlay", "usr", "lib", "omarkable", "full", "session"), r"(?m)^OMK_SCALE=1\.75$")
         self.assertRegex(self.read("device", "bin", "omarkable"), r"(?m)^OMK_SCALE=1\.75$")
         self.assertRegex(self.read("rootfs", "config", "sway", "config"), r"(?m)^output \* scale 1\.75$")
-        grid = self.read("rootfs", "bin", "omarkable-grid")
+        grid = self.read("rootfs", "lib", "omarkable_grid.py")
         self.assertIn('c.get("OMK_SCALE", "1.75")', grid)
         self.assertNotIn('c.get("OMK_SCALE", "2")', grid)
 
@@ -601,7 +606,7 @@ class CalmByDefault(unittest.TestCase):
         import json
         import tempfile
         import types
-        tree = ast.parse(self.read("rootfs", "bin", "omarkable-grid"))
+        tree = ast.parse(self.read("rootfs", "lib", "omarkable_grid.py"))
         grid = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Grid"][0]
         fn = [n for n in grid.body if isinstance(n, ast.FunctionDef) and n.name == "display_state"][0]
         with tempfile.TemporaryDirectory() as run:
@@ -651,7 +656,7 @@ class FolioRotatesByDefault(unittest.TestCase):
     def test_settings_without_the_daemon_state_shows_rotates(self):
         import ast
         import types
-        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+        with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
             tree = ast.parse(f.read())
         grid = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Grid"][0]
         fn = [n for n in grid.body if isinstance(n, ast.FunctionDef) and n.name == "display_state"][0]
@@ -687,7 +692,7 @@ class HelpTexts(unittest.TestCase):
         self.assertEqual(out.stdout.rstrip("\n").split("\n"), header)
 
     def test_grid_help_keeps_each_entry_together(self):
-        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:  # the command's usage
             src = f.read()
         i = src.index("  omarkable-grid sleep ")
         nxt = src[i:].split("\n")[1]
@@ -967,7 +972,7 @@ class TouchBar(unittest.TestCase):
         self.assertEqual(len(backups), 1)
 
     def test_settings_has_reset_bar(self):
-        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+        with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
             src = f.read()
         self.assertIn('self.button("Reset bar", lambda *_: self.reset_bar(), "seg")', src)
         self.assertIn('["omarkable-shell-profile", "--quiet", "--reset-bar"]', src)
@@ -1109,7 +1114,7 @@ class GridScrolling(unittest.TestCase):
     PPMM = 229 / 25.4
 
     def setUp(self):
-        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+        with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
             self.src = f.read()
         self.body = self.src.split("    def scrolled(self, sw):", 1)[1].split("\n    def ", 1)[0]
 
@@ -1166,7 +1171,7 @@ class GridScrolling(unittest.TestCase):
 
     def test_settings_rows_wrap_on_a_narrow_screen(self):
         # Portrait at Medium is 925 logical px wide: the Tools row alone needs 907 in one line.
-        row = self.src.split("    def row(self, box, title, widgets, note=None):", 1)[1].split("\n    def ", 1)[0]
+        row = self.src.split("    def row(self, box, title, widgets, note=None", 1)[1].split("\n    def ", 1)[0]
         self.assertIn("room = self.page_width()", row)
         self.assertIn("used + nat > room", row)  # a new line once the next button does not fit
         self.assertIn("self.flow.set_min_children_per_line(3)", self.src)
@@ -1517,7 +1522,10 @@ class MacStyleWording(unittest.TestCase):
     SAY = "Left Alt = Cmd key"
 
     def src(self, name):
-        with open(os.path.join(REPO, "rootfs", "bin", name), encoding="utf-8") as f:
+        path = os.path.join(REPO, "rootfs", "bin", name)
+        if name == "omarkable-grid":  # the command is the per-tap client; Settings is its UI module
+            path = os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")
+        with open(path, encoding="utf-8") as f:
             return f.read()
 
     def test_every_description_says_left_alt_is_cmd(self):
@@ -2136,8 +2144,10 @@ class StayAwake(unittest.TestCase):
 
 # ---------------------------------------------------------------- Settings tabs
 def grid_source():
-    with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
-        return f.read()
+    """omarkable-grid's source: the command (its usage and per-tap client) and its UI module."""
+    with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f, \
+            open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as g:
+        return f.read() + "\n" + g.read()
 
 
 def grid_method(src, name):
@@ -2689,9 +2699,10 @@ class WakeNetDaemon(unittest.TestCase):
         return dm
 
     def calls(self):
+        # The sleep's panel-hold off and restore (Power R3) are device/tests/test-power-quickwins.py's.
         try:
             with open(self.log) as f:
-                return [ln.strip() for ln in f if ln.strip()]
+                return [ln.strip() for ln in f if ln.strip() and not ln.startswith("panel-hold ")]
         except OSError:
             return []
 
@@ -2966,7 +2977,7 @@ class WakeTabletTool(unittest.TestCase):
         self.tcp.settimeout(10)
         self.conf = os.path.join(self.d, "wake.conf")
         with open(self.conf, "w") as f:
-            f.write("# test\nMAC=%s\nIP=127.0.0.1\nBROADCAST=127.0.0.1\nPORT=%d\nSSH_PORT=%d\n"
+            f.write("# test\nMAC=%s\nIP=127.0.0.1\nBROADCAST=127.0.0.1\nPORT=%d\nSSH_PORT=%d\nNAME=none\n"
                     % (fake_mac(), self.udp.getsockname()[1], self.tcp.getsockname()[1]))
         # fake ssh: logs its arguments, runs the remote python3 locally with the same stdin
         self.sshlog = os.path.join(self.d, "ssh.log")
@@ -3024,6 +3035,40 @@ class WakeTabletTool(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("no answer", p.stdout)
 
+    def moved(self, name="none", arp=False):
+        """The tablet moved: IP= names an address nobody answers at (TEST-NET-1), while this host's neighbor
+        table (a fake `arp -an` in macOS's form, octets without their leading zero) or NAME has the new one."""
+        with open(self.conf, "a") as f:
+            f.write("IP=192.0.2.1\nNAME=%s\n" % name)
+        if arp:
+            short = ":".join("%x" % b for b in mac_bytes(fake_mac()))
+            with open(os.path.join(self.d, "bin", "arp"), "w") as f:
+                f.write("#!/bin/sh\necho '? (192.0.2.7) at (incomplete) on en0 ifscope [ethernet]'\n"
+                        "echo '? (127.0.0.1) at %s on en0 ifscope [ethernet]'\n" % short)
+            os.chmod(os.path.join(self.d, "bin", "arp"), 0o755)
+
+    def test_wait_finds_a_moved_tablet_in_the_neighbor_table(self):
+        """2026-12-30: the router moved the tablet from .39 to .40 before its sleep; the magic packets woke it 7
+        times, but --wait polled IP= only, so every check said offline while it sat awake at the new address."""
+        self.moved(arp=True)
+        p = self.run_tool("--local", "--wait", "10")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("answers on port %d at 127.0.0.1 (this host's neighbor table)" % self.tcp.getsockname()[1],
+                      p.stdout)
+        self.assertIn("IP= in wake.conf is 192.0.2.1", p.stdout)
+        self.assertNotIn(fake_mac(), p.stdout + p.stderr)
+
+    def test_wait_finds_a_moved_tablet_by_its_name(self):
+        self.moved(name="localhost")
+        p = self.run_tool("--local", "--wait", "10")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("at 127.0.0.1 (localhost)", p.stdout)
+
+    def test_a_plain_ssh_is_documented_as_no_wake(self):
+        with open(WAKE_TOOL) as f:
+            src = f.read()
+        self.assertIn("A plain ssh never wakes a sleeping tablet", src)
+
     def test_without_a_config_it_says_how_to_make_one(self):
         env = dict(self.env, OMK_WAKE_CONF=os.path.join(self.d, "missing.conf"))
         p = self.run_tool("--local", env=env)
@@ -3059,7 +3104,7 @@ class SimFoundBugs(unittest.TestCase):
     """Bugs the session simulator found (2026-12-25)."""
 
     def test_shortcuts_row_shows_pc_when_unset(self):
-        src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid"), encoding="utf-8").read()
+        src = open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py"), encoding="utf-8").read()
         self.assertIn('self.seg("OMK_CMD_STYLE", [("mac", "Mac"), ("pc", "PC")], kb, default="pc")', src)
 
     def test_setup_survives_a_missing_session_conf(self):
@@ -3098,7 +3143,7 @@ class AutoSleepChoices(unittest.TestCase):
             os.unlink(f.name)
 
     def test_settings_row_offers_never(self):
-        src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid"), encoding="utf-8").read()
+        src = open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py"), encoding="utf-8").read()
         self.assertIn('("off", "Never")', src)
         self.assertIn('("45", "45 min")', src)
 
@@ -3109,7 +3154,7 @@ class SuspendWritesOnce(unittest.TestCase):
     suspended once more after the wake: a power-key wake went straight back to sleep (QA 2026-12-26,
     dmesg: entry, refusal, entry within 0.2 ms; tries=2 and 4 on the panel)."""
 
-    def run_suspend(self, results):
+    def run_suspend(self, results, irq=None):
         import contextlib
         import io
         import json
@@ -3117,6 +3162,8 @@ class SuspendWritesOnce(unittest.TestCase):
             "omk_settings_root_suspend", os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root"))
         m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(m)
+        if irq is not None:
+            m.wakeup_irq = lambda: irq
         attempts = []
         real_open, real_write, real_close = os.open, os.write, os.close
 
@@ -3162,6 +3209,15 @@ class SuspendWritesOnce(unittest.TestCase):
         attempts, res = self.run_suspend(["eagain", "ok"])
         self.assertEqual(attempts, [b"mem", b"mem"])
         self.assertEqual(res["tries"], 2)
+
+    def test_the_answer_says_when_the_test_alarm_woke_it(self):
+        # nightbugs 2026-12-30: the end of an agent's `--wake-after` test sleep (IRQ 21, "rtc alarm") counted as
+        # the owner's wake and lit the front light on his night stand for 27 s. The answer names it (rtc_wake),
+        # so the display daemon keeps the light off; the power key during that sleep is still his wake.
+        _a, res = self.run_suspend(["ok"], irq=" 21:  1  0  0  0  gicv3  51 level  30370000.snvs:snvs-rtc-lp")
+        self.assertIs(res.get("rtc_wake"), True)
+        _a, res = self.run_suspend(["ok"], irq=" 20:  1  0  0  0  gicv3  36 level  30370000.snvs:snvs-powerkey")
+        self.assertIs(res.get("rtc_wake"), False)
 
 
 class SuspendFollowsThePanelTimer(unittest.TestCase):
@@ -3462,11 +3518,82 @@ class PenNeverVanishes(unittest.TestCase):
         with open(os.path.join(PEN, "PenWatch.qml")) as f:
             q = f.read()
         self.assertIn('import "PenState.js" as PenState', q)
-        self.assertIn("PenState.choose(root.pen, root.holder, root.last)", q)
+        self.assertIn("PenState.choose(root.pen, root.holder, root.last", q)
         self.assertIn("readonly property bool shown: root.choice.shown", q)
         self.assertIn('"/.local/state/omarkable/pen.json"', q)
         self.assertIn("lastFile.setText(", q)
         self.assertIn("PenState.status(", q)
+
+    # penstock (omarkable-marker) keeps the NFC chip off whenever no charge is due, so a docked Marker's
+    # holder supply (nfc-marker-battery) reads present 0, capacity 0, Unknown: the panel called the docked
+    # pen "Last seen 100%, out of holder" (tablet session 2026-12-30 19:20). The holder's own record
+    # (/run/omarkable/marker.json, written by the root helper from the Hall switch SW_PEN_INSERTED) says
+    # docked; PenState reads it.
+    @staticmethod
+    def marker_json(**kw):
+        # as marker_state_save writes it (json.dump, sort_keys)
+        st = {"charging": False, "docked": True, "next": None, "pct": None, "since": None, "target": None,
+              "wall": False, "why": "Docked, but not expecting to charge (the Marker at 100 %): the charger off"}
+        st.update(kw)
+        return json.dumps(json.dumps(st, sort_keys=True))
+
+    def test_docked_with_the_chip_off_is_in_its_holder(self):
+        dock = self.run_js("S.parseDock(%s)" % self.marker_json())
+        self.assertEqual(dock, {"docked": True, "charging": False, "pct": -1})
+        last = '{charge: 100, from: "holder", at: 1767139347}'
+        c = self.run_js("S.choose(%s, %s, %s, S.parseDock(%s))" % (self.AWAY, self.NOHOLDER, last, self.marker_json()))
+        self.assertEqual((c["source"], c["charge"], c["shown"]), ("dock", 100, True))
+        note = self.run_js("S.status(S.choose(%s, %s, %s, S.parseDock(%s)), %s, false, \"Unknown\", S.parseDock(%s))"
+                           % (self.AWAY, self.NOHOLDER, last, self.marker_json(), last, self.marker_json()))
+        self.assertEqual(note, "In its holder, not charging")
+        # the daemon's own newer reading wins over pen.json's
+        c = self.run_js("S.choose(%s, %s, %s, S.parseDock(%s))" % (self.AWAY, self.NOHOLDER, last, self.marker_json(pct=70)))
+        self.assertEqual((c["source"], c["charge"]), ("dock", 70))
+        # charging by the rule (the chip on, its supply not read yet): charging in its holder
+        d = self.marker_json(charging=True, pct=40)
+        self.assertEqual(self.run_js("S.status(S.choose(%s, %s, null, S.parseDock(%s)), null, false, \"\", S.parseDock(%s))"
+                                     % (self.AWAY, self.NOHOLDER, d, d)), "Charging in its holder")
+        # the live holder supply still wins while the chip is on
+        c = self.run_js('S.choose(%s, {present: true, capacity: 64, status: "Charging"}, %s, S.parseDock(%s))'
+                        % (self.AWAY, last, self.marker_json(charging=True)))
+        self.assertEqual((c["source"], c["charge"]), ("holder", 64))
+
+    def test_undocked_or_unknown_dock_is_as_before(self):
+        last = '{charge: 100, from: "holder", at: 1}'
+        out = self.marker_json(docked=False)
+        c = self.run_js("S.choose(%s, %s, %s, S.parseDock(%s))" % (self.AWAY, self.NOHOLDER, last, out))
+        self.assertEqual((c["source"], c["charge"]), ("last", 100))
+        self.assertEqual(self.run_js("S.status(S.choose(%s, %s, %s, S.parseDock(%s)), %s, false, \"\", S.parseDock(%s))"
+                                     % (self.AWAY, self.NOHOLDER, last, out, last, out)), "Last seen 100%, out of holder")
+        # no marker.json (light mode, the daemon not running): exactly the old choice
+        for bad in ('""', '"junk"', json.dumps(json.dumps({"charging": False})), json.dumps("[1]")):
+            self.assertIsNone(self.run_js("S.parseDock(%s)" % bad), bad)
+        c = self.run_js("S.choose(%s, %s, %s, null)" % (self.AWAY, self.NOHOLDER, last))
+        self.assertEqual(c["source"], "last")
+        # docked by the switch but no charge ever known: hidden, as with no pen
+        c = self.run_js("S.choose(%s, %s, null, S.parseDock(%s))" % (self.AWAY, self.NOHOLDER, self.marker_json()))
+        self.assertEqual((c["source"], c["shown"]), ("none", False))
+        self.assertEqual(self.run_js("S.parseDock(%s)" % self.marker_json(pct=101))["pct"], -1)
+
+    def test_holder_line_in_light_modes_dropdown(self):
+        no = '{present: false, capacity: 0, status: "Unknown"}'
+        line = lambda h, d: self.run_js("S.holderLine(%s, %s)" % (h, d))
+        self.assertEqual(line(no, "S.parseDock(%s)" % self.marker_json()), "In the holder, not charging")
+        self.assertEqual(line(no, "S.parseDock(%s)" % self.marker_json(charging=True)), "Charging")
+        self.assertEqual(line('{present: true, capacity: 100, status: "Full"}', "null"), "Charged")
+        self.assertEqual(line('{present: true, capacity: 50, status: "Charging"}', "null"), "Charging")
+        self.assertEqual(line(no, "S.parseDock(%s)" % self.marker_json(docked=False)), "Not in the holder")
+        self.assertEqual(line(no, "null"), "Not in the holder")
+
+    def test_watch_reads_the_holders_record(self):
+        with open(os.path.join(PEN, "PenWatch.qml")) as f:
+            q = f.read()
+        self.assertIn("PenState.choose(root.pen, root.holder, root.last, root.dock)", q)
+        self.assertIn("/marker.json", q)
+        self.assertIn("root.dock = PenState.parseDock(", q)
+        self.assertIn("PenState.status(root.choice, root.last, root.inHolder, root.holder.status, root.dock)", q)
+        with open(os.path.join(PEN, "Panel.qml")) as f:
+            self.assertIn("watch.holderText", f.read())
 
 
 class TouchOnLockAndFirstRun(unittest.TestCase):
@@ -4103,6 +4230,56 @@ class LockScreenOnTop(unittest.TestCase):
                         calls)
         self.assertNotIn("ui status", calls)
         self.assertTrue(any(c.startswith("foot ") for c in calls), calls)
+
+    # --- the on-screen keyboard over the PIN lock (battery study, 2026-12-30: wvkbd, which the owner had
+    # shown, stayed drawn over the lock screen and covered the PIN pad's lower rows)
+    def run_lock_osk(self, before, kind="pin", show_during=False):
+        """A lock with the keyboard `before` (shown or hidden); its window records the keyboard's state,
+        with show_during something shows it while the lock is up. Returns (state seen by the window, the
+        state after unlock, omarkable-osk calls, the mark left behind)."""
+        st = os.path.join(self.run_dir, "omarkable-osk.state")
+        with open(st, "w") as f:
+            f.write(before + "\n")
+        self.fake("omarkable-osk", '#!/bin/sh\necho "osk $*" >> "%s"\n'
+                                   'case $1 in show) echo shown > "%s" ;; hide) echo hidden > "%s" ;; esac\n'
+                                   % (self.log, st, st))
+        during = ('echo shown > "%s"\ni=0; while [ $i -lt 40 ] && [ "$(cat "%s")" = shown ]; do sleep 0.1; i=$((i + 1)); done\n'
+                  'echo "footosk2 $(cat "%s")" >> "%s"\n' % (st, st, st, self.log)) if show_during else ""
+        foot = ('#!/bin/sh\necho "footosk $(cat "%s")" >> "%s"\n%ssleep 0.5\necho ok > "$OMK_UI_RESULT_FILE"\n'
+                % (st, self.log, during))
+        r, guard, mark = self.run_lock(kind=kind, foot=foot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        time.sleep(0.3)   # the keyboard's restore runs detached
+        calls = self.calls()
+        seen = [c.split(" ", 1)[1] for c in calls if c.startswith("footosk ")]
+        with open(st) as f:
+            after = f.read().strip()
+        oskmark = os.path.join(self.home, ".local", "state", "omarkable", "lock-osk")
+        return seen, after, [c for c in calls if c.startswith("osk ")], os.path.exists(oskmark), calls
+
+    def test_pin_lock_puts_the_keyboard_away_and_back(self):
+        seen, after, osk, marked, _calls = self.run_lock_osk("shown")
+        self.assertEqual(seen, ["hidden"])           # the PIN pad is clear when the window opens
+        self.assertEqual(osk, ["osk hide", "osk show"])
+        self.assertEqual(after, "shown")             # the owner's keyboard again after the right PIN
+        self.assertFalse(marked)
+
+    def test_pin_lock_leaves_a_hidden_keyboard_hidden(self):
+        seen, after, osk, marked, _calls = self.run_lock_osk("hidden")
+        self.assertEqual((seen, after, osk, marked), (["hidden"], "hidden", [], False))
+
+    def test_passphrase_lock_keeps_the_keyboard(self):
+        # a passphrase is typed: without the Type Folio the on-screen keyboard is how
+        seen, after, osk, marked, _calls = self.run_lock_osk("shown", kind="passphrase")
+        self.assertEqual((seen, after, osk, marked), (["shown"], "shown", [], False))
+
+    def test_keyboard_shown_during_a_pin_lock_goes_away_and_stays_away(self):
+        # something shows it while the PIN is asked (a tap through, a script): the watcher hides it, and
+        # the unlock does not bring back a keyboard the owner did not have
+        seen, after, osk, marked, calls = self.run_lock_osk("hidden", show_during=True)
+        self.assertIn("footosk2 hidden", calls)
+        self.assertEqual((after, marked), ("hidden", False))
+        self.assertNotIn("osk show", osk)
 
     def footenv_lock(self, kind):
         # foot: records the status the lock handed to its window; the first window closes without the PIN
@@ -4809,9 +4986,11 @@ class SettingsLibraryRowTests(unittest.TestCase):
     def test_rows_live_in_usb_with_sync_now_and_daily_off(self):
         self.assertIn("self.rmsync_rows(box)", grid_method(self.src, "build_usb"))
         rows = grid_method(self.src, "rmsync_rows")
-        for want in ('"omarkable-rmsync", "status", "--json"', '"reMarkable library"', '"Sync now"',
+        for want in ('self.status_later("rmsync")', '"reMarkable library"', '"Sync now"',
                      '"Sync reMarkable library"', '(("daily", "Daily"), ("off", "Off"))'):
             self.assertIn(want, rows)
+        # the status call runs after the page is drawn (Grid.status_later, STATUS_CALLS)
+        self.assertIn('"rmsync": (["omarkable-rmsync", "status", "--json"]', self.src)
         self.assertEqual(self.ns["RMSYNC_SYNC_ARGV"], ["omarkable-rmsync", "open", "--sync"])
         self.assertIn("spawn(RMSYNC_SYNC_ARGV)", grid_method(self.src, "rmsync_sync_now"))
         self.assertIn('["omarkable-rmsync", "auto", "on" if v == "daily" else "off"]', grid_method(self.src, "rmsync_auto"))
@@ -5303,7 +5482,8 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
             # suspend: what the light was at that moment; exits 4 when the file refuse exists
             "settings-root": "case \"$1\" in suspend) echo \"suspend light=$(cat %s)\" >> %s;"
                              " [ -e %s/refuse ] && { echo 'wake lock held, not suspending: x' >&2; exit 4; };"
-                             " echo '{\"slept_s\": 1}';; esac\n" % (B, L, self.d),
+                             " [ -e %s/rtc ] && { echo '{\"slept_s\": 1, \"rtc_wake\": true}'; exit 0; };"
+                             " echo '{\"slept_s\": 1}';; esac\n" % (B, L, self.d, self.d),
             "omarkable-grid": "echo \"grid $1 light=$(cat %s)\" >> %s\n" % (B, L),
             # the lock: up (its guard names a live process, this test) and drawn, unless no-pin exists
             "omarkable-lock": "echo lock >> %s\n[ -e %s/no-pin ] && exit 0\n[ -e %s/omarkable-locked ] && exit 0\n"
@@ -5474,7 +5654,107 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
         calls = self.calls()
         self.assertIn("suspend light=0", calls)
         self.assertEqual(dm.last_sleep["lock"], "none")
-        self.assertFalse(any(c.startswith("swayidle") for c in calls))
+        self.assertFalse(any("lock-idle" in c for c in calls if c.startswith("swayidle")))
+
+    def test_a_wake_without_a_lock_starts_the_auto_sleep_timer_again(self):
+        # nightbugs 2026-12-30: the idle timer restarts at every wake. Without a PIN no lock screen replaces
+        # the auto-sleep swayidle, and sway's timer kept the idle time counted before the sleep (its clock
+        # stops while suspended): a fresh one now, counting from the wake.
+        open(os.path.join(self.d, "no-pin"), "w").close()
+        dm = self.daemon("OMK_AUTOSLEEP=30\n")
+        self.assertIsNone(dm.command("power-key"))
+        calls = self.calls(wait_for="swayidle")
+        self.assertIn("swayidle -w timeout 1800 omarkable-display sleep", calls)
+        self.assertLess(calls.index("grid wake light=1234"),
+                        calls.index("swayidle -w timeout 1800 omarkable-display sleep"))
+        self.assertEqual(dm.idle_mode, "auto")
+
+    def test_the_log_says_the_auto_sleep_timer_is_armed_not_fired(self):
+        # night1 2026-12-30 read "auto-sleep after 30 min (swayidle)", written 1 s after an unlock when the
+        # unlock started the timer again, as an auto-sleep that fired 1 s after the unlock. It was the arm;
+        # a fired auto-sleep logs "auto-sleep held:" or "sleep: lock ...". The line now says so.
+        dm = self.daemon("OMK_AUTOSLEEP=30\n")
+        dm.restart_idle()
+        with open(D.LOG) as f:
+            text = f.read()
+        self.assertIn("auto-sleep armed: sleeps after 30 min without input", text)
+        self.assertNotIn("auto-sleep after 30 min", text)
+        self.assertIn("swayidle -w timeout 1800 omarkable-display sleep", self.calls(wait_for="swayidle"))
+
+    def test_off_stays_off_at_a_wake_the_owner_made(self):
+        # nightbugs 2026-12-30: the owner's level Off (0, set from the bar, the keys or the lock's sun) came
+        # back as the shutdown level or half the range at the next power-key wake. Off stays off.
+        with open(os.path.join(self.fl, "max_brightness"), "w") as f:
+            f.write("2047\n")
+        with open(os.path.join(self.d, "frontlight"), "w") as f:
+            f.write("2047\n")
+        D.light_user_save(0)
+        self.light(0)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertIn("suspend light=0", self.calls())
+        self.assertEqual(self.light(), 0)
+        self.assertEqual(D.light_user(), 0)
+        # and the lock's sun or the bar setting a level again: that level at the next wake
+        D.light_user_save(409)
+        self.light(409)
+        dm2 = self.daemon()
+        dm2.woke_at = -100.0
+        self.assertIsNone(dm2.command("power-key"))
+        self.assertEqual(self.light(), 409)
+
+    def test_off_saved_at_the_last_shutdown_stays_off_after_a_start(self):
+        # Every start begins with the light off and no level of his in RUN; the level the last shutdown saved
+        # (state/frontlight, the user's level: full/overlay/.../frontlight) decides, Off included.
+        with open(os.path.join(self.fl, "max_brightness"), "w") as f:
+            f.write("2047\n")
+        with open(os.path.join(self.d, "frontlight"), "w") as f:
+            f.write("0\n")
+        self.light(0)
+        dm = self.daemon()
+        self.assertIsNone(dm.command("power-key"))
+        self.assertEqual(self.light(), 0)
+
+    def test_shutdown_saves_the_users_level_not_the_sleeps_zero(self):
+        # The level saved at power off is what the first wake after the next start gets (light_default): the
+        # user's own level (RUN's omarkable-light-user), never the 0 a sleep or a dark wake left on the light.
+        script = os.path.join(REPO, "full", "overlay", "usr", "lib", "omarkable", "full", "frontlight")
+        with open(os.path.join(self.fl, "max_brightness"), "w") as f:
+            f.write("2047\n")
+        state = os.path.join(self.d, "state")
+        for user, lit, want in (("2047", 0, "2047"), ("0", 1234, "0"), (None, 777, "777")):
+            u = os.path.join(self.d, "light-user")
+            if user is None:
+                if os.path.exists(u):
+                    os.unlink(u)
+            else:
+                with open(u, "w") as f:
+                    f.write(user + "\n")
+            self.light(lit)
+            env = dict(os.environ, OMK_FRONTLIGHT_DEV=self.fl, OMK_STATE_DIR=state, OMK_LIGHT_USER=u)
+            p = subprocess.run(["sh", script, "save"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(state, "frontlight")) as f:
+                self.assertEqual(f.read().strip(), want, (user, lit))
+            self.assertEqual(self.light(), 0)
+
+    def test_a_test_alarm_wake_keeps_the_light_off(self):
+        # nightbugs 2026-12-30 (night1's 27 s at 2047): an agent's `sleep SECS` ends by the RTC alarm; that is
+        # not the owner's wake, so the light stays off and his level stays saved for his next wake.
+        open(os.path.join(self.d, "rtc"), "w").close()
+        dm = self.daemon()
+        self.assertIsNone(dm.command("sleep 5"))
+        calls = self.calls(wait_for="grid wake")
+        self.assertIn("suspend light=0", calls)
+        self.assertIn("grid wake light=0", calls)
+        self.assertEqual(self.light(), 0)
+        self.assertEqual(D.light_user(), 1234)
+        self.assertTrue(dm.last_sleep.get("rtc_wake"))
+        # the power key during such a test sleep is his wake: his level
+        os.unlink(os.path.join(self.d, "rtc"))
+        dm2 = self.daemon()
+        self.assertIsNone(dm2.command("sleep 5"))
+        self.assertEqual(self.light(), 1234)
 
     def test_auto_sleep_goes_the_same_way(self):
         dm = self.daemon()
@@ -5748,7 +6028,7 @@ class SleepScreen(unittest.TestCase):
             "sleep.png": ("21367b03975b12788b970c7225ac230026c8ddaabdb84c9ab6d68bb31aaede7c", 1620, 2160)}
 
     def setUp(self):
-        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-grid")) as f:
+        with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
             self.src = f.read()
 
     grid_function = GridScrolling.grid_function
@@ -6267,6 +6547,108 @@ class WakeGuard(unittest.TestCase):
         self.assertIn("wake_guard(SYSFS, rtc=bool(wake_after), charger=charger)", body)
         self.assertIn("finally:", body)
         self.assertIn("wake_restore(", body.split("finally:", 1)[1])
+
+
+class PenChargerAsleep(unittest.TestCase):
+    """Asleep, the Marker's wireless charger is off unless the tablet is on a charger (sleeppower lane,
+    2026-12-30: the tablet drew about 0.55 W asleep, 1.6 days of standby). reMarkable's CTN730 driver
+    (ctn730_rm) keeps the NFC charger powered through a suspend: its suspend handler only masks the
+    charging events and its interrupt, so the chip goes on detecting and charging the Marker in its holder
+    while the rest of the tablet sleeps. Its `nfc` rfkill switch powers the chip off (NFC_PWR_EN):
+    omarkable-settings-root suspend blocks it unless the Marker charges (MarkerStockRule: the same rule as
+    awake, so the wake puts nothing back)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="omk-pencharger-")
+        self.sys = os.path.join(self.d, "sys")
+        loader = importlib.machinery.SourceFileLoader("omksettingsroot4", SETTINGS_ROOT)
+        sspec = importlib.util.spec_from_loader("omksettingsroot4", loader)
+        assert sspec is not None
+        self.s = importlib.util.module_from_spec(sspec)
+        loader.exec_module(self.s)
+        self.s.MARKER_RUN = os.path.join(self.d, "run")
+        # the rfkill switches as on the tablet: Bluetooth (hci0), Wi-Fi (phy0) and the Marker charger (ctn730)
+        for i, (name, typ, soft) in enumerate((("hci0", "bluetooth", "1"), ("phy0", "wlan", "0"),
+                                               ("ctn730", "nfc", "0"))):
+            self.mk(os.path.join("class", "rfkill", "rfkill%d" % i), name=name, type=typ, soft=soft)
+        # the power supplies as the drivers name them (max77963-charger.c, max1726x, ctn730_rm, elants_spi):
+        # the charger's input is type USB (online with a USB or a wall charger in); the pen's are Wireless
+        for name, typ, online in (("max1726x_battery", "Battery", None), ("max77963-charger", "USB", "0"),
+                                  ("max77963-bat", "Battery", None), ("max77963-sys", "Unknown", None),
+                                  ("nfc-marker-battery", "Wireless", "1"),
+                                  ("elants-marker-battery", "Wireless", "1")):
+            vals = {"type": typ}
+            if online is not None:
+                vals["online"] = online
+            self.mk(os.path.join("class", "power_supply", name), **vals)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def mk(self, rel, **vals):
+        p = os.path.join(self.sys, rel)
+        os.makedirs(p, exist_ok=True)
+        for k, v in vals.items():
+            with open(os.path.join(p, k), "w") as f:
+                f.write(v + "\n")
+
+    def soft(self, i):
+        with open(os.path.join(self.sys, "class", "rfkill", "rfkill%d" % i, "soft")) as f:
+            return f.read().strip()
+
+    def test_the_marker_charger_is_off_while_asleep_and_after(self):
+        changes = self.s.pen_charger_guard(self.sys)
+        self.assertEqual(self.soft(2), "1")                       # the charger powered off for the sleep
+        self.assertEqual((self.soft(0), self.soft(1)), ("1", "0"))  # Bluetooth and Wi-Fi as they were
+        self.s.wake_restore(changes)
+        self.assertEqual(self.soft(2), "1")                       # and after: off unless the Marker charges
+
+    def test_a_charger_found_off_stays_off(self):
+        self.mk(os.path.join("class", "rfkill", "rfkill2"), soft="1")
+        changes = self.s.pen_charger_guard(self.sys)
+        self.assertEqual(changes, [])
+        self.s.wake_restore(changes)
+        self.assertEqual(self.soft(2), "1")
+
+    def test_on_a_charger_the_pen_still_charges(self):
+        # a Marker the chip reads at 50 %: on wall power it charges (to 95 %), whatever the settings
+        from unittest import mock
+        self.mk(os.path.join("class", "power_supply", "nfc-marker-battery"), present="1", capacity="50",
+                capacity_level="Normal", status="Charging")
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="1")
+        with mock.patch.object(self.s.time, "sleep", lambda sec: None):
+            self.assertEqual(self.s.pen_charger_guard(self.sys, conf={"OMK_PEN_ASLEEP_BELOW": "off"}), [])
+            self.assertEqual(self.soft(2), "0")
+            self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="0")
+            self.mk(os.path.join("class", "power_supply", "mains"), type="Mains", online="1")  # any mains supply too
+            self.assertEqual(self.s.pen_charger_guard(self.sys, conf={"OMK_PEN_ASLEEP_BELOW": "off"}), [])
+            self.assertEqual(self.soft(2), "0")
+            # no Marker for the chip to find: off again (stock's NFC enable timeout)
+            self.mk(os.path.join("class", "power_supply", "nfc-marker-battery"), present="0")
+            os.remove(os.path.join(self.s.MARKER_RUN, "marker.json"))
+            self.s.pen_charger_guard(self.sys)
+            self.assertEqual(self.soft(2), "1")
+
+    def test_the_pens_own_supplies_are_not_a_charger(self):
+        # the pen's supplies (type Wireless) read online 1 while the Marker sits in its holder: not wall power
+        self.assertFalse(self.s.on_external_power(self.sys))
+
+    def test_the_suspend_turns_it_off_and_always_back_on(self):
+        with open(SETTINGS_ROOT, encoding="utf-8") as f:
+            body = f.read().split("def cmd_suspend(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("pen_charger_guard(SYSFS, guard)", body)
+        # inside the try, recording into the wake guard's list as it goes, so the finally puts back every
+        # switch it turned off and the wake guard's sources too, even if it stops half way
+        self.assertLess(body.index("try:"), body.index("pen_charger_guard(SYSFS, guard)"))
+        self.assertLess(body.index("pen_charger_guard(SYSFS, guard)"), body.index("finally:"))
+        self.assertIn("wake_restore(guard)", body.split("finally:", 1)[1])
+
+    def test_the_guard_records_into_the_list_it_is_given(self):
+        changes = [("x", "y")]
+        self.assertIs(self.s.pen_charger_guard(self.sys, changes), changes)
+        self.assertEqual(changes, [("x", "y")])      # nothing of the charger to put back at the wake
+        self.assertEqual(self.soft(2), "1")
 
 
 class DarkWake(SleepLocksAndDimsTheLight):
@@ -6943,6 +7325,7 @@ class DaemonRestartDuringASleep(DarkWake):
         body = open(SRC, encoding="utf-8").read().split("    def run(self):", 1)[1].split("\n    def ", 1)[0]
         self.assertIn("self.reconcile_sleep", body)
 
+
     def test_a_sleep_is_marked_while_it_lasts(self):
         self.net_wakes(1)
         dm = self.dark_daemon()
@@ -6972,6 +7355,684 @@ class DaemonRestartDuringASleep(DarkWake):
         self.assertEqual(D.light_user(), 1234)
 
 
+class DaemonStartPutsTheUsbGadgetBack(unittest.TestCase):
+    """csfix: a suspend helper killed while the USB gadget was off the bus (SIGKILL after the stop timeout)
+    left it off until the next sleep, and a cable replug does not bring it back (after soft_connect the UDC
+    has no driver). The daemon's start asks the root helper to put back what a dead helper left
+    (`usb-leftover`; a helper that still runs keeps its own)."""
+
+    def test_the_start_asks_the_root_helper(self):
+        body = open(SRC, encoding="utf-8").read().split("    def run(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("self.usb_sleep_leftover()", body)
+
+    def test_the_root_helpers_usb_leftover(self):
+        from unittest import mock
+        done = subprocess.CompletedProcess([], 0, '{"usb_leftover": "back"}\n', "")
+        with mock.patch.object(D.subprocess, "run", return_value=done) as run, mock.patch.object(D, "log") as log:
+            D.Daemon.usb_sleep_leftover(None)
+        self.assertEqual(run.call_args[0][0], D.ROOT_HELPER + ["usb-leftover"])
+        self.assertIn("back", log.call_args[0][0])
+
+    def test_a_failing_helper_costs_nothing(self):
+        from unittest import mock
+        with mock.patch.object(D.subprocess, "run", side_effect=OSError("no sudo")), mock.patch.object(D, "log"):
+            D.Daemon.usb_sleep_leftover(None)
+
+
+class PenSmartAsleep(unittest.TestCase):
+    """The Marker's charger while the tablet sleeps (pensmart lane, then penstock: the same rule as awake,
+    MarkerStockRule): at the sleep the charger (CTN730, rfkill `nfc`) stays on only for a charge (a docked
+    Marker below Settings' "Charge the Marker when it is below", the tablet above "Only if the tablet is
+    above", or wall power), which stops at 80 % (95 % on wall power) or after 30 min. The chip wakes nothing
+    asleep, so while it charges the RTC wakes the tablet for the rule's check; the pen holder's Hall switch
+    wakes it on a dock or an undock. Those wakes are dark and the helper suspends again in the same `suspend`;
+    the owner's wakes end the sleep as before. The wake puts nothing of the charger back."""
+
+    def setUp(self):
+        import shutil
+        self.d = tempfile.mkdtemp(prefix="omk-pensmart-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.sys = os.path.join(self.d, "sys")
+        loader = importlib.machinery.SourceFileLoader("omksettingsroot_pensmart", SETTINGS_ROOT)
+        self.s = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(self.s)
+        self.s.SYSFS = self.sys
+        self.s.CONF = os.path.join(self.d, "session.conf")
+        self.s.MARKER_RUN = os.path.join(self.d, "run")
+        for i, (name, typ, soft) in enumerate((("hci0", "bluetooth", "1"), ("phy0", "wlan", "0"),
+                                               ("ctn730", "nfc", "0"))):
+            self.mk(os.path.join("class", "rfkill", "rfkill%d" % i), name=name, type=typ, soft=soft)
+        self.mk(os.path.join("class", "power_supply", "max1726x_battery"), type="Battery", capacity="80")
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), type="USB", online="0")
+        self.pen(True, 40, "Charging")
+        self.hall = {"lid": 0, "pen": 1}
+        self.s.hall_switches = lambda *a, **k: dict(self.hall)
+
+    def mk(self, rel, **vals):
+        p = os.path.join(self.sys, rel)
+        os.makedirs(p, exist_ok=True)
+        for k, v in vals.items():
+            with open(os.path.join(p, k), "w") as f:
+                f.write(v + "\n")
+
+    def pen(self, present, pct, status, level="Normal"):
+        # ctn730_rm's supply: capacity 0 and capacity_level Unknown until the Marker sent its level
+        self.mk(os.path.join("class", "power_supply", "nfc-marker-battery"), type="Wireless", online="1",
+                present="1" if present else "0", capacity=str(pct if present else 0), status=status,
+                capacity_level=level if present else "Unknown")
+
+    def tablet(self, pct):
+        self.mk(os.path.join("class", "power_supply", "max1726x_battery"), capacity=str(pct))
+
+    def conf(self, below=None, above=None):
+        with open(self.s.CONF, "w") as f:
+            f.write("".join("%s=%s\n" % kv for kv in (("OMK_PEN_ASLEEP_BELOW", below), ("OMK_PEN_ASLEEP_TABLET", above))
+                            if kv[1] is not None))
+
+    def nfc(self):
+        with open(os.path.join(self.sys, "class", "rfkill", "rfkill2", "soft")) as f:
+            return f.read().strip()
+
+    # -- at the sleep --
+    def test_at_the_sleep_a_low_marker_keeps_charging(self):
+        changes = self.s.pen_charger_guard(self.sys, conf={})
+        self.assertEqual((changes, self.nfc()), ([], "0"))
+        self.assertTrue(self.s._PEN["on"])
+
+    def test_at_the_sleep_the_charger_goes_off_otherwise(self):
+        for setup in (lambda: self.pen(True, 60, "Charging"), lambda: self.tablet(20),
+                      lambda: self.conf(below="off"), lambda: setattr(self, "hall", {"lid": 0, "pen": 0})):
+            self.setUp()
+            setup()
+            changes = self.s.pen_charger_guard(self.sys)
+            self.assertEqual(self.nfc(), "1")
+            self.s.wake_restore(changes)
+            self.assertEqual(self.nfc(), "1")          # the rule's state is the awake state too: nothing put back
+        self.setUp()
+        self.conf(below="off")
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="1")   # on a charger
+        self.assertEqual(self.s.pen_charger_guard(self.sys), [])
+        self.assertEqual(self.nfc(), "0")
+
+    # -- what a wake means --
+    def test_what_a_wake_means_for_the_marker(self):
+        W = self.s.pen_wake
+        base = {"30370000.snvs:snvs-powerkey": 3, "gpio-hall-sensors": 2, "RM_HWMON_WS_CHARGER_CONNECTED": 0,
+                "RM_HWMON_WS_LOW_POWER_DETECTED": 0, "RM_HWMON_WS_FOLIO_OPENED": 0}
+
+        def rose(*names):
+            a = dict(base)
+            for n in names:
+                a[n] += 1
+            return a
+        docked, out = {"lid": 0, "pen": 1}, {"lid": 0, "pen": 0}
+        self.assertEqual(W(base, rose("gpio-hall-sensors"), out, docked, False), "dock")
+        self.assertEqual(W(base, rose("gpio-hall-sensors"), docked, out, False), "undock")
+        self.assertEqual(W(base, rose(), docked, out, False), "undock")          # the count missed, the switch did not
+        # the folio (its switch changed too), the power key, a charger, the low power alarm: not the Marker's
+        self.assertIsNone(W(base, rose("gpio-hall-sensors"), out, {"lid": 1, "pen": 1}, False))
+        self.assertIsNone(W(base, rose("gpio-hall-sensors"), docked, docked, True))
+        for n in ("30370000.snvs:snvs-powerkey", "RM_HWMON_WS_CHARGER_CONNECTED", "RM_HWMON_WS_LOW_POWER_DETECTED",
+                  "RM_HWMON_WS_FOLIO_OPENED"):
+            self.assertIsNone(W(base, rose(n), out, docked, True), n)
+        self.assertEqual(W(base, rose(), docked, docked, True), "check")         # the check's own alarm
+        self.assertIsNone(W(base, rose(), docked, docked, False))                 # anything else (the network)
+        self.assertIsNone(W(base, rose(), None, None, False))
+        # docked and undocked again within the sleep: the switch reads as before, the pen holder's interrupt
+        # woke it (the reMarkable OS's own test: pm_wakeup_irq "Pen holder Sensor (NFC)"): re-decided, dark
+        irq = " 57:          1  gpio-mxc   4 edge      pen holder sensor (nfc)\n"
+        self.assertEqual(W(base, rose("gpio-hall-sensors"), docked, docked, False, irq), "dock")
+        self.assertIsNone(W(base, rose("gpio-hall-sensors"), out, {"lid": 1, "pen": 0}, False, irq))
+        self.assertIsNone(W(base, rose("gpio-hall-sensors"), docked, docked, False,
+                            " 56:  1  gpio-mxc   1 edge      folio sensor\n"))
+
+    # -- the sleep: dark wakes and suspending again --
+    def run_sleep(self, steps, conf=None, irq=""):
+        """cmd_suspend with the tablet's files in a fixture; STEPS: one function per suspend that plays what
+        happens while asleep (and returns the seconds slept). Returns (answer, rfkill writes, rtc writes, suspends)."""
+        import contextlib
+        import io
+        from unittest import mock
+        s = self.s
+        names = ["30370000.snvs:snvs-powerkey", "gpio-hall-sensors", "RM_HWMON_WS_CHARGER_CONNECTED",
+                 "RM_HWMON_WS_LOW_POWER_DETECTED", "RM_HWMON_WS_FOLIO_OPENED"]
+        for i, n in enumerate(names):
+            self.mk(os.path.join("class", "wakeup", "wakeup%d" % i), name=n, event_count="1")
+        # the RTC, a wake source the guard turns off unless a check is due
+        rtc = os.path.join(self.sys, "devices", "snvs-rtc-lp")
+        self.mk(os.path.join("devices", "snvs-rtc-lp", "power"), wakeup="enabled")
+        os.makedirs(os.path.join(self.sys, "drivers", "snvs_rtc"))
+        os.symlink(os.path.join(self.sys, "drivers", "snvs_rtc"), os.path.join(rtc, "driver"))
+        self.mk(os.path.join("class", "wakeup", "wakeup9"), name="snvs-rtc-lp", event_count="0")
+        os.symlink(rtc, os.path.join(self.sys, "class", "wakeup", "wakeup9", "device"))
+        clk = [1.8e9]
+        log, suspends = [], []
+        real_read, real_write = s.read, s.write
+
+        def bump(name):
+            i = names.index(name)
+            f = os.path.join(self.sys, "class", "wakeup", "wakeup%d" % i, "event_count")
+            with open(f) as fh:
+                n = int(fh.read()) + 1
+            with open(f, "w") as fh:
+                fh.write("%d\n" % n)
+
+        def fake_read(path, default=""):
+            if path.startswith("/sys/power/"):
+                return {"/sys/power/state": "freeze mem", "/sys/power/wake_lock": "omarkable-panel"}.get(path, default)
+            return real_read(path, default)
+
+        def fake_write(path, value):
+            if path.startswith("/sys/class/rtc/"):
+                log.append(("alarm", value))
+                return True
+            if path.endswith("/soft") or path.endswith("/power/wakeup") and "snvs-rtc" in path:
+                log.append((os.path.basename(os.path.dirname(path)) if path.endswith("/soft") else "rtc", value))
+            return real_write(path, value)
+
+        def fake_suspend(path, value):
+            suspends.append(log[-1] if log else None)
+            clk[0] += steps.pop(0)(bump)
+            return True
+
+        def fake_sleep(sec):
+            clk[0] += sec
+            if self.on_sleep:
+                self.on_sleep()
+        if conf:
+            self.conf(**conf)
+        s.read, s.write, s.write_once = fake_read, fake_write, fake_suspend
+        s.marker_now = lambda: clk[0]
+        s.epd_pmic_wait = lambda *a, **k: 0.0
+        s.wakeup_irq = lambda: irq
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"OMK_SUSPEND_ANY": "1"}), mock.patch.object(s.subprocess, "run"), \
+                mock.patch.object(s.time, "sleep", fake_sleep), mock.patch.object(s.time, "time", lambda: clk[0]), \
+                mock.patch.object(s.time, "monotonic", lambda: clk[0]), contextlib.redirect_stdout(out):
+            s.cmd_suspend([])
+        self.assertEqual(steps, [], "suspends left unplayed")
+        return json.loads(out.getvalue().strip().splitlines()[-1]), log, suspends
+
+    on_sleep = None
+
+    def test_a_charge_asleep_ends_on_a_dark_check_when_the_marker_is_full(self):
+        S = self.s
+
+        def full_after_a_while(bump):
+            self.pen(True, 100, "Full")     # the chip charged it to full while the tablet slept
+            return S.PEN_CHECK_S             # the check's RTC alarm
+        res, log, suspends = self.run_sleep([full_after_a_while, lambda bump: bump("30370000.snvs:snvs-powerkey") or 600])
+        self.assertEqual(len(suspends), 2)                                   # asleep again after the check
+        self.assertEqual([w["kind"] for w in res["pen_wakes"]], ["check"])
+        self.assertFalse(res["pen_wakes"][0]["on"])
+        self.assertIn("full", res["pen_wakes"][0]["why"])
+        self.assertTrue(res["pen"]["on"])                                    # on at the sleep (40 % < 50 %)
+        # the first sleep: the RTC a wake source and its alarm at PEN_CHECK_S; the second: neither
+        first = log[:log.index(("alarm", "+%d" % S.PEN_CHECK_S)) + 1]
+        self.assertIn(("rtc", "enabled"), first)
+        later = log[len(first):]
+        self.assertIn(("rfkill2", "1"), later)                               # the charger off after the check
+        self.assertIn(("rtc", "disabled"), later)
+        self.assertIn(("alarm", "0"), later)
+        self.assertNotIn(("alarm", "+%d" % S.PEN_CHECK_S), later)
+        self.assertEqual(self.nfc(), "1")                                    # off after the wake too: the rule's
+
+    def test_a_dock_reads_the_marker_and_an_undock_turns_it_off(self):
+        self.hall = {"lid": 0, "pen": 0}
+        self.pen(False, 0, "Unknown")
+
+        def appears_when_powered():
+            if self.nfc() == "0":
+                self.pen(True, 30, "Charging")
+
+        def dock(bump):
+            self.hall["pen"] = 1
+            bump("gpio-hall-sensors")
+            self.on_sleep = appears_when_powered
+            return 3000
+
+        def undock(bump):
+            self.hall["pen"] = 0
+            self.pen(False, 0, "Unknown")
+            self.on_sleep = None
+            bump("gpio-hall-sensors")
+            return 900
+        res, log, suspends = self.run_sleep([dock, undock, lambda bump: bump("30370000.snvs:snvs-powerkey") or 60])
+        self.assertEqual(len(suspends), 3)
+        self.assertFalse(res["pen"]["on"])                                   # no Marker at the sleep: off
+        self.assertEqual([(w["kind"], w["on"], w["pen"]) for w in res["pen_wakes"]],
+                         [("dock", True, 30), ("undock", False, None)])
+        self.assertEqual(self.nfc(), "1")
+
+    def test_a_dock_with_nothing_to_decide_never_powers_the_charger(self):
+        self.hall = {"lid": 0, "pen": 0}
+        self.pen(False, 0, "Unknown")
+
+        def dock(bump):
+            self.hall["pen"] = 1
+            bump("gpio-hall-sensors")
+            return 100
+        res, log, suspends = self.run_sleep([dock, lambda bump: bump("30370000.snvs:snvs-powerkey") or 60],
+                                            conf={"below": "off"})
+        self.assertEqual(len(suspends), 2)
+        self.assertEqual([(w["kind"], w["on"]) for w in res["pen_wakes"]], [("dock", False)])
+        self.assertEqual([v for k, v in log if k == "rfkill2"], ["1"])        # off at the sleep, never powered
+
+    def test_a_dock_the_charger_cannot_see_turns_it_off_again(self):
+        # the holder's switch says docked, the CTN730 finds no Marker (a magnet): off again, as marker-manager's
+        # NFC enable timeout does, never on all night
+        self.hall = {"lid": 0, "pen": 0}
+        self.pen(False, 0, "Unknown")
+
+        def magnet(bump):
+            self.hall["pen"] = 1
+            bump("gpio-hall-sensors")
+            return 100
+        res, log, suspends = self.run_sleep([magnet, lambda bump: bump("30370000.snvs:snvs-powerkey") or 60])
+        self.assertEqual([(w["kind"], w["on"]) for w in res["pen_wakes"]], [("dock", False)])
+        self.assertEqual([v for k, v in log if k == "rfkill2"], ["1", "0", "1"])   # off, powered to look, off
+
+    def test_another_wake_at_the_checks_time_is_not_the_check(self):
+        # the Wi-Fi's interrupt (an agent's magic packet) woke it just as the check was due: not the check's
+        # RTC, so the sleep ends and the daemon sees the network wake (review, 2026-12-30)
+        S = self.s
+        res, log, suspends = self.run_sleep([lambda bump: S.PEN_CHECK_S], irq=" 200:  1  gic  v3 level  mmc1\n")
+        self.assertEqual((len(suspends), res["pen_wakes"]), (1, []))
+        self.setUp()
+        S = self.s
+        res, log, suspends = self.run_sleep([lambda bump: S.PEN_CHECK_S - 60,
+                                             lambda bump: bump("30370000.snvs:snvs-powerkey") or 1],
+                                            irq=" 21:  1  gpc  19 level  rtc alarm\n")
+        self.assertEqual([w["kind"] for w in res["pen_wakes"]], ["check"])   # its RTC, even a minute early
+        # the kernel names no wake IRQ (None from a refactored reader, or ""): the clock decides
+        for unknown in (None, ""):
+            self.setUp()
+            S = self.s
+            res, log, suspends = self.run_sleep([lambda bump: S.PEN_CHECK_S,
+                                                 lambda bump: bump("30370000.snvs:snvs-powerkey") or 1], irq=unknown)
+            self.assertEqual([w["kind"] for w in res["pen_wakes"]], ["check"], repr(unknown))
+
+    def test_the_tablet_falling_to_its_setting_ends_the_charge(self):
+        S = self.s
+
+        def drained(bump):
+            self.tablet(25)
+            self.pen(True, 60, "Charging")
+            return S.PEN_CHECK_S
+        res, log, suspends = self.run_sleep([drained, lambda bump: bump("RM_HWMON_WS_FOLIO_OPENED") or 60])
+        self.assertEqual([(w["kind"], w["on"]) for w in res["pen_wakes"]], [("check", False)])
+
+    # -- the stock rule asleep too (penstock lane) --
+    def test_a_charge_asleep_stops_at_80_percent_as_stock(self):
+        S = self.s
+
+        def at_80(bump):
+            self.pen(True, 80, "Charging")
+            return S.PEN_CHECK_S
+        res, log, suspends = self.run_sleep([at_80, lambda bump: bump("30370000.snvs:snvs-powerkey") or 60])
+        self.assertEqual([(w["kind"], w["on"]) for w in res["pen_wakes"]], [("check", False)])
+        self.assertIn("Charged enough", res["pen_wakes"][0]["why"])
+
+    def test_a_charge_asleep_stops_after_30_minutes(self):
+        S = self.s
+        res, log, suspends = self.run_sleep([lambda bump: S.PEN_CHECK_S] * 6 +
+                                            [lambda bump: bump("30370000.snvs:snvs-powerkey") or 60])
+        self.assertEqual([w["on"] for w in res["pen_wakes"]], [True] * 5 + [False])
+        self.assertIn("maximum charging time of 30 min", res["pen_wakes"][-1]["why"])
+
+    def test_on_wall_power_asleep_it_charges_to_95_only(self):
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="1")
+        self.pen(True, 96, "Charging")
+        self.s.pen_charger_guard(self.sys, conf={"OMK_PEN_ASLEEP_BELOW": "off"})
+        self.assertEqual((self.nfc(), self.s._PEN["on"]), ("1", False))
+        self.setUp()
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="1")
+        self.pen(True, 90, "Charging")
+        self.s.pen_charger_guard(self.sys, conf={"OMK_PEN_ASLEEP_BELOW": "off"})
+        self.assertEqual((self.nfc(), self.s._PEN["on"]), ("0", True))
+
+    def test_the_sleep_continues_the_awake_charge_and_its_30_minutes(self):
+        # the daemon started a charge 1700 s ago (CLOCK_BOOTTIME, which counts the sleep): the sleep's first
+        # check is at the cap, 100 s on, and ends it
+        S = self.s
+        os.makedirs(S.MARKER_RUN)
+        with open(os.path.join(S.MARKER_RUN, "marker.json"), "w") as f:
+            json.dump({"docked": True, "wall": False, "charging": True, "since": 1.8e9 - 1700, "target": 80,
+                       "next": 1.8e9 + 100}, f)
+        res, log, suspends = self.run_sleep([lambda bump: 100, lambda bump: bump("30370000.snvs:snvs-powerkey") or 60])
+        self.assertIn(("alarm", "+100"), log)
+        self.assertEqual([(w["kind"], w["on"]) for w in res["pen_wakes"]], [("check", False)])
+        self.assertIn("maximum charging time", res["pen_wakes"][0]["why"])
+
+    def test_the_sleep_holds_the_rule_for_its_whole_length(self):
+        S = self.s
+        held = []
+
+        def asleep(bump):
+            lk = S.marker_lock(0)          # the awake daemon's try, thawed for a dark wake
+            held.append(lk is None)
+            S.marker_unlock(lk)
+            return S.PEN_CHECK_S
+        res, log, suspends = self.run_sleep([asleep, lambda bump: (held.append(S.marker_lock(0) is None),
+                                                                   bump("30370000.snvs:snvs-powerkey"))[1] or 60])
+        self.assertEqual(held, [True, True])
+        self.assertTrue(res["pen_lock"])
+        lk = S.marker_lock(0)
+        self.assertIsNotNone(lk)          # free again after the sleep
+        S.marker_unlock(lk)
+
+    def test_the_owners_wakes_end_the_sleep_as_before(self):
+        for name, hall in (("30370000.snvs:snvs-powerkey", {"lid": 0, "pen": 0}),   # the key, even with an undock
+                           ("gpio-hall-sensors", {"lid": 1, "pen": 1}),             # the folio
+                           ("RM_HWMON_WS_CHARGER_CONNECTED", {"lid": 0, "pen": 1})):
+            self.setUp()
+
+            def wake(bump, name=name, hall=hall):
+                self.hall = dict(hall)
+                bump(name)
+                return 500
+            res, log, suspends = self.run_sleep([wake])
+            self.assertEqual((len(suspends), res["pen_wakes"]), (1, []), name)
+
+
+class MarkerStockRule(unittest.TestCase):
+    """The Marker's charger awake and asleep: ONE rule, reMarkable's marker-manager (penstock lane, 2026-12-30;
+    the stock root runs `marker-manager 60 80 300 0 1800 0 3`). The NFC chip (CTN730, rfkill nfc) is on only
+    to look for a docked Marker and to charge it: a dock looks; a Marker below the setting (60 % by default)
+    charges to 80 %, to 95 % on wall power whatever the settings, 30 min at most, checked every 300 s; an
+    undock, the tablet at its setting, wall power leaving above 80 % stop it; nothing starts a charge but a
+    dock or wall power. omarkable-marker.service (`omarkable-settings-root marker`) applies it awake from
+    the Hall switch's events and the power supplies' uevents; the sleep applies the same marker_update."""
+
+    def setUp(self):
+        import shutil
+        from unittest import mock
+        self.d = tempfile.mkdtemp(prefix="omk-penstock-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.sys = os.path.join(self.d, "sys")
+        loader = importlib.machinery.SourceFileLoader("omksettingsroot_penstock", SETTINGS_ROOT)
+        self.s = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(self.s)
+        self.s.SYSFS = self.sys
+        self.s.CONF = os.path.join(self.d, "session.conf")
+        self.s.MARKER_RUN = os.path.join(self.d, "run")
+        self.mk(os.path.join("class", "rfkill", "rfkill0"), name="phy0", type="wlan", soft="0")
+        self.mk(os.path.join("class", "rfkill", "rfkill1"), name="ctn730", type="nfc", soft="0")
+        self.mk(os.path.join("class", "power_supply", "max1726x_battery"), type="Battery", capacity="80")
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), type="USB", online="0")
+        self.hall = {"lid": 0, "pen": 0}
+        self.marker = 40            # the Marker's charge, as the chip reports it while it is on and sees it
+        self.visible = True         # False: a magnet in the holder, no Marker for the chip to find
+        self.chip()
+        self.s.hall_switches = lambda *a, **k: dict(self.hall)
+        self.clk = [1000.0]
+        self.s.marker_now = lambda: self.clk[0]
+        real = self.s.pen_reading
+        self.s.pen_reading = lambda sysfs: (self.chip(), real(sysfs))[1]
+        p = mock.patch.object(self.s.time, "sleep", lambda sec: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def mk(self, rel, **vals):
+        p = os.path.join(self.sys, rel)
+        os.makedirs(p, exist_ok=True)
+        for k, v in vals.items():
+            with open(os.path.join(p, k), "w") as f:
+                f.write(v + "\n")
+
+    def nfc(self):
+        with open(os.path.join(self.sys, "class", "rfkill", "rfkill1", "soft")) as f:
+            return f.read().strip()
+
+    def chip(self):
+        """ctn730_rm's supply: the Marker only while the chip is on and the Marker in its holder."""
+        seen = self.nfc() == "0" and self.hall["pen"] and self.visible
+        self.mk(os.path.join("class", "power_supply", "nfc-marker-battery"), type="Wireless", online="1",
+                present="1" if seen else "0", capacity=str(self.marker if seen else 0),
+                status=("Full" if self.marker >= 100 else "Charging") if seen else "Unknown",
+                capacity_level="Normal" if seen else "Unknown")
+
+    def state(self):
+        with open(os.path.join(self.d, "run", "marker.json")) as f:
+            return json.load(f)
+
+    # -- the rule itself --
+    def test_the_decision_table(self):
+        R, now = self.s.marker_rule, 5000.0
+
+        def r(**k):
+            base = {"docked": True, "wall": False, "tablet": 80, "present": True, "pct": None, "full": False}
+            base.update(k)
+            return base
+        # a dock looks (the chip powered), unless Off or the tablet at its setting on battery
+        self.assertEqual(R({}, "dock", r(), now, 60, 25)[0], "look")
+        self.assertEqual(R({}, "dock", r(), now, None, 25)[0], "off")
+        self.assertEqual(R({}, "dock", r(tablet=25), now, 60, 25)[0], "off")      # AT 25 is not above 25
+        self.assertEqual(R({}, "dock", r(tablet=None), now, 60, 25)[0], "off")
+        self.assertEqual(R({}, "dock", r(wall=True, tablet=5), now, None, 90)[0], "look")   # wall power: always
+        # what the look found
+        a, st, why = R({"docked": True}, "seen", r(pct=59), now, 60, 25)
+        self.assertEqual((a, st["charging"], st["target"], st["since"], st["next"]), ("on", True, 80, now, now + 300))
+        self.assertIn("Starting charging", why)
+        a, st, why = R({"docked": True}, "seen", r(pct=60), now, 60, 25)
+        self.assertEqual((a, st["charging"]), ("off", False))
+        self.assertIn("Docked, but not expecting to charge", why)
+        self.assertEqual(R({}, "seen", r(present=False), now, 60, 25)[0], "off")    # a magnet: NFC off again
+        self.assertEqual(R({}, "seen", r(pct=None), now, 60, 25)[0], "on")          # its level unknown
+        self.assertEqual(R({}, "seen", r(pct=30, full=True), now, 60, 25)[0], "off")
+        a, st, why = R({}, "seen", r(pct=90, wall=True), now, 60, 25)
+        self.assertEqual((a, st["target"]), ("on", 95))
+        self.assertEqual(R({}, "seen", r(pct=95, wall=True), now, 60, 25)[0], "off")
+        # the check while it charges: 80 %, 30 min, the tablet, the Marker gone
+        ch = {"docked": True, "wall": False, "charging": True, "since": now, "target": 80, "next": now + 300}
+        a, st, why = R(ch, "check", r(pct=79), now + 300, 60, 25)
+        self.assertEqual((a, st["since"], st["next"]), ("on", now, now + 600))
+        a, st, why = R(ch, "check", r(pct=80), now + 300, 60, 25)
+        self.assertEqual(a, "off")
+        self.assertIn("Charged enough", why)
+        a, st, why = R(ch, "check", r(pct=50), now + 1800, 60, 25)
+        self.assertEqual(a, "off")
+        self.assertIn("maximum charging time of 30 min", why)
+        a, st, why = R(ch, "check", r(pct=50), now + 1700, 60, 25)
+        self.assertEqual((a, st["next"]), ("on", now + 1800))                      # the last check at the cap
+        self.assertEqual(R(ch, "check", r(pct=50, tablet=25), now + 300, 60, 25)[0], "off")
+        self.assertEqual(R(ch, "check", r(pct=50, present=False), now + 300, 60, 25)[0], "off")
+        a, st, why = R(ch, "undock", r(docked=False, present=False), now + 10, 60, 25)
+        self.assertEqual((a, why, st["docked"]), ("off", "Stopping charging, due to undocking", False))
+        # nothing but a dock or wall power starts a charge (stock's longTimeout 0)
+        self.assertEqual(R({"docked": True}, "check", r(pct=10, present=False), now, 60, 25)[0], "off")
+        # wall power in: look; out: on to 80 % at most, Off stops it; on wall power the tablet's setting does not
+        self.assertEqual(R({"docked": True, "wall": False}, "usb-in", r(wall=True), now, 60, 25)[0], "look")
+        self.assertEqual(R({"docked": False}, "usb-in", r(wall=True, docked=None), now, 60, 25)[0], "off")
+        c95 = dict(ch, target=95, wall=True)
+        self.assertIn("Charged enough", R(c95, "usb-out", r(pct=85), now + 60, 60, 25)[2])
+        a, st, why = R(c95, "usb-out", r(pct=70), now + 60, 60, 25)
+        self.assertEqual((a, st["target"]), ("on", 80))
+        self.assertEqual(R(c95, "usb-out", r(pct=70), now + 60, None, 25)[0], "off")
+        self.assertEqual(R(c95, "check", r(pct=94, wall=True, tablet=5), now + 60, 60, 90)[0], "on")
+
+    def test_the_settings_defaults_and_an_older_builds_value(self):
+        P = self.s.pen_settings
+        self.assertEqual(P({}), (60, 25))                                          # the reMarkable OS's 60 %
+        self.assertEqual(P({"OMK_PEN_ASLEEP_BELOW": "100"}), (75, 25))             # the asleep-only build's 100 %
+        self.assertEqual(P({"OMK_PEN_ASLEEP_BELOW": "off", "OMK_PEN_ASLEEP_TABLET": "90"}), (None, 90))
+        self.assertEqual(P({"OMK_PEN_ASLEEP_BELOW": "33", "OMK_PEN_ASLEEP_TABLET": "x"}), (60, 25))
+        ok = self.s.allowed()
+        self.assertEqual(ok["OMK_PEN_ASLEEP_BELOW"], ["off", "25", "50", "60", "75"])
+        self.assertEqual(ok["OMK_PEN_ASLEEP_TABLET"], ["10", "25", "50", "75", "90"])
+
+    # -- awake: the daemon with a fake evdev node and a fake uevent socket --
+    def daemon(self, rounds=3):
+        import io
+        if not hasattr(self, "hall_r"):
+            self.hall_r, self.hall_w = os.pipe()
+            self.uev_r, self.uev_w = os.pipe()
+            for fd in (self.hall_r, self.hall_w, self.uev_r, self.uev_w):
+                self.addCleanup(os.close, fd)
+            os.set_blocking(self.hall_r, False)
+            os.set_blocking(self.uev_r, False)
+        out = io.StringIO()
+        self.s.marker_daemon(self.sys, self.hall_r, self.uev_r, rounds=rounds, out=out)
+        return out.getvalue()
+
+    def hall_event(self, code, value):
+        import struct
+        if code == 0x0f:
+            self.hall["pen"] = value
+        else:
+            self.hall["lid"] = value
+        os.write(self.hall_w, struct.pack("llHHi", 0, 0, 5, code, value) + struct.pack("llHHi", 0, 0, 0, 0, 0))
+
+    def uevent(self, name, subsystem="power_supply"):
+        os.write(self.uev_w, ("change@/devices/x/%s\0ACTION=change\0SUBSYSTEM=%s\0POWER_SUPPLY_NAME=%s\0"
+                              % (name, subsystem, name)).encode())
+
+    def test_awake_a_dock_charges_to_80_and_turns_the_chip_off(self):
+        out = self.daemon()                                      # the start: not docked, the chip off
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("not docked", out)
+        self.hall_event(0x0f, 1)                                 # docked, the Marker at 40 %
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "0")
+        self.assertIn("marker: dock: Starting charging: the Marker at 40 %, below 60 %, to 80 %", out)
+        self.assertEqual((self.state()["charging"], self.state()["target"]), (True, 80))
+        self.marker, self.clk[0] = 79, self.clk[0] + 300         # the 300 s check: on
+        self.daemon()
+        self.assertEqual(self.nfc(), "0")
+        self.marker, self.clk[0] = 80, self.clk[0] + 300         # 80 %: Charged enough, the chip off
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("Charged enough", out)
+        self.marker, self.clk[0] = 50, self.clk[0] + 3000        # no new charge without a dock or wall power
+        self.uevent("max1726x_battery")
+        self.daemon()
+        self.assertEqual(self.nfc(), "1")
+
+    def test_awake_wall_power_charges_to_95_and_unplugging_stops_above_80(self):
+        self.hall["pen"] = 1
+        self.marker = 90
+        out = self.daemon()                                      # the start, docked at 90 %: looked, off
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("Docked, but not expecting to charge", out)
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="1")
+        self.uevent("max77963-charger")
+        out = self.daemon()
+        self.assertEqual((self.nfc(), self.state()["target"]), ("0", 95))
+        self.assertIn("marker: usb-in: USB is connected, charge unconditionally to 95 %", out)
+        self.marker = 85
+        self.mk(os.path.join("class", "power_supply", "max77963-charger"), online="0")
+        self.uevent("max77963-charger")
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("marker: usb-out: Charged enough", out)
+
+    def test_awake_the_30_min_cap_the_tablet_and_an_undock_stop_it(self):
+        self.hall["pen"] = 1
+        self.marker = 30
+        self.daemon()
+        self.assertEqual(self.nfc(), "0")
+        for _ in range(5):                                       # five checks, still charging at 25 min
+            self.clk[0] += 300
+            self.daemon()
+            self.assertEqual(self.nfc(), "0")
+        self.clk[0] += 300
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("Reached maximum charging time of 30 min", out)
+        # a new dock: a new charge; the tablet falls to its setting: off
+        self.hall_event(0x0f, 0)
+        self.daemon()
+        self.hall_event(0x0f, 1)
+        self.daemon()
+        self.assertEqual(self.nfc(), "0")
+        self.mk(os.path.join("class", "power_supply", "max1726x_battery"), capacity="25")
+        self.uevent("max1726x_battery")
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("the tablet at 25 %, not above 25 %", out)
+        # an undock while it charges
+        self.mk(os.path.join("class", "power_supply", "max1726x_battery"), capacity="80")
+        self.hall_event(0x0f, 0)
+        self.daemon()
+        self.hall_event(0x0f, 1)
+        self.daemon()
+        self.assertEqual(self.nfc(), "0")
+        self.hall_event(0x0f, 0)
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("marker: undock: Stopping charging, due to undocking", out)
+
+    def test_awake_a_magnet_and_the_settings(self):
+        self.visible = False                                     # the switch closes, the chip finds nothing
+        self.hall["pen"] = 1
+        out = self.daemon()
+        self.assertEqual(self.nfc(), "1")
+        self.assertIn("no Marker found in the holder, disabling NFC again", out)
+        self.visible = True
+        with open(self.s.CONF, "w") as f:
+            f.write("OMK_PEN_ASLEEP_BELOW=off\n")
+        self.hall_event(0x0f, 0)
+        self.daemon()
+        self.hall_event(0x0f, 1)
+        writes = []
+        real = self.s.write
+        self.s.write = lambda path, v: (writes.append((path, v)), real(path, v))[1]
+        self.daemon()
+        self.assertEqual((self.nfc(), [v for p, v in writes if p.endswith("/soft")]), ("1", []))  # never powered
+
+    def test_the_daemon_wakes_only_for_the_pen_holder_and_power_supplies(self):
+        import struct
+        E = self.s.marker_events
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        os.set_blocking(r, False)
+        os.write(w, struct.pack("llHHi", 0, 0, 5, 0x00, 1))     # the folio's switch
+        self.assertFalse(E(r, "hall"))
+        os.write(w, struct.pack("llHHi", 0, 0, 5, 0x0f, 1))     # the pen holder's
+        self.assertTrue(E(r, "hall"))
+        os.write(w, b"change@/devices/x\0ACTION=change\0SUBSYSTEM=input\0")
+        self.assertFalse(E(r, "uevent"))
+        os.write(w, b"change@/devices/x\0ACTION=change\0SUBSYSTEM=power_supply\0")
+        self.assertTrue(E(r, "uevent"))
+
+    def test_the_hall_device_is_found_by_its_name(self):
+        # review (deep, "high", a false positive): hall_device builds /dev/input/eventN with os.path.basename
+        self.mk(os.path.join("class", "input", "input2"), name="gpio-keys")
+        self.mk(os.path.join("class", "input", "input2", "event1"))
+        self.mk(os.path.join("class", "input", "input5"), name="Hall effect sensors")
+        self.mk(os.path.join("class", "input", "input5", "event4"))
+        self.assertEqual(self.s.hall_device(self.sys, "/dev/input"), "/dev/input/event4")
+        self.assertIsNone(self.s.hall_device(os.path.join(self.d, "nothing")))
+
+    def test_a_vanished_event_node_is_dropped_not_spun_on(self):
+        # review (low): an input device that goes away reads EOF or an error on every select; the daemon
+        # stops watching it instead of spinning
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        os.set_blocking(r, False)
+        os.close(w)                                          # EOF from now on
+        self.assertIsNone(self.s.marker_events(r, "hall"))
+        calls = []
+        real = self.s.marker_events
+        self.s.marker_events = lambda fd, kind: (calls.append(kind), real(fd, kind))[1]
+        self.s.marker_daemon(self.sys, r, None, rounds=5, out=io.StringIO())
+        self.assertEqual(calls, ["hall"])                    # read once, then no longer watched
+
+    def test_the_daemon_waits_while_a_sleep_holds_the_rule(self):
+        self.hall["pen"] = 1
+        lk = self.s.marker_lock(0)
+        self.assertIsNotNone(lk)
+        try:
+            self.daemon()
+            self.assertEqual(self.nfc(), "0")                    # untouched: the sleep decides meanwhile
+            self.assertFalse(os.path.exists(os.path.join(self.d, "run", "marker.json")))
+        finally:
+            self.s.marker_unlock(lk)
+        self.daemon()
+        self.assertEqual(self.state()["charging"], True)         # then it looks and decides
+
+
 # The classes above borrow their fixtures; their parents' tests run once, under the parents.
 for _cls, _base in ((WakeNetMmcHost, WakeNetHelper), (DarkWake, SleepLocksAndDimsTheLight),
                     (ChargeWake, DarkWake), (ChargeWake, SleepLocksAndDimsTheLight),
@@ -6980,6 +8041,453 @@ for _cls, _base in ((WakeNetMmcHost, WakeNetHelper), (DarkWake, SleepLocksAndDim
     for _name in [n for n in vars(_base) if n.startswith("test_")]:
         if _name not in vars(_cls):
             setattr(_cls, _name, None)
+del _cls, _base  # an alias left here is one more TestCase for unittest to run whole
+
+# tools/test-all.sh runs this file as one suite per group (`--group NAME`), each well under the 360 s
+# a test-all chunk may take on the Mac (the whole file took 330 to 360 s there). Every TestCase class
+# is in exactly one group: a new class goes into the group of its subject (or "rest"), or every
+# group's run fails and names it. Seconds per group measured on the Mac, 2026-12-30.
+class DeveloperSwitches(unittest.TestCase):
+    """The display switches in the developer switch registry (FEATURES): draw-once, flash-on-view and
+    color-ink-final, off by default, sent to the bridge as `feature NAME on|off` at its start and when one
+    changes, and flash-on-view's view lines only while that switch is on."""
+
+    def daemon(self, text=""):
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf = conf_from(text)
+        dm.sent, dm.saved = [], {}
+        dm.ctl = lambda *lines: dm.sent.extend(lines) or True
+        dm.reload_conf = lambda: None
+        dm.write_state = lambda: None
+        dm.apply_ink = lambda *a, **k: None
+        dm.later = lambda *a: None
+        dm.nicer = type("N", (), {"window": lambda self, ev: None})()
+
+        def save(**kv):
+            dm.saved.update(kv)
+            dm.conf.update(kv)
+        dm.save = save
+        return dm
+
+    def test_in_the_registry(self):
+        for n in ("draw-once", "flash-on-view", "color-ink-final"):
+            key = "OMK_FEAT_" + n.upper().replace("-", "_")
+            self.assertEqual(D.FEATURES[n][0], key)
+            self.assertIn(n, D.BRIDGE_FEATURES)
+            for spelling in (n, key, key[len("OMK_FEAT_"):]):
+                self.assertEqual(D.feature_key(spelling), key, spelling)
+        self.assertNotIn("direct-ink", D.BRIDGE_FEATURES)  # it has its own bridge command
+
+    def test_off_by_default_and_sent_to_every_new_bridge(self):
+        off = ["feature draw-once off", "feature flash-on-view off", "feature color-ink-final off"]
+        self.assertEqual(D.bridge_feature_lines(conf_from("")), off)
+        self.assertEqual(D.bridge_feature_lines(conf_from("OMK_FEAT_FLASH_ON_VIEW=on\nOMK_FEAT_DRAW_ONCE=off\n")),
+                         ["feature draw-once off", "feature flash-on-view on", "feature color-ink-final off"])
+        dm = self.daemon("OMK_FEAT_COLOR_INK_FINAL=on\n")
+        dm.apply_level = lambda: None
+        dm.send_cursor = lambda: None
+        dm.bridge_settle()
+        self.assertIn("feature color-ink-final on", dm.sent)
+        self.assertIn("feature draw-once off", dm.sent)
+
+    def test_on_and_off_save_and_reach_the_bridge(self):
+        dm = self.daemon()
+        self.assertIsNone(dm.command("feature on draw-once"))
+        self.assertEqual(dm.saved, {"OMK_FEAT_DRAW_ONCE": "on"})
+        self.assertIn("feature draw-once on", dm.sent)
+        self.assertIsNone(dm.command("feature off DRAW_ONCE"))
+        self.assertEqual(dm.saved, {"OMK_FEAT_DRAW_ONCE": "off"})
+        self.assertEqual(dm.sent[-3], "feature draw-once off")
+        dm.sent.clear()
+        self.assertIsNone(dm.command("feature on direct-ink"))
+        self.assertEqual([l for l in dm.sent if l.startswith("feature")], [])  # not a bridge feature line
+        for bad in ("feature on BOGUS", "feature maybe DRAW_ONCE", "feature on"):
+            dm.sent.clear()
+            self.assertIsNotNone(dm.command(bad), bad)
+            self.assertEqual(dm.sent, [], bad)
+
+    def test_view_lines_only_with_flash_on_view(self):
+        events = [(0x80000000, {"change": "focus"}, "view workspace focus"),
+                  (0x80000003, {"change": "new", "container": {"app_id": "foot"}}, "view window new"),
+                  (0x80000003, {"change": "close", "container": {"app_id": "foot"}}, "view window close"),
+                  (0x80000003, {"change": "fullscreen_mode", "container": {}}, "view window fullscreen_mode"),
+                  (0x80000003, {"change": "title", "container": {}}, None),
+                  (0x80000003, {"change": "focus", "container": {}}, None),
+                  (0x80000000, {"change": "rename"}, None)]
+        for on in ("off", "on"):
+            for t, ev, want in events:
+                dm = self.daemon("OMK_FEAT_FLASH_ON_VIEW=%s\nOMK_COLOR_BAR=off\nOMK_COLOR_WALLPAPER=off\n"
+                                 "OMK_COLOR_APPS=off\n" % on)
+                dm.events = type("E", (), {"recv": lambda self, t=t, ev=ev: (t, ev)})()
+                dm.on_event()
+                views = [l for l in dm.sent if l.startswith("view")]
+                self.assertEqual(views, [want] if on == "on" and want else [], (on, ev))
+
+    def test_documented_as_developer_switches_not_in_settings(self):
+        with open(os.path.join(REPO, "docs", "guide", "display-and-power.md")) as f:
+            guide = f.read()
+        self.assertIn("## Developer switches", guide)
+        for n in D.BRIDGE_FEATURES:
+            self.assertIn(D.FEATURES[n][0], guide)
+        with open(os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")) as f:
+            self.assertNotIn("OMK_FEAT_", f.read())  # not shown in Settings
+
+class NewInstallSwitches(unittest.TestCase):
+    """The owner's ruling of 2026-12-31: new installs start with the developer switches that were each
+    measured alone on his tablet turned on (draw-once: reading 2.53 W -> 1.29 W; flash-on-view; direct-ink:
+    ink 75 ms -> 0.4 ms; the keyboard's osk-dark, osk-compact, osk-layout, osk-shortcuts, osk-longpress and
+    osk-overlay); slumber and color-ink-final stay off. Both installers write them only into a NEW
+    session.conf, so an existing install keeps its own lines (no line is off, as before)."""
+    ON = ("draw-once", "flash-on-view", "direct-ink", "osk-dark", "osk-compact", "osk-layout", "osk-shortcuts",
+          "osk-longpress", "osk-overlay")
+    OFF = ("slumber", "color-ink-final")
+
+    def light_template(self):
+        with open(os.path.join(REPO, "device", "install-light.sh"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"if \[ ! -f \"\$OMK_STATE/session.conf\" \]; then\n\s*cat > \"\$OMK_STATE/session.conf\" "
+                      r"<<'EOF'\n(.*?)\nEOF\n", text, re.S)
+        self.assertIsNotNone(m, "install-light.sh: the new session.conf template")
+        return m.group(1) + "\n"
+
+    def full_template(self):
+        with open(os.path.join(REPO, "full", "install-full.sh"), encoding="utf-8") as f:
+            text = f.read()
+        fn = re.search(r"(?ms)^new_session_conf\(\) \{.*?^\}\n", text)
+        self.assertIsNotNone(fn, "install-full.sh: new_session_conf()")
+        # written only when the state has no session.conf (none copied from light mode)
+        self.assertRegex(text, r'if \[ ! -f "\$sc" \]; then\n\s*new_session_conf > "\$sc" \|\| return 1\n\s*fi')
+        r = subprocess.run(["bash", "-c", fn.group(0) + "new_session_conf"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def check(self, text, where):
+        self.assertEqual(set(self.ON) | set(self.OFF), set(D.FEATURES), "every switch decided for new installs")
+        conf = conf_from(text)
+        for n in self.ON:
+            self.assertTrue(D.feature_on(conf, D.FEATURES[n][0]), "%s: %s on" % (where, n))
+        for n in self.OFF:
+            self.assertFalse(D.feature_on(conf, D.FEATURES[n][0]), "%s: %s off" % (where, n))
+        self.assertEqual(D.bridge_feature_lines(conf),
+                         ["feature draw-once on", "feature flash-on-view on", "feature color-ink-final off"])
+        self.assertEqual(conf["OMK_COLOR"], "off")  # the earlier new-install default kept
+        # the keyboard reads the same file: the dark, compact, long-press keyboard with the patches built
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "session.conf"), "w") as f:
+            f.write(text)
+        with open(os.path.join(d, "patches"), "w") as f:
+            f.write("0001-longpress\n0002-overlay-signals\n")
+        env = dict(os.environ, OMK_STATE_CONF=os.path.join(d, "session.conf"),
+                   OMK_WVKBD_PATCHES=os.path.join(d, "patches"), XDG_RUNTIME_DIR=d)
+        r = subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-osk"), "args"],
+                           capture_output=True, text=True, env=env)
+        args = r.stdout.split("\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(args[args.index("--bg") + 1], "000000", "%s: osk-dark" % where)
+        self.assertEqual(args[args.index("--longpress") + 1], "300", "%s: osk-longpress" % where)
+        self.assertEqual(args[args.index("-H") + 1], "320", "%s: osk-compact at Medium" % where)
+
+    def test_light_mode_installer(self):
+        self.check(self.light_template(), "install-light.sh")
+
+    def test_full_mode_installer(self):
+        self.check(self.full_template(), "install-full.sh")
+
+    def test_existing_installs_keep_their_values(self):
+        # an install from before: no switch line, so every switch stays off (nothing rewrites the file)
+        conf = conf_from("OMK_COLOR=off\n")
+        for n in D.FEATURES:
+            self.assertFalse(D.feature_on(conf, D.FEATURES[n][0]), n)
+        # a switch the owner turned off after the install stays off (the helper's later line wins)
+        conf = conf_from(self.light_template() + "OMK_FEAT_DRAW_ONCE=off\nOMK_FEAT_OSK_DARK=off\n")
+        self.assertFalse(D.feature_on(conf, "OMK_FEAT_DRAW_ONCE"))
+        self.assertFalse(D.feature_on(conf, "OMK_FEAT_OSK_DARK"))
+        self.assertTrue(D.feature_on(conf, "OMK_FEAT_FLASH_ON_VIEW"))
+
+    def test_documented(self):
+        with open(os.path.join(REPO, "docs", "guide", "display-and-power.md"), encoding="utf-8") as f:
+            guide = f.read()
+        with open(os.path.join(REPO, "docs", "development.md"), encoding="utf-8") as f:
+            dev = f.read()
+        for n in self.ON:
+            self.assertTrue("`%s`" % n in dev, "docs/development.md names %s" % n)
+        self.assertTrue("New installs start with" in guide, "the guide says what new installs start with")
+        self.assertTrue("New installs start with" in dev, "docs/development.md says it too")
+        self.assertTrue("| `color-ink-final`, `slumber` | off |" in dev, "docs/development.md: the two that stay off")
+        self.assertTrue("`COLOR_INK_FINAL` and `SLUMBER` stay off" in guide, "the guide: the two that stay off")
+
+
+class DirectInkSwitch(unittest.TestCase):
+    """Direct ink behind its own developer switch (OMK_FEAT_DIRECT_INK, off by default): the switch registry
+    (`omarkable-display feature list|on|off`, any OMK_FEAT_<NAME> on|off through the root helper) and the
+    ink zone the daemon sends the bridge: Xournal++'s page area while it has the focus, nothing otherwise."""
+    OUT = {"x": 0, "y": 0, "width": 1234, "height": 925}
+
+    def tree(self, app_id="com.github.xournalpp.xournalpp", focused=True, rect=(0, 30, 1234, 895), **kw):
+        x, y, w, h = rect
+        leaf = {"type": "con", "app_id": app_id, "focused": focused, "visible": True,
+                "rect": {"x": x, "y": y, "width": w, "height": h}, "nodes": [], "floating_nodes": []}
+        leaf.update(kw)
+        other = {"type": "con", "app_id": "foot", "focused": not focused, "visible": True,
+                 "rect": {"x": 0, "y": 30, "width": 10, "height": 10}, "nodes": [], "floating_nodes": []}
+        ws = {"type": "workspace", "name": "1", "nodes": [leaf, other], "floating_nodes": []}
+        return {"type": "root", "nodes": [{"type": "output", "nodes": [ws], "floating_nodes": []}], "floating_nodes": []}
+
+    def test_off_by_default(self):
+        conf = conf_from("OMK_SCALE=1.75\n")
+        self.assertFalse(D.feature_on(conf, "OMK_FEAT_DIRECT_INK"))
+        self.assertEqual(D.feature_lines(conf)[0].split()[:3], ["direct-ink", "off", "OMK_FEAT_DIRECT_INK"])
+        self.assertEqual(D.feature_lines(conf_from("OMK_FEAT_DIRECT_INK=on\n"))[0].split()[:2], ["direct-ink", "on"])
+
+    def test_names(self):
+        for n in ("direct-ink", "DIRECT_INK", "OMK_FEAT_DIRECT_INK", "direct_ink"):
+            self.assertEqual(D.feature_key(n), "OMK_FEAT_DIRECT_INK", n)
+        for n in ("", "ink", "OMK_SCALE", "OMK_FEAT_NOPE"):
+            self.assertIsNone(D.feature_key(n), n)
+
+    # night1 (2026-12-30) on the panel, Xournal++ focused at Medium (1.75): the window from output y 77 to the
+    # bottom, the page from x 100 to 2096 and from y 194, the tool column x 0-69, the scroll bar from x 2133.
+    NIGHT1 = (0, 44, 1234, 881)
+
+    def zone(self, **kw):
+        return tuple(int(v) for v in D.ink_zone(self.tree(rect=self.NIGHT1), self.OUT, 1.75, **kw).split(","))
+
+    def settings(self, d, **props):
+        with open(os.path.join(REPO, "apps", "pen", "config", "xournalpp", "settings.xml")) as f:
+            text = f.read()
+        for k, v in props.items():
+            text, n = re.subn(r'(<property name="%s" value=")[^"]*' % k, r"\g<1>%s" % v, text)
+            self.assertEqual(n, 1, k)
+        with open(os.path.join(d, "settings.xml"), "w") as f:
+            f.write(text)
+        shutil.copy(os.path.join(REPO, "apps", "pen", "config", "xournalpp", "toolbar.ini"), d)
+
+    def test_zone_starts_at_the_page_with_the_sidebar_hidden(self):
+        # night1's bug: the zone began at x 360 (INK_COLUMN 56 + INK_SIDEBAR 150 logical while the sidebar was
+        # hidden), so strokes from x 150 or 300 got no direct ink
+        x, y, w, h = self.zone()
+        self.assertTrue(70 <= x <= 100, "the zone begins after the tool column, at or before the page: %d" % x)
+        self.assertTrue(177 <= y <= 194, "below the menu bar and toolbar, at or above the page's top: %d" % y)
+        self.assertTrue(x + w <= 2133, "the scroll bar is not in the zone: %d" % (x + w))
+
+    def test_zone_follows_xournals_own_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.settings(d)  # omarkable's shipped settings: sidebar hidden, right hand
+            lay = D.xournal_layout(d)
+            self.assertEqual((lay["sidebar"], lay["column"], lay["bg"]), (0, "left", 0xdcdad5))
+            self.assertEqual(self.zone(layout=lay)[0], round(D.INK_COLUMN * 1.75))
+            self.settings(d, showSidebar="true", sidebarWidth="200")
+            lay = D.xournal_layout(d)
+            x, y, w, h = self.zone(layout=lay)
+            self.assertEqual(x, round((D.INK_COLUMN + 200 + D.INK_SIDEBAR_HANDLE) * 1.75), "sidebar shown")
+            self.settings(d, showSidebar="true", sidebarOnRight="true", selectedToolbar="omarkable left hand")
+            x2, _, w2, _ = self.zone(layout=D.xournal_layout(d))
+            self.assertEqual(x2, 0, "left hand: the tool column and the sidebar on the right")
+            self.assertEqual(x2 + w2, round((1234 - D.INK_COLUMN - 150 - D.INK_SIDEBAR_HANDLE - D.INK_EDGE) * 1.75))
+            self.settings(d, menubarVisible="false")
+            self.assertEqual(self.zone(layout=D.xournal_layout(d))[1], round((44 + D.INK_TOOLBAR) * 1.75), "no menu bar")
+            self.settings(d, backgroundColor=str(0xFF102030))
+            self.assertEqual(D.xournal_layout(d)["bg"], 0x102030)
+            for text in ("#102030", "ff102030", "0xFF102030"):  # review: hex as well (a hand edit, another version)
+                self.settings(d, backgroundColor=text)
+                self.assertEqual(D.xournal_layout(d)["bg"], 0x102030, text)
+            self.settings(d, backgroundColor="nonsense")
+            self.assertEqual(D.xournal_layout(d)["bg"], D.XOPP_BG)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(D.xournal_layout(d), "no settings.xml yet: omarkable's shipped layout")
+        # left-handed by OMK_HANDEDNESS when toolbar.ini does not say: the tool column on the right
+        self.assertEqual(self.zone(hand="left")[0], 0)
+
+    def test_no_zone_elsewhere(self):
+        self.assertEqual(D.ink_zone(self.tree(focused=False), self.OUT, 2), "none")          # foot has the focus
+        self.assertEqual(D.ink_zone(self.tree(app_id="rnote"), self.OUT, 2), "none")         # only Xournal++
+        self.assertEqual(D.ink_zone(self.tree(rect=(0, 30, 300, 150)), self.OUT, 2), "none")  # too small
+        self.assertEqual(D.ink_zone(self.tree(visible=False), self.OUT, 2), "none")
+        self.assertEqual(D.ink_zone({}, self.OUT, 2), "none")
+
+    def daemon(self, conf, tree, xopp_dir=None):
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf = conf
+        dm.timers = {}
+        dm.xopp_dir = xopp_dir or self.empty_dir
+        sent = []
+        dm.ctl = lambda *lines: sent.extend(lines) or True
+
+        class Sway:
+            def ask(self, t, payload=b""):
+                return tree if t == 4 else [{"active": True, "rect": DirectInkSwitch.OUT, "scale": 2}]
+        dm.sway = Sway()
+        return dm, sent
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.empty_dir = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_daemon_sends_the_switch_and_the_zone(self):
+        dm, sent = self.daemon(conf_from("OMK_FEAT_DIRECT_INK=on\n"), self.tree())
+        dm.apply_ink()
+        self.assertEqual(sent[0], "ink-page dcdad5", "the page check: Xournal++'s background around its pages")
+        self.assertEqual(sent[2], "ink on")
+        self.assertTrue(sent[1].startswith("ink-zone ") and sent[1] != "ink-zone none", sent)
+        dm.apply_ink()
+        self.assertEqual(len(sent), 3, "unchanged: nothing sent again")
+        dm.sway.ask = lambda t, payload=b"": self.tree(focused=False) if t == 4 else [{"rect": self.OUT, "scale": 2}]
+        dm.apply_ink()
+        self.assertEqual(sent[3:], ["ink-zone none", "ink on"])
+
+    def test_daemon_follows_a_sidebar_toggle(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.settings(d)
+            dm, sent = self.daemon(conf_from("OMK_FEAT_DIRECT_INK=on\n"), self.tree(rect=self.NIGHT1), xopp_dir=d)
+            dm.apply_ink()
+            first = sent[1]
+            self.assertIn("ink-layout", dm.timers, "a zone: Xournal++'s layout is watched")
+            dm.ink_layout_check()
+            self.assertEqual(len(sent), 3, "no change: nothing sent")
+            self.settings(d, showSidebar="true")  # Xournal++ saves settings.xml when its sidebar button is used
+            os.utime(os.path.join(d, "settings.xml"), ns=(1, 1))
+            dm.ink_layout_check()
+            self.assertEqual(len(sent), 6, sent)
+            self.assertNotEqual(sent[4], first, "the zone follows the shown sidebar")
+            self.assertEqual(int(sent[4].split()[1].split(",")[0]),
+                             round((D.INK_COLUMN + 150 + D.INK_SIDEBAR_HANDLE) * 2))
+
+    def test_daemon_off_sends_off(self):
+        dm, sent = self.daemon(conf_from("OMK_SCALE=1.75\n"), self.tree())
+        dm.apply_ink(force=True)
+        self.assertEqual(sent, ["ink-zone none", "ink off"])
+
+    def test_root_helper_takes_feature_switches_on_off_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": "/usr/bin:/bin", "OMK_STATE_DIR": d}
+            code = ("import importlib.machinery as m, importlib.util as u, sys; sys.dont_write_bytecode = True; "
+                    "l = m.SourceFileLoader('sr', sys.argv[1]); s = u.module_from_spec(u.spec_from_loader('sr', l)); "
+                    "l.exec_module(s); a = sys.argv[2:]; s.cmd_set(list(zip(a[0::2], a[1::2])))")
+            src = os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root")
+
+            def run(*kv):
+                return subprocess.run([sys.executable, "-c", code, src] + list(kv), capture_output=True, text=True,
+                                      env=env, timeout=30)
+            self.assertEqual(run("OMK_FEAT_DIRECT_INK", "on").returncode, 0)
+            with open(os.path.join(d, "session.conf")) as f:
+                self.assertEqual(f.read(), "OMK_FEAT_DIRECT_INK=on\n")
+            self.assertNotEqual(run("OMK_FEAT_DIRECT_INK", "yes").returncode, 0)
+            self.assertNotEqual(run("OMK_FEAT_direct", "on").returncode, 0)
+            self.assertNotEqual(run("OMK_FEATX", "on").returncode, 0)
+
+    def test_status_lists_the_switches(self):
+        with open(SRC, encoding="utf-8") as f:
+            self.assertIn('"features": {key:', f.read())
+
+
+GROUPS = {
+    # about 110 s: the sleep path with its light, lock and wake-reason fixtures
+    "sleep": ["SleepLocksAndDimsTheLight", "DarkWake", "ChargeWake", "LowBatteryWake",
+              "DaemonRestartDuringASleep", "DaemonStartPutsTheUsbGadgetBack"],
+    # about 75 s: wake locks, the power key, power off, the sleep screen, auto-sleep and suspend
+    "power": ["TheOwnersSleepWinsOverAnAppsWakeLock", "TheHelperLetsTheOwnerSleep", "ThePowerKeyAlwaysWakes",
+              "PowerOffClearsThePanel", "SleepScreen", "PenChargerAsleep", "PenSmartAsleep", "MarkerStockRule",
+              "SuspendFollowsThePanelTimer",
+              "SuspendWritesOnce", "AutoSleepChoices", "StayAwake", "FrontLightOffAtStart", "WakeGuard"],
+    # about 65 s: the lock screen on top, touch, the pen, palm rejection, the chord, the mouse cursor
+    "lock": ["LockScreenOnTop", "TouchOnLockAndFirstRun", "PenNeverVanishes", "PalmRejection",
+             "SettingsPalmRefresh", "RemarkableChord", "MouseCursor", "CursorCheckMethod"],
+    # about 45 s: Wake on LAN (daemon, root helper, filter, the Mac's wake-tablet.sh)
+    "net": ["WakeNetDaemon", "WakeNetHelper", "WakeNetMmcHost", "WakeNetFilter", "WakeNetFilterSetting",
+            "WakeTabletTool"],
+    # about 20 s: the status bar, its panels, clock, percent, double tap and touch
+    "bar": ["BarPanels", "BarDoubleTap", "BarPercent", "BarClock", "TouchBar", "GridScrolling",
+            "MacStyleWording"],
+    # about 10 s: color, zones, orientation, sizes, defaults and Settings' pages
+    "rest": ["ColorApps", "ColorTicks", "Zones", "Orientation", "Levels", "InterfaceSize", "KeepTheUsersSize",
+             "MediumByDefault", "CalmByDefault", "FolioRotatesByDefault", "HelpTexts", "SettingsTabs",
+             "UpdateTab", "UsbDriveSize", "SettingsUsbRefresh", "SettingsLibraryRowTests", "SimFoundBugs",
+             "ClassGroups", "DirectInkSwitch", "DeveloperSwitches", "NewInstallSwitches"],
+}
+
+
+def testcase_classes():
+    """The names of the TestCase classes defined in this file (the loop's _cls and _base aliases skipped)."""
+    me = globals()["__name__"]
+    return sorted(n for n, c in globals().items() if isinstance(c, type) and issubclass(c, unittest.TestCase)
+                  and c.__module__ == me and c.__name__ == n)
+
+
+def group_problems(groups, classes):
+    """Why groups do not split classes exactly: a class in no group or in two, a name no class has."""
+    problems, seen = [], {}
+    for g, names in groups.items():
+        for n in names:
+            if n in seen:
+                problems.append("%s is in two groups: %s and %s" % (n, seen[n], g))
+            else:
+                seen[n] = g
+            if n not in classes:
+                problems.append("group %s names %s, not a TestCase class of this file" % (g, n))
+    problems += ["%s is in no group: add it to one in GROUPS" % n for n in classes if n not in seen]
+    return problems
+
+
+def main(argv):
+    """No argument: every class. --group NAME [unittest options]: that group's classes, after the
+    coverage check. --groups: the group names. --check-groups: only the coverage check."""
+    if len(argv) < 2 or argv[1] not in ("--group", "--groups", "--check-groups"):
+        unittest.main(verbosity=1)
+    if argv[1] == "--groups":
+        print("\n".join(GROUPS))
+        return 0
+    problems = group_problems(GROUPS, testcase_classes())
+    for p in problems:
+        print("test-display: " + p, file=sys.stderr)
+    if argv[1] == "--check-groups":
+        if not problems:
+            print("test-display: %d classes in %d groups: OK" % (len(testcase_classes()), len(GROUPS)))
+        return 1 if problems else 0
+    if len(argv) < 3 or argv[2] not in GROUPS:
+        print("test-display: --group takes one of: " + " ".join(GROUPS), file=sys.stderr)
+        return 2
+    if problems:
+        return 1
+    print("test-display: group %s: %s" % (argv[2], " ".join(GROUPS[argv[2]])), file=sys.stderr)
+    unittest.main(argv=[argv[0]] + GROUPS[argv[2]] + argv[3:], verbosity=1)
+
+
+class ClassGroups(unittest.TestCase):
+    """tools/test-all.sh runs this file by GROUPS: every TestCase class is in exactly one group."""
+
+    def test_every_class_is_in_exactly_one_group(self):
+        self.assertEqual(group_problems(GROUPS, testcase_classes()), [])
+
+    def test_a_class_in_no_group_is_named(self):
+        groups = {g: [n for n in names if n != "Zones"] for g, names in GROUPS.items()}
+        self.assertEqual(group_problems(groups, testcase_classes()),
+                         ["Zones is in no group: add it to one in GROUPS"])
+
+    def test_a_class_in_two_groups_and_an_unknown_name_are_named(self):
+        groups = dict(GROUPS, extra=["Zones", "NoSuchClass"])
+        self.assertEqual(sorted(group_problems(groups, testcase_classes())),
+                         ["Zones is in two groups: %s and extra" % next(g for g, n in GROUPS.items() if "Zones" in n),
+                          "group extra names NoSuchClass, not a TestCase class of this file"])
+
+    def test_the_classes_are_found_and_the_loops_aliases_are_not(self):
+        found = testcase_classes()
+        for name in ("Zones", "DarkWake", "WakeNetMmcHost", "ClassGroups"):
+            self.assertIn(name, found)
+        for name in ("_cls", "_base", "FakeSway", "InputsSway", "OneEvent"):
+            self.assertNotIn(name, found)
+
+    def test_the_whole_file_runs_each_class_once(self):
+        # The loop above once left _cls and _base behind, and a whole-file run ran those two classes
+        # (about 90 s) a second time under the aliases' names.
+        me = sys.modules[__name__]
+        per_class = sum(unittest.defaultTestLoader.loadTestsFromTestCase(getattr(me, n)).countTestCases()
+                        for n in testcase_classes())
+        self.assertEqual(unittest.defaultTestLoader.loadTestsFromModule(me).countTestCases(), per_class)
+
 
 if __name__ == "__main__":
-    unittest.main(verbosity=1)
+    sys.exit(main(sys.argv))

@@ -56,6 +56,12 @@
                                   what wakes it: magic = only a Wake-on-LAN magic packet (the
                                   default), any = also any network connection to it (an SSH attempt,
                                   an app's server); kernels before omk7 always wake on any
+  omarkable-display feature [list] | feature on|off NAME
+                                  developer switches (OMK_FEAT_<NAME> in session.conf; no line = off),
+                                  each turned on alone to be measured: direct-ink = the pen's own
+                                  reports draw provisional ink in Xournal++'s page; slumber = suspend
+                                  on a still reading page (docs/slumber.md). New installs start with
+                                  draw-once, flash-on-view, direct-ink and the six osk-* on
   omarkable-display palm auto|on|next
                                   palm rejection: auto = touch pauses while the pen is near (libinput's
                                   own pen and touch arbitration), on = touch off (pen and keys only);
@@ -467,14 +473,13 @@ def light_user_save(value, run=None):
 
 
 def light_default(dev=None, state=None):
-    """A visible level for a wake the owner made when no level of his is known or it is 0: the level saved
-    at the last shutdown (state/frontlight) when it is not 0, else half the range."""
+    """The level for a wake the owner made when no level of his is known in this boot (RUN starts empty):
+    the level saved at the last shutdown (state/frontlight, his level then), 0 included (he had it Off),
+    else half the range."""
     state = state or os.path.join(os.path.dirname(STATE_CONF), "frontlight")
     try:
         with open(state) as f:
-            v = int(f.read().split()[0])
-        if v > 0:
-            return v
+            return max(0, int(f.read().split()[0]))
     except (OSError, ValueError, IndexError):
         pass
     try:
@@ -487,10 +492,12 @@ def light_default(dev=None, state=None):
 def wake_light(before, woke, run=None):
     """The level the front light gets back after a sleep. before: what it read when the sleep began (the
     sleep turned it off); woke: the owner woke the tablet (the power key, the folio, the end of a dark wake),
-    not a refused suspend. The user's level wins; with none (or 0) a wake the owner made still gets a
-    visible light, a refused suspend keeps what it had."""
+    not a refused suspend. The level the user set wins, Off (0) included: Off stays off across every wake
+    (the owner, 2026-12-30: a saved Off came back on at the next wake and lit his night stand). With no
+    level of his known in this boot, the light the sleep turned off, else for a wake he made the level
+    saved at the last shutdown (light_default); a refused suspend keeps what it had."""
     user = light_user(run)
-    if user:
+    if user is not None:
         return user
     if before:
         return before
@@ -687,6 +694,207 @@ def screen_windows(tree, ws_name, names, all_apps=False):
     return out
 
 
+# Developer switches (owner's ruling 2026-12-30): a feature that changes what the panel or the pen does is
+# built behind its own switch, OMK_FEAT_<NAME>=on|off in state/session.conf, off when the line is missing, so
+# each one can be turned on alone and measured against the battery and latency baseline (a breakage then
+# points at one switch). New installs start with the measured ones on (owner 2026-12-31: draw-once,
+# flash-on-view, direct-ink and the six osk-*; the installers' new session.conf, install-light.sh and
+# install-full.sh new_session_conf); an existing session.conf is never rewritten. `omarkable-display feature list | feature on NAME | feature off NAME`; NAME as listed, or its
+# key. Not a Settings choice: developers and the parent's measurement runs flip them.
+FEATURES = {
+    "direct-ink": ("OMK_FEAT_DIRECT_INK",
+                   "provisional ink from the pen's own reports in Xournal++'s page (bridge direct ink)"),
+    "draw-once": ("OMK_FEAT_DRAW_ONCE",
+                  "one-off changes (menus, windows, dialogs, page turns) drawn once in their final gray or color "
+                  "mode; the fast path only while typing, scrolling or drawing"),
+    "flash-on-view": ("OMK_FEAT_FLASH_ON_VIEW",
+                      "the full refresh shortly after a view change you caused (a window opened or closed, a "
+                      "workspace switch, the unlock), never at an idle moment"),
+    "color-ink-final": ("OMK_FEAT_COLOR_INK_FINAL",
+                        "color pen strokes drawn final at once (no color pass 1 to 3 s after the pen lifts)"),
+    # read by its own root guard (omarkable-slumber.service reads session.conf at every tick), not the bridge
+    "slumber": ("OMK_FEAT_SLUMBER",
+                "suspend on a still reading page (KOReader, document viewers, the lock), on battery, Saver or "
+                "Balanced, Wi-Fi kept; anything in use keeps it awake (docs/slumber.md)"),
+    # read by omarkable-osk at each keyboard start; a change restarts the keyboard (Daemon.osk_restart).
+    # docs/development.md, Developer switches.
+    "osk-dark": ("OMK_FEAT_OSK_DARK",
+                 "the on-screen keyboard in stock reMarkable's colors: black keys, white glyphs, a pressed key "
+                 "white, a bold font of one physical size at every Interface size"),
+    "osk-compact": ("OMK_FEAT_OSK_COMPACT",
+                    "the on-screen keyboard's height fixed on the panel: about 62 mm portrait, 49 mm landscape, "
+                    "at every Interface size (45 % of the screen before)"),
+    "osk-layout": ("OMK_FEAT_OSK_LAYOUT",
+                   "omarkable's own keyboard layout (wvkbd-omarkable): Super next to Space, no Compose key, a "
+                   "shortcut row (portrait) or side columns (landscape)"),
+    "osk-shortcuts": ("OMK_FEAT_OSK_SHORTCUTS",
+                      "with osk-layout: the shortcut row's Undo, Redo, Copy, Paste, Cut and Select all act per "
+                      "app (omarkable-key), and its Hide key replaces the X"),
+    # these two need omarkable's temporary wvkbd patches (rootfs/wvkbd/patches): without the build's
+    # list naming the patch, omarkable-osk leaves them out
+    "osk-longpress": ("OMK_FEAT_OSK_LONGPRESS",
+                      "the on-screen keyboard's long press as stock's (300 ms): a letter with accents types on "
+                      "release, held it shows them and the next tap types one; Shift held is Caps Lock"),
+    "osk-overlay": ("OMK_FEAT_OSK_OVERLAY",
+                    "the on-screen keyboard lies over KOReader, Xournal++ and the viewer (OMK_OSK_OVERLAY_APPS) "
+                    "instead of shrinking their window"),
+}
+# The keyboard's switches (omarkable-osk reads them when wvkbd starts), and those that depend on the
+# Interface size too (compact heights and the dark font are computed from OMK_SCALE).
+OSK_FEATURES = tuple(FEATURES[n][0] for n in ("osk-dark", "osk-compact", "osk-layout", "osk-shortcuts",
+                                                "osk-longpress", "osk-overlay"))
+# how long a keyboard restart waits for the root helper to write the switch it follows
+OSK_SAVE_WAIT_S = 5
+OSK_SCALED = ("OMK_FEAT_OSK_DARK", "OMK_FEAT_OSK_COMPACT")
+# The switches the panel bridge takes as `feature NAME on|off` (bridge/src/feat.h): sent at every bridge start
+# (a new bridge starts with them off) and when one changes.
+BRIDGE_FEATURES = ("draw-once", "flash-on-view", "color-ink-final")
+
+
+def bridge_feature_lines(conf):
+    return ["feature %s %s" % (n, "on" if feature_on(conf, FEATURES[n][0]) else "off") for n in BRIDGE_FEATURES]
+
+
+def feature_key(name):
+    """The session.conf key of the switch called name (direct-ink, DIRECT_INK or OMK_FEAT_DIRECT_INK), else
+    None."""
+    n = (name or "").strip()
+    for short, (key, _desc) in FEATURES.items():
+        if n in (short, key) or n.upper().replace("-", "_") in (key, key[len("OMK_FEAT_"):]):
+            return key
+    return None
+
+
+def feature_on(conf, key):
+    return (conf or {}).get(key) == "on"
+
+
+def feature_lines(conf):
+    return ["%-12s %-3s  %s  %s" % (short, "on" if feature_on(conf, key) else "off", key, desc)
+            for short, (key, desc) in FEATURES.items()]
+
+
+# Direct ink (OMK_FEAT_DIRECT_INK): the bridge draws the pen's own reports as provisional ink only inside
+# Xournal++'s page area while Xournal++ is focused. sway knows the window, not the page inside it, so the
+# session takes Xournal++'s chrome off the window (the zone: the view where its pages lie), from Xournal++'s
+# own layout as it is now: its settings.xml (Xournal++ saves it at every change, so a sidebar shown or
+# hidden, its width and side, the menu bar, the toolbar and the scroll bar's side are current) and the
+# selected toolbar's tool column side in toolbar.ini. The chrome sizes are logical pixels measured on the
+# panel (night1, 2026-12-30, Xournal++ 1.3 at Medium: the page from output x 100 with the sidebar hidden,
+# the menu bar and toolbar 117 px, the tool column 70 px). The page inside the view depends on the zoom and
+# the scroll position, so the bridge finds it in the app's frame (`ink-page RRGGBB`, Xournal++'s
+# backgroundColor around the pages): a stroke gets direct ink only from a page and stays on it. A stroke
+# that starts outside the zone takes the normal path, and ink the app does not draw is redrawn from its
+# frame (the bridge's gate), so a wrong inset costs speed, never a wrong picture.
+INK_APPS = ["xournalpp"]
+INK_MENUBAR, INK_TOOLBAR, INK_COLUMN, INK_EDGE = 26, 41, 40, 16
+INK_SIDEBAR_HANDLE = 6  # the pane handle between the page sidebar and the pages
+XOPP_BG = 0xdcdad5      # Xournal++'s default backgroundColor (Colors::xopp_gainsboro02)
+
+
+def xournal_dir():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "xournalpp")
+
+
+def xournal_layout(conf_dir=None):
+    """Xournal++'s window layout from its own files (None when it has none yet): menubar, toolbar (shown),
+    sidebar (its width when shown, else 0), sidebar_right, scroll_left, column ('left', 'right' or None:
+    the selected toolbar's tool column) and bg (0xRRGGBB around the pages)."""
+    d = conf_dir or xournal_dir()
+    try:
+        with open(os.path.join(d, "settings.xml"), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    props = dict(re.findall(r'<property\s+name="([^"]+)"\s+value="([^"]*)"', text))
+
+    def flag(name, default):
+        v = props.get(name)
+        return default if v is None else v.strip().lower() == "true"
+
+    def num(name, default):
+        try:
+            return int(props.get(name, default))
+        except ValueError:
+            return default
+    column = None
+    try:
+        with open(os.path.join(d, "toolbar.ini"), encoding="utf-8", errors="replace") as f:
+            section, keys = None, {}
+            for line in f:
+                line = line.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1]
+                elif section == props.get("selectedToolbar") and "=" in line:
+                    k, v = line.split("=", 1)
+                    keys[k.strip()] = v.strip()
+            if any(keys.get("toolbarLeft%d" % i) for i in (1, 2)):
+                column = "left"
+            elif any(keys.get("toolbarRight%d" % i) for i in (1, 2)):
+                column = "right"
+    except OSError:
+        pass
+    return {"menubar": flag("menubarVisible", True), "toolbar": flag("showToolbar", True),
+            "sidebar": max(50, num("sidebarWidth", 150)) if flag("showSidebar", True) else 0,
+            "sidebar_right": flag("sidebarOnRight", False), "scroll_left": flag("scrollbarOnLeft", False),
+            "column": column, "bg": color_value(props.get("backgroundColor"), XOPP_BG) & 0xFFFFFF}
+
+
+def color_value(text, default):
+    """A color as Xournal++ saves it: decimal ARGB (its savePropertyUnsigned, "4292664021"), or hex with
+    "#" or "0x" or hex letters (a hand edit or another version); default when it is neither."""
+    t = (text or "").strip().lower()
+    try:
+        if t.startswith("#"):
+            return int(t[1:], 16)
+        if t.startswith("0x") or re.fullmatch(r"[0-9a-f]+", t) and re.search(r"[a-f]", t):
+            return int(t, 16)
+        return int(t)
+    except ValueError:
+        return default
+
+
+def focused_leaf(tree):
+    """The focused window in sway's tree, or None."""
+    stack = [tree or {}]
+    while stack:
+        n = stack.pop()
+        kids = n.get("nodes", []) + n.get("floating_nodes", [])
+        if n.get("focused") and not kids and n.get("type") in ("con", "floating_con"):
+            return n
+        stack.extend(kids)
+    return None
+
+
+def ink_zone(tree, out, scale, hand="right", layout=None):
+    """The bridge's `ink-zone` words (buffer pixels): the focused Xournal++ window's view (where its pages
+    lie: the window minus the chrome its layout shows), or none (another window has the focus, the lock
+    screen is up, the window is too small). layout: xournal_layout(); None = omarkable's shipped one."""
+    n = focused_leaf(tree)
+    if not n or not color_app(n.get("app_id"), INK_APPS) or not n.get("visible", True) or lock_shown(tree):
+        return "none"
+    r = n.get("rect") or {}
+    lay = layout or {"menubar": True, "toolbar": True, "sidebar": 0}
+    top = (INK_MENUBAR if lay.get("menubar", True) else 0) + (INK_TOOLBAR if lay.get("toolbar", True) else 0)
+    column = lay.get("column") or ("right" if hand == "left" else "left")  # away from the writing hand
+    left, right = (INK_COLUMN, 0) if column == "left" else (0, INK_COLUMN)
+    if lay.get("sidebar"):
+        if lay.get("sidebar_right"):
+            right += lay["sidebar"] + INK_SIDEBAR_HANDLE
+        else:
+            left += lay["sidebar"] + INK_SIDEBAR_HANDLE
+    if lay.get("scroll_left"):
+        left += INK_EDGE
+    else:
+        right += INK_EDGE
+    x, y = r.get("x", 0) - out["x"] + left, r.get("y", 0) - out["y"] + top
+    w, h = r.get("width", 0) - left - right, r.get("height", 0) - top - INK_EDGE
+    if w < 96 or h < 96:  # a view this small has no room to write
+        return "none"
+    s = float(scale or 1)
+    return "%d,%d,%d,%d" % (round(x * s), round(y * s), round(w * s), round(h * s))
+
+
 def bridge_sets(parts, out, ws, wins, scale, bar="solid"):
     """The bridge's color sets (bridge 0.5.0, src/colorzone.c) as its words, in buffer pixels: zones (a
     Solid bar's strip when ticked, the color apps' windows), wallpaper (the workspace when ticked; the
@@ -756,6 +964,70 @@ def size_name(scale):
     except (TypeError, ValueError):
         return ""
     return next((k for k, v in SIZES.items() if abs(float(v) - f) < 0.001), "")
+
+
+# --- priorities: the ink and typing path ahead of background work (docs/pen.md, Priorities) ---
+SWAY_NICE, FOCUS_NICE = -5, -2
+
+
+def sway_pid(sock=None):
+    """sway's pid from its IPC socket's name (sway-ipc.UID.PID.sock), else None."""
+    m = re.search(r"sway-ipc\.\d+\.(\d+)\.sock$", sock if sock is not None else os.environ.get("SWAYSOCK", ""))
+    return int(m.group(1)) if m else None
+
+
+def _set_threads(pid, value):
+    """nice is per thread on Linux: every thread of pid (its /proc task list), the process itself at least."""
+    try:
+        tids = [int(t) for t in os.listdir("/proc/%d/task" % pid)]
+    except (OSError, ValueError):
+        tids = [pid]
+    for tid in tids or [pid]:
+        try:
+            os.setpriority(os.PRIO_PROCESS, tid, value)
+        except ProcessLookupError:
+            pass
+
+
+class Nicer:
+    """sway at nice -5, the focused window's app at -2, every other window's app at 0. Apps that sway
+    starts inherit its -5, and a window event puts them back. Lowering a nice value needs the session's
+    RLIMIT_NICE (full mode: /etc/security/limits.d/omarkable-session.conf allows -5); without it (light
+    mode, or a session started before that file) the first refusal turns this off and nothing changes."""
+
+    def __init__(self, setprio=None):
+        self.setprio = setprio or _set_threads
+        self.focused = None
+        self.on = True
+
+    def _set(self, pid, value):
+        if not self.on or not isinstance(pid, int) or pid <= 1:
+            return False
+        try:
+            self.setprio(pid, value)
+            return True
+        except PermissionError:
+            if value < 0:
+                self.on = False
+                log("priorities: no RLIMIT_NICE for nice %d (sway and the focused app stay at 0)" % value)
+            return False
+        except OSError:
+            return False
+
+    def start(self, sway):
+        if sway and self._set(sway, SWAY_NICE):
+            log("priorities: sway (%d) at nice %d, the focused app at %d" % (sway, SWAY_NICE, FOCUS_NICE))
+
+    def window(self, ev):
+        change, pid = ev.get("change"), (ev.get("container") or {}).get("pid")
+        if change == "focus":
+            if self.focused and self.focused != pid:
+                self._set(self.focused, 0)
+            self.focused = pid if self._set(pid, FOCUS_NICE) else None
+        elif change == "new" and pid != self.focused:
+            self._set(pid, 0)
+        elif change == "close" and pid == self.focused:
+            self.focused = None
 
 
 def menu_overlay(level, seats, zone, scale=1, panel="none"):
@@ -1126,6 +1398,13 @@ def client(argv):
     if argv[0] == "color-apps" and argv[1:] == ["known"]:
         print(json.dumps(known_apps(read_conf())))
         return 0
+    if argv[0] == "feature" and argv[1:] in ([], ["list"]):
+        print("\n".join(feature_lines(read_conf())))
+        return 0
+    if argv[0] == "feature" and (len(argv) != 3 or argv[1] not in ("on", "off") or not feature_key(argv[2])):
+        print("omarkable-display: feature list | feature on NAME | feature off NAME (%s)" % ", ".join(FEATURES),
+              file=sys.stderr)
+        return 2
     if argv == ["power-key"] and system_stopping():
         # The system is going down (the long press's power off): no sleep, and exit 0 so sway's
         # `|| omarkable-lock` does not start a lock either.
@@ -1138,6 +1417,8 @@ def client(argv):
         if len(argv) == 2 and argv[0] in SAVE_KEYS and argv[1] not in ("next", "toggle"):
             p = subprocess.run(ROOT_HELPER + ["set", SAVE_KEYS[argv[0]], argv[1]])
             return p.returncode
+        if argv[0] == "feature":   # checked above: on|off and a known switch
+            return subprocess.run(ROOT_HELPER + ["set", feature_key(argv[2]), argv[1]]).returncode
         if len(argv) == 2 and argv[0] == "size" and argv[1] in SIZES:
             return subprocess.run(ROOT_HELPER + ["set", "OMK_SCALE", SIZES[argv[1]]]).returncode
         kv = color_save_offline(argv, read_conf()) if argv[0] in ("color", "color-apps") else None
@@ -1153,6 +1434,14 @@ def client(argv):
         return 1
     print(json.dumps(r.get("state", {})))
     return 0
+
+
+# ---------------------------------------------------------------- developer switches: flash-on-view
+def view_change(t, ev):
+    """Is this sway event a view change (flash-on-view): a workspace switch, a window opened or closed or
+    made fullscreen? Focus moving between tiled windows and title changes are not."""
+    change = (ev or {}).get("change")
+    return (t == 0x80000000 and change == "focus") or (t == 0x80000003 and change in ("new", "close", "fullscreen_mode"))
 
 
 # ---------------------------------------------------------------- the daemon
@@ -1176,6 +1465,7 @@ class Daemon:
         self.orient = self.current_orientation()
         self.zones = None           # the color sets last sent to the bridge: {"zones": ..., ...} (None: none yet)
         self.overlay = None         # the overlay last sent to the bridge (menu_overlay)
+        self.nicer = Nicer()        # sway and the focused app ahead of background work
         self.idle_proc = None
         self.idle_mode = None
         self.lock_idle_proc = None
@@ -1294,8 +1584,29 @@ class Daemon:
               "palm": c["OMK_PALM"] if c.get("OMK_PALM") in PALM else "auto",
               "bar": c.get("OMK_BAR_BACKGROUND") if c.get("OMK_BAR_BACKGROUND") in BAR_BACKGROUND else "transparent",
               "bar_battery_pct": on_off(c, "OMK_BAR_BATTERY_PCT"), "bar_light_pct": on_off(c, "OMK_BAR_LIGHT_PCT"),
-              "last_sleep": self.last_sleep}
+              "last_sleep": self.last_sleep,
+              "features": {key: "on" if feature_on(c, key) else "off" for key, _d in FEATURES.values()}}
         return st
+
+    def osk_restart(self):
+        """The on-screen keyboard again with the switches and scale just saved (omarkable-osk restart:
+        shown again if it was shown). Detached: it waits for the old wvkbd to exit. omarkable-osk reads
+        session.conf, so the root helpers still writing this daemon's saves finish first (at most
+        OSK_SAVE_WAIT_S): started at once, the restart read the switches of before."""
+        deadline = time.monotonic() + OSK_SAVE_WAIT_S
+        for _v, _t, p in list(self.pending_saves().values()):
+            try:
+                p.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                log("omarkable-osk restart: the settings save still runs after %d s" % OSK_SAVE_WAIT_S)
+                break
+            except (AttributeError, OSError):
+                pass
+        try:
+            subprocess.Popen(["omarkable-osk", "restart"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log("omarkable-osk restart: %s" % e)
 
     def write_state(self):
         tmp = STATEF + ".tmp"
@@ -1418,9 +1729,55 @@ class Daemon:
     def send_cursor(self):
         return self.ctl("cursor %s" % ("on" if getattr(self, "mice", None) else "off"))
 
+    def apply_ink(self, force=False):
+        """Direct ink (OMK_FEAT_DIRECT_INK, a developer switch): the bridge's switch and Xournal++'s page
+        area while it has the focus. Off (the default): `ink off` and no zone."""
+        on = feature_on(self.conf, "OMK_FEAT_DIRECT_INK")
+        words, lay = "none", None
+        if on:
+            try:
+                tree, out = self.sway.ask(4), self.output()
+            except (OSError, ValueError):
+                tree, out = None, None
+            if tree and out and out.get("rect"):
+                lay = xournal_layout(getattr(self, "xopp_dir", None))
+                words = ink_zone(tree, out["rect"], out.get("scale", 1) or 1, self.conf.get("OMK_HANDEDNESS", "right"),
+                                 lay)
+        page = "%06x" % ((lay or {}).get("bg", XOPP_BG) & 0xFFFFFF) if words != "none" else None
+        want = ("on" if on else "off", words, page)
+        if words != "none":
+            # Xournal++'s layout changes without a sway event (its sidebar button): look again each second
+            self.later("ink-layout", 1.0, self.ink_layout_check)
+        if not force and getattr(self, "ink_sent", None) == want:
+            return
+        lines = (["ink-page %s" % page] if page else []) + ["ink-zone %s" % words, "ink %s" % want[0]]
+        if self.ctl(*lines):
+            self.ink_sent = want
+
+    def ink_layout_check(self):
+        """While direct ink has a zone: Xournal++'s settings.xml or toolbar.ini changed (it saves at every
+        layout change), so the zone is derived again; apply_ink sends only a change."""
+        d = getattr(self, "xopp_dir", None) or xournal_dir()
+        stamp = []
+        for name in ("settings.xml", "toolbar.ini"):
+            try:
+                st = os.stat(os.path.join(d, name))
+                stamp.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamp.append(None)
+        old, self.xopp_stamp = getattr(self, "xopp_stamp", None), stamp
+        if old is not None and old != stamp:
+            self.apply_ink()
+        elif (getattr(self, "ink_sent", None) or ("off", "none"))[1] != "none":
+            self.later("ink-layout", 1.0, self.ink_layout_check)
+
     def bridge_settle(self):
         """The bridge's FIFO appeared (at start, or after the bridge restarted): its settings again."""
+        self.ink_sent = None
+        if feature_on(self.conf, "OMK_FEAT_DIRECT_INK"):
+            self.later("ink", 0.8, lambda: self.apply_ink(force=True))
         self.apply_level()
+        self.ctl(*bridge_feature_lines(self.conf))  # a new bridge starts with these switches off
         self.send_cursor()  # a new bridge starts without the cursor
         self.zones = None
         self.overlay = None
@@ -1542,7 +1899,9 @@ class Daemon:
             self.stop_idle()
             return
         if self.spawn_idle("auto", int(mins) * 60, "sleep"):
-            log("auto-sleep after %s min (swayidle)" % mins)
+            # The timer is ARMED here (a new swayidle counts from now), nothing sleeps yet: the old wording
+            # "auto-sleep after 30 min" one second after an unlock read as a sleep that fired at once.
+            log("auto-sleep armed: sleeps after %s min without input (swayidle, started now)" % mins)
 
     def spawn_idle(self, mode, secs, what):
         """Exactly one swayidle: stop the running one, then start this one (mode auto, lock or wait). Its pid
@@ -1836,16 +2195,28 @@ class Daemon:
             # before the suspend): the lock screen with the light at his level, visible even when that level
             # is unknown. The light first, so the lock screen the wake uncovers can be seen.
             woke = owner_wake or p.returncode == 0 or bool(getattr(self, "sleep_abort", None))
-            back = wake_light(light, woke)
+            # An agent's test alarm (`sleep SECS`: the RTC) is not the owner's wake: the light stays off (his
+            # level stays saved for his next wake). It lit his night stand for 27 s (night1, 2026-12-30).
+            alarm = (bool(wake_after) and p.returncode == 0 and not owner_wake
+                     and not getattr(self, "sleep_abort", None) and rtc_wake(p.stdout))
+            back = 0 if alarm else wake_light(light, woke)
+            if alarm:
+                self.last_sleep["rtc_wake"] = True
+                log("sleep: woken by the test alarm (RTC), not by the owner: the front light stays off")
             if back:
                 light_write(back)
             light = None
+            self.panel_hold("restore")   # the engine's 30 s hold again before the wake draws anything
             subprocess.run(["omarkable-grid", "wake"], timeout=10, capture_output=True)
             self.ctl("release")
             if woke:
                 self.spawn_lock()   # the lock from before the sleep is up: never a second one
                 if locked != "none" and not low:
                     self.lock_idle_start()
+                else:
+                    # No lock screen (no PIN): the auto-sleep timer from before the sleep kept the idle time
+                    # it had counted then (sway's timers stop while suspended), so it starts again now.
+                    self.restart_idle()
                 return None
             return (p.stderr.strip().splitlines() or ["suspend failed"])[-1]
         except SystemExit:
@@ -1858,6 +2229,7 @@ class Daemon:
             if light:
                 light_write(light)   # whatever stopped the sleep: the light comes back
             if not stopping:
+                self.panel_hold("restore")   # nothing to do when the wake above restored it
                 sleep_mark(None)
             self.sleeping = False
             self.dark = False
@@ -1871,10 +2243,30 @@ class Daemon:
         the power key, the folio or `omarkable-display wake` end it with the normal wake."""
         what = read_text(os.path.join(RUN, SLEEP_MARK))
         if not what:
+            self.panel_hold("restore")   # a daemon stopped between panel-hold off and its sleep mark
             return None
         log("start: an earlier daemon stopped during a sleep (%s): the Sleeping page is up over an awake "
             "tablet: continuing as a dark wake" % what)
         return self.do_sleep(resume=True)
+
+    def usb_sleep_leftover(self):
+        """At the start: a suspend helper killed outright (SIGKILL after a stop timeout) while the USB gadget was
+        off the bus for a sleep on a charger left it off, and a cable replug does not bring it back; the root
+        helper puts back what a helper that no longer runs left (one that still runs keeps its own)."""
+        try:
+            p = subprocess.run(ROOT_HELPER + ["usb-leftover"], capture_output=True, text=True, timeout=10)
+            log("usb leftover at start: rc %d %s" % (p.returncode, (p.stdout.strip() or p.stderr.strip())[-160:]))
+        except (OSError, subprocess.SubprocessError) as e:
+            log("usb leftover at start: %s" % e)
+
+    def panel_hold(self, what):
+        """The root helper's panel-hold off|restore (the G2194's vpdd_length): off right before the sleep
+        screen's last update, restore at the wake before anything is drawn. A failure only costs the old wait."""
+        try:
+            p = subprocess.run(ROOT_HELPER + ["panel-hold", what], capture_output=True, text=True, timeout=10)
+            log("panel hold %s: rc %d %s" % (what, p.returncode, (p.stdout.strip() or p.stderr.strip())[-160:]))
+        except (OSError, subprocess.SubprocessError) as e:
+            log("panel hold %s: %s" % (what, e))
 
     def sleep_page_full_refresh(self, mark):
         """The Sleeping screen on the whole panel with one full refresh, then the bridge held. The grid
@@ -1886,6 +2278,10 @@ class Daemon:
         drawn = wait_for_file(mark, SLEEP_DRAW_WAIT_S)
         log("sleep screen %s" % ("drawn" if drawn else "not confirmed after %.0f s" % SLEEP_DRAW_WAIT_S))
         time.sleep(SCREENCOPY_SETTLE_S)   # the bridge's capture of that frame
+        # No power-down delay for the last update (Power R3): its start deletes the 30 s timer the earlier
+        # updates left, and the panel's power IC switches off as it ends, so the suspend need not wait 30 s
+        # more; the picture stays (e-paper needs no power for it). Back to the engine's value at the wake.
+        self.panel_hold("off")
         self.ctl("full")
         time.sleep(FULL_REFRESH_WAIT_S)
         self.ctl("hold 900")
@@ -2054,7 +2450,9 @@ class Daemon:
 
     # --- power profile
     def apply_profile(self, name):
-        p = subprocess.run(ROOT_HELPER + ["profile", name], capture_output=True, text=True, timeout=30)
+        # Choosing the profile already in force is no switch: Bluetooth stays as he left it (--start).
+        again = ["--start"] if name == self.conf.get("OMK_POWER_PROFILE") else []
+        p = subprocess.run(ROOT_HELPER + ["profile", name] + again, capture_output=True, text=True, timeout=30)
         if p.returncode != 0:
             return (p.stderr.strip().splitlines() or ["profile failed"])[-1]
         self.save(OMK_POWER_PROFILE=name, OMK_REFRESH_LEVEL=PROFILES[name]["level"])
@@ -2153,7 +2551,10 @@ class Daemon:
                 return "size: compact, medium, large or next"
             self.save(OMK_SCALE=SIZES[v])
             log("interface size %s (scale %s)" % (v, SIZES[v]))
-            return self.apply_scale()
+            err = self.apply_scale()
+            if any(feature_on(self.conf, k) for k in OSK_SCALED):
+                self.osk_restart()   # its heights or font follow the new scale
+            return err
         if cmd == "menu-text":
             if arg not in MENU_TEXT:
                 return "menu-text: small, medium or large"
@@ -2203,6 +2604,19 @@ class Daemon:
             self.apply_palm(v, announce=True)
             self.write_state()       # the new choice first, then an open Settings page is told
             self.tell_grid_palm(v)
+            return None
+        if cmd == "feature":
+            key = feature_key(a[2]) if len(a) > 2 else None
+            if arg not in ("on", "off") or not key:
+                return "feature: on|off NAME (%s)" % ", ".join(FEATURES)
+            self.save(**{key: arg})
+            log("developer switch %s %s" % (key, arg))
+            self.write_state()
+            self.apply_ink(force=True)
+            if key in (FEATURES[n][0] for n in BRIDGE_FEATURES):
+                self.ctl(*bridge_feature_lines(self.conf))
+            if key in OSK_FEATURES:
+                self.osk_restart()
             return None
         if cmd == "wake-net":
             if arg not in ("on", "off"):
@@ -2319,12 +2733,21 @@ class Daemon:
 
     def on_event(self):
         t, ev = self.events.recv()
+        if t == 0x80000003:
+            self.nicer.window(ev)
         if (t == 0x80000003 and ev.get("change") == "close"
                 and (ev.get("container") or {}).get("app_id") == "omarkable-lock"):
             # The lock window closed: if the lock itself is gone without the PIN, lock again at once.
             self.later("relock", 0.5, lambda: lock_died() and (log("lock died without the PIN: locking again"), relock()))
             # Unlocked: no more sleeping again at the lock screen.
             self.later("lock-idle-end", 1.0, lambda: lock_up() or self.lock_idle_stop())
+        if t in (0x80000000, 0x80000003) and feature_on(self.conf, "OMK_FEAT_FLASH_ON_VIEW") and view_change(t, ev):
+            # flash-on-view: the bridge flashes once this view is drawn, when the user caused it
+            self.ctl("view %s %s" % ("workspace" if t == 0x80000000 else "window", ev.get("change")))
+        if t != 0x80000015 and (feature_on(self.conf, "OMK_FEAT_DIRECT_INK")
+                                or (getattr(self, "ink_sent", None) or ("off",))[0] == "on"):
+            # The focus, a window or the output changed: Xournal++'s page area for direct ink again.
+            self.later("ink", 0.2, self.apply_ink)
         if t == 0x80000015:  # input
             if (ev.get("input") or {}).get("type") in POINTER_TYPES and ev.get("change") in ("added", "removed"):
                 self.update_cursor("%s %s" % ((ev.get("input") or {}).get("identifier", "?"), ev["change"]))
@@ -2359,6 +2782,7 @@ class Daemon:
 
     def run(self):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        self.nicer.start(sway_pid())
         log("start (orientation %s, level %s, color %s, rotation %s, profile %s, auto-sleep %s, scale %s, menu text %s)" % (
             self.orient, self.conf["OMK_REFRESH_LEVEL"], encode_parts(self.parts()), self.conf["OMK_ROTATION"],
             self.conf["OMK_POWER_PROFILE"], self.conf["OMK_AUTOSLEEP"], self.conf["OMK_SCALE"], self.conf["OMK_MENU_TEXT"]))
@@ -2374,9 +2798,11 @@ class Daemon:
         # An earlier daemon stopped during a sleep: once the bridge has had its moment, go on with it.
         self.later("reconcile-sleep", 2.0, self.reconcile_sleep)
         self.apply_palm(self.conf.get("OMK_PALM", "auto") if self.conf.get("OMK_PALM") in PALM else "auto")
-        p = subprocess.run(ROOT_HELPER + ["profile", self.conf["OMK_POWER_PROFILE"]], capture_output=True, text=True,
-                           timeout=30)
+        # --start: the radio keeps the state systemd-rfkill restored (his on stays on, even in Saver).
+        p = subprocess.run(ROOT_HELPER + ["profile", self.conf["OMK_POWER_PROFILE"], "--start"], capture_output=True,
+                           text=True, timeout=30)
         log("profile %s at start: %s" % (self.conf["OMK_POWER_PROFILE"], (p.stdout or p.stderr).strip()))
+        self.usb_sleep_leftover()
         while True:
             if not self.bridge_ready and os.path.exists(CTL):
                 self.bridge_ready = True
@@ -2515,6 +2941,16 @@ def app_wake_locks(now=None, seen=None):
         mine = now - seen.setdefault(n, now) if seen is not None else 0.0
         out[n] = max(kernel.get(n, 0.0), mine)
     return out
+
+
+def rtc_wake(out):
+    """Whether the root helper's suspend answer (its last line, JSON) says the RTC alarm an agent set (its
+    --wake-after) ended the sleep (rtc_wake), not the power key, the folio or anything else."""
+    try:
+        j = json.loads((out or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False
+    return isinstance(j, dict) and j.get("rtc_wake") is True
 
 
 def charger_wake(out):

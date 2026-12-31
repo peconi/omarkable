@@ -13,7 +13,7 @@ How to keep omarkable current. On the tablet, an update pushed from a computer o
 
 1. Open the Omarchy menu (the omarkable mark at the top left of the bar), then **Update** > **omarkable** (second row, with the omarkable mark, right below Omarchy's own row with Omarchy's logo). Settings > Update > **Update now** opens the same menu.
 2. Tap **Check for updates**. Expected: "update available: vOLD -> vNEW" or "up to date".
-3. Tap **Changelog** to read what changed, then **Update now to vNEW**. Type your PIN if you set one. Expected: "Updated to vNEW". If the desktop needs a restart, it restarts by itself (full mode).
+3. Tap **Changelog** to read what changed, then **Update now to vNEW**. Type your PIN if you set one. Expected: "Updated to vNEW". If the desktop needs a restart, it restarts by itself (full mode). The restart closes open windows; KOReader comes back by itself on the book it had open (at its saved page), or at its library when no book was open.
 
 From a terminal, the same: `omarkable update` (add `--yes` to skip the question).
 

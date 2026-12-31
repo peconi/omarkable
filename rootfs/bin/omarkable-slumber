@@ -1,0 +1,794 @@
+#!/usr/bin/python3
+"""omarkable-slumber: slumber, the reMarkable OS's opportunistic suspend, made safe for a laptop (full mode).
+
+  omarkable-slumber daemon   the guard (omarkable-slumber.service, root): does nothing at all while the
+                             switch is off
+  omarkable-slumber status   its last state as JSON (/run/omarkable/slumber.json)
+  omarkable-slumber check    one decision now as JSON, changing nothing
+
+The switch: OMK_FEAT_SLUMBER=on|off in state/session.conf (default off; `omarkable-display feature on slumber`),
+read again at every tick. While it is off the guard never writes /sys/power/autosleep, a wake lock, a wake
+source or the RTC alarm.
+
+How it works (docs/slumber.md): the reMarkable OS writes `mem` to /sys/power/autosleep 30 s after boot and
+the kernel then suspends whenever no wake lock is held. A laptop must keep Wi-Fi, Signal, downloads, SSH and
+Bluetooth working, so the policy is inverted: the guard holds its own wake lock (omarkable-slumber) ALWAYS and
+releases it only when decide() says a still reading page is all that is going on:
+- the switch on, full mode, on battery, the Saver or Balanced profile (never Performance);
+- a reading app focused (KOReader, document viewers) or the PIN lock up;
+- no input for STILL_S[profile] seconds (the guard reads every input device itself) and no panel update for as
+  long (the display controller's interrupts in /proc/interrupts);
+- no blocker: an app's or an agent's wake lock, the stay-awake file, SSH sessions, network traffic above NET_BPS,
+  a download, sync or update process, audio playing, a Bluetooth device connected, a print job, a logind sleep
+  inhibitor, the display daemon's deep sleep in progress, the first RESUME_GRACE_S after a resume.
+While its lock is released the Wi-Fi stays associated (omarkable-wakenet arm with the filter forced to any:
+magic,tcp-any, so Signal's push and an SSH attempt wake it) and the RTC wakes it every POLL_S for apps that only
+poll outward (a dark poll of POLL_WINDOW_S). Sway's idle timers stop while the SoC sleeps, so the guard keeps the
+idle time in CLOCK_BOOTTIME and hands the deep sleep over to the display daemon when auto-sleep (or the lock
+screen's 30 s) is due.
+"""
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+SYSFS = os.environ.get("OMK_SYSFS", "/sys")
+PROC = os.environ.get("OMK_PROC", "/proc")
+STATE_DIR = os.environ.get("OMK_STATE_DIR", "/var/lib/omarkable/state")
+CONF = os.path.join(STATE_DIR, "session.conf")
+STAY_AWAKE = os.path.join(STATE_DIR, "stay-awake")
+SESSION_RUN = os.environ.get("OMK_SESSION_RUN", "/run/user/1000")
+RUN = os.environ.get("OMK_SLUMBER_RUN", "/run/omarkable")
+STATUS = os.path.join(RUN, "slumber.json")
+WAKENET_STATE = os.path.join(RUN, "wakenet-slumber.json")
+INPUT_DIR = os.environ.get("OMK_INPUT_DIR", "/dev/input")
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+SWITCH = "OMK_FEAT_SLUMBER"
+LOCK = "omarkable-slumber"
+PANEL_LOCK = "omarkable-panel"
+OWN_LOCKS = {"omarkable", PANEL_LOCK, LOCK}
+# Seconds of no input and no panel update before slumber, per profile; a profile not listed never slumbers.
+STILL_S = {"saver": 30, "balanced": 60}
+NET_BPS = 2048          # bytes per second in plus out (every interface but lo) that count as the network in use
+RESUME_GRACE_S = 5      # awake at least this long after every resume, so the woken app runs
+POLL_S = 300            # the RTC wakes a slumbering tablet this often for apps that only poll outward
+POLL_WINDOW_S = 20      # ... and keeps it awake this long
+LOCK_IDLE_S = 30        # the lock screen left alone sleeps for real after this (omarkable-display LOCK_IDLE_SLEEP_S)
+AUTOSLEEP_DEFAULT = "30"
+AUTOSLEEP_LEGACY = {"10": "15"}
+HANDOVER_EVERY_S = 60   # at most one deep sleep request to the display daemon per minute
+TICK_S, IDLE_TICK_S, OFF_TICK_S = 2.0, 5.0, 15.0
+# The focused window's app id (whole, or its last dotted part) that counts as reading.
+READING_APPS = ("koreader", "zathura", "mupdf", "evince", "papers", "okular", "foliate", "sioyek", "mcomix",
+                "imv", "swayimg", "omaview", "loupe", "eog")
+# Processes that mean a download, a sync or an update is running (their comm, 15 characters at most).
+BUSY_PROCS = ("pacman", "omarkable-updat", "omarkable-rmsyn", "rsync", "rclone", "curl", "wget", "aria2c", "yay",
+              "paru", "makepkg", "localsend")
+WALL_POWER_TYPES = ("USB", "Mains", "USB_C", "USB_PD", "USB_DCP", "USB_CDP", "USB_ACA")
+# Wake sources left alone for slumber (stock enables all; these would wake a reading tablet for nothing):
+# the motion sensor, the USB-C controller (the charger's plug-in wakes through rm_hwmon) and Bluetooth.
+WAKE_DENY = ("lis2dw12", "fusb303b", "btnxpuart", "hci_uart", "bluetooth")
+SLEEP_MARK = "omarkable-display-sleeping"   # omarkable-display: a deep sleep in progress
+BORROWED = "slumber-panel-borrowed"         # in RUN while the bridge's lock is lent: a restarted guard gives it back
+LOCKED_FILE = "omarkable-locked"            # omarkable-lock's guard file (its pid)
+DISPLAY_SOCK = "omarkable-display.sock"
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def conf_values(path=None):
+    out = {}
+    try:
+        with open(path or CONF, encoding="utf-8") as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and re.fullmatch(r"[A-Z][A-Z0-9_]*", k):
+                    out[k] = v.strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def switch_on(conf):
+    """OMK_FEAT_SLUMBER=on (omarkable-display's FEATURES registry: on or off, off when absent)."""
+    return conf.get(SWITCH, "off").strip() == "on"
+
+
+def deep_due_s(conf, locked):
+    """Idle seconds (CLOCK_BOOTTIME, so slumber counts) after which the deep sleep is due, or None (Never)."""
+    if locked:
+        return LOCK_IDLE_S
+    v = conf.get("OMK_AUTOSLEEP", AUTOSLEEP_DEFAULT)
+    v = AUTOSLEEP_LEGACY.get(v, v)
+    if v == "off":
+        return None
+    try:
+        return int(v) * 60
+    except ValueError:
+        return int(AUTOSLEEP_DEFAULT) * 60
+
+
+def reading_app(app_id):
+    a = (app_id or "").lower()
+    return bool(a) and (a in READING_APPS or a.rsplit(".", 1)[-1] in READING_APPS)
+
+
+def _val(f, key, default=None):
+    v = f.get(key, default)
+    return v() if callable(v) else v
+
+
+def decide(f):
+    """The decision table (docs/slumber.md). F holds the facts; a value may be a callable, read only when it is
+    needed (the lazy facts: the focused app, Bluetooth, printing, logind). Returns {"arm": the guard keeps
+    autosleep armed, "engage": it may release its lock now, "handover": the deep sleep is due, "why": what stops
+    it, "still_s": the stillness needed}."""
+    out = {"arm": False, "engage": False, "handover": False, "why": [], "still_s": None}
+    profile = _val(f, "profile", "balanced")
+    if not _val(f, "switch", False):
+        out["why"] = ["switch off"]
+        return out
+    static = []
+    if not _val(f, "full", False):
+        static.append("not full mode")
+    if _val(f, "external_power", False):
+        static.append("charging")
+    if profile not in STILL_S:
+        static.append("profile %s" % profile)
+    if _val(f, "sleep_mark", False):
+        static.append("deep sleep in progress")
+    if static:
+        out["why"] = static
+        return out
+    out["arm"] = True
+    need = STILL_S[profile]
+    out["still_s"] = need
+    why = []
+    hold = _val(f, "agent_hold", "")
+    if hold:
+        why.append("agent hold: %s" % hold)
+    locks = _val(f, "app_locks", []) or []
+    if locks:
+        why.append("wake lock: %s" % " ".join(sorted(locks)))
+    if _val(f, "ssh", 0):
+        why.append("ssh session")
+    busy = _val(f, "busy", []) or []
+    if busy:
+        why.append("busy: %s" % " ".join(sorted(set(busy))))
+    bps = _val(f, "net_bps", 0.0) or 0.0
+    if bps > NET_BPS:
+        why.append("network %d B/s" % bps)
+    if _val(f, "audio", False):
+        why.append("audio playing")
+    since = _val(f, "since_resume_s", None)
+    grace = POLL_WINDOW_S if _val(f, "poll_wake", False) else RESUME_GRACE_S
+    if since is not None and since < grace:
+        why.append("resumed %.0f s ago" % since)
+    idle = _val(f, "idle_s", 0.0) or 0.0
+    if idle < need:
+        why.append("input %.0f s ago" % idle)
+    still = _val(f, "still_s", 0.0) or 0.0
+    if still < need:
+        why.append("panel updated %.0f s ago" % still)
+    if why:
+        out["why"] = why
+        return out
+    # the lazy facts, in order of cost; the first that blocks ends it
+    locked = _val(f, "locked", False)
+    if not locked:
+        app = _val(f, "app", "")
+        if not reading_app(app):
+            out["why"] = ["app %s" % (app or "none")]
+            return out
+    if _val(f, "bluetooth", False):
+        out["why"] = ["bluetooth connected"]
+        return out
+    if _val(f, "printing", False):
+        out["why"] = ["print job"]
+        return out
+    if _val(f, "inhibited", False):
+        out["why"] = ["sleep inhibitor"]
+        return out
+    due = _val(f, "deep_due_s", None)
+    if due is not None and idle >= due:
+        out["handover"] = True
+        out["why"] = ["deep sleep due"]
+        return out
+    out["engage"] = True
+    return out
+
+
+# ---- facts --------------------------------------------------------------------------------------------------
+def wake_lock_names(sysfs=None):
+    return read(os.path.join(sysfs or SYSFS, "power", "wake_lock")).split()
+
+
+def app_locks(names):
+    return [n for n in names if n not in OWN_LOCKS and not n.startswith("omk-agent")]
+
+
+def agent_hold(names, now=None, stay_awake=None):
+    for n in names:
+        if n.startswith("omk-agent"):
+            return n
+    try:
+        until = float(read(stay_awake or STAY_AWAKE, "0").split()[0])
+        if until > (time.time() if now is None else now):
+            return "stay-awake"
+    except (ValueError, IndexError):
+        pass
+    return ""
+
+
+def external_power(sysfs=None):
+    for d in glob.glob(os.path.join(sysfs or SYSFS, "class", "power_supply", "*")):
+        if read(os.path.join(d, "type")) in WALL_POWER_TYPES and read(os.path.join(d, "online")) == "1":
+            return True
+    return False
+
+
+def ssh_sessions(proc=None):
+    n = 0
+    for p in glob.glob(os.path.join(proc or PROC, "[0-9]*", "cmdline")):
+        try:
+            with open(p, "rb") as f:
+                args = f.read().split(b"\0")[0].decode(errors="replace")
+        except OSError:
+            continue
+        if (args.startswith("sshd-session: ") or args.startswith("sshd: ")) and "@" in args and "[" not in args:
+            n += 1
+    return n
+
+
+def busy_procs(proc=None):
+    out = []
+    for p in glob.glob(os.path.join(proc or PROC, "[0-9]*", "comm")):
+        c = read(p)
+        if c in BUSY_PROCS:
+            out.append(c)
+    return out
+
+
+def net_bytes(proc=None):
+    total = 0
+    try:
+        with open(os.path.join(proc or PROC, "net", "dev")) as f:
+            for line in f:
+                name, sep, rest = line.partition(":")
+                if not sep or name.strip() == "lo":
+                    continue
+                cols = rest.split()
+                if len(cols) >= 9 and cols[0].isdigit():
+                    total += int(cols[0]) + int(cols[8])
+    except OSError:
+        pass
+    return total
+
+
+def panel_frames(proc=None):
+    """The display controller's interrupt count (LCDIF frames: zero while the panel is still)."""
+    n = 0
+    try:
+        with open(os.path.join(proc or PROC, "interrupts")) as f:
+            for line in f:
+                if "lcdif" in line:
+                    for x in line.split(":", 1)[1].split():   # the per-CPU counts, up to the controller's name
+                        if not x.isdigit():
+                            break
+                        n += int(x)
+    except (OSError, IndexError):
+        pass
+    return n
+
+
+def audio_playing(proc=None):
+    for p in glob.glob(os.path.join(proc or PROC, "asound", "card*", "pcm*p", "sub*", "status")):
+        if "RUNNING" in read(p):
+            return True
+    return False
+
+
+def suspend_success(sysfs=None):
+    try:
+        return int(read(os.path.join(sysfs or SYSFS, "power", "suspend_stats", "success"), "0") or 0)
+    except ValueError:
+        return 0
+
+
+def pid_alive(path):
+    try:
+        pid = int(read(path, "x"))
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def focused_app(tree):
+    """The focused window's app id (or X11 class) in a sway tree, "" when no window has the focus."""
+    stack = [tree] if isinstance(tree, dict) else []
+    while stack:
+        n = stack.pop()
+        if n.get("focused") and n.get("type") in ("con", "floating_con") and n.get("pid"):
+            return n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+        stack.extend(n.get("nodes", []) + n.get("floating_nodes", []))
+    return ""
+
+
+def sway_tree(run=None):
+    for path in glob.glob(os.path.join(run or SESSION_RUN, "sway-ipc.*.sock")):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect(path)
+            s.sendall(b"i3-ipc" + struct.pack("<II", 0, 4))   # GET_TREE
+            head = b""
+            while len(head) < 14:
+                chunk = s.recv(14 - len(head))
+                if not chunk:
+                    break
+                head += chunk
+            size = struct.unpack("<I", head[6:10])[0]
+            body = b""
+            while len(body) < size:
+                chunk = s.recv(min(65536, size - len(body)))
+                if not chunk:
+                    break
+                body += chunk
+            s.close()
+            return json.loads(body)
+        except (OSError, ValueError, struct.error):
+            continue
+    return {}
+
+
+def run_quiet(argv, timeout=5):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def bluetooth_connected():
+    p = run_quiet(["busctl", "--system", "--json=short", "call", "org.bluez", "/",
+                   "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])
+    return bool(p and '"Connected":{"type":"b","data":true}' in (p.stdout or "").replace(" ", ""))
+
+
+def printing():
+    if not shutil.which("lpstat"):
+        return False
+    p = run_quiet(["lpstat", "-o"])
+    return bool(p and (p.stdout or "").strip())
+
+
+def sleep_inhibited():
+    p = run_quiet(["busctl", "--system", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                   "org.freedesktop.login1.Manager", "BlockInhibited"])
+    return bool(p and "sleep" in (p.stdout or ""))
+
+
+def full_mode():
+    return os.path.exists("/usr/lib/omarkable/full/boot-ok") and not os.path.exists("/home/root/omarkable")
+
+
+def boottime():
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+# ---- the guard ----------------------------------------------------------------------------------------------
+class Guard:
+    """Applies decide()'s answer: the wake lock, autosleep, the wake sources, Wake-on-WLAN and the RTC alarm.
+    Every change is undone by disarm(); nothing at all is written while the switch is off."""
+
+    def __init__(self, sysfs=None, run=None, session_run=None, wakenet=None, sender=None):
+        self.sysfs = sysfs or SYSFS
+        self.run = run or RUN
+        self.session_run = session_run or SESSION_RUN
+        self.wakenet_run = wakenet or self.run_wakenet
+        self.sender = sender or self.send_display
+        self.armed = self.held = self.borrowed = self.wifi = False
+        self.wake_changes = []
+        self.alarm_due = None
+        self.last_handover = None
+        self.counts = {"slumbers": 0, "polls": 0, "handovers": 0}
+        self.last = {}
+        # a guard killed while it had lent the bridge's lock (SIGKILL, the OOM killer) left this mark
+        self.borrowed = os.path.exists(os.path.join(self.run, BORROWED))
+
+    def p(self, *parts):
+        return os.path.join(self.sysfs, "power", *parts)
+
+    def take(self):
+        if not self.held:
+            write(self.p("wake_lock"), LOCK)
+            self.held = True
+
+    def give(self):
+        write(self.p("wake_unlock"), LOCK)
+        self.held = False
+
+    def wake_sources_on(self):
+        """Stock's runtime wake sources (all) minus WAKE_DENY: touch, the pen, the keys, the cover, the power key,
+        the RTC and the SDIO host. Returns [(file, old)]."""
+        changes, seen = [], set()
+        for w in sorted(glob.glob(os.path.join(self.sysfs, "class", "wakeup", "wakeup*"))):
+            dev = os.path.realpath(os.path.join(w, "device"))
+            if dev in seen or "/virtual/" in dev or "/power_supply/" in dev:
+                continue
+            seen.add(dev)
+            drv = os.path.join(dev, "driver")
+            name = (os.path.basename(os.path.realpath(drv)) if os.path.islink(drv) else "") + " " + os.path.basename(dev)
+            if any(d in name for d in WAKE_DENY):
+                continue
+            f = os.path.join(dev, "power", "wakeup")
+            if read(f) == "disabled" and write(f, "enabled"):
+                changes.append((f, "disabled"))
+        return changes
+
+    def run_wakenet(self, what, env):
+        """omarkable-wakenet from this script's own directory; its exit status."""
+        try:
+            return subprocess.run([sys.executable, os.path.join(HERE, "omarkable-wakenet"), what], env=env,
+                                  capture_output=True, text=True, timeout=30).returncode
+        except (OSError, subprocess.SubprocessError):
+            return 1
+
+    def wakenet(self, what):
+        """Wake-on-WLAN for slumber: its own state file (the deep sleep's arm and disarm keep theirs) and the
+        filter forced to any (magic,tcp-any plus the wake.d drop-ins), whatever Wake on LAN's choice is."""
+        env = dict(os.environ, OMK_WAKENET_STATE=os.path.join(self.run, os.path.basename(WAKENET_STATE)),
+                   OMK_WAKE_FILTER_FORCE="any")
+        return self.wakenet_run(what, env)
+
+    def arm(self):
+        self.take()
+        self.wake_changes = self.wake_sources_on()
+        if read(self.p("autosleep")) != "mem":
+            write(self.p("autosleep"), "mem")
+        self.armed = True
+
+    def disarm(self):
+        self.take()
+        if read(self.p("autosleep")) == "mem":
+            write(self.p("autosleep"), "off")
+        if self.wifi:
+            self.wakenet("disarm")
+            self.wifi = False
+        if self.alarm_due:
+            write(os.path.join(self.sysfs, "class", "rtc", "rtc0", "wakealarm"), "0")
+            self.alarm_due = None
+        for f, old in reversed(self.wake_changes):
+            write(f, old)
+        self.wake_changes = []
+        self.give_back_panel()
+        self.give()
+        self.armed = False
+
+    def give_back_panel(self):
+        if self.borrowed:
+            write(self.p("wake_lock"), PANEL_LOCK)
+            self.borrowed = False
+            try:
+                os.unlink(os.path.join(self.run, BORROWED))
+            except OSError:
+                pass
+
+    def hold(self):
+        """Awake: the lock first, then the Wi-Fi's slumber filter off and the bridge's lock given back."""
+        self.take()
+        if self.wifi:
+            self.wakenet("disarm")
+            self.wifi = False
+        self.give_back_panel()
+
+    def release(self, alarm_in, now=None):
+        """Slumber may start: Wi-Fi kept (a failed arm keeps it awake instead), the RTC poll, the bridge's lock
+        borrowed, then the guard's own lock released. Returns "" or why it stayed awake."""
+        now = time.time() if now is None else now
+        if not self.wifi:
+            rc = self.wakenet("arm")
+            if rc not in (0, 3):   # 3: no Wi-Fi interface (Wi-Fi off): nothing to keep
+                return "wifi arm failed (%d)" % rc
+            self.wifi = rc == 0
+        alarm = os.path.join(self.sysfs, "class", "rtc", "rtc0", "wakealarm")
+        pending = read(alarm)
+        if not (pending.isdigit() and int(pending) > now):
+            secs = max(10, int(alarm_in))
+            write(alarm, "0")
+            if write(alarm, "+%d" % secs):
+                self.alarm_due = now + secs
+        if PANEL_LOCK in wake_lock_names(self.sysfs):
+            try:
+                os.makedirs(self.run, exist_ok=True)
+                with open(os.path.join(self.run, BORROWED), "w") as fh:
+                    fh.write("%d\n" % int(now))
+            except OSError:
+                pass
+            write(self.p("wake_unlock"), PANEL_LOCK)
+            self.borrowed = True
+        if self.held:
+            self.counts["slumbers"] += 1
+        self.give()
+        return ""
+
+    def send_display(self, line):
+        """Ask the display daemon for the deep sleep (as swayidle would); never wait for its answer."""
+        try:
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(3)
+            c.connect(os.path.join(self.session_run, DISPLAY_SOCK))
+            c.sendall((line + "\n").encode())
+            c.close()
+            return True
+        except OSError:
+            return False
+
+    def apply(self, d, idle_s=0.0, deep_due=None, locked=False, now=None):
+        if not d["arm"]:
+            if self.armed:
+                self.disarm()
+            return
+        if not self.armed:
+            self.arm()
+        elif read(self.p("autosleep")) == "off":
+            write(self.p("autosleep"), "mem")   # a deep sleep turned it off (settings-root suspend)
+        now = time.time() if now is None else now
+        if d["handover"]:
+            self.hold()
+            if self.last_handover is None or now - self.last_handover >= HANDOVER_EVERY_S:
+                self.last_handover = now
+                self.counts["handovers"] += 1
+                self.sender("lock-idle" if locked else "sleep")
+            return
+        if d["engage"]:
+            alarm_in = POLL_S if deep_due is None else min(POLL_S, max(10, deep_due - idle_s))
+            why = self.release(alarm_in, now)
+            if why:
+                d["why"] = [why]
+                d["engage"] = False
+            return
+        self.hold()
+
+    def state(self, d):
+        return {"switch": d.get("why") != ["switch off"], "armed": self.armed, "held": self.held,
+                "wifi_armed": self.wifi, "panel_lock_borrowed": self.borrowed, "decision": d,
+                "alarm_due": self.alarm_due, **self.counts}
+
+
+class Watcher:
+    """The facts that need memory: the last input (evdev, read here), the last panel update, network bytes, resumes."""
+
+    def __init__(self, sysfs=None, proc=None, input_dir=None, clock=None):
+        self.sysfs, self.proc, self.input_dir = sysfs or SYSFS, proc or PROC, input_dir or INPUT_DIR
+        self.clock = clock or boottime
+        now = self.clock()
+        self.fds, self.scanned = {}, -1e9
+        self.last_input = self.last_frames_at = self.last_net_at = now
+        self.frames = panel_frames(self.proc)
+        self.net = net_bytes(self.proc)
+        self.bps = 0.0
+        self.success = suspend_success(self.sysfs)
+        self.resumed_at = None
+        self.poll_wake = False
+
+    def rescan(self):
+        if self.clock() - self.scanned < 30:
+            return
+        self.scanned = self.clock()
+        for path in glob.glob(os.path.join(self.input_dir, "event*")):
+            if path not in self.fds:
+                try:
+                    self.fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                except OSError:
+                    pass
+        for path in [p for p in self.fds if not os.path.exists(p)]:
+            os.close(self.fds.pop(path))
+
+    def wakers(self):
+        """File descriptors that end a wait at once after a resume: a CLOCK_BOOTTIME timer (it counts the time
+        asleep, so it is due the moment user space thaws; Python 3.13+), and the pipe of the signal reMarkable's
+        suspend-event driver sends 100 ms before each autosleep attempt (when its node exists)."""
+        if getattr(self, "_wakers", None) is not None:
+            return self._wakers
+        self._wakers = []
+        if hasattr(os, "timerfd_create"):
+            try:
+                fd = os.timerfd_create(time.CLOCK_BOOTTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+                os.timerfd_settime(fd, initial=TICK_S, interval=TICK_S)
+                self._wakers.append(fd)
+            except (OSError, AttributeError, TypeError):
+                pass
+        targets = glob.glob(os.path.join(self.sysfs, "devices", "platform", "*suspend*event*", "target_pid"))
+        if targets:
+            try:
+                import signal
+                r, w = os.pipe()
+                os.set_blocking(r, False)
+                os.set_blocking(w, False)
+                signal.set_wakeup_fd(w)
+                for n in range(signal.SIGRTMIN, signal.SIGRTMAX + 1):
+                    signal.signal(n, lambda *_a: None)
+                if write(targets[0], os.getpid()):
+                    self._wakers.append(r)
+            except (OSError, ValueError, AttributeError):
+                pass
+        return self._wakers
+
+    def wait(self, secs):
+        """Block up to SECS for input (any event marks it); True when there was input."""
+        self.rescan()
+        wakers = self.wakers()
+        fds = list(self.fds.values()) + wakers
+        try:
+            ready = select.select(fds, [], [], secs)[0] if fds else (time.sleep(secs) or [])
+        except (OSError, ValueError):
+            ready = []
+        for fd in [x for x in ready if x in wakers]:
+            try:
+                os.read(fd, 64)
+            except OSError:
+                pass
+        ready = [x for x in ready if x not in wakers]
+        for fd in ready:
+            try:
+                while os.read(fd, 4096):
+                    pass
+            except BlockingIOError:
+                pass
+            except OSError:
+                for p, x in list(self.fds.items()):
+                    if x == fd:
+                        os.close(self.fds.pop(p))
+        if ready:
+            self.last_input = self.clock()
+        return bool(ready)
+
+    def sample(self, alarm_due=None, wall=None):
+        now = self.clock()
+        n = panel_frames(self.proc)
+        if n != self.frames:
+            self.frames, self.last_frames_at = n, now
+        b = net_bytes(self.proc)
+        dt = now - self.last_net_at
+        if dt > 0.5:
+            self.bps = max(0, b - self.net) / dt
+            self.net, self.last_net_at = b, now
+        s = suspend_success(self.sysfs)
+        if s != self.success:
+            self.success, self.resumed_at = s, now
+            wall = time.time() if wall is None else wall
+            self.poll_wake = bool(alarm_due) and wall >= alarm_due - 2
+            return "poll" if self.poll_wake else "resume"
+        return ""
+
+    def facts(self, conf, run=None):
+        now = self.clock()
+        run = run or SESSION_RUN
+        names = wake_lock_names(self.sysfs)
+        locked = pid_alive(os.path.join(run, LOCKED_FILE))
+        profile = conf.get("OMK_POWER_PROFILE", "balanced")
+        return {"switch": switch_on(conf), "full": full_mode(), "external_power": external_power(self.sysfs),
+                "profile": profile, "sleep_mark": os.path.exists(os.path.join(run, SLEEP_MARK)),
+                "agent_hold": agent_hold(names), "app_locks": app_locks(names), "ssh": ssh_sessions(self.proc),
+                "busy": busy_procs(self.proc), "net_bps": self.bps, "audio": audio_playing(self.proc),
+                "since_resume_s": None if self.resumed_at is None else now - self.resumed_at,
+                "poll_wake": self.poll_wake, "idle_s": now - self.last_input, "still_s": now - self.last_frames_at,
+                "locked": locked, "app": lambda: focused_app(sway_tree(run)),
+                "bluetooth": bluetooth_connected, "printing": printing, "inhibited": sleep_inhibited,
+                "deep_due_s": deep_due_s(conf, locked)}
+
+
+def save_status(st, path=None):
+    path = path or STATUS
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            json.dump(st, f, default=str)
+        try:
+            os.chmod(path + ".new", 0o644)
+        except OSError:
+            pass   # root's umask gives 0644 anyway
+        os.replace(path + ".new", path)
+    except (OSError, ValueError):
+        pass
+
+
+def daemon(guard=None):
+    """The loop; SIGTERM (a stop, a deploy's restart) undoes everything the guard changed before it ends."""
+    import signal
+
+    def stop(*_a):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    guard = guard or Guard()
+    try:
+        loop(guard)
+    finally:
+        if guard.armed:
+            guard.disarm()
+            save_status(dict(guard.state({"why": ["stopped"]}), at=int(time.time())))
+
+
+def tick(guard, watch, conf, watcher=None, save=None):
+    """One decision. Returns (watcher, seconds to wait): (None, OFF_TICK_S) while the switch is off and nothing
+    is armed, having read and written nothing (not even the status file)."""
+    if not switch_on(conf) and not guard.armed:
+        return None, OFF_TICK_S
+    watch = watch or (watcher or Watcher)()
+    if watch.sample(guard.alarm_due) == "poll":
+        guard.counts["polls"] += 1
+        guard.alarm_due = None
+    f = watch.facts(conf)
+    d = decide(f)
+    guard.apply(d, idle_s=f["idle_s"], deep_due=f["deep_due_s"], locked=f["locked"])
+    st = guard.state(d)
+    if st != guard.last:
+        guard.last = dict(st)
+        (save or save_status)(dict(st, at=int(time.time())))
+    if not guard.armed and not switch_on(conf):
+        return None, OFF_TICK_S
+    return watch, (TICK_S if guard.armed else IDLE_TICK_S)
+
+
+def loop(guard):
+    watch = None
+    while True:
+        watch, wait = tick(guard, watch, conf_values())
+        if watch is None:
+            time.sleep(wait)
+        else:
+            watch.wait(wait)
+
+
+def main():
+    a = sys.argv[1:]
+    if a == ["daemon"]:
+        if os.geteuid() != 0:
+            print("omarkable-slumber: must run as root", file=sys.stderr)
+            return 2
+        daemon()
+        return 0
+    if a == ["status"]:
+        print(read(STATUS) or json.dumps({"running": False}))
+        return 0
+    if a == ["check"]:
+        w = Watcher()
+        f = w.facts(conf_values())
+        d = decide(f)
+        print(json.dumps({"decision": d, "facts": {k: v for k, v in f.items() if not callable(v)}}, default=str))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

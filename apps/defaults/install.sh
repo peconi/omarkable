@@ -191,7 +191,13 @@ if [ -f "$FFPREF" ] && grep -q '^// omarkable:' "$FFPREF"; then plan "remove $FF
 # 5c. GUI apps without a GPU: wrappers that pick the CPU renderers (Qt Quick software, GTK 4 cairo,
 # Chromium/Electron without GPU on Wayland). /usr/local/bin comes first on the session's PATH.
 # (zathura left the default set for Omarchy's Papers; its wrapper stays for roots that still have it.)
-for w in omawrite papers zathura brave 1password; do
+# The Qt no-blink shim (apps/defaults/lib/omk-qt-noblink.c): the wrappers of Omawrite, Folio and Plain,
+# pinentry's preexec hook and the Omarchy Shell preload it, so a focused text field stops redrawing its
+# window twice a second (apps/defaults/lib/README.md).
+if [ "$(uname -m)" = aarch64 ]; then
+  put "$HERE/lib/aarch64/omk-qt-noblink.so" /usr/local/lib/omarkable/omk-qt-noblink.so 0644
+fi
+for w in omawrite folio plain papers zathura brave 1password; do
   if [ -x "/usr/bin/$w" ]; then put "$HERE/bin/$w" "/usr/local/bin/$w" 0755
   elif [ -f "/usr/local/bin/$w" ] && grep -q '^# omarkable:' "/usr/local/bin/$w"; then
     plan "remove /usr/local/bin/$w (its app is gone)" || rm -f "/usr/local/bin/$w"
@@ -210,6 +216,30 @@ if [ -f /usr/share/applications/1password.desktop ] && [ -x /usr/bin/1password ]
   put "$TMPD/1password.desktop" "$OPD" 0644
 elif [ -f "$OPD" ] && grep -q '^# omarkable:' "$OPD"; then
   plan "remove $OPD (1Password is gone)" || rm -f "$OPD"
+fi
+# Folio's D-Bus services (the file chooser portal other apps open, FileManager1) start /usr/bin/folio by
+# its path, past the wrapper; the same names in /usr/local/share/dbus-1/services (first on the session
+# bus's XDG_DATA_DIRS search) start the wrapper. Written from the package's own files on every run (only
+# the Exec line changes), removed when Folio is gone.
+for n in org.freedesktop.impl.portal.desktop.folio org.omarchy.folio.FileManager1; do
+  ODS=/usr/local/share/dbus-1/services/$n.service
+  if [ -f "/usr/share/dbus-1/services/$n.service" ] && [ -x /usr/bin/folio ]; then
+    TMPD=${TMPD:-$(mktemp -d /var/tmp/omk-apps.XXXXXX)}
+    { echo "# omarkable: Folio's $n with Exec through /usr/local/bin/folio (apps/defaults/install.sh)"
+      sed -E 's#^Exec=/usr/bin/folio( |$)#Exec=/usr/local/bin/folio\1#' "/usr/share/dbus-1/services/$n.service"
+    } > "$TMPD/$n.service"
+    put "$TMPD/$n.service" "$ODS" 0644
+  elif [ -f "$ODS" ] && grep -q '^# omarkable:' "$ODS"; then
+    plan "remove $ODS (Folio is gone)" || rm -f "$ODS"
+  fi
+done
+# pinentry-qt: Arch's /usr/bin/pinentry runs the backend by its full path and sources /etc/pinentry/preexec
+# first (no package owns it); ours preloads the shim. A preexec someone else wrote stays.
+PPE=/etc/pinentry/preexec
+if [ -x /usr/bin/pinentry-qt ] && { [ ! -e "$PPE" ] || grep -q '^# omarkable:' "$PPE"; }; then
+  put "$HERE/lib/pinentry-preexec" /etc/pinentry/preexec 0644
+elif [ ! -x /usr/bin/pinentry-qt ] && [ -f "$PPE" ] && grep -q '^# omarkable:' "$PPE"; then
+  plan "remove $PPE (pinentry-qt is gone)" || rm -f "$PPE"
 fi
 
 # 5d. Omarchy apps read their colors from Omarchy's current theme; give them omarkable's black-on-white one

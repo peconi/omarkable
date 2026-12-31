@@ -200,6 +200,18 @@ check "catalog: omarkable-pen leaves a running KOReader's settings alone" 'grep 
 check "catalog: install.sh installs both files" 'grep -q "config/koreader/omarkable-defaults.lua" "$P/install.sh" && grep -q "patches/2-omarkable-standardebooks.lua" "$P/install.sh"'
 SEARCHF=$P/config/koreader/patches/2-omarkable-opds-search.lua
 check "catalog: the search patch exists and omarkable-pen and install.sh install it" '[ -f "$SEARCHF" ] && grep -q "2-omarkable-opds-search.lua" "$P/bin/omarkable-pen" && grep -q "patches/2-omarkable-opds-search.lua" "$P/install.sh"'
+ALLF=$P/config/koreader/patches/2-omarkable-searchall.lua
+check "catalog: the search-all patch exists and omarkable-pen and install.sh install it" '[ -f "$ALLF" ] && grep -q "patches/2-omarkable-searchall.lua" "$P/bin/omarkable-pen" && grep -q "patches/2-omarkable-searchall.lua" "$P/install.sh"'
+check "catalog: the search-all patch changes no KOReader file and keeps KOReader's own InputDialog" '! grep -q "io.open\|os.remove\|os.rename" "$ALLF" && grep -q "ui/widget/inputdialog" "$ALLF"'
+# "Search all catalogs" with KOReader's own luajit, OPDS browser and parser against recorded searches
+# (tests/searchall.lua; fixtures/searchall). Needs an unpacked KOReader for this machine's CPU
+# (koreader-linux-arm64 on the FireFly or the tablet): OMK_KOREADER_DIR=<its lib/koreader>.
+if [ -n "${OMK_KOREADER_DIR:-}" ] && [ -x "$OMK_KOREADER_DIR/luajit" ]; then
+  (cd "$OMK_KOREADER_DIR" && ./luajit "$P/tests/searchall.lua" "$P/config/koreader/patches" "$P/tests/fixtures/searchall") > "$T/searchall.out" 2>&1
+  check "search all: KOReader's own luajit and OPDS browser pass tests/searchall.lua" 'grep -q "^searchall: OK" "$T/searchall.out"' "$T/searchall.out"
+else
+  echo "skip search-all cases with KOReader's luajit (set OMK_KOREADER_DIR to an unpacked KOReader's lib/koreader)"
+fi
 LUA=$(command -v luajit || command -v lua || true)
 if [ -z "$LUA" ] || [ ! -f "$MERGE" ]; then
   echo "skip catalog merge and patch cases (no luajit or lua on this computer, or no merge script)"
@@ -212,9 +224,10 @@ else
   }
   rm -rf "$K" "$HH"; mkdir -p "$HH"
   merge
+  C=' CCEL (Christian Classics Ethereal Library)=https://ccel.org/index/format/epub'
   # shellcheck disable=SC2016  # expanded by luaget
   urls='(function() local u = {} for i, s in ipairs(t.servers) do u[i] = s.title .. "=" .. s.url end return table.concat(u, " ") end)()'
-  check "merge: no opds.lua yet: KOReader's own catalogs at addresses that answer, Standard Ebooks among them" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds" ]' "$T/merge.out"
+  check "merge: no opds.lua yet: KOReader's own catalogs at addresses that answer, Standard Ebooks among them, CCEL last" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds CCEL (Christian Classics Ethereal Library)=https://ccel.org/index/format/epub" ]' "$T/merge.out"
   # KOReader v2026.07.1's own list as KOReader writes it, plus a catalog of the user's own and one he
   # renamed: moved catalogs get their new address, his own and the rest stay as they are and in order.
   cat > "$K/settings/opds.lua" <<'EOF'
@@ -234,7 +247,7 @@ return {
 EOF
   rm -f "$ST"
   merge
-  check "merge: KOReader's moved catalogs in a user's list get their new address once; his own catalogs (one at an old address) and the rest stay in order" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php My library=https://books.example.org/opds Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds Project Gutenberg - Search results=https://m.gutenberg.org/ebooks.opds/?format=opds" ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[4].username .. t.downloads[1].file")" = "me/home/omk/Documents/Books/A.epub" ]' "$T/merge.out"
+  check "merge: KOReader's moved catalogs in a user's list get their new address once; his own catalogs (one at an old address) and the rest stay in order; CCEL is added at the end" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Standard Ebooks=https://standardebooks.org/feeds/opds ManyBooks=http://manybooks.net/opds/index.php My library=https://books.example.org/opds Internet Archive=https://archive.org/services/opds textos.info (Spanish)=https://www.textos.info/catalogo.atom Gallica (French)=https://gallica.bnf.fr/opds Project Gutenberg - Search results=https://m.gutenberg.org/ebooks.opds/?format=opds CCEL (Christian Classics Ethereal Library)=https://ccel.org/index/format/epub" ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[4].username .. t.downloads[1].file")" = "me/home/omk/Documents/Books/A.epub" ]' "$T/merge.out"
   "$LUA" -e "local t = dofile('$K/settings/opds.lua'); t.servers[#t.servers + 1] = { title = 'Internet Archive', url = 'https://bookserver.archive.org/' }; local f = io.open('$K/settings/opds.lua', 'w'); local o = {} for i, s in ipairs(t.servers) do o[i] = string.format('{ title = %q, url = %q }', s.title, s.url) end f:write('return { servers = { ' .. table.concat(o, ', ') .. ' } }'); f:close()"
   merge
   check "merge: an old address the user adds back later is left as he has it" '[ $rc = 0 ] && grep -q bookserver.archive.org "$K/settings/opds.lua"' "$T/merge.out"
@@ -266,17 +279,23 @@ return {
 EOF
   rm -f "$ST"
   merge
-  check "merge: a user's own list keeps its catalogs first and gains Standard Ebooks" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[1].title .. t.servers[1].username .. t.servers[1].password")" = "My librarymes3cret" ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[2].url")" = "https://standardebooks.org/feeds/opds" ] && [ "$(luaget "$K/settings/opds.lua" "#t.servers")" = 2 ]' "$T/merge.out"
+  check "merge: a user's own list keeps its catalogs first and gains Standard Ebooks and CCEL" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[1].title .. t.servers[1].username .. t.servers[1].password")" = "My librarymes3cret" ] && [ "$(luaget "$K/settings/opds.lua" "t.servers[2].url .. \" \" .. t.servers[3].url")" = "https://standardebooks.org/feeds/opds https://ccel.org/index/format/epub" ] && [ "$(luaget "$K/settings/opds.lua" "#t.servers")" = 3 ]' "$T/merge.out"
   check "merge: the rest of opds.lua is kept (downloads, settings)" '[ "$(luaget "$K/settings/opds.lua" "t.downloads[1].file .. t.settings.filename_template")" = "/home/omk/Documents/Books/Mine.epub%T" ]'
   cp "$K/settings/opds.lua" "$T/opds.after"
   merge
   check "merge: a second run changes nothing" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.after"' "$T/merge.out"
   "$LUA" -e "local t = dofile('$K/settings/opds.lua'); t.servers[2] = nil; local f = io.open('$K/settings/opds.lua', 'w'); f:write(string.format('return { servers = { { title = %q, url = %q } } }', t.servers[1].title, t.servers[1].url)); f:close()"
   merge
-  check "merge: Standard Ebooks removed by the user is not added again" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "#t.servers")" = 1 ] && ! grep -q standardebooks "$K/settings/opds.lua"' "$T/merge.out"
-  rm -f "$ST"; printf 'return { servers = { { title = "SE", url = "https://standardebooks.org/feeds/opds/" } } }' > "$K/settings/opds.lua"; cp "$K/settings/opds.lua" "$T/opds.had"
+  check "merge: Standard Ebooks and CCEL removed by the user are not added again" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "#t.servers")" = 1 ] && ! grep -q -e standardebooks -e ccel.org "$K/settings/opds.lua"' "$T/merge.out"
+  rm -f "$ST"; printf 'return { servers = { { title = "SE", url = "https://standardebooks.org/feeds/opds/" }, { title = "Mine", url = "http://www.ccel.org/index/format/epub" } } }' > "$K/settings/opds.lua"; cp "$K/settings/opds.lua" "$T/opds.had"
   merge
-  check "merge: a list that already has Standard Ebooks is left byte for byte" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.had"' "$T/merge.out"
+  check "merge: a list that already has Standard Ebooks and CCEL is left byte for byte" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.had"' "$T/merge.out"
+  # The owner's case: a list already merged before CCEL existed (Standard Ebooks recorded) gains CCEL once.
+  rm -f "$ST"; printf 'opds-standard-ebooks\nopds-moved-catalogs-2026-12\n' > "$ST"; printf 'return { servers = { { title = "Project Gutenberg", url = "https://www.gutenberg.org/ebooks.opds/" }, { title = "Internet Archive", url = "https://archive.org/services/opds" } } }' > "$K/settings/opds.lua"
+  merge
+  check "merge: a list merged before CCEL gains CCEL at the end, once; Standard Ebooks (recorded) is not added" '[ $rc = 0 ] && [ "$(luaget "$K/settings/opds.lua" "$urls")" = "Project Gutenberg=https://www.gutenberg.org/ebooks.opds/ Internet Archive=https://archive.org/services/opds'"$C"'" ] && grep -qx opds-ccel "$ST"' "$T/merge.out"
+  cp "$K/settings/opds.lua" "$T/opds.ccel"; merge
+  check "merge: CCEL is not added twice" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.ccel"' "$T/merge.out"
   rm -f "$ST"; printf 'return { servers = { {' > "$K/settings/opds.lua"; cp "$K/settings/opds.lua" "$T/opds.bad"
   merge
   check "merge: an unreadable opds.lua is left alone" '[ $rc = 0 ] && cmp -s "$K/settings/opds.lua" "$T/opds.bad"' "$T/merge.out"
@@ -415,6 +434,96 @@ EOF
   check "search: Project Gutenberg unreachable: the same search address, no message" '[ "$(pr3 down "$PGOSD" | cut -d"|" -f1,2)" = "https://www.gutenberg.org/ebooks/search.opds/?query=%s|0" ]'
   check "search: a description that answers is used as it is (also for Project Gutenberg)" '[ "$(pr3 "$T/osd.xml" https://books.example.org/osd.xml | cut -d"|" -f1,2)" = "https://books.example.org/search?q=%s|0" ] && [ "$(pr3 "$T/osd.xml" "$PGOSD" | cut -d"|" -f1)" = "https://books.example.org/search?q=%s" ]'
   check "search: another catalog's missing description: no search address, no message, no Search entry that only reloads the catalog" '[ "$(pr3 404 https://books.example.org/osd.xml | cut -d"|" -f1,2,3)" = "nil|0|nil" ]'
+
+  # The catalogs patch: CCEL read from its ePub page (fixture: the real page trimmed to 5 works),
+  # Internet Archive downloads tried again on a server error, and the download buttons (fixture: the
+  # real Internet Archive OPDS entry of the Athanasius book the owner tried, recorded 2026-12-30).
+  CATF=$P/config/koreader/patches/2-omarkable-opds-catalogs.lua
+  FIX=$P/tests/fixtures
+  cat > "$T/harness4.lua" <<'EOF'
+local mode, fix = os.getenv("MODE"), os.getenv("FIX")
+local requests, sleeps, ko, shown, got = 0, 0, 0, nil, nil
+local codes = {}
+for c in (os.getenv("CODES") or ""):gmatch("[^,]+") do codes[#codes + 1] = c end
+package.preload["opdsbrowser"] = function() return {
+  parseFeed = function(self, u) return "orig" end,
+  downloadFile = function(self, p, u, user, pw, cb) ko = ko + 1; return "ko" end,
+  showDownloads = function(self, item) shown = item.acquisitions end,
+} end
+package.preload["socket.http"] = function() return { request = function(req)
+  requests = requests + 1
+  if mode == "ccel" or mode == "down" then
+    if mode == "down" then return nil, "timeout" end
+    local f = io.open(fix .. "/ccel-epub-list.html", "rb"); req.sink(f:read("*a")); f:close(); return 1, 200, {}, "HTTP/1.1 200 OK"
+  end
+  local c = codes[requests] or "500"
+  if c == "none" then return nil, "timeout" end
+  req.sink(c == "200" and "%PDF-1.5 book" or "<html>error</html>"); req.sink(nil)
+  return 1, tonumber(c), {}, "HTTP/1.1 " .. c
+end } end
+package.preload["ltn12"] = function() return { sink = {
+  table = function(t) return function(c) if c then t[#t + 1] = c end return 1 end end,
+  file = function(f) return function(c) if c then f:write(c) else f:close() end return 1 end end } } end
+package.preload["socket"] = function() return { skip = function(n, ...) return select(n + 1, ...) end, sleep = function() sleeps = sleeps + 1 end } end
+package.preload["socketutil"] = function() return { set_timeout = function() end, reset_timeout = function() end } end
+package.preload["logger"] = function() return { dbg = function() end, info = function() end, warn = function() end } end
+dofile(arg[1])
+local B = require("opdsbrowser")
+local LIST = "https://ccel.org/index/format/epub"
+if mode == "ccel" then
+  local f = B:parseFeed(LIST)
+  local out = { tostring(f.is_opds2), #f.publications, f.links[1].rel .. " " .. f.links[1].href }
+  for _, p in ipairs(f.publications) do
+    local l = p.links[1]
+    out[#out + 1] = p.metadata.title .. " / " .. tostring(p.metadata.author and p.metadata.author.name) .. " / " .. l.href .. " " .. l.type .. " " .. l.rel
+  end
+  local s = B:parseFeed(LIST .. "?query=St.%20Athanasius+incarnation")
+  out[#out + 1] = "search " .. #s.publications .. " " .. (s.publications[1] and s.publications[1].metadata.title or "-") .. " requests " .. requests
+  out[#out + 1] = "other " .. tostring(B:parseFeed("https://books.example.org/opds"))
+  io.write(table.concat(out, "\n"))
+elseif mode == "down" then
+  local okp, err = pcall(B.parseFeed, B, LIST)
+  io.write(tostring(okp), " ", tostring(err):match("CCEL: [^\n]*") or tostring(err))
+elseif mode == "ia" then
+  local lp = os.getenv("LP")
+  local cb = "none"
+  local r = B:downloadFile(lp, os.getenv("URL"), nil, nil, function(p) cb = p end)
+  local f = io.open(lp, "rb"); local head = f and f:read(4); if f then f:close() end
+  io.write(tostring(r), "|", requests, "|", ko, "|", cb == lp and "cb" or cb, "|", sleeps, "|", tostring(head))
+elseif mode == "show" then
+  -- The entry's acquisitions as KOReader v2026.07.1 builds them (getItemFromPublication): every link
+  -- whose rel starts with http://opds-spec.org/acquisition, in order, with its type, title and href.
+  local f = io.open(fix .. "/ia-athanasius-publication.json", "rb"); local j = f:read("*a"); f:close()
+  local acq = {}
+  for href, ty, rel, rest in j:gmatch('{"href": "(.-)", "type": "(.-)", "rel": "(.-)"(.-)}') do
+    if rel:match("^http://opds%-spec%.org/acquisition") then acq[#acq + 1] = { href = href, type = ty, title = rest:match('"title": "(.-)"') } end
+  end
+  if os.getenv("EXTRA") == "epub" then acq[#acq + 1] = { href = "https://books.example.org/a.epub", type = "application/epub+zip", title = "EPUB" } end
+  local before = {}
+  for _, a in ipairs(acq) do before[#before + 1] = a.type .. ":" .. tostring(a.title) end
+  B:showDownloads({ acquisitions = acq })
+  local after = {}
+  for _, a in ipairs(shown) do after[#after + 1] = a.type .. ":" .. tostring(a.title) end
+  io.write(table.concat(before, ","), " => ", table.concat(after, ","))
+end
+EOF
+  pr4() { env MODE="$1" FIX="$FIX" CODES="${2:-}" URL="${3:-}" EXTRA="${4:-}" LP="$T/dl.pdf" "$LUA" "$T/harness4.lua" "$CATF" 2>&1; }
+  check "catalogs: the patch exists and omarkable-pen and install.sh install it" '[ -f "$CATF" ] && grep -q "2-omarkable-opds-catalogs.lua" "$P/bin/omarkable-pen" && grep -q "patches/2-omarkable-opds-catalogs.lua" "$P/install.sh"'
+  ccel=$(pr4 ccel)
+  check "ccel: the ePub page becomes an OPDS 2 catalog with a search link, one book per work" '[ "$(printf "%s\n" "$ccel" | sed -n 1,3p | tr "\n" "|")" = "true|5|search https://ccel.org/index/format/epub{?query}|" ]' "$T/merge.out"
+  check "ccel: each book has its ePub link (author folder by first letter), title and author cleaned" 'printf "%s\n" "$ccel" | grep -qxF "On the Incarnation of the Word / St. Athanasius / https://ccel.org/ccel/a/athanasius/incarnation/cache/incarnation.epub application/epub+zip http://opds-spec.org/acquisition/open-access" && printf "%s\n" "$ccel" | grep -qxF "St. Anselm'"'"'s Book of Meditations and Prayers. / St. Anselm / https://ccel.org/ccel/a/anselm/meditations/cache/meditations.epub application/epub+zip http://opds-spec.org/acquisition/open-access" && printf "%s\n" "$ccel" | grep -qxF "1677/89 London Baptist Confession of Faith / nil / https://ccel.org/ccel/a/anonymous/bcf/cache/bcf.epub application/epub+zip http://opds-spec.org/acquisition/open-access"'
+  check "ccel: Search finds the work by title and author words, with no second request" 'printf "%s\n" "$ccel" | grep -qxF "search 1 On the Incarnation of the Word requests 1"'
+  check "ccel: other catalogs are read by KOReader as before" 'printf "%s\n" "$ccel" | grep -qxF "other orig"'
+  check "ccel: an unreachable page is an error (KOReader shows its Cannot get catalog info)" '[ "$(pr4 down)" = "false CCEL: HTTP timeout" ]'
+  IAU=$(sed -n 's/.*"href": "\([^"]*glob_pattern=[^"]*\)".*/\1/p' "$FIX/ia-athanasius-publication.json")
+  check "ia: the fixture's download link is the archive.org PDF link KOReader requested" '[ "$IAU" = "https://archive.org/services/opds/book/athanasiusdeinca0000atha?glob_pattern=*.pdf" ]'
+  check "ia: a 500 from the data server is tried again quietly; the book lands, callback once, KOReader not asked" '[ "$(pr4 ia 500,200 "$IAU")" = "true|2|0|cb|1|%PDF" ]'
+  check "ia: no answer, then the book: lands on the second try" '[ "$(pr4 ia none,200 "$IAU")" = "true|2|0|cb|1|%PDF" ]'
+  check "ia: two quiet failures: KOReader's own try (and its message) comes third" '[ "$(pr4 ia 500,500 "$IAU")" = "ko|2|1|none|2|nil" ]'
+  check "ia: a 404 is not tried again quietly: KOReader's own try right away" '[ "$(pr4 ia 404 "$IAU")" = "ko|1|1|none|0|nil" ]'
+  check "ia: other catalogs' downloads go to KOReader untouched" '[ "$(pr4 ia 500,200 https://books.example.org/a.pdf)" = "ko|0|1|none|0|nil" ]'
+  check "buttons: Internet Archive's web reader page is left out and its PDF button says PDF (fixture entry)" '[ "$(pr4 show)" = "text/html:nil,application/pdf:Internet Archive => application/pdf:nil" ]'
+  check "buttons: a book with EPUB and PDF shows the EPUB first" '[ "$(pr4 show "" "" epub)" = "text/html:nil,application/pdf:Internet Archive,application/epub+zip:EPUB => application/epub+zip:EPUB,application/pdf:nil" ]'
 fi
 
 # --- 4. Optional: the real pins against standardebooks.org ---------------------------------------

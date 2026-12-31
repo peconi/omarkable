@@ -3,9 +3,9 @@
 -- files on exit):
 --   luajit omarkable-defaults.lua KOREADER_DIR HOME STATE_FILE
 -- 1. settings/opds.lua, KOReader's OPDS catalog list: missing, it is written with KOReader's own
---    catalogs at the addresses that answer (Standard Ebooks among them); present without Standard
---    Ebooks, that one is added at the end. Once, KOReader's default catalogs that moved get their new
---    address in it (matched by exact title and address);
+--    catalogs at the addresses that answer (Standard Ebooks among them) and CCEL; present without
+--    Standard Ebooks or CCEL, each is added at the end, once. Once, KOReader's default catalogs that
+--    moved get their new address in it (matched by exact title and address);
 --    nothing else changes. A catalog the user removed or added back later is left as he has it:
 --    the state file records what was done.
 -- 2. settings.reader.lua: download_dir (where catalog downloads land) is set to ~/Documents/Books
@@ -23,6 +23,13 @@ if not (kodir and home and state) then
 end
 
 local SE = { title = "Standard Ebooks", url = "https://standardebooks.org/feeds/opds" }
+-- CCEL has no OPDS feed: patches/2-omarkable-opds-catalogs.lua reads this page as its catalog.
+local CCEL = { title = "CCEL (Christian Classics Ethereal Library)", url = "https://ccel.org/index/format/epub" }
+-- Catalogs omarkable adds to a list once (the state file keeps the key), unless one at that host is in it.
+local ADD = {
+    { key = "opds-standard-ebooks", host = "standardebooks.org", title = SE.title, url = SE.url },
+    { key = "opds-ccel", host = "ccel.org", title = CCEL.title, url = CCEL.url },
+}
 -- The catalog list of a new install: KOReader v2026.07.1's own (plugins/opds.koplugin/main.lua,
 -- default_servers; apps/pen/install.sh pins that release) with its moved catalogs fixed, each checked
 -- from the tablet with KOReader's own HTTP stack on 2026-12-29 (apps/pen/tests/opds-live.lua).
@@ -33,6 +40,7 @@ local KO_SERVERS = {
     { title = "Internet Archive", url = "https://archive.org/services/opds" },
     { title = "textos.info (Spanish)", url = "https://www.textos.info/catalogo.atom" },
     { title = "Gallica (French)", url = "https://gallica.bnf.fr/opds" },
+    { title = CCEL.title, url = CCEL.url },
 }
 -- KOReader's default catalogs that moved, by exact title and address (a catalog the user added
 -- under another title keeps its address, even an old one; one he added under KOReader's own title
@@ -164,23 +172,27 @@ local function record(key)
 end
 
 -- 1. The catalogs.
-local function has_se(servers)
+local function has_host(servers, host)
     for _, s in pairs(servers) do
-        if type(s) == "table" and type(s.url) == "string" and s.url:lower():find("standardebooks.org", 1, true) then
+        if type(s) == "table" and type(s.url) == "string" and s.url:lower():find(host, 1, true) then
             return true
         end
     end
     return false
 end
 -- KOReader's moved default catalogs fixed in place: the list in order, with whether anything changed.
-local function fix_moved(servers)
-    -- A list with holes or other keys (not KOReader's) is left alone.
+-- A plain list (keys 1..n, no holes, no other keys), as KOReader writes it.
+local function plain(servers)
     local n = 0
     for k in pairs(servers) do
-        if type(k) ~= "number" then return servers, false end
+        if type(k) ~= "number" then return false end
         n = n + 1
     end
-    if n ~= #servers then return servers, false end
+    return n == #servers
+end
+local function fix_moved(servers)
+    -- A list with holes or other keys (not KOReader's) is left alone.
+    if not plain(servers) then return servers, false end
     local out, changed = {}, false
     for _, s in ipairs(servers) do
         local to = type(s) == "table" and type(s.url) == "string" and MOVED[s.title] and MOVED[s.title][s.url]
@@ -214,17 +226,31 @@ end
 if why == "absent" then
     local servers = {}
     for i, s in ipairs(KO_SERVERS) do servers[i] = { title = s.title, url = s.url } end
-    if not has_se(servers) then servers[#servers + 1] = { title = SE.title, url = SE.url } end
-    if write(opds_path, { servers = servers }) then record("opds-standard-ebooks"); record(FIX_KEY) end
+    for _, a in ipairs(ADD) do
+        if not has_host(servers, a.host) then servers[#servers + 1] = { title = a.title, url = a.url } end
+    end
+    if write(opds_path, { servers = servers }) then
+        for _, a in ipairs(ADD) do record(a.key) end
+        record(FIX_KEY)
+    end
 elseif opds then
     if type(opds.servers) ~= "table" then opds.servers = nil end
-    if has_se(opds.servers or {}) then
-        record("opds-standard-ebooks")
-    elseif not done["opds-standard-ebooks"] then
-        local servers = opds.servers or {}
-        servers[#servers + 1] = { title = SE.title, url = SE.url }
+    local servers, added = opds.servers or {}, {}
+    for _, a in ipairs(ADD) do
+        if has_host(servers, a.host) then
+            record(a.key)
+        elseif not done[a.key] and plain(servers) then
+            servers[#servers + 1] = { title = a.title, url = a.url }
+            added[#added + 1] = a
+        end
+    end
+    if #added > 0 then
         opds.servers = servers
-        if write(opds_path, opds) then record("opds-standard-ebooks"); log("added Standard Ebooks to the OPDS catalogs") end
+        if write(opds_path, opds) then
+            local names = {}
+            for _, a in ipairs(added) do record(a.key); names[#names + 1] = a.title end
+            log("added " .. table.concat(names, " and ") .. " to the OPDS catalogs")
+        end
     end
 else
     log(opds_path .. " does not load: left alone")

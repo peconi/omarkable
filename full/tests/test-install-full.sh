@@ -926,39 +926,46 @@ if [ $rc = 0 ] && grep -q '^side=full' "$work/o62" && [ -x "$ov/usr/bin/omarkabl
   ok "omarkable-kernel in the slot runs the slot's own install-full.sh, which finds omk-slot.sh beside it"
 else bad "slot copy of install-full.sh (rc=$rc)" "$work/o62"; fi
 
-# 63. the real pin is well formed, and no kernel file is ever tracked in this repository
+# 63. the real pin is well formed, and no kernel file is ever tracked in this repository. Every value is read
+#     from full/kernel-pin.env itself (the source of truth), so a kernel bump needs no edit here: the tag is
+#     omarkable's release of this kernel version (v<version>-omk<N>), the commit a full sha, every sum a sha256
 p=$full/kernel-pin.env
 pv() { sed -n "s/^$1=//p" "$p"; }
+ptag=$(pv OMK_KERNEL_TAG); pcommit=$(pv OMK_KERNEL_COMMIT)
 shas_ok=1
 for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MODULES_SHA256 OMK_KERNEL_SHA256SUMS_SHA256; do
-  pv "$k" | grep -Eqx '[0-9a-f]{64}' || shas_ok=0
+  pv "$k" | grep -Eqx '[0-9a-f]{64}' || { shas_ok=0; echo "     | pin $k is not a sha256: $(pv "$k")"; }
 done
-if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_TAG)" = v6.12.49-omk7 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
-   && [ "$(pv OMK_KERNEL_RELEASE)" = "$KREL" ] && [ "$(pv OMK_KERNEL_STOCK_RELEASE)" = "$SREL" ] && [ "$(pv OMK_KERNEL_FITIMAGE_BYTES)" -gt 1000000 ] \
+for k in OMK_KERNEL_FITIMAGE_BYTES OMK_KERNEL_GPU_FITIMAGE_BYTES OMK_KERNEL_MODULES_BYTES; do
+  pv "$k" | grep -Eqx '[1-9][0-9]{6,}' || { shas_ok=0; echo "     | pin $k is not a size of 1 MB or more: $(pv "$k")"; }
+done
+printf '%s\n' "$pcommit" | grep -Eqx '[0-9a-f]{40}' || { shas_ok=0; echo "     | pin OMK_KERNEL_COMMIT is not a full sha: $pcommit"; }
+printf '%s\n' "$ptag" | grep -Eqx "v${KREL%%-*}-omk[1-9][0-9]*" || { shas_ok=0; echo "     | pin OMK_KERNEL_TAG $ptag is not v${KREL%%-*}-omk<N>"; }
+if [ "$shas_ok" = 1 ] && [ "$(pv OMK_KERNEL_REPO)" = peconi/omarkable-kernel ] \
+   && [ "$(pv OMK_KERNEL_RELEASE)" = "$KREL" ] && [ "$(pv OMK_KERNEL_STOCK_RELEASE)" = "$SREL" ] \
+   && [ "$(pv OMK_KERNEL_FITIMAGE)" = fitImage ] && [ "$(pv OMK_KERNEL_GPU_FITIMAGE)" = fitImage-gpu ] \
+   && [ "$(pv OMK_KERNEL_MODULES)" = "modules-$KREL.tar.gz" ] \
    && ! (cd "$full/.." && git ls-files 2>/dev/null | grep -Eq '(^|/)fitImage[^/]*$|\.ko(\.zst|\.xz|\.gz)?$|modules-.*\.tar\.gz$'); then
-  ok "kernel pin: v6.12.49-omk7 of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
+  ok "kernel pin: $ptag of peconi/omarkable-kernel, well formed; no fitImage or module tracked in the repository"
 else bad "kernel pin or tracked kernel files"; fi
 
-# 63b. the pin's sums are the release of omarkable-kernel docs/build-log.md build 8: omk7 (patch 0009, Wake on
-#      LAN on a magic packet only unless asked) built on the native arm64 build host with GCC 16.1.1 like omk6
-#      (fitImage and fitImage-gpu byte-identical to omk6's: the Wi-Fi driver is a module), the release's
-#      SHA256SUMS by its own sha256; docs/full-mode.md names the pinned files by the same prefixes
+# 63b. the pin agrees with itself and with the docs, whatever release it names: its comment names the commit
+#      of the release's build-info.txt, docs/full-mode.md names the pinned release as omarkable's kernel (the
+#      kernels table and the pin's paragraph: tag and short commit) and the pinned files by the prefixes of
+#      their sums. A bump that leaves any of them behind fails here with the line to update
 rc_ok=1
-for kv in OMK_KERNEL_COMMIT=ec151795b8cf34a7803974474b6e9819372f1873 \
-  OMK_KERNEL_FITIMAGE_SHA256=686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6 OMK_KERNEL_FITIMAGE_BYTES=14001632 \
-  OMK_KERNEL_GPU_FITIMAGE_SHA256=fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090 OMK_KERNEL_GPU_FITIMAGE_BYTES=14000280 \
-  OMK_KERNEL_MODULES_SHA256=a53fc4c6acda2608beb5d6871caefe5da6a70d95238e5bd94c7fd28523a9e9bc OMK_KERNEL_MODULES_BYTES=3896256 \
-  OMK_KERNEL_SHA256SUMS_SHA256=c6ff2b6a9c235ccf680658a1990ada747a912c14c7428cba91bcfb1610d970a7; do
-  [ "$(pv "${kv%%=*}")" = "${kv#*=}" ] || { rc_ok=0; echo "     | pin ${kv%%=*}=$(pv "${kv%%=*}"), want ${kv#*=}"; }
-done
+pshort=$(printf '%.7s' "$pcommit")
+grep -q "build-info.txt: omarkable-kernel $pshort)" "$p" || { rc_ok=0; echo "     | the pin's comment does not name the commit $pshort (build-info.txt: omarkable-kernel $pshort)"; }
 fm=$full/../docs/full-mode.md
+grep -q "release \`$ptag\` (" "$fm" || { rc_ok=0; echo "     | docs/full-mode.md's kernels table does not name release \`$ptag\`"; }
+grep -q "tag \`$ptag\`, commit \`$pshort\`" "$fm" || { rc_ok=0; echo "     | docs/full-mode.md does not name tag \`$ptag\`, commit \`$pshort\`"; }
 for k in OMK_KERNEL_FITIMAGE_SHA256 OMK_KERNEL_GPU_FITIMAGE_SHA256 OMK_KERNEL_MODULES_SHA256; do
   pre=$(pv "$k" | cut -c1-8)
   grep -q "\`$pre\.\.\.\`" "$fm" || { rc_ok=0; echo "     | docs/full-mode.md does not name $k by its prefix $pre..."; }
 done
 if [ "$rc_ok" = 1 ]; then
-  ok "kernel pin: the sums of the omk7 release (SHA256SUMS c6ff2b6a...), named the same in docs/full-mode.md"
-else bad "kernel pin sums are not the omk7 release's, or docs/full-mode.md names other files"; fi
+  ok "kernel pin: $ptag (commit $pshort) named the same in the pin's comment and docs/full-mode.md, with the pinned files' sums"
+else bad "kernel pin $ptag: its comment or docs/full-mode.md names another release or other files"; fi
 
 # ---------------------------------------------------------------- the GPU kernel (omarkable-gpu)
 # The same kernel and modules as omarkable, started with the device trees that enable the Vivante

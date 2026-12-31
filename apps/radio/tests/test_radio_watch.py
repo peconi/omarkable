@@ -165,7 +165,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(len(row), 1)
         self.assertIn('"action":"omarkable-radio open"', row[0])
         self.assertIn("akshar.radio-atlas/manifest.json", row[0])         # shown only where it is installed
-        grid = self.read("rootfs", "bin", "omarkable-grid")
+        grid = self.read("rootfs", "lib", "omarkable_grid.py")
         self.assertIn('("radio", "radio")', grid)                          # the tile's glyph
         inst = self.read("apps", "radio", "install.sh")
         for f in ("bin/omarkable-radio", "org.omarkable.radio.desktop", "autostart.conf"):

@@ -1,0 +1,174 @@
+omarkable's TEMPORARY patch to wvkbd 0.21.1 (https://github.com/jjsullivan5196/wvkbd), the long press: `--longpress MS`.
+License: GPL-3.0, as wvkbd. Applied by rootfs/wvkbd/build-wvkbd.sh to exactly this version only.
+
+--- a/keyboard.c
++++ b/keyboard.c
+@@ -5,6 +5,7 @@
+ #include <sys/mman.h>
+ #include <ctype.h>
+ #include <time.h>
++#include <sys/timerfd.h>
+ #include "keyboard.h"
+ #include <linux/input-event-codes.h>
+ 
+@@ -294,9 +295,51 @@
+         zwp_virtual_keyboard_v1_key(vkbd, time, KEY_RIGHTALT, state);
+ }
+ 
++static void
++kbd_longpress_arm(struct kbd *kb, uint32_t ms)
++{
++    struct itimerspec t = {{0, 0}, {ms / 1000, (long)(ms % 1000) * 1000000L}};
++    if (kb->longpress_fd >= 0)
++        timerfd_settime(kb->longpress_fd, 0, &t, NULL);
++}
++
++/* A long press ran out while the key is still down: Shift becomes Caps Lock, a key with alternates
++ * shows them (the next key there types one and returns, as after wvkbd's Compose key). */
+ void
++kbd_longpress_fire(struct kbd *kb)
++{
++    struct key *k = kb->lp_pending;
++    static struct key caps = {"", "", 0.0, Mod, CapsLock};
++    uint32_t time = kb->lp_time + kb->longpress_ms;
++    if (!k)
++        return;
++    kb->lp_pending = NULL;
++    kb->lp_sending = true;
++    if (k->type == Mod) {
++        kbd_press_key(kb, k, time);      /* Shift off again */
++        kbd_press_key(kb, &caps, time);  /* Caps Lock on (or off) */
++        kb->last_press = NULL;
++    } else {
++        kb->compose = 2;
++        kbd_switch_layout(kb, k->layout, kbd_get_layer_index(kb, k->layout));
++    }
++    kb->lp_sending = false;
++}
++
++void
+ kbd_unpress_key(struct kbd *kb, uint32_t time)
+ {
++    if (kb->lp_pending) {
++        /* lifted (or moved off) before the long press: the key's own character after all */
++        struct key *k = kb->lp_pending;
++        kb->lp_pending = NULL;
++        kbd_longpress_arm(kb, 0);
++        if (k->type == Code) {
++            kb->lp_sending = true;
++            kbd_press_key(kb, k, time);
++            kb->lp_sending = false;
++        }
++    }
+     bool unlatch_shift, unlatch_ctrl, unlatch_alt, unlatch_super, unlatch_altgr, unlatch_tab;
+     unlatch_shift = unlatch_ctrl = unlatch_alt = unlatch_super = unlatch_altgr = unlatch_tab = false;
+     if (kb->last_press) {
+@@ -437,6 +480,18 @@
+         }
+     }
+ 
++    if (kb->longpress_ms && !kb->lp_sending && !kb->compose && !kb->lp_pending &&
++        ((k->type == Code && k->layout) ||
++         (k->type == Mod && k->code == Shift && !(kb->mods & Shift)))) {
++        kb->lp_pending = k;
++        kb->lp_time = time;
++        kbd_longpress_arm(kb, kb->longpress_ms);
++        if (k->type == Code) {
++            kbd_draw_key(kb, k, Press);   /* nothing typed until release or the long press */
++            return;
++        }
++    }
++
+     switch (k->type) {
+     case Code:
+         if (k->code_mod) {
+--- a/keyboard.h
++++ b/keyboard.h
+@@ -95,6 +95,13 @@
+ 
+ struct kbd {
+ 	bool debug;
++	/* omarkable 0001-longpress: a key with alternates types on release; held longpress_ms it opens
++	 * its alternates layer instead. Shift held that long latches Caps Lock. 0 = off (wvkbd as before). */
++	uint32_t longpress_ms;
++	int longpress_fd;
++	struct key *lp_pending;
++	uint32_t lp_time;
++	bool lp_sending;
+ 	bool show_popup;
+ 	bool show_highlight;
+ 
+@@ -157,6 +164,7 @@
+ void kbd_next_layer(struct kbd *kb, struct key *k, bool invert);
+ void kbd_switch_layout(struct kbd *kb, struct layout *l, size_t layer_index);
+ void create_and_upload_keymap(struct kbd *kb, const char *name, uint32_t comp_unichr);
++void kbd_longpress_fire(struct kbd *kb);
+ int64_t monotime();
+ 
+ #ifndef LAYOUT
+--- a/main.c
++++ b/main.c
+@@ -12,6 +12,7 @@
+ #include <sys/mman.h>
+ #include <sys/signalfd.h>
+ #include <poll.h>
++#include <sys/timerfd.h>
+ #include <unistd.h>
+ #include <wayland-client-protocol.h>
+ #include <wayland-client.h>
+@@ -686,6 +687,8 @@
+     fprintf(stderr, "  --fn [font] - Set font (e.g: DejaVu Sans 20)\n");
+     fprintf(stderr, "  --hidden    - Start hidden (send SIGUSR2 to show)\n");
+     fprintf(stderr, "  --no-popup             - Disable the key-press popup\n");
++    fprintf(stderr, "  --longpress MS         - Keys with alternates type on release; held MS "
++                    "milliseconds they show their alternates (Shift: Caps Lock)\n");
+     fprintf(stderr, "  --no-highlight         - Don't highlight a key while pressed\n");
+     fprintf(stderr, "  --no-feedback          - Disable all key-press feedback "
+                     "(--no-popup and --no-highlight)\n");
+@@ -1099,6 +1102,12 @@
+         } else if ((!strcmp(argv[i], "-no-popup")) ||
+                    (!strcmp(argv[i], "--no-popup"))) {
+             keyboard.show_popup = false;
++        } else if (!strcmp(argv[i], "--longpress")) {
++            if (i >= argc - 1) {
++                usage(argv[0]);
++                exit(1);
++            }
++            keyboard.longpress_ms = atoi(argv[++i]);
+         } else if ((!strcmp(argv[i], "-no-highlight")) ||
+                    (!strcmp(argv[i], "--no-highlight"))) {
+             keyboard.show_highlight = false;
+@@ -1276,11 +1285,16 @@
+     if (!hidden)
+         show();
+ 
+-    struct pollfd fds[2];
++    struct pollfd fds[3];
+     int WAYLAND_FD = 0;
+     int SIGNAL_FD = 1;
++    int LONGPRESS_FD = 2;
+     fds[WAYLAND_FD].events = POLLIN;
+     fds[SIGNAL_FD].events = POLLIN;
++    fds[LONGPRESS_FD].events = POLLIN;
++    keyboard.longpress_fd = keyboard.longpress_ms ?
++        timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC) : -1;
++    fds[LONGPRESS_FD].fd = keyboard.longpress_fd;   /* poll skips -1 */
+ 
+     fds[WAYLAND_FD].fd = wl_display_get_fd(display);
+     if (fds[WAYLAND_FD].fd == -1) {
+@@ -1304,8 +1318,14 @@
+ 
+     while (run_display) {
+         wl_display_flush(display);
+-        poll(fds, 2, -1);
++        poll(fds, 3, -1);
+ 
++        if (fds[LONGPRESS_FD].fd >= 0 && (fds[LONGPRESS_FD].revents & POLLIN)) {
++            uint64_t n;
++            if (read(fds[LONGPRESS_FD].fd, &n, sizeof(n)) == sizeof(n))
++                kbd_longpress_fire(&keyboard);
++        }
++
+         if (fds[WAYLAND_FD].revents & POLLIN)
+             wl_display_dispatch(display);
+         if (fds[WAYLAND_FD].revents & POLLERR) {

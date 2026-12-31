@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 repo=${OMK_REPO_UNDER_TEST:-$here/../..}
 gpu=$repo/rootfs/bin/omarkable-gpu
 session=$repo/full/overlay/usr/lib/omarkable/full/session
-grid=$repo/rootfs/bin/omarkable-grid
+grid=$repo/rootfs/lib/omarkable_grid.py
 work=$(mktemp -d "${TMPDIR:-/tmp}/omk-gpu-test.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0

@@ -42,7 +42,8 @@ TARBALL=$CACHE/alarm-aarch64.tar.gz
 ALARM_URL=http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
 SSH_PORT=46622
 SIM_SKIP="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-boot-deadline.service
-  omarkable-usb-gadget.service omarkable-storage.service omarkable-frontlight.service iwd.service
+  omarkable-usb-gadget.service omarkable-storage.service omarkable-frontlight.service omarkable-marker.service
+  omarkable-slumber.service iwd.service
   systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service
   systemd-timesyncd.service systemd-zram-setup@zram0.service omarkable-bluetooth-hw.service bluetooth.service"
 SIM_ENABLE="omarkable-session.service sshd.service"

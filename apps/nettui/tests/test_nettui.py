@@ -247,7 +247,7 @@ class Wiring(unittest.TestCase):
             self.assertIn(tui, row["aliases"])
 
     def grid_ns(self, *names):
-        tree = ast.parse(read("rootfs/bin/omarkable-grid"))
+        tree = ast.parse(read("rootfs/lib/omarkable_grid.py"))
         literal = (ast.Constant, ast.BinOp, ast.List, ast.Tuple, ast.UnaryOp)
         body = [n for n in tree.body if isinstance(n, ast.Assign) and all(
             isinstance(t, ast.Name) and t.id.isupper() for t in n.targets) and (
@@ -264,7 +264,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(st(True, False), (False, "Not installed"))
         self.assertTrue(st(True, True)[0])
         self.assertEqual(ns["NETTUI"], {"wifi": ("impala", "Wi-Fi TUI"), "bluetooth": ("bluetui", "Bluetooth TUI")})
-        src = read("rootfs/bin/omarkable-grid")
+        src = read("rootfs/lib/omarkable_grid.py")
         grid = src.split("\nclass Grid:", 1)[1].split("\ndef ", 1)[0]
         method = lambda name: grid.split("    def %s(self" % name, 1)[1].split("\n    def ", 1)[0]
         net = method("build_network")
@@ -280,7 +280,7 @@ class Wiring(unittest.TestCase):
         sway = read("rootfs/config/sway/config")
         self.assertIn('for_window [app_id="^org\\.omarchy\\.(impala|bluetui|wiremix)$"] floating enable, resize set 875 600, '
                       'move position center', sway)
-        grid = read("rootfs/bin/omarkable-grid")
+        grid = read("rootfs/lib/omarkable_grid.py")
         self.assertIn('("impala", "wifi_tui")', grid)
         self.assertIn('("bluetui", "bluetooth")', grid)
         self.assertRegex(grid, r'"wifi_tui": g\(0x[0-9A-F]+\)')

@@ -19,7 +19,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-GRID = os.environ.get("OMK_GRID", os.path.join(REPO, "rootfs", "bin", "omarkable-grid"))
+GRID = os.environ.get("OMK_GRID", os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py"))
 
 
 def has_gtk3(py):

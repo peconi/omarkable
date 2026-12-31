@@ -1,0 +1,11 @@
+# wifips: the cost of Wi-Fi power save through a Wake-on-LAN sleep (lane psfix, 2026-12-31). Two equal 40 min
+# sleeps, unplugged, Balanced, light off, the Marker off its charger (pen=off): power save on (what the sleep
+# helper now sets for every Wake-on-LAN sleep), then off (what upstream Omarchy's charger rule left on
+# 2026-12-30: about 0.49 W asleep against 89 mW). Needs Settings > Network > Wake on LAN: On (the forcing only
+# runs while the radio stays associated). The coulomb counter (QH:QL) reads each sleep at its start and end;
+# docs/battery-tests.md, "Wi-Fi power save asleep", is the runbook. About 1 h 25 min.
+# NAME PROFILE LIGHT WORKLOAD SETTLE MEASURE [options]; tools/bench/battery/plan.py says what each column means.
+
+idle-balanced-off         balanced     off     none    25  90  max=150
+sleep-wifips-on           balanced     off     sleep    0  2400 pen=off wifi_ps=on  expect_mw=90
+sleep-wifips-off          balanced     off     sleep    0  2400 pen=off wifi_ps=off expect_mw=490

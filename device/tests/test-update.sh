@@ -244,6 +244,12 @@ out=$(U update --channel broken --yes 2>&1 </dev/null); rc=$?
 eq "a target whose updater does not parse is refused (exit 3)" "$rc" 3
 has "the refusal names the file" "$out" "share/bin/omarkable-update does not parse"
 diff -r "$W/before-broken" "$S" >/dev/null && ok "the refused update changed no file" || bad "the refused update changed no file"
+g checkout -q -b brokenlib && mkdir -p "$SRC/rootfs/lib" && printf 'def main(:\n' > "$SRC/rootfs/lib/omarkable_grid.py" && g add -A && g commit -q -m "Broken: the grid UI module"
+g checkout -q main && pushall brokenlib
+out=$(U update --channel brokenlib --yes 2>&1 </dev/null); rc=$?
+eq "a target whose Python module (share/lib) does not parse is refused (exit 3)" "$rc" 3
+has "the refusal says a Python helper does not parse" "$out" "a Python helper of the new version does not parse"
+diff -r "$W/before-broken" "$S" >/dev/null && ok "the refused module update changed no file" || bad "the refused module update changed no file"
 g checkout -q -b noupdater && g rm -q rootfs/bin/omarkable-update && g commit -q -m "Gone: the updater"
 g checkout -q main && pushall noupdater
 out=$(U update --channel noupdater --yes 2>&1 </dev/null); rc=$?
@@ -696,7 +702,7 @@ if os.path.exists(upo):
     else:
         raise AssertionError("no update.omarchy in upstream's menu")
 PY
-python3 - "$REPO/rootfs/bin/omarkable-grid" "$UPO" <<'PY' && ok "Settings > Update: omarkable's block moved from General, Omarchy's runs upstream's own update" || bad "Settings > Update: omarkable's block moved from General, Omarchy's runs upstream's own update"
+python3 - "$REPO/rootfs/lib/omarkable_grid.py" "$UPO" <<'PY' && ok "Settings > Update: omarkable's block moved from General, Omarchy's runs upstream's own update" || bad "Settings > Update: omarkable's block moved from General, Omarchy's runs upstream's own update"
 import ast, json, re, sys
 src = open(sys.argv[1]).read()
 gen = src.split("    def build_general(self, box):", 1)[1].split("\n    def ", 1)[0]
@@ -807,6 +813,10 @@ for M in full light; do
   eq "$M mode: a display daemon change alone restarts the resident helpers" "$(nd share/bin/omarkable-display)" helpers
   eq "$M mode: a sway change beside the gesture helper still reloads" "$(nd share/config/sway/config share/bin/omarkable-gestures)" reload
   eq "$M mode: a grid change beside the gesture helper restarts the grid" "$(nd share/bin/omarkable-grid share/bin/omarkable-gestures)" grid
+  # The grid's UI lives in share/lib (the command is only its small per-tap client): a change there
+  # restarts the resident grid too, and its compiled bytecode is no change at all.
+  eq "$M mode: a grid UI module change restarts the grid" "$(nd share/lib/omarkable_grid.py)" grid
+  eq "$M mode: the UI module's compiled bytecode alone restarts nothing" "$(nd share/lib/__pycache__/omarkable_grid.cpython-313.pyc)" none
   # Qt reads fontconfig once at start, so a new icon font (the menu's omarkable mark) reaches the menu
   # only when the shell restarts.
   eq "$M mode: a changed icon font restarts the bar" "$(nd share/fonts/omarkable.ttf)" shell
@@ -1418,7 +1428,7 @@ for v in v1.0.870-f1c823b v1.0.613-0abcdef-dirty v1.1.2.5-aaaaaaa v1.0.870 unkno
   want=$(bash -c 'eval "$1"; ver_short "$2"' _ "$(fn_of "$UPD_BIN" ver_short)" "$v")
   eq "short() agrees with ver_short: $v" "$(short "$v")" "$want"
   eq "the host installer agrees with ver_short: $v" "$(bash -c '. "$1"; omk_version_short "$2"' _ "$REPO/host/payload.sh" "$v")" "$want"
-  eq "Settings agrees with ver_short: $v" "$(python3 - "$REPO/rootfs/bin/omarkable-grid" "$v" <<'PY'
+  eq "Settings agrees with ver_short: $v" "$(python3 - "$REPO/rootfs/lib/omarkable_grid.py" "$v" <<'PY'
 import ast, sys
 fn = next(n for n in ast.parse(open(sys.argv[1], encoding="utf-8").read()).body
           if isinstance(n, ast.FunctionDef) and n.name == "omk_version_short")

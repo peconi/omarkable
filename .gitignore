@@ -31,3 +31,4 @@ keys/
 # saved tablet state (tools/dev/devstate.sh): link keys, Wi-Fi passphrases, tokens; never in a repository
 devstate/
 *.devstate
+__pycache__/

@@ -1,0 +1,11 @@
+# Wi-Fi power save after a charger change: the power profile's value, not upstream's.
+# Upstream Omarchy's 99-omarchy-wifi-powersave.rules (left as it is; this file sorts after it) runs
+# omarchy-network-wifi-powersave auto at every change of a Mains or USB power supply. That turns power save off
+# on a charger, and on battery too for a radio not on its allowlist (Intel and Qualcomm only; the tablet's NXP
+# IW61x is not), over the profile's on (Saver, Balanced). Both rules start their command with systemd-run
+# --no-block, so the two run side by side: wifi-ps-reapply puts the profile's value back 1 s and again 5 s
+# after the event, each pass behind upstream's own lock (a run of upstream's in progress ends first); during
+# a sleep with Wake on LAN armed it keeps power save on.
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains|USB*", \
+  TEST=="/usr/local/bin/omarkable-settings-root", \
+  RUN+="/usr/bin/systemd-run --no-block --collect --quiet /usr/local/bin/omarkable-settings-root wifi-ps-reapply"

@@ -26,6 +26,7 @@ Every command omarkable adds, with where it runs and its own `--help` text. Most
 | [`omarkable-theme`](#omarkable-theme) | Tablet: full and light mode | The e-ink themes and their backgrounds. |
 | [`omarkable-launch`](#omarkable-launch) | Tablet: full and light mode | Open a terminal, an editor, a file manager or the browser (Omarchy's app keys). |
 | [`omarkable-osk`](#omarkable-osk) | Tablet: full and light mode | Show, hide or toggle the on-screen keyboard. |
+| [`omarkable-key`](#omarkable-key) | Tablet: full and light mode | The on-screen keyboard's shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all) as the focused app's chord. |
 | [`omarkable-screenshot`](#omarkable-screenshot) | Tablet: full and light mode | A screenshot of the whole screen into ~/Pictures and the clipboard. |
 | [`omarkable-bar`](#omarkable-bar) | Tablet: full and light mode | Restart, hide or show the status bar, or open the Omarchy menu. |
 | [`omarkable-version`](#omarkable-version) | Tablet: full and light mode | The omarkable version this tablet runs. |
@@ -298,9 +299,25 @@ omarkable-osk: the on-screen keyboard (wvkbd) for touch typing, started hidden; 
 bar or with Super+Ctrl+K.
 
   omarkable-osk [toggle]   show it, or hide it when it is shown (starts it first when needed)
-  omarkable-osk show|hide  show or hide it
+  omarkable-osk show|hide  show or hide it (show --overlay: over the window, with osk-overlay)
   omarkable-osk state      print shown or hidden
   omarkable-osk start      start it hidden
+  omarkable-osk restart    start it again with the current switches (shown again if it was shown)
+  omarkable-osk keys       bind or unbind the shortcut row's keys in sway (sway's exec_always)
+```
+
+<a id="omarkable-key"></a>
+
+### omarkable-key
+
+The on-screen keyboard's shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all) as the focused app's chord. Runs on: Tablet: full and light mode. Source: `rootfs/bin/omarkable-key`.
+
+```text
+omarkable-key: the on-screen keyboard's shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all,
+Hide), sent as the chord the focused app understands. sway runs it for the shortcut row's keys while
+the developer switch osk-shortcuts is on (omarkable-osk keys binds them).
+
+  omarkable-key undo|redo|copy|paste|cut|selectall|hide
 ```
 
 <a id="omarkable-screenshot"></a>
@@ -445,6 +462,12 @@ omarkable-display: the tablet's display and power settings, live in the running 
                                   what wakes it: magic = only a Wake-on-LAN magic packet (the
                                   default), any = also any network connection to it (an SSH attempt,
                                   an app's server); kernels before omk7 always wake on any
+  omarkable-display feature [list] | feature on|off NAME
+                                  developer switches (OMK_FEAT_<NAME> in session.conf; no line = off),
+                                  each turned on alone to be measured: direct-ink = the pen's own
+                                  reports draw provisional ink in Xournal++'s page; slumber = suspend
+                                  on a still reading page (docs/slumber.md). New installs start with
+                                  draw-once, flash-on-view, direct-ink and the six osk-* on
   omarkable-display palm auto|on|next
                                   palm rejection: auto = touch pauses while the pen is near (libinput's
                                   own pen and touch arbitration), on = touch off (pen and keys only);
@@ -522,7 +545,7 @@ How each part works (docs/rootfs.md "Display and power settings"):
 A full refresh now, or the panel's refresh policy. Runs on: Tablet: full and light mode. Source: `rootfs/bin/omarkable-refresh`.
 
 ```text
-usage: omarkable-refresh [full|clean|cycle|auto|fast|quality]
+usage: omarkable-refresh [full|clean|cycle|auto|fast|quality|batch [MS|end]]
 ```
 
 <a id="omarkable-power"></a>
@@ -592,6 +615,8 @@ omarkable-lock: lock the desktop until the PIN (or passphrase) is entered, on th
   ~/.local/state/omarkable/lock-dnd survives a crash, so a later unlock still restores it); (4) every
   2 s closes what took the keyboard anyway (sway's seat focus is 0 while a layer surface holds it),
   and cancels Omarchy Shell's authentication dialog with Escape when it is what holds it.
+- The on-screen keyboard (wvkbd, a layer surface too) goes away while a PIN is asked and comes back after
+  the right PIN when it was up before (osk_off below); a passphrase lock keeps it.
 - Never a way to lose the tablet: the lock lives inside the omarkable session only, and restarting
   the tablet always returns to the stock reMarkable OS (the screen says so in small print).
 ```
@@ -674,13 +699,18 @@ connection attempt to the tablet's SSH port (reMarkable's Wi-Fi driver wakes the
 frame), from this computer or, with --via HOST, from HOST over ssh (a computer on the tablet's
 network, for example the Mac mini: `--via macmini`). Only `ssh HOST python3 -` runs there; the
 sender is tools/wake-tablet.py, fed on stdin. --wait SECS then waits until the tablet's SSH port
-answers (exit 1 if it does not).
+answers (exit 1 if it does not), at IP=, at the address the sending host's neighbor table holds for
+the MAC and at NAME (mDNS), so a tablet the router gave another address is still found.
+
+A plain ssh never wakes a sleeping tablet: omarkable's kernel wakes only for a magic packet (Wakes on:
+Magic packet, the default), and a network wake goes back to sleep after 30 s with no SSH session.
+A check of a sleeping tablet is `tools/wake-tablet.sh --wait 30`, then ssh to the address it printed.
 
 The tablet's Wi-Fi MAC and IP come from a private config outside the repository, never from the
 command line and never committed (the MAC identifies one tablet):
   ${OMK_WAKE_CONF:-$HOME/.config/omarkable/wake.conf}, mode 600, lines KEY=value:
   MAC (required), IP, VIA (default sending host), BROADCAST (default 255.255.255.255),
-  PORT (default 9), SSH_PORT (default 22).
+  PORT (default 9), SSH_PORT (default 22), NAME (default omarkable.local; NAME=none for no lookup).
 --setup TABLET_SSH_HOST writes it: reads the address and IP of the tablet's Wi-Fi interface over
 ssh while the tablet is awake, and saves them without printing them.
 
@@ -1464,8 +1494,10 @@ These files ship with omarkable but are not commands to type: helpers, services 
 | `apps/bluetooth/bin/omarkable-bt-pairwindow` | a service: the Bluetooth pairing agent's guard |
 | `apps/defaults/bin/1password` | wrapper under the app's own name; the options are 1Password's |
 | `apps/defaults/bin/brave` | wrapper under the app's own name; the options are Brave's |
+| `apps/defaults/bin/folio` | wrapper under the app's own name; the options are Folio's |
 | `apps/defaults/bin/omawrite` | wrapper under the app's own name; the options are Omawrite's |
 | `apps/defaults/bin/papers` | wrapper under the app's own name; the options are Papers' |
+| `apps/defaults/bin/plain` | wrapper under the app's own name; the options are Plain's |
 | `apps/defaults/bin/zathura` | wrapper under the app's own name; the options are zathura's |
 | `apps/fastfetch/bin/fastfetch` | wrapper under fastfetch's own name; the options are fastfetch's |
 | `apps/fastfetch/bin/omarkable-fastfetch-logo` | internal: draws the logo fastfetch shows |
@@ -1481,9 +1513,11 @@ These files ship with omarkable but are not commands to type: helpers, services 
 | `rootfs/bin/omarkable-folio-patch` | root-only: the update's apply step and a pacman hook run it (Folio's temporary touch patch, docs/app-integration.md) |
 | `rootfs/bin/omarkable-gestures` | a daemon sway starts (pen and finger gestures; docs/pen.md lists them) |
 | `rootfs/bin/omarkable-menu-system` | internal: the system menu of the waybar fallback bar (Super+Escape there) |
+| `rootfs/bin/omarkable-reopen` | helper of the dev loop's and the updater's session restart (device/omk-apply.sh): brings KOReader back on the book it had open |
 | `rootfs/bin/omarkable-session-init` | runs once when the session starts |
 | `rootfs/bin/omarkable-settings-root` | root-only helper of Settings, through its sudo rule |
 | `rootfs/bin/omarkable-shell-profile` | internal: omarkable-bar runs it before Omarchy Shell starts |
+| `rootfs/bin/omarkable-slumber` | root-only service: slumber's guard (omarkable-slumber.service), off by default |
 | `rootfs/bin/omarkable-status` | internal: the status bar's fields |
 | `rootfs/bin/omarkable-wakenet` | root-only helper of Wake from the network, run by omarkable-settings-root |
 | `rootfs/bin/omarkable-weather` | internal: the status bar's weather line |

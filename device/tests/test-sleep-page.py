@@ -24,7 +24,18 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-GRID = os.environ.get("OMK_GRID", os.path.join(REPO, "rootfs", "bin", "omarkable-grid"))
+GRID = os.environ.get("OMK_GRID", os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py"))
+CLIENT = os.path.join(REPO, "rootfs", "bin", "omarkable-grid")  # the command: its usage and cli_page
+
+
+def client_cli_page():
+    """cli_page of the omarkable-grid command (the per-tap client), run without its command line."""
+    import ast
+    tree = ast.parse(open(CLIENT, encoding="utf-8").read())
+    fn = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "cli_page"]
+    ns = {}
+    exec(compile(ast.Module(body=fn, type_ignores=[]), CLIENT, "exec"), ns)
+    return ns["cli_page"]
 
 
 def has_gtk3(py):
@@ -175,11 +186,11 @@ class SleepPage(unittest.TestCase):
         self.assertLess(wx - (sx + sa.width), 24)
 
     def test_sleep_takes_its_icons_and_no_on_lan_page_is_left(self):
-        self.assertEqual(M.cli_page(["sleep"]), "sleep")
-        self.assertEqual(M.cli_page(["sleep", "wol"]), "sleep wol")
-        self.assertEqual(M.cli_page(["sleep", "ssh", "wol"]), "sleep wol ssh")
-        self.assertEqual(M.cli_page(["sleep", "wol", "bogus"]), "sleep wol")
-        self.assertIsNone(M.cli_page(["onlan"]))
+        self.assertEqual(client_cli_page()(["sleep"]), "sleep")
+        self.assertEqual(client_cli_page()(["sleep", "wol"]), "sleep wol")
+        self.assertEqual(client_cli_page()(["sleep", "ssh", "wol"]), "sleep wol ssh")
+        self.assertEqual(client_cli_page()(["sleep", "wol", "bogus"]), "sleep wol")
+        self.assertIsNone(client_cli_page()(["onlan"]))
         self.assertIsNone(M.artwork_role("onlan", False))
         self.assertFalse(M.takes_keyboard("sleep"))
 

@@ -165,7 +165,7 @@ Panel {
           InfoPair { label: "Pen"; value: watch.pen.present ? "Connected" : "Not connected" }
           InfoPair {
             label: "Holder"
-            value: watch.inHolder ? (watch.holder.status === "Full" ? "Charged" : "Charging") : "Not in the holder"
+            value: watch.holderText
           }
         }
       }

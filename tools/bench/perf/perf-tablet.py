@@ -14,13 +14,19 @@ killed without a save, test files live in a scratch folder that is removed after
         and wall clock) the host uses to put those times on its own clock.
   perf-tablet.py edges                one panel image now: dark pixels along each edge (picks --edge)
   perf-tablet.py sync [N]             N SYNC lines, 0.1 s apart
-  perf-tablet.py launch APP [--runs N] [--warmup]
+  perf-tablet.py launch APP [--runs N] [--warmup] [--bus as-found|high]
         APP: foot, brave, xournalpp, koreader, grid, settings. Each run starts the app the way the
         session does (sway exec, or the resident grid for grid and settings) on an empty workspace
         after the panel has been quiet for 2.5 s, and times: the sway window event (toplevels),
         the first LCDIF frame after the start (the panel starts to change: the first drawn frame
         on the panel) and the last frame before 3 s of quiet (settled, the gray cleanup included).
-        Brave runs also read MemAvailable 30 s after the start.
+        Brave runs also read MemAvailable 30 s after the start. A launch-conditions line comes
+        first (USB link, charger, CPU limit, power profile, the memory bus switch and its input
+        boosts), and every run says how long the memory bus spent in each mode before its first
+        frame: a start by `swaymsg exec` is no input event, so on battery the bus stays Low (100
+        MT/s) until the panel updates, while a cable holds it High (docs/hardware.md 8.3).
+        --bus high holds the bus High for the runs (busfreq enable 0) and puts back the value
+        found afterwards, also after a failed run.
   perf-tablet.py mem [--runs N]       MemTotal, MemAvailable, MemFree at the idle desktop
   perf-tablet.py cpu [--runs N] [--secs S]   CPU idle share from /proc/stat over S seconds
   perf-tablet.py disk DIR [--runs N]  sequential and random 4K throughput on a 512 MiB file in
@@ -38,6 +44,7 @@ killed without a save, test files live in a scratch folder that is removed after
 
 MIT License, part of omarkable (https://github.com/peconi/omarkable).
 """
+import contextlib
 import glob
 import json
 import os
@@ -58,6 +65,7 @@ STATUS = RUN + "/omarkable-panel.status"
 SCRATCH_HOME = "/home/%s/.cache/omk-bench" % U
 V = "/usr/lib/omarkable/vendor"
 PANEL = "/usr/lib/omarkable/bin/omarkable-panel"
+BUSFREQ = "/sys/devices/platform/busfreq"
 
 
 def out(**kw):
@@ -414,80 +422,214 @@ def close_app(style, page, pid):
             pass
 
 
-def cmd_launch(args):
-    app = args.pop(0)
-    runs, warmup = 3, False
+def bus_modes(text):
+    """busfreq's time_in_mode ("High 41294 Audio 0 Low 0", or one "Mode: N" per line) as {mode: N};
+    {} when the file is missing or a value does not read (never half a reading)."""
+    words = (text or "").replace(":", " ").split()
+    modes = {}
+    for name, val in zip(words[0::2], words[1::2]):
+        try:
+            modes[name] = int(val)
+        except ValueError:
+            return {}
+    return modes
+
+
+def bus_now():
+    return bus_modes(readf(BUSFREQ + "/time_in_mode", ""))
+
+
+def bus_delta(a, b):
+    """The time spent in each mode between two bus_now() readings (the driver's own unit)."""
+    return {k: b[k] - a[k] for k in b if k in a}
+
+
+def low_share(delta):
+    """The Low (100 MT/s) share of a bus_delta window; None for an empty window."""
+    total = sum(delta.values())
+    return round(delta.get("Low", 0) / total, 3) if total > 0 else None
+
+
+def bus_enable_word(text):
+    """busfreq's `enable` as the word its store takes. The kernel shows "Bus frequency scaling is enabled"
+    (or disabled) but takes only "1" or "0" and silently ignores anything else, so writing the text read
+    back left the bus held High after a run (night1, 2026-12-30). None: not a state we know."""
+    t = (text or "").strip().lower()
+    if t == "0" or t.endswith("disabled"):
+        return "0"
+    if t == "1" or t.endswith("enabled"):
+        return "1"
+    return None
+
+
+def bus_restore(path, word):
+    """Puts busfreq's switch back to word and reads it back; says so on stderr when it did not take."""
+    for _ in range(2):
+        try:
+            with open(path, "w") as f:
+                f.write(word + "\n")
+        except OSError:
+            pass
+        if bus_enable_word(readf(path)) == word:
+            return True
+    sys.stderr.write("perf-tablet.py: busfreq enable is not back at %s; write it by hand: echo %s > %s\n"
+                     % (word, word, path))
+    return False
+
+
+@contextlib.contextmanager
+def bus_forced(mode):
+    """`high`: busfreq enable 0 (the bus held High) while the runs go, the value found put back
+    afterwards on every exit path we can catch: the end, a failed run, Ctrl-C, SIGTERM and SIGHUP (a
+    dropped ssh); only SIGKILL cannot be caught. `as-found`: nothing changes. Yields whether it forced."""
+    if mode != "high":
+        yield False
+        return
+    path = BUSFREQ + "/enable"
+    old = readf(path)
+    if old is None:
+        sys.exit("perf-tablet.py: --bus high needs %s (omarkable's kernel)" % path)
+    word = bus_enable_word(old)
+    if word is None:
+        sys.exit("perf-tablet.py: --bus high: busfreq enable reads %r, not a state it can put back" % old)
+
+    def leave(signum, frame):
+        raise SystemExit(128 + signum)
+    before = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            before[sig] = signal.signal(sig, leave)
+        except (ValueError, OSError):  # not the main thread
+            pass
+    try:
+        with open(path, "w") as f:
+            f.write("0\n")
+        yield True
+    finally:
+        bus_restore(path, word)
+        for sig, h in before.items():
+            signal.signal(sig, h)
+
+
+def session_conf(keys):
+    conf = {}
+    for line in (readf("/var/lib/omarkable/state/session.conf", "") or "").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            if k in keys:
+                conf[k] = v.strip().strip('"')
+    return conf
+
+
+def conditions(bus_mode):
+    """What changes a launch time several fold, recorded with every launch: the USB link and charger
+    (a cable holds the memory bus High), the CPU limit and power profile, busfreq's switch and the
+    input boosts it gave (a tap boosts the bus for about 1 s; a `swaymsg exec` start gets none)."""
+    chg = [readf(p) for p in sorted(glob.glob("/sys/class/power_supply/*charger*/online"))]
+    return {"usb_udc": sorted(readf(u) for u in glob.glob("/sys/class/udc/*/state")), "charger_online": chg,
+            "cpu_max_khz": readf("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"),
+            "power_profile": session_conf(("OMK_POWER_PROFILE",)).get("OMK_POWER_PROFILE"),
+            "busfreq_enable": readf(BUSFREQ + "/enable"), "bus_input_boosts": readf(BUSFREQ + "/input_boosts"),
+            "bus_forced_high": bus_mode == "high"}
+
+
+def launch_opts(args):
+    """(runs, warmup, bus mode) from launch's options after APP."""
+    runs, warmup, bus = 3, False, "as-found"
+    args = list(args)
     while args:
         o = args.pop(0)
-        if o == "--runs":
+        if o == "--runs" and args:
             runs = int(args.pop(0))
         elif o == "--warmup":
             warmup = True
+        elif o == "--bus" and args and args[0] in ("as-found", "high"):
+            bus = args.pop(0)
+        else:
+            sys.exit("perf-tablet.py launch: unknown option %s (--runs N, --warmup, --bus as-found|high)" % o)
+    return runs, warmup, bus
+
+
+def cmd_launch(args):
+    app = args.pop(0)
+    runs, warmup, bus_mode = launch_opts(args)
     cmd, page, appid, style = app_spec(app)
     os.makedirs(SCRATCH_HOME, exist_ok=True)
     shutil.chown(SCRATCH_HOME, U, U)
     ws0 = focused_workspace()
+    out(test="launch-conditions", app=app, **conditions(bus_mode))
     ev = WindowEvents()
     time.sleep(0.5)
     try:
-        for run in range(0 if warmup else 1, runs + 1):
-            if cmd:
-                swaymsg("workspace 9")
-            wait_quiet(3.0, 40)
-            wait_clock_window()
-            wait_quiet(2.5, 30)
-            n0 = lcdif()
-            k0 = len(ev.events)
-            t0 = mono()
-            swaymsg("exec", cmd if cmd else "omarkable-grid " + page)
-            first = last = t_win = None
-            changes = []
-            pid = None
-            prev = n0
-            limit = 31.0 if app == "brave" else 40.0
-            quiet_ok = False
-            while mono() - t0 < limit:
-                n = lcdif()
-                t = mono()
-                if n != prev:
-                    prev = n
-                    last = t
-                    changes.append(t)
-                    if first is None:
-                        first = t
-                if t_win is None:
-                    for (te, change, aid, p) in ev.events[k0:]:
-                        if change == "new" and (appid is None or (aid and appid in aid.lower())):
-                            t_win, pid = te, p
-                            break
-                if first is not None and t - last >= 3.0 and (cmd is None or t_win is not None):
-                    quiet_ok = True
-                    break
-                time.sleep(0.005)
-            # a toplevel's first frame is the first panel frame after sway mapped its window (anything the
-            # panel drew before that, such as a bar item, is not the app)
-            ff = first
-            if cmd and t_win is not None:
-                after = [t for t in changes if t >= t_win - 0.02]
-                ff = after[0] if after else None
-            res = {"test": "launch", "app": app, "run": run, "warmup": run == 0,
-                   "window_s": t_win and round(t_win - t0, 3), "first_frame_s": ff and round(ff - t0, 3),
-                   "first_any_frame_s": first and round(first - t0, 3),
-                   "settled_s": round(last - t0, 3) if (last and quiet_ok) else None, "lcdif_frames": prev - n0}
-            if app == "brave":
-                while mono() - t0 < 30:
-                    time.sleep(0.2)
-                m = meminfo()
-                res.update(mem_available_mb=round(m["MemAvailable"] / 1024), mem_free_mb=round(m["MemFree"] / 1024),
-                           brave_rss_mb=round(rss_kb(children_of(pid)) / 1024) if pid else None,
-                           brave_pss_mb=round(pss_kb(children_of(pid)) / 1024) if pid else None)
-            out(**res)
-            close_app(style, page, pid)
-            time.sleep(2)
+        with bus_forced(bus_mode):
+            launch_runs(app, runs, warmup, cmd, page, appid, style, ev)
     finally:
         ev.stop()
         if ws0:
             swaymsg("workspace " + ws0)
+
+
+def launch_runs(app, runs, warmup, cmd, page, appid, style, ev):
+    for run in range(0 if warmup else 1, runs + 1):
+        if cmd:
+            swaymsg("workspace 9")
+        wait_quiet(3.0, 40)
+        wait_clock_window()
+        wait_quiet(2.5, 30)
+        n0 = lcdif()
+        k0 = len(ev.events)
+        b0 = bus_now()
+        t0 = mono()
+        swaymsg("exec", cmd if cmd else "omarkable-grid " + page)
+        first = last = t_win = None
+        b_first = None
+        changes = []
+        pid = None
+        prev = n0
+        limit = 31.0 if app == "brave" else 40.0
+        quiet_ok = False
+        while mono() - t0 < limit:
+            n = lcdif()
+            t = mono()
+            if n != prev:
+                prev = n
+                last = t
+                changes.append(t)
+                if first is None:
+                    first = t
+                    b_first = bus_now()
+            if t_win is None:
+                for (te, change, aid, p) in ev.events[k0:]:
+                    if change == "new" and (appid is None or (aid and appid in aid.lower())):
+                        t_win, pid = te, p
+                        break
+            if first is not None and t - last >= 3.0 and (cmd is None or t_win is not None):
+                quiet_ok = True
+                break
+            time.sleep(0.005)
+        # a toplevel's first frame is the first panel frame after sway mapped its window (anything the
+        # panel drew before that, such as a bar item, is not the app)
+        ff = first
+        if cmd and t_win is not None:
+            after = [t for t in changes if t >= t_win - 0.02]
+            ff = after[0] if after else None
+        res = {"test": "launch", "app": app, "run": run, "warmup": run == 0,
+               "window_s": t_win and round(t_win - t0, 3), "first_frame_s": ff and round(ff - t0, 3),
+               "first_any_frame_s": first and round(first - t0, 3),
+               "settled_s": round(last - t0, 3) if (last and quiet_ok) else None, "lcdif_frames": prev - n0}
+        if b_first is not None:  # the memory bus from the start to the first frame (Low = 100 MT/s)
+            d = bus_delta(b0, b_first)
+            res.update(bus_to_first=d, bus_low_share_to_first=low_share(d))
+        if app == "brave":
+            while mono() - t0 < 30:
+                time.sleep(0.2)
+            m = meminfo()
+            res.update(mem_available_mb=round(m["MemAvailable"] / 1024), mem_free_mb=round(m["MemFree"] / 1024),
+                       brave_rss_mb=round(rss_kb(children_of(pid)) / 1024) if pid else None,
+                       brave_pss_mb=round(pss_kb(children_of(pid)) / 1024) if pid else None)
+        out(**res)
+        close_app(style, page, pid)
+        time.sleep(2)
 
 
 # ---------------------------------------------------------------- memory, CPU

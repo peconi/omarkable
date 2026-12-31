@@ -1,0 +1,234 @@
+{
+ "@context": "https://readium.org/webpub-manifest/context.jsonld",
+ "metadata": {
+  "title": "Results for query '2453'",
+  "numberOfItems": 2453,
+  "itemsPerPage": 25,
+  "currentPage": 1
+ },
+ "links": [
+  {
+   "href": "https://archive.org/services/opds/catalog{?query}&type=search",
+   "type": "application/opds+json",
+   "rel": "search",
+   "templated": true
+  },
+  {
+   "href": "https://archive.org/services/loans/loan/?action=user_bookshelf&opds=1",
+   "type": "application/opds+json",
+   "rel": "http://opds-spec.org/shelf"
+  },
+  {
+   "href": "https://archive.org/services/loans/loan/?action=user_profile&opds=1",
+   "type": "application/opds-profile+json",
+   "rel": "profile"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=search&query=walden",
+   "type": "application/opds+json",
+   "rel": "self"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=search&query=walden&page=1",
+   "type": "application/opds+json",
+   "rel": "first"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=search&query=walden&page=1",
+   "type": "application/opds+json",
+   "rel": "previous"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=search&query=walden&page=2",
+   "type": "application/opds+json",
+   "rel": "next"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=search&query=walden&page=98",
+   "type": "application/opds+json",
+   "rel": "last"
+  }
+ ],
+ "publications": [
+  {
+   "metadata": {
+    "title": "Only one toy allowed : a story for the Abandoned Children's Toys Project",
+    "identifier": "https://archive.org/details/onlyonetoyallowe0000otte",
+    "type": "http://schema.org/Book",
+    "published": "2022-02-17T05:21:02+00:00",
+    "language": [
+     "en"
+    ],
+    "description": "1 volume (unpaged) : 22 cm<br><br>A teddy bear is abandoned when the little girl who owns him becomes homeless and can bring only one toy with her to the shelter. This book also includes a fund-raising idea called the Abandoned Children's Toys Project, a simple idea for schools and churches to help the homeless in their community",
+    "author": [
+     {
+      "name": "Ottenbreit, Sharon"
+     }
+    ],
+    "numberOfPages": 38
+   },
+   "links": [
+    {
+     "href": "https://archive.org/details/onlyonetoyallowe0000otte&view=theater",
+     "type": "text/html",
+     "rel": "http://opds-spec.org/acquisition/sample"
+    },
+    {
+     "href": "https://archive.org/services/loans/loan/?action=webpub&opds=1&identifier=onlyonetoyallowe0000otte",
+     "type": "application/opds-publication+json",
+     "rel": "self",
+     "title": "Internet Archive"
+    },
+    {
+     "href": "",
+     "type": "application/opds-publication+json",
+     "rel": "http://opds-spec.org/acquisition/borrow",
+     "title": "Internet Archive",
+     "properties": {
+      "availability": {
+       "state": "unavailable"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "https://archive.org/download/onlyonetoyallowe0000otte/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "rel": "cover",
+     "height": 1400,
+     "width": 800
+    },
+    {
+     "href": "https://archive.org/download/onlyonetoyallowe0000otte/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "height": 700,
+     "width": 400
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "A girl called Hank",
+    "identifier": "https://archive.org/details/girlcalledhank0000amel",
+    "type": "http://schema.org/Book",
+    "published": "2023-12-15T01:08:07+00:00",
+    "language": [
+     "en"
+    ],
+    "author": [
+     {
+      "name": "Amelia Elizabeth Walden"
+     }
+    ],
+    "numberOfPages": 268
+   },
+   "links": [
+    {
+     "href": "https://archive.org/details/girlcalledhank0000amel&view=theater",
+     "type": "text/html",
+     "rel": "http://opds-spec.org/acquisition/sample"
+    },
+    {
+     "href": "https://archive.org/services/loans/loan/?action=webpub&opds=1&identifier=girlcalledhank0000amel",
+     "type": "application/opds-publication+json",
+     "rel": "self",
+     "title": "Internet Archive"
+    },
+    {
+     "href": "https://archive.org/services/loans/loan/?action=webpub&opds=1&identifier=girlcalledhank0000amel",
+     "type": "application/opds-publication+json",
+     "rel": "http://opds-spec.org/acquisition/borrow",
+     "title": "Internet Archive",
+     "properties": {
+      "indirectAcquisition": [
+       {
+        "type": "application/vnd.readium.lcp.license.v1.0+json",
+        "child": [
+         {
+          "type": "application/pdf+lcp"
+         }
+        ]
+       }
+      ]
+     },
+     "availability": {
+      "state": "available"
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "https://archive.org/download/girlcalledhank0000amel/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "rel": "cover",
+     "height": 1400,
+     "width": 800
+    },
+    {
+     "href": "https://archive.org/download/girlcalledhank0000amel/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "height": 700,
+     "width": 400
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Privilege and profit : a business family in eighteenth-century France",
+    "identifier": "https://archive.org/details/privilegeprofitb0000bamf",
+    "type": "http://schema.org/Book",
+    "published": "2020-01-06T23:18:52+00:00",
+    "language": [
+     "en"
+    ],
+    "description": "xxv, 347 pages : 24 cm<br><br>Includes bibliographical references (pages 305-323) and index<br><br>Introduction : State and family -- I.A family in the timber business -- 1. A family of entrpreneurs : Jacques Masson, the Babauds, Marie Boesnier, and Duportal of Saumur -- 2. The development of the family timber business, 1728-1738 -- 3. Deaths and survivors : Marie Boesnier, Pierre Babaud de la Chaussade, and the ongoing business -- II. The new family business : forged anchors, irons, and steel -- 4. The formation of the family forges royales -- 5. Procurement and production, transport and payments -- 6. An industrial-Seigneurial labor force -- 7. Chaussade : agrarian and industrial lord -- III. Market problems, return to timber, and retirement -- 8. Markets for anchors, irons, and steel -- 9. The business in the decade of the American War -- 10. Chaussade in retirement : real estate and revolution -- Epilogue : comparisons and reflections",
+    "author": [
+     {
+      "name": "Bamford, Paul W. (Paul Walden), 1921-"
+     }
+    ],
+    "numberOfPages": 386
+   },
+   "links": [
+    {
+     "href": "https://archive.org/details/privilegeprofitb0000bamf&view=theater",
+     "type": "text/html",
+     "rel": "http://opds-spec.org/acquisition/sample"
+    },
+    {
+     "href": "https://archive.org/services/loans/loan/?action=webpub&opds=1&identifier=privilegeprofitb0000bamf",
+     "type": "application/opds-publication+json",
+     "rel": "self",
+     "title": "Internet Archive"
+    },
+    {
+     "href": "",
+     "type": "application/opds-publication+json",
+     "rel": "http://opds-spec.org/acquisition/borrow",
+     "title": "Internet Archive",
+     "properties": {
+      "availability": {
+       "state": "unavailable"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "https://archive.org/download/privilegeprofitb0000bamf/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "rel": "cover",
+     "height": 1400,
+     "width": 800
+    },
+    {
+     "href": "https://archive.org/download/privilegeprofitb0000bamf/__ia_thumb.jpg",
+     "type": "image/jpeg",
+     "height": 700,
+     "width": 400
+    }
+   ]
+  }
+ ]
+}

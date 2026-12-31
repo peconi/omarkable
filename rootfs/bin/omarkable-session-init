@@ -24,17 +24,19 @@ log() { printf '%s session-init: %s\n' "$(date '+%F %T')" "$*" >> "$STATE/logs/u
   done
 ) &
 
+# Background work (books, dictionaries, the library sync's timer) runs at nice 19 with idle IO, behind
+# the ink and typing path (sway, the focused app, the panel bridge; docs/pen.md, Priorities).
 # KOReader's starter library: a book in the system's seed (/usr/local/share/omarkable/books, filled by
 # apps/pen/install.sh and carried by the base image) that is not in ~/Documents/Books and was never
 # delivered there is copied in. No network; a book the user deleted stays deleted (apps/pen/books.sh).
 BOOKS_SH=${OMK_BOOKS_SH:-/usr/local/share/omarkable/pen/books.sh}
-[ -f "$BOOKS_SH" ] && { nice -n 10 bash "$BOOKS_SH" --deliver >> "$STATE/logs/user/books.log" 2>&1 & }
+[ -f "$BOOKS_SH" ] && { nice -n 19 ionice -c 3 bash "$BOOKS_SH" --deliver >> "$STATE/logs/user/books.log" 2>&1 & }
 
 # KOReader's English dictionaries: one missing from ~/.config/koreader/data/dict that the user never
 # deleted is downloaded (pinned by SHA-256; apps/pen/dicts.sh), so a tablet installed from the base
 # image gets them at its first start online. Nothing missing: no network request.
 DICTS_SH=${OMK_DICTS_SH:-/usr/local/share/omarkable/pen/dicts.sh}
-[ -f "$DICTS_SH" ] && { nice -n 10 bash "$DICTS_SH" --session >> "$STATE/logs/user/dicts.log" 2>&1 & }
+[ -f "$DICTS_SH" ] && { nice -n 19 ionice -c 3 bash "$DICTS_SH" --session >> "$STATE/logs/user/dicts.log" 2>&1 & }
 
 # The resident grid builds every tile when it starts (Python, GTK, the icons): seconds of CPU. In full
 # mode it waits until the panel shows the desktop (/run/omarkable/panel-ready, written by the session)

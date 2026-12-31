@@ -67,7 +67,7 @@ while the screen is taken lifted for the daemon alone, so at the release the dae
 libinput too (a release frame written into the node), or the apps would lose taps afterwards.
 
 Settings in state/session.conf: OMK_GESTURES=off turns the gestures off, OMK_OSK_AUTO=off keeps
-the keyboard from showing by itself. Log: state/logs/user/gestures.log. docs/pen.md "Gestures".
+the keyboard from showing by itself, OMK_OSK_OVERLAY_APPS lists the apps it lies over (osk-overlay). Log: state/logs/user/gestures.log. docs/pen.md "Gestures".
 """
 import errno
 import fcntl
@@ -123,6 +123,10 @@ CHORD = os.path.join(RUN, "omarkable-super.chord")
 # when the menu was last opened (wall-clock ms, its openers) and its search line's cursor rectangle
 # ("X,Y,W,H" in logical pixels, the bar's OmarkableMenu.qml).
 OSK_STATE = os.path.join(RUN, "omarkable-osk.state")
+# The keyboard programs omarkable-osk runs (its OMK_OSK_BIN, else wvkbd-omarkable with osk-layout on,
+# else wvkbd-mobintl): whichever runs counts as the keyboard.
+OSK_PROGRAMS = tuple(dict.fromkeys([p for p in (os.environ.get("OMK_OSK_BIN"), "wvkbd-mobintl",
+                                                "wvkbd-omarkable") if p]))
 OSK_FIELD = os.path.join(RUN, "omarkable-osk.field")
 MENU_MARK = os.path.join(RUN, "omarkable-menu.opened")
 MENU_LINE = os.path.join(RUN, "omarkable-menu.field")
@@ -165,6 +169,11 @@ def display_scale():
 # `rotate` degrees onto the panel. The same matrices as omarkable-session-conf's calibration.
 MATRIX = {0: (1, 0, 0, 0, 1, 0), 90: (0, 1, 0, -1, 0, 1), 180: (-1, 0, 1, 0, -1, 1), 270: (0, -1, 1, 1, 0, 0)}
 PEN_APPS = ("xournalpp", "koreader")
+# Apps the on-screen keyboard lies over instead of shrinking their window (developer switch osk-overlay,
+# which omarkable-osk checks): a page that reflows or jumps whenever the keyboard comes is worse than
+# a keyboard over its lower part. App ids as for PEN_APPS (lowercase, a part of the id); session.conf's
+# OMK_OSK_OVERLAY_APPS (separated by spaces or commas) replaces the list.
+OSK_OVERLAY_APPS = ("koreader", "xournalpp", "omaview")
 OWN_LONGPRESS = PEN_APPS + ("brave", "chromium", "chrome")
 # Files (Folio) joins OWN_LONGPRESS only while the installed Folio opens its own menu on a finger
 # hold: omacom/folio#660, in omarkable's temporary rebuild or in upstream's build once it carries the
@@ -522,6 +531,19 @@ class Osk:
             self.shown = False
             return "hide"
         return None
+
+
+def overlay_app(app, apps):
+    """Whether the keyboard should lie over the window of app (one of apps is a part of its id)."""
+    app = (app or "").lower()
+    return bool(app) and any(a and a in app for a in apps)
+
+
+def overlay_apps(conf):
+    v = conf.get("OMK_OSK_OVERLAY_APPS")
+    if v is None:
+        return OSK_OVERLAY_APPS
+    return tuple(a for a in v.lower().replace(",", " ").split() if a)
 
 
 def field_kind(active, layer, menu):
@@ -919,6 +941,7 @@ class Daemon:
         self.rotate = panel_rotate()
         self.rec = Recognizer(output_mm(self.rotate))
         self.osk = Osk(auto=conf.get("OMK_OSK_AUTO", "on") != "off")
+        self.osk_overlay = overlay_apps(conf)
         self.last_action = 0.0
         self.touch, self.trange = open_device(TOUCH_NAME, (ABS_MT_X, ABS_MT_Y), write=True) if self.gestures else (None, None)
         self.pen, self.prange = open_device(PEN_NAME, (ABS_X, ABS_Y)) if self.gestures else (None, None)
@@ -1045,7 +1068,7 @@ class Daemon:
             return
         log("on-screen keyboard: %s" % what)
         if not self.dry:
-            subprocess.Popen(["omarkable-osk", what], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            subprocess.Popen(["omarkable-osk"] + what.split(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
 
     def text_field(self, active):
@@ -1059,7 +1082,11 @@ class Daemon:
             except OSError:
                 self.menu_mark = None
         was_menu = self.osk.menu
-        self.osk_do(self.osk.text_field(active, self.keyboard_present(), locked=self.pin_lock_up(), menu=menu))
+        what = self.osk.text_field(active, self.keyboard_present(), locked=self.pin_lock_up(), menu=menu)
+        apps = getattr(self, "osk_overlay", ())
+        if what == "show" and not layer and apps and overlay_app(self.sway_state()[0], apps):
+            what = "show --overlay"   # a window's field in a reader or note app: over the page
+        self.osk_do(what)
         if was_menu and not self.osk.menu:
             try:  # the menu's field let go: its mark is used up (Settings opened from it is a field again),
                 with open(MENU_MARK) as f:  # unless the menu was opened again meanwhile
@@ -1092,13 +1119,15 @@ class Daemon:
             return False
 
     def osk_hidden(self):
-        """Whether the keyboard is away: omarkable-osk's state says so, or wvkbd is not running."""
+        """Whether the keyboard is away: omarkable-osk's state says so, or no keyboard program of its runs
+        (wvkbd-mobintl, or omarkable's own layout wvkbd-omarkable with the osk-layout switch on)."""
         try:
             with open(OSK_STATE) as f:
                 if f.read().strip() != "shown":
                     return True
-            return subprocess.run(["pgrep", "-x", "wvkbd-mobintl"], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, timeout=2).returncode != 0
+            return not any(subprocess.run(["pgrep", "-x", kb], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, timeout=2).returncode == 0
+                           for kb in OSK_PROGRAMS)
         except (OSError, subprocess.SubprocessError):
             return True
 

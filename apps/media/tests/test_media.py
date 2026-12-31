@@ -208,7 +208,7 @@ class Session(unittest.TestCase):
             self.assertIn('o.window("omaview", { float = true })', f.read())
 
     def test_grid_tile_and_glyphs(self):
-        grid = read("rootfs/bin/omarkable-grid")
+        grid = read("rootfs/lib/omarkable_grid.py")
         self.assertIn('("music", ["cliamp.desktop"], "Music", "music", None)', grid)
         for word, glyph in (("omaview", "image"), ("cliamp", "music")):
             self.assertIn('("%s", "%s")' % (word, glyph), grid)

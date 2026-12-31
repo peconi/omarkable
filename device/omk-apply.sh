@@ -106,7 +106,7 @@ need_for() { # MODE CHANGED-FILE
   elif [ "$1" = light ] && grep -Eq '^share/stock/omarkable-panel$' "$2"; then echo session
   elif grep -Eq '^share/(config/(sway|firstrun)/|libexec/|branding/|bin/omarkable-(keyboard|brand|session-init|firstrun|lock|osk))' "$2"; then echo reload
   elif grep -Eq '^share/(config/(omarchy|waybar)/|shims/|fonts/|bin/omarkable-(bar|shell-profile|status|weather))' "$2"; then echo shell
-  elif grep -Eq '^share/bin/omarkable-grid' "$2"; then echo grid
+  elif grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$2"; then echo grid
   elif grep -Eq '^share/bin/omarkable-(gestures|display)$' "$2"; then echo helpers
   else echo none; fi
 }
@@ -127,6 +127,22 @@ U=omk
 UID_OMK=1000
 log() { printf 'omk-apply: %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
+# Full mode: a text-console getty (getty@ttyN, autovt@ttyN) still running from before its mask is stopped,
+# so no keyboard input reaches login (docs/full-mode.md, "Keyboards and the text consoles"). systemd's
+# TTYReset hands a stopped getty's VT back in text mode with the keyboard on, so vt-guard locks it again
+# (also when no getty ran: the VT is locked from this update on, without a session restart). The serial
+# getty (a serial cable, no tablet keyboard) stays.
+VT_GUARD=${VT_GUARD:-/usr/lib/omarkable/full/vt-guard}
+stop_vt_gettys() {
+  local vt
+  vt=$(systemctl list-units --plain --no-legend --state=active 'getty@*' 'autovt@*' 2>/dev/null |
+    awk '$1 ~ /^(getty|autovt)@tty[0-9]+\.service$/ { printf "%s ", $1 }')
+  if [ -n "$vt" ]; then
+    # shellcheck disable=SC2086
+    systemctl stop ${vt% } && log "stopped ${vt% } (text-console gettys)" || log "warning: could not stop ${vt% }"
+  fi
+  if [ -x "$VT_GUARD" ]; then "$VT_GUARD" lock >/dev/null 2>&1 || log "warning: vt-guard lock failed"; fi
+}
 
 # --- 3 without --apps: the installers of the apps whose files changed ---
 changed_apps() { # CHANGED-FILE: the app names, once each, in name order (a change under tests/ alone: none)
@@ -266,9 +282,18 @@ do_restart() { # $RESTART, $MODE, $CHANGED
   case $RESTART in
     session)
       if [ "$MODE" = full ]; then
+        # KOReader comes back on the book it had open, not its library (omarkable-reopen).
+        local plan old new i=0
+        plan=$(mktemp /run/omarkable-reopen.XXXXXX) && old=$(swaysock) &&
+          as_session "$S/bin/omarkable-reopen" save > "$plan" 2>/dev/null || true
         systemctl reset-failed omarkable-session.service 2>/dev/null || true
         systemctl restart omarkable-session.service
         echo "done: session restarted"
+        if [ -s "${plan:-}" ] && grep -q '"workspace"' "$plan"; then
+          while new=$(swaysock); { [ -z "$new" ] || [ "$new" = "$old" ]; } && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+          as_session "$S/bin/omarkable-reopen" restore < "$plan" | sed 's/^/done: /' || true
+        fi
+        [ -n "${plan:-}" ] && rm -f "$plan"
       else
         echo "done: none (light mode: the host restarts the session from the stock side)"
       fi ;;
@@ -280,11 +305,11 @@ do_restart() { # $RESTART, $MODE, $CHANGED
       if grep -Eq '^share/(config/(omarchy|waybar)/|shims/|bin/omarkable-(bar|shell-profile|status|weather))' "$CHANGED"; then
         as_session swaymsg exec 'omarkable-bar restart' >/dev/null && echo "done: bar restarted"
       fi
-      if grep -Eq '^share/bin/omarkable-grid' "$CHANGED"; then
+      if grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$CHANGED"; then
         pkill -u $U -f 'omarkable-grid --daemon' && echo "done: resident grid restarted"
       fi ;;
     shell) as_session swaymsg exec 'omarkable-bar restart' >/dev/null && echo "done: bar restarted" || echo "done: none (no session)"
-      if grep -Eq '^share/bin/omarkable-grid' "$CHANGED"; then
+      if grep -Eq '^share/(bin/omarkable-grid|lib/omarkable_grid\.py)' "$CHANGED"; then
         pkill -u $U -f 'omarkable-grid --daemon' && echo "done: resident grid restarted"
       fi ;;
     grid) pkill -u $U -f 'omarkable-grid --daemon' && echo "done: resident grid restarted" || echo "done: none (no resident grid)" ;;
@@ -327,7 +352,8 @@ if [ -x /usr/lib/omarkable/full/boot-ok ]; then MODE=full; else MODE=light; fi
 # sha256 manifest of the regular files and links under a directory, paths relative to it.
 manifest() { # dir
   [ -d "$1" ] || return 0
-  (cd "$1" && find . \( -type f -o -type l \) -print0 | sort -z | while IFS= read -r -d '' f; do
+  # (Python's compiled bytecode, which setup-chroot.sh writes beside share/lib's modules, is no change)
+  (cd "$1" && find . -name __pycache__ -prune -o \( -type f -o -type l \) -print0 | sort -z | while IFS= read -r -d '' f; do
     if [ -L "$f" ]; then printf 'link:%s  %s\n' "$(readlink "$f")" "${f#./}"; else sha256sum "$f" | sed 's|  \./|  |'; fi
   done)
 }
@@ -420,6 +446,8 @@ fi
         [ "$(readlink "/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || { systemctl mask "$u" >/dev/null 2>&1 && log "masked $u"; }
       done
       for g in $OMK_MASK_GENERATORS; do ln -sfn /dev/null "/etc/systemd/system-generators/$g"; done
+      # A text-console getty started before its mask (getty@tty1) keeps running until it is stopped.
+      stop_vt_gettys
       # User units, from the next start or reload of the user manager.
       for u in $OMK_USER_MASK_IN_FULL; do
         [ "$(readlink "/etc/systemd/user/$u" 2>/dev/null)" = /dev/null ] || { mkdir -p /etc/systemd/user && ln -sfn /dev/null "/etc/systemd/user/$u" && log "masked $u (user units)"; }
@@ -432,6 +460,22 @@ fi
       for u in $OMK_ENABLE_IN_FULL; do
         systemctl is-enabled -q "$u" 2>/dev/null || { systemctl enable "$u" >/dev/null 2>&1 && log "enabled $u"; }
       done
+      # The Marker's charger daemon (omarkable-marker, a long-running root service): started when it is not
+      # running (newly enabled), restarted when its code or unit changed, so it never runs the old rule.
+      if systemctl is-enabled -q omarkable-marker.service 2>/dev/null; then
+        if ! systemctl is-active -q omarkable-marker.service ||
+          grep -Eq '^(share/bin/omarkable-settings-root|full/overlay/etc/systemd/system/omarkable-marker\.service(\.d/.*)?)$' "$CHANGED"; then
+          systemctl restart omarkable-marker.service && log "restarted omarkable-marker.service" || log "warning: could not start omarkable-marker.service"
+        fi
+      fi
+      # Slumber's guard (omarkable-slumber, root): started when it is not running, restarted when its code, the
+      # Wake-on-WLAN helper it runs or its unit changed (it does nothing while OMK_FEAT_SLUMBER is off).
+      if systemctl is-enabled -q omarkable-slumber.service 2>/dev/null; then
+        if ! systemctl is-active -q omarkable-slumber.service ||
+          grep -Eq '^(share/bin/omarkable-(slumber|wakenet)|full/overlay/etc/systemd/system/omarkable-slumber\.service(\.d/.*)?)$' "$CHANGED"; then
+          systemctl restart omarkable-slumber.service && log "restarted omarkable-slumber.service" || log "warning: could not start omarkable-slumber.service"
+        fi
+      fi
       # A newly enabled oneshot (the front light) runs now rather than at the next start.
       for u in $OMK_ENABLE_IN_FULL; do
         case $u in *.service) ;; *) continue ;; esac

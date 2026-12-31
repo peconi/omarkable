@@ -49,7 +49,8 @@ dry() { [ "$DRY" = 1 ]; }
 for f in bin/omarkable-pen config/xournalpp/settings.xml config/xournalpp/toolbar.ini \
          config/xournalpp/omarkable.gpl config/koreader/settings.reader.lua config/libinput-pen.quirks \
          config/koreader/omarkable-defaults.lua config/koreader/patches/2-omarkable-standardebooks.lua \
-         config/koreader/patches/2-omarkable-opds-search.lua \
+         config/koreader/patches/2-omarkable-opds-search.lua config/koreader/patches/2-omarkable-opds-catalogs.lua \
+         config/koreader/patches/2-omarkable-searchall.lua \
          applications/rocks.koreader.KOReader.desktop applications/com.github.xournalpp.xournalpp.desktop \
          books.sh books.txt dicts.sh dicts.txt; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f"
@@ -154,6 +155,8 @@ put "$HERE/dicts.sh" "$SHARE/dicts.sh" 0644
 put "$HERE/dicts.txt" "$SHARE/dicts.txt" 0644
 put "$HERE/config/koreader/patches/2-omarkable-standardebooks.lua" "$SHARE/koreader/patches/2-omarkable-standardebooks.lua" 0644
 put "$HERE/config/koreader/patches/2-omarkable-opds-search.lua" "$SHARE/koreader/patches/2-omarkable-opds-search.lua" 0644
+put "$HERE/config/koreader/patches/2-omarkable-opds-catalogs.lua" "$SHARE/koreader/patches/2-omarkable-opds-catalogs.lua" 0644
+put "$HERE/config/koreader/patches/2-omarkable-searchall.lua" "$SHARE/koreader/patches/2-omarkable-searchall.lua" 0644
 
 # 4. Desktop entries (same IDs as the upstream ones, so the launcher lists each app once and starts
 #    it through the wrapper).

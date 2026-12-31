@@ -15,6 +15,19 @@ Please keep these credits as a courtesy, not a license requirement.
 Both names and logos are trademarks of their respective owners
 and are excluded from the MIT License.
 
+wvkbd, built on the device (its source is never part of this repository)
+-------------------------------------------------------------------------
+rootfs/setup-chroot.sh downloads wvkbd 0.21.1 (https://github.com/jjsullivan5196/wvkbd,
+the tarball pinned by sha256) and builds the on-screen keyboard on the device.
+wvkbd is licensed under the GNU General Public License, version 3 (GPL-3.0).
+omarkable carries two temporary patches to exactly that version,
+rootfs/wvkbd/patches/0.21.1/0001-longpress.patch and
+0002-overlay-signals.patch. They are modifications of wvkbd and are licensed
+under GPL-3.0, like wvkbd itself; they ship as patch files with omarkable's
+source and are applied at build time. omarkable's layout files
+(rootfs/wvkbd/*.omarkable.h, MIT) are compiled into the GPL-3.0 program
+wvkbd-omarkable, which as a whole is under GPL-3.0.
+
 Dictionaries downloaded at install time (never part of this repository)
 -----------------------------------------------------------------------
 apps/pen/dicts.sh downloads two StarDict dictionaries from the hosts that

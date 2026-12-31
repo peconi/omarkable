@@ -94,7 +94,10 @@ Item {
     if (z !== root.panelZone) root.panelZone = z
   }
 
-  onPanelOpenChanged: scanPanel()
+  // A bar panel builds its card in several frames (the card, then its rows as they load): `batch`
+  // asks the panel bridge to show them as one update (docs/bridge.md, batch).
+  onPanelOpenChanged: { scanPanel(); if (root.panelOpen && !batchOpen.running) batchOpen.running = true }
+  Process { id: batchOpen; command: ["omarkable-refresh", "batch", "400"] }
   Timer { interval: 500; running: root.panelOpen; repeat: true; onTriggered: root.scanPanel() }
 
   // Atomic writes (a temporary file renamed over the zone file). A Process ignores a new command

@@ -1,0 +1,65 @@
+{
+ "metadata": {
+  "title": "Standard Ebooks",
+  "modified": "2026-12-30T04:04:20Z",
+  "subtitle": "The Standard Ebooks catalog."
+ },
+ "links": [
+  {
+   "href": "https://standardebooks.org/feeds/opds",
+   "rel": [
+    "self"
+   ],
+   "type": "application/opds+json"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds",
+   "rel": [
+    "start"
+   ],
+   "type": "application/opds+json"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/all{?query,per-page,page}",
+   "rel": [
+    "search"
+   ],
+   "type": "application/opds+json",
+   "title": "Search Standard Ebooks",
+   "templated": true
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/all",
+   "rel": [
+    "http://opds-spec.org/crawlable"
+   ],
+   "type": "application/opds+json"
+  }
+ ],
+ "navigation": [
+  {
+   "href": "https://standardebooks.org/feeds/opds/new-releases",
+   "rel": [
+    "http://opds-spec.org/sort/new"
+   ],
+   "type": "application/opds+json",
+   "title": "Newest Standard Ebooks"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/subjects",
+   "rel": [
+    "subsection"
+   ],
+   "type": "application/opds+json",
+   "title": "Standard Ebooks by Subject"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/collections",
+   "rel": [
+    "subsection"
+   ],
+   "type": "application/opds+json",
+   "title": "Standard Ebooks by Collection"
+  }
+ ]
+}

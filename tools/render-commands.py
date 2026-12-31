@@ -76,6 +76,8 @@ COMMANDS = (
      "Open a terminal, an editor, a file manager or the browser (Omarchy's app keys)."),
     ("rootfs/bin/omarkable-osk", "omarkable-osk", "everyday", "both",
      "Show, hide or toggle the on-screen keyboard."),
+    ("rootfs/bin/omarkable-key", "omarkable-key", "everyday", "both",
+     "The on-screen keyboard's shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all) as the focused app's chord."),
     ("rootfs/bin/omarkable-screenshot", "omarkable-screenshot", "everyday", "both",
      "A screenshot of the whole screen into ~/Pictures and the clipboard."),
     ("rootfs/bin/omarkable-bar", "omarkable-bar", "everyday", "both",
@@ -167,7 +169,9 @@ EXCLUDED = {
     "rootfs/bin/omarkable-settings-root": "root-only helper of Settings, through its sudo rule",
     "rootfs/bin/omarkable-shell-profile": "internal: omarkable-bar runs it before Omarchy Shell starts",
     "rootfs/bin/omarkable-status": "internal: the status bar's fields",
+    "rootfs/bin/omarkable-reopen": "helper of the dev loop's and the updater's session restart (device/omk-apply.sh): brings KOReader back on the book it had open",
     "rootfs/bin/omarkable-wakenet": "root-only helper of Wake from the network, run by omarkable-settings-root",
+    "rootfs/bin/omarkable-slumber": "root-only service: slumber's guard (omarkable-slumber.service), off by default",
     "rootfs/bin/omarkable-weather": "internal: the status bar's weather line",
     "apps/barpanels/bin/omarchy-battery-status": "stands in for upstream Omarchy's script of the same name (its options are upstream's)",
     "apps/barpanels/bin/omarkable-iwd-netconfig": "run by iwd.service before each start, as root",
@@ -176,7 +180,9 @@ EXCLUDED = {
     "apps/bluetooth/bin/omarkable-bt-pairwindow": "a service: the Bluetooth pairing agent's guard",
     "apps/defaults/bin/1password": "wrapper under the app's own name; the options are 1Password's",
     "apps/defaults/bin/brave": "wrapper under the app's own name; the options are Brave's",
+    "apps/defaults/bin/folio": "wrapper under the app's own name; the options are Folio's",
     "apps/defaults/bin/omawrite": "wrapper under the app's own name; the options are Omawrite's",
+    "apps/defaults/bin/plain": "wrapper under the app's own name; the options are Plain's",
     "apps/defaults/bin/papers": "wrapper under the app's own name; the options are Papers'",
     "apps/defaults/bin/zathura": "wrapper under the app's own name; the options are zathura's",
     "apps/fastfetch/bin/fastfetch": "wrapper under fastfetch's own name; the options are fastfetch's",
@@ -201,7 +207,7 @@ HELP_NAMED = {
 STUBS = (
     "sudo systemctl swaymsg reboot poweroff shutdown halt ssh scp curl wget pkill kill killall pgrep "
     "grim foot pacman mount umount dd rfkill iw ip nmcli iwctl busctl dbus-send gdbus loginctl tmux "
-    "notify-send wl-copy setsid rsync fuzzel wmenu wmenu-run wvkbd-mobintl journalctl udevadm modprobe "
+    "notify-send wl-copy setsid rsync fuzzel wmenu wmenu-run wvkbd-mobintl wvkbd-omarkable wtype journalctl udevadm modprobe "
     "chroot xochitl tailscale tailscaled bluetoothctl rmapi discordo gurk chocolate-doom koreader "
     "xournalpp brave chromium fastfetch omarchy omarchy-shell qs quickshell sleep nohup flock wpctl "
     "pactl upower powerprofilesctl swaybg wvkbd impala bluetui wiremix fzf python3-gi"

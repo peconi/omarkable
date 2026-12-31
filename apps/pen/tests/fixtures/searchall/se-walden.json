@@ -1,0 +1,289 @@
+{
+ "metadata": {
+  "title": "Search Results",
+  "modified": "2026-12-30T16:21:03Z",
+  "subtitle": "Results for “walden”"
+ },
+ "links": [
+  {
+   "href": "https://standardebooks.org/feeds/opds/all?query=walden&page=1&per-page=12",
+   "rel": [
+    "self"
+   ],
+   "type": "application/opds+json"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds",
+   "rel": [
+    "start"
+   ],
+   "type": "application/opds+json"
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/all{?query,per-page,page}",
+   "rel": [
+    "search"
+   ],
+   "type": "application/opds+json",
+   "title": "Search Standard Ebooks",
+   "templated": true
+  },
+  {
+   "href": "https://standardebooks.org/feeds/opds/all",
+   "rel": [
+    "http://opds-spec.org/crawlable"
+   ],
+   "type": "application/opds+json"
+  }
+ ],
+ "publications": [
+  {
+   "metadata": {
+    "@type": "http://schema.org/EBook",
+    "identifier": "https://standardebooks.org/ebooks/ring-lardner/poetry",
+    "title": "Poetry",
+    "author": [
+     {
+      "name": "Ring Lardner",
+      "sortAs": "Lardner, Ring",
+      "links": [
+       {
+        "href": "https://standardebooks.org/ebooks/ring-lardner",
+        "rel": [
+         "alternate"
+        ],
+        "type": "text/html"
+       }
+      ]
+     }
+    ],
+    "language": "en-US",
+    "publisher": "Standard Ebooks",
+    "description": "A collection of poems by Ring Lardner.",
+    "belongsTo": {
+     "subjects": [
+      {
+       "name": "Children--Poetry",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "American poetry",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Poetry",
+       "scheme": "https://standardebooks.org/vocab/subjects"
+      }
+     ]
+    },
+    "published": "2025-11-05T20:36:31Z",
+    "modified": "2026-12-08T05:10:09Z"
+   },
+   "images": [
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/cover.jpg",
+     "rel": [
+      "http://opds-spec.org/image"
+     ],
+     "type": "image/jpeg"
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/cover-thumbnail.jpg",
+     "rel": [
+      "http://opds-spec.org/image/thumbnail"
+     ],
+     "type": "image/jpeg"
+    }
+   ],
+   "links": [
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry",
+     "rel": [
+      "alternate"
+     ],
+     "type": "text/html",
+     "title": "This ebook’s page at Standard Ebooks"
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/ring-lardner_poetry.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/epub+zip",
+     "title": "Recommended compatible epub",
+     "size": 57030038
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/ring-lardner_poetry_advanced.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/epub+zip",
+     "title": "Advanced epub",
+     "size": 13419031
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/ring-lardner_poetry.kepub.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/kepub+zip",
+     "title": "Kobo Kepub epub",
+     "size": 13450398
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/downloads/ring-lardner_poetry.azw3",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/x-mobipocket-ebook",
+     "title": "Amazon Kindle azw3",
+     "size": 17943990
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/ring-lardner/poetry/text/single-page",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/xhtml+xml",
+     "title": "XHTML",
+     "size": 44431431
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "@type": "http://schema.org/EBook",
+    "identifier": "https://standardebooks.org/ebooks/henry-david-thoreau/walden",
+    "title": "Walden",
+    "author": [
+     {
+      "name": "Henry David Thoreau",
+      "sortAs": "Thoreau, Henry David",
+      "links": [
+       {
+        "href": "https://standardebooks.org/ebooks/henry-david-thoreau",
+        "rel": [
+         "alternate"
+        ],
+        "type": "text/html"
+       }
+      ]
+     }
+    ],
+    "language": "en-US",
+    "publisher": "Standard Ebooks",
+    "description": "Thoreau’s report on his social experiment of solitude, simplicity, and self-reliance.",
+    "belongsTo": {
+     "subjects": [
+      {
+       "name": "Authors, American--19th century--Biography",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Thoreau, Henry David, 1817-1862--Homes and haunts--Massachusetts--Walden Woods",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Wilderness areas--Massachusetts--Walden Woods",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Natural history--Massachusetts--Walden Woods",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Solitude",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Walden Woods (Mass.)--Social life and customs",
+       "scheme": "http://purl.org/dc/terms/LCSH"
+      },
+      {
+       "name": "Nonfiction",
+       "scheme": "https://standardebooks.org/vocab/subjects"
+      },
+      {
+       "name": "Philosophy",
+       "scheme": "https://standardebooks.org/vocab/subjects"
+      }
+     ]
+    },
+    "published": "2014-05-25T00:00:00Z",
+    "modified": "2026-12-09T15:26:45Z"
+   },
+   "images": [
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/cover.jpg",
+     "rel": [
+      "http://opds-spec.org/image"
+     ],
+     "type": "image/jpeg"
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/cover-thumbnail.jpg",
+     "rel": [
+      "http://opds-spec.org/image/thumbnail"
+     ],
+     "type": "image/jpeg"
+    }
+   ],
+   "links": [
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden",
+     "rel": [
+      "alternate"
+     ],
+     "type": "text/html",
+     "title": "This ebook’s page at Standard Ebooks"
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/henry-david-thoreau_walden.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/epub+zip",
+     "title": "Recommended compatible epub",
+     "size": 997185
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/henry-david-thoreau_walden_advanced.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/epub+zip",
+     "title": "Advanced epub",
+     "size": 1084461
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/henry-david-thoreau_walden.kepub.epub",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/kepub+zip",
+     "title": "Kobo Kepub epub",
+     "size": 951113
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/downloads/henry-david-thoreau_walden.azw3",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/x-mobipocket-ebook",
+     "title": "Amazon Kindle azw3",
+     "size": 1109431
+    },
+    {
+     "href": "https://standardebooks.org/ebooks/henry-david-thoreau/walden/text/single-page",
+     "rel": [
+      "http://opds-spec.org/acquisition/open-access"
+     ],
+     "type": "application/xhtml+xml",
+     "title": "XHTML",
+     "size": 684829
+    }
+   ]
+  }
+ ]
+}

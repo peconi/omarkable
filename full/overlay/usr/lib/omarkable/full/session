@@ -38,6 +38,9 @@ RUNDIR=/run/user/$OMK_UID
 LINGER_DIR=/var/lib/systemd/linger
 PATH_USER=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin
 SESSION_CONF_GEN=/usr/local/share/omarkable/libexec/omarkable-session-conf
+# Keeps the tablet's keyboards away from the text consoles (docs/full-mode.md, "Keyboards and the text
+# consoles"): keyboard off, graphics mode and switching locked on tty1 and the active VT.
+VT_GUARD=/usr/lib/omarkable/full/vt-guard
 # How long to wait for omarkable-storage: its own limit is 150 s (TimeoutStartSec), then ensure-home
 # gives a temporary home.
 HOME_WAIT=160
@@ -205,6 +208,14 @@ wait_gone() {
   return 0
 }
 
+# Every keyboard also types into the active VT unless its keyboard is off. seatd turns it off (and the VT
+# to graphics) only while sway holds the seat and turns it back on when sway ends, so the VT is locked
+# before seatd starts and again after the teardown; no getty runs on any VT (install-full.sh masks).
+vt_guard() {
+  [ -x "$VT_GUARD" ] || return 0
+  "$VT_GUARD" lock >> "$LOGS/session.log" 2>&1 || log "warning: vt-guard lock failed (exit $?)"
+}
+
 SEATD_PID=; SWAY_PID=; PANEL_PID=
 teardown() {
   trap - EXIT INT TERM HUP
@@ -217,6 +228,8 @@ teardown() {
   wait_gone $PANEL_PID $SWAY_PID $SEATD_PID
   for p in $PANEL_PID $SWAY_PID $SEATD_PID; do kill -KILL "$p" 2>/dev/null; done
   end_desktop_sessions KILL
+  # seatd gave the VT back in text mode with the keyboard on: lock it again.
+  vt_guard
   # The bridge's own wake lock: a bridge killed above, or one that died, cannot drop it, and a lock left
   # here keeps the tablet awake for good (omarkable's auto-sleep never fires again).
   echo omarkable-panel > /sys/power/wake_unlock 2>/dev/null || true
@@ -256,6 +269,8 @@ end_leftover_desktop
 stop_portals
 rm -f "$RUNDIR"/wayland-* "$RUNDIR"/sway-ipc.* /run/seatd.sock
 
+# In the background: it runs beside seatd's start and the wait for the home, never delaying the desktop.
+vt_guard &
 /usr/bin/seatd -g seat -l info >> "$LOGS/seatd.log" 2>&1 &
 SEATD_PID=$!
 i=0; while [ ! -S /run/seatd.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
@@ -400,8 +415,21 @@ power_request() {
 # Watches the desktop until something ends. sway's exit after Settings > Power off also ends the bridge
 # (its compositor is gone, about 1.5 s later), often before this loop sees runuser end: the request counts
 # whichever goes first. Without a request, systemd restarts the desktop.
+# It waits on the bridge, sway and seatd (wait -n -p, bash 5.1+, which /bin/sh is on the tablet), so nothing
+# wakes while all three run: the old loop forked a `sleep 2` every 2 s (Power R6). A trapped signal (TERM at a
+# stop) ends the wait at once, as it ended the background sleep's.
 watch_desktop() {
   while :; do
+    ended='' rc=0
+    # shellcheck disable=SC3045  # bash 5.1+ is /bin/sh here; another shell fails this wait and looks below
+    wait -n -p ended "$PANEL_PID" "$SWAY_PID" "$SEATD_PID" 2>/dev/null || rc=$?
+    case $ended in
+      "$PANEL_PID") power_request; die "panel bridge exited ($rc)" ;;
+      "$SWAY_PID") log "sway exited ($rc)"; power_request; exit 1 ;;
+      "$SEATD_PID") die "seatd exited" ;;
+    esac
+    # No pid named (a shell without wait -n -p, or none of the three is a child any more): look at them
+    # as before and pause between looks, so this never spins.
     if ! kill -0 "$PANEL_PID" 2>/dev/null; then
       rc=0; wait "$PANEL_PID" || rc=$?
       power_request

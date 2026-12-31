@@ -1,0 +1,21 @@
+# omarkable full mode: slumber's guard (rootfs/bin/omarkable-slumber, docs/slumber.md). It does nothing at all
+# until the switch is on (OMK_FEAT_SLUMBER=on in state/session.conf, `omarkable-display feature on slumber`);
+# then it holds its wake lock except on a still reading page, on battery, in Saver or Balanced, with
+# /sys/power/autosleep armed the way the reMarkable OS arms it, and puts everything back when the switch goes off.
+[Unit]
+Description=omarkable: slumber's guard (suspend on a still reading page; off by default)
+After=local-fs.target omarkable-session.service
+ConditionPathExists=/usr/local/share/omarkable/bin/omarkable-slumber
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/share/omarkable/bin/omarkable-slumber daemon
+# Crashed (a stop undoes everything itself): autosleep off and the guard's lock gone, so nothing slumbers
+# without it; both written only when armed and held (the switch off writes nothing).
+ExecStopPost=-/usr/bin/sh -c '[ "$(cat /sys/power/autosleep)" = off ] || echo off > /sys/power/autosleep; grep -qw omarkable-slumber /sys/power/wake_lock && echo omarkable-slumber > /sys/power/wake_unlock; [ -e /run/omarkable/slumber-panel-borrowed ] && echo omarkable-panel > /sys/power/wake_lock && rm -f /run/omarkable/slumber-panel-borrowed; true'
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

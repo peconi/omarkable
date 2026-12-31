@@ -14,8 +14,12 @@
 #include "colorzone.h"
 #include "cursor.h"
 #include "damage.h"
+#include "directink.h"
 #include "goodbye.h"
+#include "panelpower.h"
 #include "refresh.h"
+#include "settle.h"
+#include "feat.h"
 #include "wakelock.h"
 #include "wl.h"
 
@@ -26,8 +30,11 @@
 #include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -36,10 +43,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.5.3"
+#define VERSION "0.6.4"
 
 enum policy { POLICY_AUTO, POLICY_FAST, POLICY_QUALITY };
-enum kind { KIND_FAST, KIND_GRAY, KIND_COLOR, KIND_PEN };
+enum kind { KIND_FAST, KIND_GRAY, KIND_COLOR, KIND_PEN, KIND_INK }; /* INK: color ink (src/feat.h) */
 
 static struct {
     int rotate;
@@ -63,11 +70,28 @@ static struct {
     int pen_stats;          /* log ink latency per stroke group */
     int clean_after;        /* fast updates in one spot before a small change gets its quality pass */
     int touch;              /* 0 = do not watch the touch screen */
+    int nice;               /* the bridge's own nice level (the ink and typing path; 0 = leave it) */
+    int keys;               /* 0 = do not watch keyboards (typing keeps the immediate path) */
 } opt = {90, OMK_MODE_ANIMATION, OMK_MODE_UI, 1000, 4000, 0, 0, 300, 0, 3, 0, NULL, NULL,
-         1, NULL, OMK_MODE_PEN, 1000, 640, 0, 3, 1};
+         1, NULL, OMK_MODE_PEN, 1000, 640, 0, 3, 1, -5, 1};
+
+/* The settle window for one-off changes and our apps' `batch` (src/settle.c). */
+static struct omk_settle st;
+static int settle_auto = 1; /* the refresh policy is auto (the settle window and draw-once apply only then) */
+/* The panel's power chip up on input (src/panelpower.c). */
+static struct omk_pp pp;
+#define G2194_DIR "/sys/bus/i2c/drivers/g2194-regulator"
+/* `trace on`: one ftrace marker per swap and per input that may draw (tools/bench/pen/swap-trace.sh). */
+static int trace_fd = -1;
+static void trace_mark(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Pending quality passes, the ghost map and the ghost load (src/refresh.c). */
 static struct omk_rf rf;
+/* The developer switches (src/feat.h), all off by default: `feature NAME on|off` on the control FIFO. */
+static struct omk_feat ft;
+static int ink_flags = 0x10; /* color-ink-final: the pen path's UpdateFlag bits (0x10 color ink) */
+enum { VIEW_AUTO, VIEW_GHOST, VIEW_FULL, VIEW_CLEAN };
+static int view_method = VIEW_AUTO; /* flash-on-view: auto = the engine's ghostControl when it has one */
 /* The mouse cursor in the captured frames, as the session daemon says (src/cursor.h). */
 static struct omk_cursor cursor;
 static void rf_sync(void) {
@@ -91,7 +115,6 @@ static int color_mode = OMK_MODE_CONTENT;
 /* hold: frames are mirrored into the shadow but nothing is drawn, so a rotation or another
  * whole-screen change reaches the panel as one full refresh at `release` (or after the hold's
  * seconds, default 5). The session also holds the panel while the tablet sleeps. */
-static int hold_active;
 static long long hold_until;
 static int need_full; /* a full refresh at the next chance (rotation, output size change) */
 
@@ -104,7 +127,7 @@ static int clear_at_shutdown;
 static int panel_white;
 static int goodbye_shown;
 
-static struct { unsigned long fast, gray, color, full, pen; } stats;
+static struct { unsigned long fast, gray, color, full, pen, ink; } stats;
 static unsigned long stats_written = ~0UL; /* sum of the counters at the last status write */
 
 static volatile sig_atomic_t stop_flag, full_flag, cycle_flag;
@@ -124,6 +147,38 @@ static long long now_us(void) {
 
 /* Signals are blocked in every thread (the engine's threads inherit the mask) and read
  * from a signalfd in the main loop, so they never land on an engine thread. */
+static void trace_mark(const char *fmt, ...) {
+    if (trace_fd < 0) return;
+    char b[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+        if (write(trace_fd, b, (size_t)n) < 0) { /* best effort */ }
+    }
+}
+
+static void trace_set(int on) {
+    if (!on) {
+        if (trace_fd >= 0) close(trace_fd);
+        trace_fd = -1;
+        return;
+    }
+    if (trace_fd >= 0) return;
+    trace_fd = open("/sys/kernel/tracing/trace_marker", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (trace_fd < 0) trace_fd = open("/sys/kernel/debug/tracing/trace_marker", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (trace_fd < 0) fprintf(stderr, "omarkable-panel: trace: no trace_marker (tracefs not mounted?)\n");
+}
+
+static int hold_active;
+/* An input that may draw soon: the panel's power chip starts now, not at the swap. */
+static void power_early(const char *why) {
+    int r = omk_pp_kick(&pp, now_us(), hold_active);
+    trace_mark("omk input %s kick=%d\n", why, r);
+}
+
 static void read_signals(void) {
     struct signalfd_siginfo si;
     while (sig_fd >= 0 && read(sig_fd, &si, sizeof si) == (ssize_t)sizeof si) {
@@ -204,7 +259,7 @@ static void render(struct omk_rect p, enum kind k) {
             default: u = x; v = y; break;
             }
             uint32_t s = src_pixel(u, v);
-            if (k == KIND_COLOR) { row[x] = 0xFF000000u | (s & 0x00FFFFFFu); continue; }
+            if (k == KIND_COLOR || k == KIND_INK) { row[x] = 0xFF000000u | (s & 0x00FFFFFFu); continue; }
             unsigned r = (s >> 16) & 255, g = (s >> 8) & 255, b = s & 255;
             unsigned l = (r * 77 + g * 150 + b * 29) >> 8;
             if (k == KIND_FAST) {
@@ -221,18 +276,68 @@ static void render(struct omk_rect p, enum kind k) {
     }
 }
 
+/* ---- direct ink (src/directink.c, docs/bridge.md "Direct ink"): a developer switch, off by default ----
+ * While the pen writes inside the ink zone the session declared (Xournal++'s page area while it is focused,
+ * OMK_FEAT_DIRECT_INK), the pen's own reports draw a provisional line into the engine framebuffer, swapped
+ * in the Pen waveform at once; the app's frame replaces it (the shadow image is the truth). Off: none of
+ * this runs (no zone, no pending ink, nothing in push or the loop). */
+static struct omk_di di;
+static struct omk_rect ink_src[OMK_DI_MAX_ZONES]; /* the zones as the session sent them (buffer pixels) */
+static int ink_nsrc;
+static long long ink_lat[4096];                   /* evdev event to the provisional swap, per report */
+static int ink_lat_n;
+static struct { int points; double p50, p90, max; } ink_last;
+
+/* `ink-page RRGGBB` (the session: Xournal++'s backgroundColor): a stroke starts direct ink only on a
+ * page, found in the shadow around the pen (src/directink.c omk_di_page_find), and stays on it. */
+static long ink_bg = -1; /* -1: none (the zones alone) */
+
+static int ink_page(void *ctx, int x, int y, struct omk_rect *page) {
+    (void)ctx;
+    const int W = eng.width, H = eng.height;
+    int u, v;
+    switch (opt.rotate) {
+    case 90: u = y; v = W - 1 - x; break;
+    case 180: u = W - 1 - x; v = H - 1 - y; break;
+    case 270: u = H - 1 - y; v = x; break;
+    default: u = x; v = y; break;
+    }
+    if (!shadow || ink_bg < 0 || u < 0 || v < 0 || u >= src_w || v >= src_h) return 0;
+    for (int i = 0; i < ink_nsrc; i++) {
+        struct omk_rect z = ink_src[i], r;
+        if (z.x < 0) { z.w += z.x; z.x = 0; }
+        if (z.y < 0) { z.h += z.y; z.y = 0; }
+        if (z.x + z.w > src_w) z.w = src_w - z.x;
+        if (z.y + z.h > src_h) z.h = src_h - z.y;
+        if (u < z.x || v < z.y || u >= z.x + z.w || v >= z.y + z.h) continue;
+        if (!omk_di_page_find(shadow, src_w, z, (uint32_t)ink_bg, u, v, &r)) continue; /* another zone may hold it */
+        *page = to_panel(r);
+        return 1;
+    }
+    return 0;
+}
+
+/* Puts pending provisional ink back over a rectangle just drawn from the shadow (an app frame that is
+ * older than the newest ink must not erase it). Nothing pending (always, with the switch off): nothing. */
+static void ink_overlay(struct omk_rect p) {
+    if (di.n_seg) omk_di_overlay(&di, p);
+}
+
 static unsigned long push(struct omk_rect p, enum kind k, int flags) {
     if (p.w <= 0 || p.h <= 0) return 0;
     long long t0 = now_us();
     render(p, k);
+    ink_overlay(p);
     long long t1 = now_us();
-    int mode = k == KIND_FAST ? opt.fast_mode : k == KIND_PEN ? opt.pen_mode : k == KIND_COLOR ? color_mode : opt.quality_mode;
-    int content = k == KIND_COLOR ? OMK_CONTENT_COLOR : OMK_CONTENT_MONO;
+    int mode = k == KIND_FAST ? opt.fast_mode : k == KIND_PEN || k == KIND_INK ? opt.pen_mode : k == KIND_COLOR ? color_mode : opt.quality_mode;
+    int content = k == KIND_COLOR || k == KIND_INK ? OMK_CONTENT_COLOR : OMK_CONTENT_MONO;
     if (k == KIND_COLOR && mode < 3) mode = OMK_MODE_CONTENT; /* modes below 3 drop color */
+    trace_mark("omk swap %d %d %d %d mode=%d flags=%d\n", p.x, p.y, p.w, p.h, mode, flags);
     unsigned long token = omk_engine_swap(&eng, p.x, p.y, p.w, p.h, content, mode, flags);
+    omk_pp_updated(&pp, now_us());
     if (flags & OMK_FLAG_FULL) stats.full++;
     else if (k == KIND_FAST) stats.fast++;
-    else if (k == KIND_PEN) stats.pen++;
+    else if (k == KIND_PEN || k == KIND_INK) stats.pen++;
     else if (k == KIND_GRAY) stats.gray++;
     else stats.color++;
     long long t2 = now_us();
@@ -240,7 +345,7 @@ static unsigned long push(struct omk_rect p, enum kind k, int flags) {
         fprintf(stderr, "omarkable-panel: t=%.2f swap %dx%d+%d+%d kind=%s mode=%d content=%d flags=%d "
                         "token=%lu render=%lldus swap=%lldus\n",
                 (double)(t0 - t_start) / 1e6, p.w, p.h, p.x, p.y,
-                k == KIND_FAST ? "fast" : k == KIND_PEN ? "pen" : k == KIND_GRAY ? "gray" : "color",
+                k == KIND_FAST ? "fast" : k == KIND_PEN ? "pen" : k == KIND_INK ? "ink" : k == KIND_GRAY ? "gray" : "color",
                 mode, content, flags, token, t1 - t0, t2 - t1);
     return token;
 }
@@ -264,7 +369,8 @@ static struct {
     int mono;                  /* event times are CLOCK_MONOTONIC (else read times are used) */
     int flag;                  /* the flag file exists */
     long long next_open;       /* retry time for a missing pen device */
-} pen = {-1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    int rubber;                /* the Marker's eraser end is near (BTN_TOOL_RUBBER): never direct ink */
+} pen = {-1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 #define PEN_RING 1024
 static struct { long long t; int x, y, done; } pen_ring[PEN_RING];
@@ -273,6 +379,91 @@ static int pen_ring_n, pen_ring_head;
 static long long pen_lat[PEN_LAT_MAX];
 static int pen_lat_n, pen_points;
 static struct { int points; double p50, p90, max; int missed; } pen_last; /* last stroke group */
+
+/* ---- direct ink, the bridge's side (see "direct ink" above push) ---- */
+
+/* Panel rectangle to output (source) rectangle: the inverse of to_panel. */
+static struct omk_rect from_panel(struct omk_rect p) {
+    const int W = eng.width, H = eng.height;
+    switch (opt.rotate) {
+    case 90: return (struct omk_rect){p.y, W - (p.x + p.w), p.h, p.w};
+    case 180: return (struct omk_rect){W - (p.x + p.w), H - (p.y + p.h), p.w, p.h};
+    case 270: return (struct omk_rect){H - (p.y + p.h), p.x, p.h, p.w};
+    default: return p;
+    }
+}
+
+/* The truth for direct ink: the shadow image at panel pixel (x, y) as the pen path draws it (render's
+ * KIND_PEN: black below light gray, else white). */
+static uint32_t ink_truth(void *ctx, int x, int y) {
+    (void)ctx;
+    const int W = eng.width, H = eng.height;
+    int u, v;
+    switch (opt.rotate) {
+    case 90: u = y; v = W - 1 - x; break;
+    case 180: u = W - 1 - x; v = H - 1 - y; break;
+    case 270: u = H - 1 - y; v = x; break;
+    default: u = x; v = y; break;
+    }
+    uint32_t s = src_pixel(u, v);
+    unsigned r = (s >> 16) & 255, g = (s >> 8) & 255, b = s & 255, l = (r * 77 + g * 150 + b * 29) >> 8;
+    return l >= 192 ? OMK_DI_WHITE : OMK_DI_BLACK;
+}
+
+/* Rectangles the reconcile redrew from the shadow: swapped in the Pen waveform, and marked for their
+ * quality pass (a gray page under an erased line gets its grays back once the pen rests). */
+static void ink_swap_reconciled(const struct omk_rect *r, int n) {
+    for (int i = 0; i < n; i++) {
+        omk_engine_swap(&eng, r[i].x, r[i].y, r[i].w, r[i].h, OMK_CONTENT_MONO, opt.pen_mode, 0);
+        stats.ink++;
+        omk_rf_touch(&rf, from_panel(r[i]), now_us());
+        if (opt.verbose)
+            fprintf(stderr, "omarkable-panel: ink reconciled %dx%d+%d+%d from the app's frame\n", r[i].w, r[i].h,
+                    r[i].x, r[i].y);
+    }
+}
+
+static void ink_tick(void) {
+    /* A held panel (rotation, sleep, the goodbye page) is drawn by nothing: the release's full refresh
+     * redraws it from the shadow plus the pending ink, which is reconciled after that. */
+    if ((!di.n_seg && !di.tracing) || hold_active) return;
+    struct omk_rect out[32];
+    ink_swap_reconciled(out, omk_di_tick(&di, now_us(), out, 32));
+}
+
+static void ink_flush(void) {
+    struct omk_rect out[32];
+    ink_swap_reconciled(out, omk_di_flush(&di, out, 32));
+}
+
+/* The zones in panel pixels from what the session sent (again after a rotation). */
+static void ink_zones_apply(void) {
+    struct omk_rect z[OMK_DI_MAX_ZONES] = {{0, 0, 0, 0}};
+    int n = 0;
+    for (int i = 0; i < ink_nsrc && eng.width > 0; i++) {
+        struct omk_rect p = to_panel(ink_src[i]);
+        if (p.w > 0 && p.h > 0) z[n++] = p;
+    }
+    omk_di_set_zones(&di, z, n);
+    if (!n && di.n_seg) ink_flush();
+}
+
+/* A pen report at a SYN_REPORT (contact 1) or the first one after the lift (contact 0), t = its evdev
+ * time. With the switch off this returns at once. */
+static void ink_report(int contact, long long t) {
+    if (!di.on && !di.stroke) return;
+    if (hold_active && contact) return; /* a held panel (rotation, sleep) draws nothing */
+    struct omk_rect r;
+    int x = (int)((long long)pen.x * eng.width / (pen.xmax + 1)), y = (int)((long long)pen.y * eng.height / (pen.ymax + 1));
+    if (!omk_di_pen(&di, x, y, contact, pen.rubber, t, &r)) return;
+    omk_engine_swap(&eng, r.x, r.y, r.w, r.h, OMK_CONTENT_MONO, opt.pen_mode, 0);
+    stats.ink++;
+    long long lat = now_us() - t;
+    if (ink_lat_n < (int)(sizeof ink_lat / sizeof ink_lat[0])) ink_lat[ink_lat_n++] = lat;
+    if (opt.verbose)
+        fprintf(stderr, "omarkable-panel: ink %dx%d+%d+%d mode=%d %lldus after the report\n", r.w, r.h, r.x, r.y,
+                opt.pen_mode, lat);
+}
 
 static int pen_open(void) {
     if (!opt.pen || pen.fd >= 0) return 0;
@@ -316,9 +507,10 @@ static int pen_open(void) {
 }
 
 static void pen_close(void) {
+    if (di.stroke) ink_report(0, now_us()); /* the device went: the stroke ends here */
     if (pen.fd >= 0) close(pen.fd);
     pen.fd = -1;
-    pen.contact = pen.prox = 0;
+    pen.contact = pen.prox = pen.rubber = 0;
 }
 
 static int pen_active(long long now) {
@@ -346,6 +538,20 @@ static void pen_flush_stats(void) {
                             "max %.1f ms, %d not swapped (pen mode %d)\n",
                     pen_points, pen_last.p50, pen_last.p90, pen_last.max, missed, opt.pen_mode);
     }
+    /* Direct ink's own figure (the preview): evdev event to its provisional swap. */
+    if (ink_lat_n) {
+        qsort(ink_lat, (size_t)ink_lat_n, sizeof ink_lat[0], cmp_ll);
+        ink_last.points = ink_lat_n;
+        ink_last.p50 = ink_lat[ink_lat_n / 2] / 1000.0;
+        ink_last.p90 = ink_lat[ink_lat_n * 9 / 10] / 1000.0;
+        ink_last.max = ink_lat[ink_lat_n - 1] / 1000.0;
+        if (opt.pen_stats || opt.verbose)
+            fprintf(stderr, "omarkable-panel: pen stroke group: direct ink %d swaps, evdev->ink swap p50 %.2f ms, "
+                            "p90 %.2f ms, max %.2f ms; %lu confirmed, %lu expired, gate %s\n",
+                    ink_lat_n, ink_last.p50, ink_last.p90, ink_last.max, di.confirmed, di.expired,
+                    di.gate ? "open" : "closed");
+    }
+    ink_lat_n = 0;
     pen_points = pen_lat_n = 0;
     pen_ring_n = 0;
 }
@@ -359,10 +565,13 @@ static void pen_read(void) {
             long long t = pen.mono ? (long long)ev[i].input_event_sec * 1000000LL + ev[i].input_event_usec : now_us();
             if (ev[i].type == EV_KEY && ev[i].code == BTN_TOUCH) {
                 if (ev[i].value && !pen.contact && !pen_active(now_us())) pen_flush_stats();
+                if (ev[i].value && !pen.contact) power_early("pen-down");
                 pen.contact = ev[i].value != 0;
                 if (!pen.contact) pen.t_contact = t;
             } else if (ev[i].type == EV_KEY && (ev[i].code == BTN_TOOL_PEN || ev[i].code == BTN_TOOL_RUBBER)) {
+                if (ev[i].value && !pen.prox) power_early("pen-near");
                 pen.prox = ev[i].value != 0;
+                if (ev[i].code == BTN_TOOL_RUBBER) pen.rubber = ev[i].value != 0;
             } else if (ev[i].type == EV_ABS && ev[i].code == ABS_X) {
                 pen.x = ev[i].value;
             } else if (ev[i].type == EV_ABS && ev[i].code == ABS_Y) {
@@ -377,6 +586,9 @@ static void pen_read(void) {
                 pen_ring[k].y = (int)((long long)pen.y * eng.height / (pen.ymax + 1));
                 pen_ring[k].done = 0;
                 pen_points++;
+                ink_report(1, t);
+            } else if (ev[i].type == EV_SYN && ev[i].code == SYN_REPORT && di.stroke) {
+                ink_report(0, t); /* the lift's report */
             }
         }
     }
@@ -428,7 +640,14 @@ static struct {
     int btn;
     long long t_up;
     long long next_open;
-} tch = {-1, 0, {0}, 0, 0, 0};
+    /* A drag (a scroll, a swipe) as opposed to a tap: a contact that moved more than drag_px digitizer
+     * units from where it touched down. Drag frames keep the immediate path (src/settle.h). */
+    int x0[TOUCH_SLOTS], y0[TOUCH_SLOTS]; /* where the contact touched down */
+    int cx[TOUCH_SLOTS], cy[TOUCH_SLOTS]; /* the slot's last position (the kernel sends only changes) */
+    int origin[TOUCH_SLOTS];              /* the contact's start is taken at the end of its first report */
+    int drag_px;
+    int dragged; /* the current (or last) contact dragged */
+} tch = {-1, 0, {0}, 0, 0, 0, {0}, {0}, {0}, {0}, {0}, 40, 0};
 
 static int touch_down(void) {
     if (tch.btn) return 1;
@@ -456,6 +675,8 @@ static void touch_open(void) {
         tch.fd = fd;
         memset(tch.down, 0, sizeof tch.down);
         tch.btn = 0;
+        struct input_absinfo ax;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > 400) tch.drag_px = ax.maximum / 100;
         unsigned char keys[KEY_MAX / 8 + 1];
         memset(keys, 0, sizeof keys);
         if (ioctl(fd, EVIOCGKEY(sizeof keys), keys) >= 0) tch.btn = (keys[BTN_TOUCH / 8] >> (BTN_TOUCH % 8)) & 1;
@@ -476,10 +697,32 @@ static void touch_read(void) {
     int was = touch_down();
     while ((n = read(tch.fd, ev, sizeof ev)) > 0) {
         for (int i = 0; i < (int)(n / (ssize_t)sizeof ev[0]); i++) {
+            int sl = tch.slot >= 0 && tch.slot < TOUCH_SLOTS ? tch.slot : -1;
             if (ev[i].type == EV_ABS && ev[i].code == ABS_MT_SLOT) tch.slot = ev[i].value;
-            else if (ev[i].type == EV_ABS && ev[i].code == ABS_MT_TRACKING_ID && tch.slot >= 0 && tch.slot < TOUCH_SLOTS)
-                tch.down[tch.slot] = ev[i].value >= 0;
-            else if (ev[i].type == EV_KEY && ev[i].code == BTN_TOUCH) tch.btn = ev[i].value != 0;
+            else if (ev[i].type == EV_ABS && ev[i].code == ABS_MT_TRACKING_ID && sl >= 0) {
+                int down = ev[i].value >= 0;
+                if (down && !tch.down[sl]) {
+                    if (!touch_down()) tch.dragged = 0; /* a new contact: a tap until it moves */
+                    tch.origin[sl] = 1;
+                    power_early("finger-down");
+                }
+                tch.down[sl] = down;
+            } else if (ev[i].type == EV_ABS && (ev[i].code == ABS_MT_POSITION_X || ev[i].code == ABS_MT_POSITION_Y) &&
+                       sl >= 0 && tch.down[sl]) {
+                if (ev[i].code == ABS_MT_POSITION_X) tch.cx[sl] = ev[i].value;
+                else tch.cy[sl] = ev[i].value;
+            } else if (ev[i].type == EV_KEY && ev[i].code == BTN_TOUCH) tch.btn = ev[i].value != 0;
+            else if (ev[i].type == EV_SYN && ev[i].code == SYN_REPORT)
+                for (int k = 0; k < TOUCH_SLOTS; k++) {
+                    if (!tch.down[k]) continue;
+                    if (tch.origin[k]) {
+                        tch.x0[k] = tch.cx[k];
+                        tch.y0[k] = tch.cy[k];
+                        tch.origin[k] = 0;
+                    } else if (abs(tch.cx[k] - tch.x0[k]) > tch.drag_px || abs(tch.cy[k] - tch.y0[k]) > tch.drag_px) {
+                        tch.dragged = 1;
+                    }
+                }
         }
     }
     if (was && !touch_down()) tch.t_up = now_us();
@@ -487,6 +730,109 @@ static void touch_read(void) {
         fprintf(stderr, "omarkable-panel: touch device gone\n");
         touch_close();
     }
+}
+
+/* A finger drags (a scroll, a swipe), or lifted from a drag less than TOUCH_HOLD_MS ago. */
+static int touch_drag(long long now) { return tch.dragged && touch_active(now); }
+
+/* ---- keyboards: typing keeps the immediate path, and a key starts the panel's power chip ----
+ * Every evdev device with letter keys (the Type Folio, USB and Bluetooth keyboards), read passively
+ * like the pen (read-only, never grabbed). Only the time of the last key press is kept, never which
+ * key, plus the time of the last page-turning key and of the last typing key (draw-once's page turn by
+ * key, src/feat.h). /dev/input is watched with inotify, so a keyboard attached later is found at once. */
+#define KEYS_MAX 6
+#define KEY_HOLD_MS 400
+static struct {
+    int fd[KEYS_MAX];
+    char node[KEYS_MAX][24];
+    int n;
+    int ino;
+    long long t_key;
+    long long t_nav, t_type; /* the last page-turning key, the last typing key (modifiers: neither) */
+} kb = {{-1, -1, -1, -1, -1, -1}, {{0}}, 0, -1, 0, 0, 0};
+
+static int bit_set(const unsigned char *bits, int b) { return (bits[b / 8] >> (b % 8)) & 1; }
+
+static void keys_scan(void) {
+    if (!opt.keys) return;
+    for (int i = 0; i < 32 && kb.n < KEYS_MAX; i++) {
+        char path[24];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int open_already = 0;
+        for (int k = 0; k < kb.n; k++)
+            if (!strcmp(kb.node[k], path)) open_already = 1;
+        if (open_already) continue;
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char keys[KEY_MAX / 8 + 1];
+        memset(keys, 0, sizeof keys);
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) < 0 || !bit_set(keys, KEY_A) || !bit_set(keys, KEY_SPACE)) {
+            close(fd);
+            continue;
+        }
+        kb.fd[kb.n] = fd;
+        snprintf(kb.node[kb.n], sizeof kb.node[0], "%s", path);
+        kb.n++;
+        char name[128] = {0};
+        if (ioctl(fd, EVIOCGNAME(sizeof name - 1), name) < 0) name[0] = 0;
+        fprintf(stderr, "omarkable-panel: watching %s (%s): typing draws at once\n", path, name);
+    }
+}
+
+static void keys_drop(int k) {
+    close(kb.fd[k]);
+    kb.n--;
+    kb.fd[k] = kb.fd[kb.n];
+    memcpy(kb.node[k], kb.node[kb.n], sizeof kb.node[0]);
+    kb.fd[kb.n] = -1;
+}
+
+static void keys_open(void) {
+    if (!opt.keys) return;
+    if (kb.ino < 0) {
+        kb.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (kb.ino >= 0 && inotify_add_watch(kb.ino, "/dev/input", IN_CREATE | IN_ATTRIB) < 0) {
+            close(kb.ino);
+            kb.ino = -1;
+        }
+    }
+    keys_scan();
+}
+
+static void keys_close(void) {
+    while (kb.n) keys_drop(kb.n - 1);
+    if (kb.ino >= 0) close(kb.ino);
+    kb.ino = -1;
+}
+
+static void keys_inotify(void) {
+    char buf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
+    int seen = 0;
+    while (read(kb.ino, buf, sizeof buf) > 0) seen = 1;
+    if (seen) keys_scan();
+}
+
+static void keys_read(int k) {
+    struct input_event ev[32];
+    ssize_t n;
+    while ((n = read(kb.fd[k], ev, sizeof ev)) > 0)
+        for (int i = 0; i < (int)(n / (ssize_t)sizeof ev[0]); i++)
+            if (ev[i].type == EV_KEY && ev[i].value == 1 && ev[i].code < BTN_MISC) {
+                kb.t_key = now_us();
+                int c = omk_feat_key_class(ev[i].code);
+                if (c == OMK_KEY_NAV) kb.t_nav = kb.t_key;
+                else if (c == OMK_KEY_TYPE) kb.t_type = kb.t_key;
+                power_early("key");
+            }
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) keys_drop(k);
+}
+
+static int key_recent(long long now) { return kb.t_key && now - kb.t_key < (long long)KEY_HOLD_MS * 1000; }
+
+/* Every key within the key hold turned a page (draw-once: src/feat.h), modifiers aside. */
+static int key_nav(long long now) {
+    long long hold = (long long)KEY_HOLD_MS * 1000;
+    return kb.t_nav && now - kb.t_nav < hold && !(kb.t_type && now - kb.t_type < hold);
 }
 
 /* Pen writing or a finger down: no quality pass and no full refresh now. */
@@ -615,8 +961,48 @@ static void full_refresh(void) {
     push(all, KIND_GRAY, OMK_FLAG_FULL);
     if (omk_cz_any(&cz)) color_push((struct omk_rect){0, 0, src_w, src_h});
     omk_rf_reset(&rf);
+    omk_settle_drop(&st); /* drawn with the rest */
     need_full = 0;
     panel_white = shadow && omk_bye_rect_white(shadow, src_w, 0, 0, src_w, src_h);
+}
+
+/* The last pen contact or finger touch (us; 0 = none): did the user cause a view change? */
+static long long last_input(void) {
+    long long t = pen.t_contact;
+    long long f = touch_down() ? now_us() : tch.t_up;
+    if (f > t) t = f;
+    return kb.t_key > t ? kb.t_key : t;
+}
+
+static const char *view_method_name(void) {
+    static const char *const names[] = {"auto", "ghost", "full", "clean"};
+    return names[view_method];
+}
+
+/* flash-on-view's flash (src/feat.h): the engine's own ghost removal (ghostControl BlinkNow) over the
+ * finished view drawn in gray, our full refresh, or a whole-screen gray pass without the flash. */
+static void view_flash(void) {
+    int m = view_method == VIEW_AUTO ? (eng.has_ghost ? VIEW_GHOST : VIEW_FULL) : view_method;
+    if (opt.verbose) fprintf(stderr, "omarkable-panel: view flash (%s)\n", m == VIEW_GHOST ? "ghost" : m == VIEW_CLEAN ? "clean" : "full");
+    if (m == VIEW_GHOST && eng.has_ghost) {
+        struct omk_rect all = {0, 0, eng.width, eng.height};
+        render(all, KIND_GRAY);
+        omk_engine_ghost(&eng, OMK_GHOST_BLINK_NOW);
+        omk_pp_updated(&pp, now_us()); /* an update like any swap: no power kick right after it */
+        stats.full++;
+        if (omk_cz_any(&cz)) color_push((struct omk_rect){0, 0, src_w, src_h});
+        omk_rf_reset(&rf);
+        panel_white = shadow && omk_bye_rect_white(shadow, src_w, 0, 0, src_w, src_h); /* a flash, as full_refresh */
+        omk_settle_drop(&st); /* drawn with the rest */
+    } else if (m == VIEW_CLEAN) {
+        quality_rect((struct omk_rect){0, 0, src_w, src_h}, 0);
+        omk_rf_reset(&rf);
+        omk_settle_drop(&st);
+        /* no flash: a clean white panel stays one only if the pass drew nothing but white */
+        panel_white = panel_white && shadow && omk_bye_rect_white(shadow, src_w, 0, 0, src_w, src_h);
+    } else {
+        full_refresh();
+    }
 }
 
 /* ---- tiny 5x7 font for the test pattern ---- */
@@ -843,6 +1229,45 @@ static int test_pattern(void) {
 }
 
 /* ---- mirror ---- */
+/* A change of a quarter of the screen or more: a page replaced (draw-once's page turn by key). */
+static int page_sized(struct omk_rect r) { return (long long)r.w * r.h * 4 >= (long long)src_w * src_h; }
+
+/* What the settle window held goes to the panel as one fast update (one swap per rectangle; more
+ * than 8 become their bounding box, as in take_frame). */
+static void settle_flush(void) {
+    struct omk_rect r[8];
+    int n = omk_settle_take(&st, r, 8);
+    for (int i = 0; i < n; i++) {
+        struct omk_rect p = to_panel(r[i]);
+        if (p.w <= 0 || p.h <= 0) continue;
+        /* draw-once (src/feat.h): a settled one-off change goes out once in its final pass; with the
+         * switch off (or the same area changing again) the fast pass, as before */
+        long long now = now_us();
+        struct omk_feat_in in = {0, touch_drag(now), key_recent(now), p.w <= opt.pen_max && p.h <= opt.pen_max, 0,
+                                 settle_auto, 0, 0};
+        in.nav = in.key && key_nav(now);
+        in.page = page_sized(r[i]);
+        /* color-ink-final: the app's redraw of the ink just drawn (src/feat.h omk_feat_ink_again) */
+        if (omk_feat_ink_again(&ft, r[i], now)) in.color = needs_color(r[i]);
+        enum omk_feat_push plan = omk_feat_plan(&ft, &in, r[i], now);
+        if (plan == OMK_PUSH_FINAL) {
+            quality_rect(r[i], 0);
+            omk_rf_cover(&rf, r[i]);
+            omk_rf_cleaned(&rf, r[i]);
+            continue;
+        }
+        if (plan == OMK_PUSH_REINK) {
+            push(p, KIND_INK, ink_flags);
+            omk_rf_cover(&rf, r[i]);
+            omk_rf_cleaned(&rf, r[i]);
+            continue;
+        }
+        push(p, KIND_FAST, 0);
+        omk_rf_changed(&rf, r[i], now_us());
+    }
+    if (n) omk_feat_view_frame(&ft, now_us());
+}
+
 static void take_frame(const struct omk_frame *f) {
     int resized = 0;
     if (f->width != src_w || f->height != src_h) {
@@ -893,10 +1318,12 @@ static void take_frame(const struct omk_frame *f) {
     if (resized) need_full = 1;
     if (resized || hold_active) {
         omk_rf_drop_pending(&rf); /* the full refresh at release covers everything */
+        if (resized) omk_settle_drop(&st);
         return;
     }
     pen_read();
     int penning = pen_active(now_us());
+    ft.ink_mono = eng.swap_abi == 4 && opt.pen_mode < OMK_MODE_UI; /* color-ink-final: see push() */
     /* While the pen writes, merge only rectangles that are close to each other: one bounding box
      * over the ink and, say, the bar's clock would be a near full-screen update. */
     if (n > 8 && penning) {
@@ -920,14 +1347,68 @@ static void take_frame(const struct omk_frame *f) {
         rects[0] = b;
         n = 1;
     }
+    /* One-off changes wait for the compositor to be quiet (src/settle.h); ink, typing and drags,
+     * and the fast and quality policies, go at once, after anything held. */
+    if (n) {
+        long long now = now_us();
+        int small = 1;
+        for (int i = 0; i < n; i++) {
+            struct omk_rect p = to_panel(rects[i]);
+            if (p.w > opt.pen_max || p.h > opt.pen_max) small = 0;
+        }
+        struct omk_settle_in in = {settle_auto, pen.fd >= 0 && pen.contact, penning, small, touch_drag(now),
+                                   key_recent(now)};
+        if (omk_settle_route(&st, now, &in) == OMK_SETTLE_HOLD) {
+            omk_settle_add(&st, rects, n, now);
+            omk_feat_view_frame(&ft, now); /* the view is still being drawn */
+            return;
+        }
+    }
+    if (st.n) settle_flush();
+    /* How each rectangle goes out (src/feat.h): with every switch off the pen waveform for small ink
+     * while the pen writes, else fast, each with its cleanup later. One frame time for all of them, so
+     * draw-once never takes a frame's own rectangles for an area changing again. */
+    long long t_frame = now_us();
     for (int i = 0; i < n; i++) {
         struct omk_rect p = to_panel(rects[i]);
         if (p.w <= 0 || p.h <= 0) continue;
-        enum kind k = penning && p.w <= opt.pen_max && p.h <= opt.pen_max ? KIND_PEN : KIND_FAST;
+        int small = p.w <= opt.pen_max && p.h <= opt.pen_max;
+        /* Interactive: the pen writing, a finger dragging, a key just typed, or by its damage (the same
+         * area or the next character changing again within again-ms). */
+        struct omk_feat_in in = {penning, touch_drag(t_frame), key_recent(t_frame), small, 0, settle_auto, 0, 0};
+        in.nav = in.key && key_nav(t_frame);
+        in.page = page_sized(rects[i]);
+        if (ft.on[OMK_FEAT_COLOR_INK_FINAL] && ((penning && small) || omk_feat_ink_again(&ft, rects[i], t_frame)))
+            in.color = needs_color(rects[i]);
+        enum omk_feat_push plan = omk_feat_plan(&ft, &in, rects[i], t_frame);
+        if (plan == OMK_PUSH_FINAL) {
+            /* draw-once: its final gray or color pass now; it covers older pending fast updates */
+            quality_rect(rects[i], 0);
+            omk_rf_cover(&rf, rects[i]);
+            omk_rf_cleaned(&rf, rects[i]);
+            continue;
+        }
+        if (plan == OMK_PUSH_INK) {
+            /* color-ink-final: in color in the pen waveform with the color-ink flag, final at once */
+            push(p, KIND_INK, ink_flags);
+            if (pen.fd >= 0) pen_account(p, now_us());
+            omk_rf_cover(&rf, rects[i]);
+            omk_rf_cleaned(&rf, rects[i]);
+            continue;
+        }
+        if (plan == OMK_PUSH_REINK) {
+            /* the app redrew the color ink just drawn (Xournal++ 1.3 after each lift): the same ink */
+            push(p, KIND_INK, ink_flags);
+            omk_rf_cover(&rf, rects[i]);
+            omk_rf_cleaned(&rf, rects[i]);
+            continue;
+        }
+        enum kind k = plan == OMK_PUSH_PEN ? KIND_PEN : KIND_FAST;
         push(p, k, 0);
         if (pen.fd >= 0) pen_account(p, now_us());
         omk_rf_changed(&rf, rects[i], now_us());
     }
+    if (n) omk_feat_view_frame(&ft, t_frame);
 }
 
 /* ---- control FIFO: $XDG_RUNTIME_DIR/omarkable-panel.ctl ----
@@ -952,8 +1433,21 @@ static void take_frame(const struct omk_frame *f) {
  *                                                     (default 10) or until release, then the desktop
  *   pen on|off | pen-mode N | pen-hold-ms N | pen-max N | pen-stats on|off
  *                                                     the pen fast path at run time
+ *   ink on|off | ink-zone none|X,Y,W,H... | ink-width N | ink-confirm-ms N | ink-smooth N | ink-tool pen|other
+ *   ink-page none|RRGGBB                              the color around the app's pages: direct ink only
+ *                                                     from a page and on it (src/directink.h)
+ *                                                     direct ink (developer switch, off by default):
+ *                                                     provisional pen ink inside the zones (buffer pixels,
+ *                                                     at most 4), replaced by the app's frame
  *   cursor on|off                                     the compositor's cursor in the frames (on only
  *                                                     while a real mouse is connected; src/cursor.h)
+ *   batch [MS] | batch end                            our app builds a page: its frames become one
+ *                                                     update (default 500, at most 2000; src/settle.h)
+ *   settle-ms N | settle-cap-ms N                     the settle window: quiet (50, 0 = off) and cap (200)
+ *   power-early on|off                                the panel's power chip up on pen, finger or key
+ *                                                     (src/panelpower.h; default on)
+ *   trace on|off                                      ftrace markers per swap and input (trace_marker;
+ *                                                     tools/bench/pen/swap-trace.sh)
  *   status                                            rewrite omarkable-panel.status now
  *   dump                                              the panel image as omarkable-panel.ppm
  * The bridge rewrites $XDG_RUNTIME_DIR/omarkable-panel.status after every command. */
@@ -1035,7 +1529,7 @@ static void write_status(enum policy policy) {
     fprintf(f, "overlay=%d\n", cz.n_overlay);
     for (int o = 0; o < cz.n_overlay; o++)
         fprintf(f, "overlay%d=%d,%d,%d,%d\n", o, cz.overlay[o].x, cz.overlay[o].y, cz.overlay[o].w, cz.overlay[o].h);
-    stats_written = stats.fast + stats.gray + stats.color + stats.full + stats.pen;
+    stats_written = stats.fast + stats.gray + stats.color + stats.full + stats.pen + stats.ink;
     fprintf(f, "hold=%d\nupdates_fast=%lu\nupdates_gray=%lu\nupdates_color=%lu\nupdates_full=%lu\n"
                "partial_since_full=%d\nlcdif_frames=%ld\n",
             hold_active, stats.fast, stats.gray, stats.color, stats.full, omk_rf_load(&rf), lcdif_frames());
@@ -1045,9 +1539,29 @@ static void write_status(enum policy policy) {
     fprintf(f, "pen=%s\npen_mode=%d\npen_hold_ms=%d\npen_max=%d\npen_active=%d\nupdates_pen=%lu\n",
             !opt.pen ? "off" : pen.fd >= 0 ? "on" : "absent", opt.pen_mode, opt.pen_hold_ms, opt.pen_max,
             pen_active(now_us()), stats.pen);
+    char fw[128];
+    omk_feat_words(&ft, fw, sizeof fw);
+    fprintf(f, "features=%s\nview_flash=%s\nghost_control=%s\nink_flags=%d\nupdates_final=%lu\n"
+               "updates_color_ink=%lu\nviews=%lu\nviews_ignored=%lu\nviews_dropped=%lu\nview_flashes=%lu\n"
+               "updates_color_again=%lu\nupdates_final_nav=%lu\n",
+            fw, view_method_name(), eng.has_ghost ? "yes" : "no", ink_flags, ft.final_pushes, ft.ink_pushes, ft.views,
+            ft.views_ignored, ft.views_dropped, ft.view_flashes, ft.ink_again, ft.nav_finals);
+    fprintf(f, "settle_ms=%d\nsettle_cap_ms=%d\nsettle_frames=%lu\nsettle_updates=%lu\nbatches=%lu\nbatch=%d\n",
+            st.quiet_ms, st.cap_ms, st.frames, st.updates, st.batches, omk_settle_batching(&st, now_us()));
+    fprintf(f, "power_early=%s\npower_kicks=%lu\npower_errors=%lu\nkeyboards=%d\nnice=%d\n",
+            !pp.path[0] ? "absent" : pp.enabled ? "on" : "off", pp.kicks, pp.errors, kb.n, getpriority(PRIO_PROCESS, 0));
     if (pen_last.points)
         fprintf(f, "pen_last=%d,%.1f,%.1f,%.1f,%d\n", pen_last.points, pen_last.p50, pen_last.p90, pen_last.max,
                 pen_last.missed);
+    fprintf(f, "ink=%s\nink_zones=%d\n", di.on ? "on" : "off", di.n_zones);
+    for (int z = 0; z < di.n_zones; z++)
+        fprintf(f, "ink_zone%d=%d,%d,%d,%d\n", z, di.zones[z].x, di.zones[z].y, di.zones[z].w, di.zones[z].h);
+    fprintf(f, "ink_gate=%s\nink_tool=%s\nink_width=%d\nink_smooth=%d\nink_confirm_ms=%d\nupdates_ink=%lu\n"
+               "ink_segments=%lu\nink_confirmed=%lu\nink_expired=%lu\nink_reconciled=%lu\n",
+            di.gate ? "open" : "closed", di.tool_ok ? "pen" : "other", di.width, di.smooth, di.confirm_ms, stats.ink,
+            di.segments, di.confirmed, di.expired, di.reconciled);
+    if (ink_last.points)
+        fprintf(f, "ink_last=%d,%.2f,%.2f,%.2f\n", ink_last.points, ink_last.p50, ink_last.p90, ink_last.max);
     rt_commit(f, tmp, "omarkable-panel.status");
 }
 
@@ -1261,7 +1775,12 @@ static void control_line(char *line, enum policy *policy) {
     else if (!strcmp(line, "wallpaper")) set_wallpaper(args);
     else if (!strcmp(line, "covers")) set_covers(args);
     else if (!strcmp(line, "rotate") && !parse_int(args, 0, 270, &v) && v % 90 == 0) {
-        if (v != opt.rotate) { opt.rotate = v; need_full = 1; }
+        if (v != opt.rotate) {
+            ink_flush(); /* pending ink was drawn for the old rotation; the full refresh redraws it all */
+            opt.rotate = v;
+            need_full = 1;
+            ink_zones_apply();
+        }
     }
     else if (!strcmp(line, "hold")) begin_hold(*args && !parse_int(args, 1, 3600, &v) ? v : 5);
     else if (!strcmp(line, "release")) end_hold();
@@ -1284,6 +1803,63 @@ static void control_line(char *line, enum policy *policy) {
     else if (!strcmp(line, "pen-max") && !parse_int(args, 0, 4096, &v)) opt.pen_max = v;
     else if (!strcmp(line, "pen-stats") && (!strcmp(args, "on") || !strcmp(args, "off"))) opt.pen_stats = !strcmp(args, "on");
     else if (!strcmp(line, "cursor") && omk_cursor_parse(args) >= 0) omk_cursor_set(&cursor, omk_cursor_parse(args));
+    else if (!strcmp(line, "feature")) {
+        /* the developer switches (src/feat.h): feature NAME on|off */
+        char *val = args;
+        while (*val && *val != ' ' && *val != '\t') val++;
+        if (*val) *val++ = 0;
+        while (*val == ' ' || *val == '\t') val++;
+        if ((strcmp(val, "on") && strcmp(val, "off")) || omk_feat_set(&ft, args, !strcmp(val, "on")) < 0) {
+            fprintf(stderr, "omarkable-panel: unknown feature or value: %.40s %.10s\n", args, val);
+            return;
+        }
+        if (val > args) val[-1] = ' '; /* the log line below shows NAME VALUE */
+    }
+    else if (!strcmp(line, "view")) {
+        /* the session saw a view change (a window opened or closed, a workspace switch) */
+        if (omk_feat_view(&ft, now_us(), last_input()) && opt.verbose)
+            fprintf(stderr, "omarkable-panel: view change %.40s: flash once it is drawn\n", args);
+        return; /* frequent: no log line */
+    }
+    else if (!strcmp(line, "view-flash") && (!strcmp(args, "auto") || !strcmp(args, "ghost") || !strcmp(args, "full") || !strcmp(args, "clean")))
+        view_method = !strcmp(args, "auto") ? VIEW_AUTO : !strcmp(args, "ghost") ? VIEW_GHOST : !strcmp(args, "full") ? VIEW_FULL : VIEW_CLEAN;
+    else if (!strcmp(line, "ink-flags") && !parse_int(args, 0, 255, &v)) ink_flags = v;
+    else if (!strcmp(line, "batch")) {
+        /* Our apps around a page build (src/settle.h): `batch [MS]` (default 500), `batch end`. */
+        if (!strcmp(args, "end")) omk_settle_batch(&st, 0, now_us());
+        else if (!*args) omk_settle_batch(&st, 500, now_us());
+        else if (!parse_int(args, 1, 2000, &v)) omk_settle_batch(&st, v, now_us());
+        else { fprintf(stderr, "omarkable-panel: batch: MS 1 to 2000 or end, not %.40s\n", args); return; }
+        return; /* sent around every page build: not logged */
+    }
+    else if (!strcmp(line, "settle-ms") && !parse_int(args, 0, 1000, &v)) st.quiet_ms = v;
+    else if (!strcmp(line, "settle-cap-ms") && !parse_int(args, 0, 2000, &v)) st.cap_ms = v;
+    else if (!strcmp(line, "power-early") && (!strcmp(args, "on") || !strcmp(args, "off"))) pp.enabled = !strcmp(args, "on");
+    else if (!strcmp(line, "trace") && (!strcmp(args, "on") || !strcmp(args, "off"))) trace_set(!strcmp(args, "on"));
+    else if (!strcmp(line, "ink") && (!strcmp(args, "on") || !strcmp(args, "off"))) {
+        di.on = !strcmp(args, "on");
+        if (!di.on) ink_flush(); /* nothing provisional stays on the panel */
+    }
+    else if (!strcmp(line, "ink-zone")) {
+        struct omk_rect z[OMK_DI_MAX_ZONES];
+        int n = omk_di_parse_rects(args, z, OMK_DI_MAX_ZONES);
+        if (n < 0) { fprintf(stderr, "omarkable-panel: bad ink-zone: %.80s\n", args); return; }
+        memcpy(ink_src, z, sizeof z[0] * (size_t)n);
+        ink_nsrc = n;
+        ink_zones_apply();
+    }
+    else if (!strcmp(line, "ink-page")) {
+        char *end = NULL;
+        long bg = strtol(args, &end, 16);
+        if (!strcmp(args, "none")) ink_bg = -1;
+        else if (end && end != args && !*end && strlen(args) == 6 && bg >= 0) ink_bg = bg;
+        else { fprintf(stderr, "omarkable-panel: bad ink-page: %.80s\n", args); return; }
+        omk_di_set_page(&di, ink_bg < 0 ? NULL : ink_page, NULL);
+    }
+    else if (!strcmp(line, "ink-width") && !parse_int(args, 1, 8, &v)) di.width = v;
+    else if (!strcmp(line, "ink-confirm-ms") && !parse_int(args, 50, 2000, &v)) di.confirm_ms = v;
+    else if (!strcmp(line, "ink-smooth") && !parse_int(args, 0, 90, &v)) di.smooth = v;
+    else if (!strcmp(line, "ink-tool") && (!strcmp(args, "pen") || !strcmp(args, "other"))) di.tool_ok = !strcmp(args, "pen");
     else if (!strcmp(line, "status")) { /* written below */ }
     else { fprintf(stderr, "omarkable-panel: unknown control command: %.40s %.40s\n", line, args); return; }
     if (strcmp(line, "status") && strcmp(line, "dump") && strcmp(line, "full") && strcmp(line, "clean"))
@@ -1315,10 +1891,13 @@ static int mirror(void) {
     open_control();
     pen_open();
     touch_open();
+    keys_open();
     int rc = mirror_loop();
     pen_flag(0);
     pen_close();
     touch_close();
+    keys_close();
+    trace_set(0);
     close_control();
     return rc;
 }
@@ -1338,6 +1917,7 @@ static int mirror_loop(void) {
     enum policy policy = POLICY_AUTO;
     int first = 1;
     long long last_change = 0;
+    omk_di_set_fb(&di, (uint32_t *)eng.pixels, eng.stride / 4, eng.width, eng.height, ink_truth, NULL);
     if (capture(w, 0) < 0) return 7;
     while (!stop_flag) {
         struct omk_frame f;
@@ -1371,12 +1951,15 @@ static int mirror_loop(void) {
             } else if (hold_active) {
                 take_frame(&f);
             } else if (policy == POLICY_QUALITY) {
+                settle_auto = 0;
                 take_frame(&f);
                 quality_pass(now_us(), 1);
             } else {
+                settle_auto = policy == POLICY_AUTO;
                 take_frame(&f);
                 if (policy == POLICY_FAST) omk_rf_drop_pending(&rf);
             }
+            ink_tick(); /* the app's frame may confirm provisional ink */
             last_change = now_us();
             if (opt.verbose)
                 fprintf(stderr, "omarkable-panel: frame damage=%d full=%d handled in %lldus\n",
@@ -1394,6 +1977,8 @@ static int mirror_loop(void) {
          * their deadlines do not count: wake up when the hold ends instead. */
         int due = hold_active || busy ? -1 : omk_rf_next_ms(&rf, now_us());
         if (due >= 0 && due < timeout) timeout = due;
+        int sdue = hold_active ? -1 : omk_settle_next_ms(&st, now_us());
+        if (sdue >= 0 && sdue < timeout) timeout = sdue;
         if (penning && !pen.contact) {
             long long left = (long long)opt.pen_hold_ms * 1000 - (now_us() - pen.t_contact);
             int t = left <= 0 ? 0 : (int)(left / 1000) + 1;
@@ -1404,16 +1989,29 @@ static int mirror_loop(void) {
             int t = left <= 0 ? 0 : (int)(left / 1000) + 1;
             if (t < timeout) timeout = t;
         }
-        if (rf.full_after > 0 && rf.load >= rf.full_after && !rf.n_pending && !busy) {
+        /* -1 unless flash-on-view waits for a view; under a pen or finger the flash waits, and the input's own
+         * hold timers wake the loop (a 0 here would spin until the view is dropped) */
+        int view_due = busy ? -1 : omk_feat_view_next_ms(&ft, now_us());
+        if (view_due >= 0 && view_due < timeout) timeout = view_due;
+        int ink_due = omk_di_next_ms(&di, now_us());
+        if (ink_due >= 0 && ink_due < timeout) timeout = ink_due;
+        if (omk_feat_idle_full_ok(&ft) && rf.full_after > 0 && rf.load >= rf.full_after && !rf.n_pending && !busy) {
             long long left = 2LL * opt.idle_ms * 1000 - (now_us() - last_change);
             int t = left <= 0 ? 0 : (int)(left / 1000) + 1;
             if (t < timeout) timeout = t;
         }
-        struct pollfd p[5] = {{omk_wl_fd(w), POLLIN, 0}, {sig_fd, POLLIN, 0}, {ctl_fd, POLLIN, 0}, {pen.fd, POLLIN, 0},
-                              {tch.fd, POLLIN, 0}};
-        int pr = poll(p, 5, timeout); /* poll ignores negative fds */
+        struct pollfd p[6 + KEYS_MAX] = {{omk_wl_fd(w), POLLIN, 0}, {sig_fd, POLLIN, 0}, {ctl_fd, POLLIN, 0},
+                                         {pen.fd, POLLIN, 0}, {tch.fd, POLLIN, 0}, {kb.ino, POLLIN, 0}};
+        int nk = kb.n;
+        for (int k = 0; k < nk; k++) p[6 + k] = (struct pollfd){kb.fd[k], POLLIN, 0};
+        int pr = poll(p, (nfds_t)(6 + nk), timeout); /* poll ignores negative fds */
         if (pr > 0 && (p[3].revents & (POLLIN | POLLERR | POLLHUP))) pen_read();
+        ink_tick();
         if (pr > 0 && (p[4].revents & (POLLIN | POLLERR | POLLHUP))) touch_read();
+        /* backwards: keys_read may drop a keyboard (the last one moves into its place) */
+        for (int k = nk - 1; pr > 0 && k >= 0; k--)
+            if (p[6 + k].revents & (POLLIN | POLLERR | POLLHUP)) keys_read(k);
+        if (pr > 0 && (p[5].revents & POLLIN)) keys_inotify();
         int pen_now = pen_active(now_us());
         int pen_ended = pen.was_active && !pen_now;
         if (pen_ended) pen_flush_stats();
@@ -1449,18 +2047,27 @@ static int mirror_loop(void) {
             full_refresh();
             write_status(policy);
         }
+        /* A one-off change is complete (quiet, capped, or its batch ended): one panel update. */
+        if (omk_settle_due(&st, now_us())) settle_flush();
         /* The pen hold just ended: the written area gets its quality (or color) pass now, not an idle
          * period later, so ink in a color zone turns to its color about pen-hold-ms after the lift. */
         if (pen_ended && rf.n_pending) quality_pass(now_us(), 1);
         else if (rf.n_pending) quality_pass(now_us(), 0);
         int busy_now = input_busy(now_us());
         /* Keep the status file's counters current once the screen settles (no pending cleanup). */
-        if (!rf.n_pending && !busy_now && stats.fast + stats.gray + stats.color + stats.full + stats.pen != stats_written)
+        if (!rf.n_pending && !busy_now && stats.fast + stats.gray + stats.color + stats.full + stats.pen + stats.ink != stats_written)
             write_status(policy);
         /* Accumulated ghosting: a full refresh once the size-weighted partial updates reach full_after,
          * only when the whole screen has been quiet for two idle periods (never mid-typing) and no pen
          * or finger is down. */
-        if (omk_rf_full_due(&rf, now_us(), last_change, busy_now)) {
+        /* flash-on-view: the full refresh shortly after a view change the user caused (src/feat.h) */
+        if (omk_feat_view_due(&ft, now_us(), busy_now)) {
+            view_flash();
+            omk_feat_view_done(&ft, now_us());
+            write_status(policy);
+        }
+        /* ... and with it on, never at an idle moment */
+        if (omk_feat_idle_full_ok(&ft) && omk_rf_full_due(&rf, now_us(), last_change, busy_now)) {
             if (opt.verbose)
                 fprintf(stderr, "omarkable-panel: full refresh after a ghost load of %d\n", omk_rf_load(&rf));
             full_refresh();
@@ -1507,16 +2114,22 @@ static void usage(FILE *o) {
             "                     stopping: power off, reboot, the power key's long press), the whole panel\n"
             "                     white with one full refresh, waited for; a session restart keeps the frame\n"
             "  --shutdown-check   print the system state and what --clear-at-shutdown would do now, then exit\n"
+            "  --nice N           the bridge's nice level, -20 to 19 (default -5: the ink and typing path\n"
+            "                     ahead of background work; 0 leaves it as started)\n"
+            "  --no-keys          do not watch keyboards (typing then waits for the settle window)\n"
             "signals: SIGTERM/SIGINT exit 0, SIGUSR1 full refresh, SIGUSR2 cycle policy auto/fast/quality\n"
             "control: echo CMD > $XDG_RUNTIME_DIR/omarkable-panel.ctl, CMD one of full, clean, auto, fast,\n"
             "  quality, cycle, idle-ms N, max-age-ms N, full-after N, clean-after N, zones none|all|X,Y,W,H...,\n"
             "  wallpaper none|X,Y,W,H..., covers none|X,Y,W,H..., overlay none|X,Y,W,H..., color-mode N,\n"
             "  rotate N, hold [SECS], release, goodbye [SECS], status, dump, pen on|off, pen-mode N, pen-hold-ms N, pen-max N,\n"
-            "  pen-stats on|off (docs/bridge.md)\n",
+            "  pen-stats on|off, batch [MS]|end, settle-ms N, settle-cap-ms N, power-early on|off, trace on|off,\n"
+            "  ink on|off, ink-zone none|X,Y,W,H..., ink-width N, ink-confirm-ms N, ink-smooth N, ink-tool pen|other\n"
+            "  (docs/bridge.md)\n",
             VERSION);
 }
 
 int main(int argc, char **argv) {
+    omk_feat_init(&ft);
     static const struct option longopts[] = {
         {"probe", no_argument, 0, 'p'},         {"test-pattern", no_argument, 0, 't'},
         {"hold", required_argument, 0, 'H'},    {"rotate", required_argument, 0, 'r'},
@@ -1533,8 +2146,10 @@ int main(int argc, char **argv) {
         {"no-pen", no_argument, 0, 'N'},         {"clean-after", required_argument, 0, 'K'},
         {"no-touch", no_argument, 0, 'U'},        {"fixed-waveforms", no_argument, 0, 'W'},
         {"clear-at-shutdown", no_argument, 0, 'Z'}, {"shutdown-check", no_argument, 0, 'Y'},
+        {"nice", required_argument, 0, 'e'},       {"no-keys", no_argument, 0, 'k'},
         {0, 0, 0, 0}};
     int probe = 0, pattern = 0, shutdown_check = 0, c;
+    omk_di_init(&di); /* direct ink: off until the session says `ink on` */
     while ((c = getopt_long(argc, argv, "", longopts, NULL)) != -1) {
         switch (c) {
         case 'p': probe = 1; break;
@@ -1564,6 +2179,8 @@ int main(int argc, char **argv) {
         case 'W': setenv("EPFB_NO_AUTO_WF", "1", 1); break; /* read once by the engine, before the first swap */
         case 'Z': clear_at_shutdown = 1; break;
         case 'Y': shutdown_check = 1; break;
+        case 'e': opt.nice = atoi(optarg); break;
+        case 'k': opt.keys = 0; break;
         case 'h': usage(stdout); return 0;
         case 'n': printf("omarkable-panel %s\n", VERSION); return 0;
         default: usage(stderr); return 2;
@@ -1573,7 +2190,7 @@ int main(int argc, char **argv) {
         opt.fast_mode < 0 || opt.fast_mode > 5 || opt.quality_mode < 0 || opt.quality_mode > 5 ||
         opt.idle_ms < 0 || opt.max_age_ms < 0 || opt.full_after < 0 || opt.hold_s < 0 || color_mode < 0 ||
         color_mode > 5 || opt.pen_mode < 0 || opt.pen_mode > 5 || opt.pen_hold_ms < 0 || opt.pen_max < 0 ||
-        opt.clean_after < 1) {
+        opt.clean_after < 1 || opt.nice < -20 || opt.nice > 19) {
         usage(stderr);
         return 2;
     }
@@ -1617,6 +2234,13 @@ int main(int argc, char **argv) {
     }
     /* Dropped at every exit the bridge sees: a normal one (atexit), the shutdown watchdog, a crash. */
     omk_wakelock_init("/sys/power", "omarkable-panel");
+    omk_settle_init(&st);
+    if (omk_pp_init(&pp, G2194_DIR))
+        fprintf(stderr, "omarkable-panel: panel power-up on pen, finger and key (%s)\n", pp.path);
+    /* The ink and typing path ahead of background work (docs/pen.md, priorities): the bridge runs as
+     * root, so it can raise itself; the plugin's own engine threads set their priority themselves. */
+    if (opt.nice && setpriority(PRIO_PROCESS, 0, opt.nice) != 0 && opt.verbose)
+        fprintf(stderr, "omarkable-panel: nice %d: %s\n", opt.nice, strerror(errno));
     omk_wakelock_take();
     atexit(omk_wakelock_release);
     omk_wakelock_guard_crashes();

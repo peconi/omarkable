@@ -75,7 +75,7 @@ All under the session user's `$XDG_RUNTIME_DIR` (`/run/user/1000` in the root) u
 | `omarkable-pen.active` | the bridge | `omarkable-display` | exists while the pen is near or writing; rotation waits for it to go |
 | `omarkable-display.sock`, `omarkable-display.json` | `omarkable-display` | the bar, Settings, sway bindings | display and power commands; the current state |
 | `omarkable-menu.zone` | the shell's `ShellOverlay.qml` | `omarkable-display` | the Omarchy menu card's column, sent to the bridge as `overlay` while a layer surface holds the keyboard ([pen.md](pen.md), "The menu's overlay zone") |
-| `omarkable-grid.sock` | the app grid's clients | the resident grid | which page to show |
+| `omarkable-grid.sock` | the app grid's clients | the resident grid | which page to show: one line of printable UTF-8, at most 64 bytes, sent within 2 s; anything else gets `no` and a log line, and never stops the grid answering |
 | `state/requests/poweroff`, `state/requests/reboot` | `omarkable-settings-root` | the light-mode launcher's poststop | power off or reboot instead of returning to the stock UI |
 
 ## Top bar and branding

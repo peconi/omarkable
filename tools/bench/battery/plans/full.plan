@@ -1,0 +1,45 @@
+# full: the battery2 lane's awake matrix (its plan-awake.txt line for line), about 1 h 40 min. Idle in
+# every profile at the four light steps (the first three a fixed 180 s), each workload in every profile at
+# Off and Medium, the first phase again at the end (the run's drift). A snake order: each block starts
+# where the last one ended (fewest profile and light changes).
+# NAME PROFILE LIGHT WORKLOAD SETTLE MEASURE [options]; tools/bench/battery/plan.py says what each column means.
+# The battery2 lane's method (2026-12-30): 25 s settle with the workload running, then at least 90 s and up
+# to 150 s, stopping early once the 95 % interval is within 10 mW. Its names (WORKLOAD-PROFILE-LIGHT), so
+# runs of any plan compare phase by phase.
+
+idle-saver-off            saver        off     none     25  180
+idle-saver-low            saver        low     none     25  180
+idle-saver-medium         saver        medium  none     25  180
+idle-saver-full           saver        full    none     25  90  max=150
+idle-balanced-full        balanced     full    none     25  90  max=150
+idle-balanced-medium      balanced     medium  none     25  90  max=150
+idle-balanced-low         balanced     low     none     25  90  max=150
+idle-balanced-off         balanced     off     none     25  90  max=150
+# The NFC chip (CTN730, the Marker charger) blocked, then unblocked, with the Marker docked: what the chip
+# costs awake (omarkable-marker.service stopped for the two phases, switch and service put back as found).
+# Note in the commit whether the Marker charged during nfc-on (its status is in the record).
+idle-balanced-off-nfc-off balanced     off     none     25  90  max=150 nfc=off
+idle-balanced-off-nfc-on  balanced     off     none     25  90  max=150 nfc=on
+idle-performance-off      performance  off     none     25  90  max=150
+idle-performance-low      performance  low     none     25  90  max=150
+idle-performance-medium   performance  medium  none     25  90  max=150
+idle-performance-full     performance  full    none     25  90  max=150
+typing-performance-medium performance  medium  typing   25  90  max=150
+typing-performance-off    performance  off     typing   25  90  max=150
+typing-balanced-off       balanced     off     typing   25  90  max=150
+typing-balanced-medium    balanced     medium  typing   25  90  max=150
+typing-saver-medium       saver        medium  typing   25  90  max=150
+typing-saver-off          saver        off     typing   25  90  max=150
+epub-saver-off            saver        off     epub     25  90  max=150
+epub-saver-medium         saver        medium  epub     25  90  max=150
+epub-balanced-medium      balanced     medium  epub     25  90  max=150
+epub-balanced-off         balanced     off     epub     25  90  max=150
+epub-performance-off      performance  off     epub     25  90  max=150
+epub-performance-medium   performance  medium  epub     25  90  max=150
+pdf-performance-medium    performance  medium  pdf      25  90  max=150
+pdf-performance-off       performance  off     pdf      25  90  max=150
+pdf-balanced-off          balanced     off     pdf      25  90  max=150
+pdf-balanced-medium       balanced     medium  pdf      25  90  max=150
+pdf-saver-medium          saver        medium  pdf      25  90  max=150
+pdf-saver-off             saver        off     pdf      25  90  max=150
+idle-saver-off-again      saver        off     none     25  90  max=150

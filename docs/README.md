@@ -44,6 +44,7 @@ Every document in the project, with one line each. New here? Start with [Getting
 - [SPEC](SPEC.md): the contract between the parts, the hard rules, the layout and the fixed paths on the tablet.
 - [App integration](app-integration.md): every shipped app against upstream Omarchy's own integration (skel configs, install steps, theme templates and hooks, launchers), what omarkable applies, the written exceptions and the follow-ups.
 - [App audit](app-audit.md): every app from the grid and the Omarchy menu judged on the panel, the light and size fixes made by configuration, and Omarchy's choices against ours.
+- [Slumber](slumber.md): suspend on a still reading page as the reMarkable OS does, behind its own switch (off by default): when it engages, what keeps the tablet awake, Wi-Fi kept, the RTC poll, the deep sleep's priority, the measurement plan.
 - [Root filesystem and session](rootfs.md): the Arch Linux ARM root, the chroot, the session, Omarchy Shell, the app grid, Settings, themes, display and power settings, and what light mode does beside the stock OS.
 - [Panel bridge](bridge.md): how compositor frames reach the e-ink panel through reMarkable's display engine, and the refresh policy.
 - [First-run wizard and lock screen](firstrun.md): the PIN, shortcut style, layout, hand and time zone questions, the tour, and how the lock works.

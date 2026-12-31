@@ -44,6 +44,9 @@ int omk_rf_resize(struct omk_rf *rf, int w, int h);
 void omk_rf_reset(struct omk_rf *rf);
 /* Forgets the pending regions only (the fast policy). */
 void omk_rf_drop_pending(struct omk_rf *rf);
+/* Forgets the pending regions that lie wholly inside r: r was just drawn in its final mode
+ * (src/feat.h, draw-once), so their cleanup would only redraw it. */
+void omk_rf_cover(struct omk_rf *rf, struct omk_rect r);
 /* A fast (or pen) update of r was drawn at now (us). */
 void omk_rf_changed(struct omk_rf *rf, struct omk_rect r, long long now);
 /* Marks r for a quality pass without counting it as a change (no ghost load, no tile count): an area

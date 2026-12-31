@@ -35,6 +35,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -511,6 +512,39 @@ class MenuKeyboard(unittest.TestCase):
             dm.text_field(True)
             self.assertEqual(dm.done, [])
 
+    def test_either_keyboard_program_counts_as_shown(self):
+        # with the osk-layout switch on omarkable-osk runs wvkbd-omarkable: a tap on the menu's search
+        # line must not show an already shown keyboard again
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as d:
+            self.patched(d)
+            b = os.path.join(d, "bin")
+            os.makedirs(b)
+            with open(os.path.join(b, "pgrep"), "w") as f:
+                f.write('#!/bin/sh\n[ "$2" = "$(cat %s/running)" ]\n' % d)
+            os.chmod(os.path.join(b, "pgrep"), 0o755)
+            with open(G.OSK_STATE, "w") as f:
+                f.write("shown\n")
+            old = os.environ["PATH"]
+            os.environ["PATH"] = b + os.pathsep + old
+            self.addCleanup(os.environ.__setitem__, "PATH", old)
+            dm = self.daemon(d)
+            for prog, hidden in (("wvkbd-mobintl", False), ("wvkbd-omarkable", False), ("nothing", True)):
+                with open(os.path.join(d, "running"), "w") as f:
+                    f.write(prog)
+                self.assertEqual(dm.osk_hidden(), hidden, prog)
+            with open(os.path.join(d, "running"), "w") as f:
+                f.write("wvkbd-omarkable")
+            with open(G.MENU_MARK, "w") as f:
+                f.write("%d\n" % (__import__("time").time() * 1000))
+            with open(G.MENU_LINE, "w") as f:
+                f.write("330,200,2,30\n")
+            dm.text_field(True)
+            dm.contact_down(400 / 1234, 215 / 925)    # the search line: the held keyboard comes
+            self.assertEqual(dm.done, ["show"])
+            dm.contact_down(400 / 1234, 215 / 925)    # again, wvkbd-omarkable already up: nothing
+            self.assertEqual(dm.done, ["show"])
+
     def test_taps_feed_the_menu_rule(self):
         # both the finger's and the pen's touch-down reach contact_down
         with open(SRC, encoding="utf-8") as f:
@@ -688,7 +722,7 @@ class MenuOpeners(unittest.TestCase):
         wins = qml.split("PanelWindow {")[1:]
         self.assertEqual(len(wins), 1)
         dismiss = wins[0]
-        self.assertIn('visible: root.osk === "shown"', dismiss)
+        self.assertIn('visible: root.osk === "shown" && root.dismiss', dismiss)
         self.assertIn('"/omarkable-osk.state"', qml)
         self.assertIn("WlrKeyboardFocus.None", dismiss)
         self.assertIn("anchors { bottom: true; right: true }", dismiss)
@@ -706,12 +740,17 @@ class MenuOpeners(unittest.TestCase):
         for c in re.findall(r'color: "([^"]+)"', dismiss):
             self.assertIn(c, ("transparent", "#ffffff", "#000000"))
         self.assertIn("renderType: Text.NativeRendering", dismiss)
-        osk = self.read("rootfs", "bin", "omarkable-osk")
-        m = re.search(r"-L (\d+) -H (\d+)", osk)
-        self.assertIn("Screen.width > Screen.height ? %s : %s" % (m.group(1), m.group(2)), qml)
+        # the X's fallback heights are omarkable-osk's own with every switch off
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            start = " ".join(subprocess.run(["bash", os.path.join(REPO, "rootfs", "bin", "omarkable-osk"), "args"],
+                                            env=dict(os.environ, OMK_STATE_CONF=os.path.join(d, "none")),
+                                            capture_output=True, text=True, check=True).stdout.split("\n"))
+        m = re.search(r"-L (\d+) -H (\d+)", start)
+        self.assertIn("property int geomPortrait: %s" % m.group(2), qml)
+        self.assertIn("property int geomLandscape: %s" % m.group(1), qml)
         # wvkbd itself: every color opaque and no key-press popup above the keyboard (a full-width
         # surface a key row tall above it, where the pressed key's preview shows in the press color)
-        start = osk[osk.index("  start)"):osk.index("  show) show")]
         for flag in ("--no-popup", "--alpha 255", "--bg-alpha 255"):
             self.assertIn(flag, start)
         for m in re.finditer(r"--(?:bg|fg|fg-sp|press|press-sp|text|text-sp) (\S+)", start):
@@ -742,6 +781,444 @@ class MenuOpeners(unittest.TestCase):
             out = subprocess.run(["bash", osk, "state"], env=env, capture_output=True, text=True).stdout.strip()
             self.assertEqual(out, "hidden")
             self.assertEqual(open(log).read().split(), ["-USR2", "-USR1", "-USR2", "-USR1"])
+
+
+class OskRework(unittest.TestCase):
+    """The keyboard rework's developer switches in omarkable-osk (osk-dark, osk-compact, osk-layout,
+    osk-shortcuts; docs/development.md, Developer switches): all off gives wvkbd exactly
+    the arguments of before; each one on changes only its own part."""
+    OSK = os.path.join(REPO, "rootfs", "bin", "omarkable-osk")
+    TODAY = ["--hidden", "-L", "420", "-H", "560", "--fn", "DejaVu Sans 22",
+             "--bg", "ffffff", "--fg", "ffffff", "--fg-sp", "eeeeee", "--press", "000000", "--press-sp", "000000",
+             "--text", "000000", "--text-sp", "000000", "--alpha", "255", "--bg-alpha", "255", "--no-popup"]
+    DARK = ["--bg", "000000", "--fg", "000000", "--fg-sp", "000000", "--press", "ffffff", "--press-sp", "ffffff",
+            "--text", "ffffff", "--text-sp", "ffffff", "--text-press", "000000", "--text-press-sp", "000000"]
+    SHORTCUT_SYMS = ["Undo", "Redo", "XF86Copy", "XF86Paste", "XF86Cut", "XF86Launch8", "XF86Launch9"]
+
+    def start(self, conf, layout_bin=True):
+        """omarkable-osk start with session.conf lines conf and stand-ins for wvkbd (each records its
+        name and argv), pgrep (nothing runs) and swaymsg; returns (program, argv, geom, sway calls)."""
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        b = os.path.join(d, "bin")
+        os.mkdir(b)
+        rec = 'echo "${FONTCONFIG_FILE:-}" > "%s/fc"; printf "%%s\\n" "$@" > "%s/argv"' % (d, d)
+        progs = {"wvkbd-mobintl": 'echo wvkbd-mobintl > "%s/ran"; %s' % (d, rec),
+                 "pgrep": "exit 1", "pkill": "exit 0", "setsid": "exit 0",
+                 "swaymsg": 'printf "%%s\\n" "$*" >> "%s/sway"' % d}
+        if layout_bin:
+            progs["wvkbd-omarkable"] = 'echo wvkbd-omarkable > "%s/ran"; %s' % (d, rec)
+        for name, body in progs.items():
+            with open(os.path.join(b, name), "w") as f:
+                f.write("#!/bin/bash\n%s\n" % body)
+            os.chmod(os.path.join(b, name), 0o755)
+        with open(os.path.join(d, "session.conf"), "w") as f:
+            f.write("".join(l + "\n" for l in conf))
+        env = {k: v for k, v in os.environ.items() if k not in ("OMK_OSK_BIN", "FONTCONFIG_FILE")}
+        env.update(XDG_RUNTIME_DIR=d, OMK_SHARE=os.path.join(REPO, "rootfs"), OMK_STATE_CONF=os.path.join(d, "session.conf"),
+                   PATH=b + os.pathsep + "/usr/bin:/bin")
+        subprocess.run(["bash", self.OSK, "start"], env=env, check=True, timeout=20)
+
+        def read(n):
+            p = os.path.join(d, n)
+            if not os.path.exists(p):
+                return None
+            with open(p) as f:
+                return f.read()
+        geom = read("omarkable-osk.geom")
+        self.fc = read("fc").strip()
+        return (read("ran").strip(), read("argv").splitlines(), json.loads(geom) if geom else None,
+                (read("sway") or "").splitlines())
+
+    def test_all_off_is_todays_keyboard_byte_for_byte(self):
+        for conf in ([], ["OMK_SCALE=1.5"], ["OMK_SCALE=2", "OMK_FEAT_OSK_DARK=off", "OMK_FEAT_OSK_COMPACT=off",
+                                              "OMK_FEAT_OSK_LAYOUT=off", "OMK_FEAT_OSK_SHORTCUTS=off"]):
+            prog, argv, geom, _ = self.start(conf)
+            self.assertEqual(prog, "wvkbd-mobintl", conf)
+            self.assertEqual(argv, self.TODAY, conf)
+            self.assertEqual(geom, {"portrait": 560, "landscape": 420, "dark": False, "dismiss": True}, conf)
+            self.assertEqual(self.fc, "", conf)                     # the system's fontconfig, as before
+
+    def test_dark_is_stocks_black_keyboard(self):
+        for scale, pt in (("1.5", 20), ("1.75", 17), ("2", 15)):
+            prog, argv, geom, _ = self.start(["OMK_SCALE=%s" % scale, "OMK_FEAT_OSK_DARK=on"])
+            self.assertEqual(prog, "wvkbd-mobintl")
+            self.assertEqual(argv[:5], self.TODAY[:5])            # heights as before
+            self.assertEqual(argv[5:7], ["--fn", "DejaVu Sans Bold %d" % pt])
+            self.assertEqual(argv[7:7 + len(self.DARK)], self.DARK)
+            self.assertEqual(argv[7 + len(self.DARK):], ["--alpha", "255", "--bg-alpha", "255", "--no-popup"])
+            for v in argv[8:7 + len(self.DARK):2]:
+                self.assertIn(v, ("000000", "ffffff"))             # no gray anywhere
+            self.assertTrue(geom["dark"])
+            # glyphs without antialiasing: wvkbd alone gets a fontconfig file that turns it off
+            self.assertEqual(self.fc, os.path.join(REPO, "rootfs", "wvkbd", "fonts-mono.conf"))
+            with open(self.fc) as f:
+                fc = f.read()
+            self.assertIn('<include ignore_missing="yes">/etc/fonts/fonts.conf</include>', fc)
+            self.assertRegex(fc, r'<edit name="antialias" mode="assign"><bool>false</bool></edit>')
+            # stock's glyph size at every Interface size: a 40 px em on the panel (pt at 96 dpi x scale)
+            self.assertAlmostEqual(pt * 96 / 72 * float(scale), 40, delta=1.5)
+
+    def test_compact_heights_are_fixed_in_mm(self):
+        for scale, port, land in (("1.5", 373, 293), ("1.75", 320, 251), ("2", 280, 220)):
+            prog, argv, geom, _ = self.start(["OMK_SCALE=%s" % scale, "OMK_FEAT_OSK_COMPACT=on"])
+            self.assertEqual(argv[1:5], ["-L", str(land), "-H", str(port)], scale)
+            self.assertEqual(argv[:1] + argv[5:], self.TODAY[:1] + self.TODAY[5:])  # colors and font as before
+            self.assertEqual((geom["portrait"], geom["landscape"]), (port, land))
+            # on the panel (229 ppi, 0.1109 mm per pixel): about 62 mm portrait, 49 mm landscape
+            self.assertAlmostEqual(port * float(scale) * 0.1109, 62.1, delta=0.3)
+            self.assertAlmostEqual(land * float(scale) * 0.1109, 48.8, delta=0.3)
+
+    def test_layout_runs_our_wvkbd_and_falls_back_without_it(self):
+        prog, argv, geom, sway = self.start(["OMK_FEAT_OSK_LAYOUT=on"])
+        self.assertEqual(prog, "wvkbd-omarkable")
+        # stock's glyph size, so Paste and Super fit landscape's keys; everything else as before
+        self.assertEqual(argv, self.TODAY[:6] + ["DejaVu Sans 17"] + self.TODAY[7:])
+        self.assertTrue(geom["dismiss"])                          # the X stays until osk-shortcuts
+        prog, argv, geom, _ = self.start(["OMK_FEAT_OSK_LAYOUT=on"], layout_bin=False)
+        self.assertEqual((prog, argv), ("wvkbd-mobintl", self.TODAY))
+
+    def test_shortcuts_bind_the_row_and_replace_the_x(self):
+        _, _, geom, sway = self.start(["OMK_FEAT_OSK_LAYOUT=on", "OMK_FEAT_OSK_SHORTCUTS=on"])
+        self.assertFalse(geom["dismiss"])
+        bound = [l for l in sway if l.startswith("-q bindsym")]
+        self.assertEqual(len(bound), len(self.SHORTCUT_SYMS))
+        for sym in self.SHORTCUT_SYMS:
+            self.assertTrue(any((" %s exec omarkable-key " % sym) in l for l in bound), sym)
+        self.assertIn("-q bindsym --no-warn --release XF86Launch9 exec omarkable-key hide", sway)
+        # without our layout there is no Hide key: the X stays and nothing is bound
+        for conf, has_bin in ((["OMK_FEAT_OSK_SHORTCUTS=on"], True), (["OMK_FEAT_OSK_LAYOUT=on",
+                                                                        "OMK_FEAT_OSK_SHORTCUTS=on"], False)):
+            _, _, geom, sway = self.start(conf, layout_bin=has_bin)
+            self.assertTrue(geom["dismiss"], conf)
+            self.assertFalse([l for l in sway if "bindsym" in l and "unbindsym" not in l], conf)
+            self.assertEqual(len([l for l in sway if l.startswith("-q unbindsym")]), len(self.SHORTCUT_SYMS))
+
+    def test_restart_after_a_layout_flip_shows_it_again(self):
+        # the review's finding: a keyboard shown as wvkbd-mobintl stays shown when osk-layout makes the
+        # restart start wvkbd-omarkable (the old program's name, not the new one's, says it runs)
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        for name, body in (("wvkbd-mobintl", "exit 0"), ("wvkbd-omarkable", "exit 0"), ("setsid", "exit 0"),
+                           ("sleep", "exit 0"),
+                           ("pgrep", '[ "$2" = wvkbd-mobintl ] && [ ! -e "%s/killed" ]' % d),
+                           ("pkill", 'echo "$*" >> "%s/pkill"; [ "$1" = -x ] && touch "%s/killed"; exit 0' % (d, d))):
+            with open(os.path.join(d, name), "w") as f:
+                f.write("#!/bin/bash\n%s\n" % body)
+            os.chmod(os.path.join(d, name), 0o755)
+        with open(os.path.join(d, "session.conf"), "w") as f:
+            f.write("OMK_FEAT_OSK_LAYOUT=on\n")
+        with open(os.path.join(d, "omarkable-osk.state"), "w") as f:
+            f.write("shown\n")
+        env = {k: v for k, v in os.environ.items() if k != "OMK_OSK_BIN"}
+        env.update(XDG_RUNTIME_DIR=d, OMK_STATE_CONF=os.path.join(d, "session.conf"), PATH=d + os.pathsep + "/usr/bin:/bin")
+        subprocess.run(["bash", self.OSK, "restart"], env=env, check=True, timeout=30)
+        with open(os.path.join(d, "pkill")) as f:
+            calls = f.read().splitlines()
+        self.assertIn("-x wvkbd-mobintl", calls)
+        self.assertEqual(calls[-1], "-USR2 -x wvkbd-omarkable")
+        with open(os.path.join(d, "omarkable-osk.state")) as f:
+            self.assertEqual(f.read().strip(), "shown")
+
+    def test_sway_binds_the_keys_again_after_a_reload(self):
+        with open(os.path.join(REPO, "rootfs", "config", "sway", "config")) as f:
+            conf = f.read()
+        self.assertEqual(len(re.findall(r"^exec_always omarkable-osk keys$", conf, re.M)), 1)
+
+    def test_switches_are_in_the_registry_and_restart_the_keyboard(self):
+        src = os.path.join(REPO, "rootfs", "bin", "omarkable-display")
+        ld = importlib.machinery.SourceFileLoader("omkdisplay_osk", src)
+        D = importlib.util.module_from_spec(importlib.util.spec_from_loader("omkdisplay_osk", ld))
+        ld.exec_module(D)
+        for name in ("osk-dark", "osk-compact", "osk-layout", "osk-shortcuts"):
+            self.assertEqual(D.FEATURES[name][0], "OMK_FEAT_" + name.upper().replace("-", "_"))
+            self.assertEqual(D.feature_key(name), D.FEATURES[name][0])
+        self.assertNotIn("on", [D.feature_on({}, k) for k in D.OSK_FEATURES])  # off by default
+        d = D.Daemon.__new__(D.Daemon)
+        d.conf, calls = dict(D.DEFAULTS), []
+        d.reload_conf = lambda: None
+        d.save = lambda **kv: d.conf.update(kv)
+        d.write_state = d.apply_ink = lambda *a, **k: None
+        d.ctl = lambda *a: None
+        d.apply_scale = lambda: None
+        d.osk_restart = lambda: calls.append("restart")
+        self.assertIsNone(d.command("feature on osk-dark"))
+        self.assertEqual(calls, ["restart"])
+        self.assertIsNone(d.command("feature on slumber"))
+        self.assertEqual(calls, ["restart"])                       # other switches leave the keyboard alone
+        # a new Interface size changes compact heights and the dark font: restart only when one is on
+        d.conf.update(OMK_FEAT_OSK_DARK="off", OMK_FEAT_OSK_COMPACT="off")
+        d.command("size large")
+        self.assertEqual(calls, ["restart"])
+        d.conf.update(OMK_FEAT_OSK_COMPACT="on")
+        d.command("size compact")
+        self.assertEqual(calls, ["restart", "restart"])
+
+    def layout_layers(self):
+        """layout.omarkable.h through the C preprocessor: {array name: rows of (label, width, type, code)}."""
+        import shutil
+        import subprocess
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no C compiler for the preprocessor")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "linux"))
+        open(os.path.join(d, "linux", "input-event-codes.h"), "w").close()
+        out = subprocess.run([cc, "-E", "-P", "-I", d, os.path.join(REPO, "rootfs", "wvkbd", "layout.omarkable.h")],
+                             capture_output=True, text=True, check=True).stdout
+        layers = {}
+        for name, body in re.findall(r"static struct key (\w+)\[\] = \{(.*?)\n?\};", out, re.S):
+            rows, row = [], []
+            for m in re.finditer(r'\{\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(?:[^"\\]|\\.)*"\s*,\s*([0-9.]+)\s*,\s*(\w+)\s*(?:,\s*(\w+))?', body):
+                label, width, typ, code = m.group(1), float(m.group(2)), m.group(3), m.group(4)
+                if typ in ("EndRow", "Last"):
+                    rows.append(row)
+                    row = []
+                else:
+                    row.append((label, width, typ, code))
+            layers[name] = [r for r in rows if r]
+        return layers
+
+    def test_layout_rows_super_next_to_space_no_compose(self):
+        L = self.layout_layers()
+        portrait = ("keys_omk_full", "keys_omk_sym", "keys_omk_sym2")
+        landscape = ("keys_omk_land", "keys_omk_land_sym", "keys_omk_land_sym2")
+        accents = [n for n in L if n.startswith("keys_acc_")]
+        self.assertGreaterEqual(len(accents), 13)
+        for n in portrait + tuple(accents):
+            for r in L[n]:
+                self.assertAlmostEqual(sum(k[1] for k in r), 10.0, msg="%s %s" % (n, [k[0] for k in r]))
+        for n in landscape:
+            for r in L[n]:
+                self.assertAlmostEqual(sum(k[1] for k in r), 15.0, msg="%s %s" % (n, [k[0] for k in r]))
+        self.assertEqual(len(L["keys_omk_full"]), 5)
+        self.assertEqual(len(L["keys_omk_land"]), 4)
+        for n in portrait + landscape + tuple(accents):
+            self.assertNotIn("Compose", [k[2] for r in L[n] for k in r], n)
+        for n in ("keys_omk_full", "keys_omk_land"):
+            bottom = L[n][-1]
+            codes = [k[3] for k in bottom]
+            s = codes.index("KEY_SPACE")
+            self.assertEqual(bottom[s - 1][0], "Super", n)
+            self.assertEqual(bottom[s - 1][2:], ("Mod", "Super"), n)
+        letters = "".join(k[0] for r in L["keys_omk_full"][1:4] for k in r
+                          if k[2] == "Code" and k[0].isascii() and k[0].isalpha())
+        self.assertEqual(letters, "qwertyuiopasdfghjklzxcvbnm")
+        shortcut = ["Esc", "Tab", "Undo", "Redo", "Copy", "Paste", "All", "←", "→", "Hide"]
+        self.assertEqual([k[0] for k in L["keys_omk_full"][0]], shortcut)
+        side = [k[0] for r in L["keys_omk_land"] for k in r[:2] + r[-1:] + ([r[-2]] if r[-1][1] == 1.0 else [])]
+        for want in shortcut + ["Cut", "Ctrl", "Alt", "↑", "↓"]:
+            self.assertIn(want, side, want)
+        keys = {k[0]: k[3] for n in portrait + landscape for r in L[n] for k in r}
+        # the codes omarkable-osk binds: wvkbd's latin keymap maps them to these keysyms
+        self.assertEqual((keys["Undo"], keys["Redo"], keys["Copy"], keys["Paste"], keys["Cut"], keys["All"],
+                          keys["Hide"]), ("KEY_UNDO", "KEY_REDO", "KEY_COPY", "KEY_PASTE", "KEY_CUT", "KEY_F17",
+                                          "KEY_F18"))
+        with open(os.path.join(REPO, "rootfs", "wvkbd", "config.omarkable.h")) as f:
+            cfg = f.read()
+        self.assertIn("#define DEFAULT_ROUNDING 0", cfg)
+        self.assertRegex(cfg, r"layers\[\] = \{\s*OmkFull,")
+        self.assertRegex(cfg, r"landscape_layers\[\] = \{\s*OmkLand,")
+
+    def test_omarkable_key_picks_the_chord_per_app(self):
+        import subprocess
+        key = os.path.join(REPO, "rootfs", "bin", "omarkable-key")
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "log")
+            for name, body in (("wtype", 'echo "wtype $*" >> %s' % log),
+                               ("omarkable-osk", 'echo "osk $*" >> %s' % log),
+                               ("swaymsg", 'echo "{\\"nodes\\": [{\\"focused\\": true, \\"app_id\\": \\"$APP\\"}]}"')):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("#!/bin/bash\n%s\n" % body)
+                os.chmod(os.path.join(d, name), 0o755)
+
+            def run(app, action):
+                open(log, "w").close()
+                env = dict(os.environ, APP=app, PATH=d + os.pathsep + os.environ["PATH"])
+                subprocess.run(["bash", key, action], env=env, check=True, timeout=20)
+                return open(log).read().strip()
+            gui = "org.gnome.TextEditor"
+            self.assertEqual(run(gui, "undo"), "wtype -M ctrl -k z -m ctrl")
+            self.assertEqual(run(gui, "redo"), "wtype -M ctrl -M shift -k z -m shift -m ctrl")
+            self.assertEqual(run(gui, "cut"), "wtype -M ctrl -k x -m ctrl")
+            self.assertEqual(run(gui, "selectall"), "wtype -M ctrl -k a -m ctrl")
+            for app in (gui, "foot", "org.omarchy.terminal"):
+                self.assertEqual(run(app, "copy"), "wtype -M ctrl -k Insert -m ctrl")
+                self.assertEqual(run(app, "paste"), "wtype -M shift -k Insert -m shift")
+                self.assertEqual(run(app, "hide"), "osk hide")
+            for app in ("foot", "org.omarchy.terminal"):
+                for action in ("undo", "redo", "cut", "selectall"):   # Ctrl+Z would suspend the program
+                    self.assertEqual(run(app, action), "", (app, action))
+
+    def test_dismiss_x_follows_the_keyboard(self):
+        qml = self.read_qml()
+        self.assertIn('"/omarkable-osk.geom"', qml)
+        self.assertIn("JSON.parse", qml)
+        self.assertIn("readonly property int keyboardHeight: Screen.width > Screen.height ? root.geomLandscape : root.geomPortrait", qml)
+        self.assertIn('visible: root.osk === "shown" && root.dismiss', qml)
+        # dark: a black circle with a white ring and X, so it reads as part of the keyboard
+        self.assertIn('color: root.dark ? "#000000" : "#ffffff"', qml)
+        self.assertIn('border.color: root.dark ? "#ffffff" : "#000000"', qml)
+
+    def read_qml(self):
+        with open(os.path.join(REPO, "rootfs", "config", "omarchy", "bar", "OskDismiss.qml"), encoding="utf-8") as f:
+            return f.read()
+
+
+class OskPatches(unittest.TestCase):
+    """The switches over omarkable's temporary wvkbd patches (rootfs/wvkbd/patches/0.21.1): osk-longpress
+    adds --longpress 300 and osk-overlay lets `omarkable-osk show --overlay` lay the keyboard over the
+    window (SIGRTMIN+2; any other show reserves its height again, SIGRTMIN+1), each only when the build's
+    list names the patch (a wvkbd without it dies on those signals); the input-method helper asks for
+    the overlay in the apps of OMK_OSK_OVERLAY_APPS; a switch's keyboard restart reads the new switch."""
+    OSK = os.path.join(REPO, "rootfs", "bin", "omarkable-osk")
+    PATCHES = "0001-longpress\n0002-overlay-signals\n"
+
+    def fakes(self, d, progs):
+        b = os.path.join(d, "bin")
+        os.makedirs(b, exist_ok=True)
+        for name, body in progs.items():
+            with open(os.path.join(b, name), "w") as f:
+                f.write("#!/bin/bash\n%s\n" % body)
+            os.chmod(os.path.join(b, name), 0o755)
+        return b
+
+    def env(self, d, b, conf, patches):
+        with open(os.path.join(d, "session.conf"), "w") as f:
+            f.write("".join(l + "\n" for l in conf))
+        stamp = os.path.join(d, "wvkbd-patches")
+        if patches is not None:
+            with open(stamp, "w") as f:
+                f.write(patches)
+        env = {k: v for k, v in os.environ.items() if k not in ("OMK_OSK_BIN", "FONTCONFIG_FILE")}
+        env.update(XDG_RUNTIME_DIR=d, OMK_SHARE=os.path.join(REPO, "rootfs"), OMK_WVKBD_PATCHES=stamp,
+                   OMK_STATE_CONF=os.path.join(d, "session.conf"), PATH=b + os.pathsep + "/usr/bin:/bin")
+        return env
+
+    def argv(self, conf, patches):
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        b = self.fakes(d, {"wvkbd-mobintl": 'printf "%%s\\n" "$@" > "%s/argv"' % d, "pgrep": "exit 1",
+                           "pkill": "exit 0", "setsid": "exit 0"})
+        subprocess.run(["bash", self.OSK, "start"], env=self.env(d, b, conf, patches), check=True, timeout=20)
+        with open(os.path.join(d, "argv")) as f:
+            return f.read().splitlines()
+
+    def signals(self, conf, patches, *cmd):
+        """The pkill calls of `omarkable-osk CMD...` while wvkbd runs."""
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        b = self.fakes(d, {"wvkbd-mobintl": "exit 0", "pgrep": "exit 0", "setsid": "exit 0",
+                           "pkill": 'echo "$*" >> "%s/pkill"' % d})
+        subprocess.run(["bash", self.OSK] + list(cmd), env=self.env(d, b, conf, patches), check=True, timeout=20)
+        with open(os.path.join(d, "pkill")) as f:
+            return f.read().splitlines()
+
+    def test_longpress_only_with_the_switch_and_the_patch(self):
+        today = OskRework.TODAY
+        self.assertEqual(self.argv(["OMK_FEAT_OSK_LONGPRESS=on"], self.PATCHES), today + ["--longpress", "300"])
+        self.assertEqual(self.argv(["OMK_FEAT_OSK_LONGPRESS=on"], None), today)          # no list: wvkbd as built
+        self.assertEqual(self.argv(["OMK_FEAT_OSK_LONGPRESS=on"], "0002-overlay-signals\n"), today)
+        self.assertEqual(self.argv([], self.PATCHES), today)                             # off: as before
+        self.assertEqual(self.argv(["OMK_FEAT_OSK_OVERLAY=on"], self.PATCHES), today)    # no argument of its own
+
+    def test_overlay_signals_only_with_the_switch_and_the_patch(self):
+        on = ["OMK_FEAT_OSK_OVERLAY=on"]
+        self.assertEqual(self.signals(on, self.PATCHES, "show", "--overlay"),
+                         ["-RTMIN+2 -x wvkbd-mobintl", "-USR2 -x wvkbd-mobintl"])
+        self.assertEqual(self.signals(on, self.PATCHES, "show"),
+                         ["-RTMIN+1 -x wvkbd-mobintl", "-USR2 -x wvkbd-mobintl"])
+        self.assertEqual(self.signals(on, self.PATCHES, "toggle"),       # hidden: the bar's button shows it
+                         ["-RTMIN+1 -x wvkbd-mobintl", "-USR2 -x wvkbd-mobintl"])
+        # a wvkbd without the patch dies on SIGRTMIN+1/+2: never sent then, nor with the switch off
+        for conf, patches in ((on, None), (on, "0001-longpress\n"), ([], self.PATCHES)):
+            self.assertEqual(self.signals(conf, patches, "show", "--overlay"), ["-USR2 -x wvkbd-mobintl"], conf)
+            self.assertEqual(self.signals(conf, patches, "show"), ["-USR2 -x wvkbd-mobintl"], conf)
+
+    def daemon(self, d, app, layer=False):
+        saved = G.OSK_FIELD
+        G.OSK_FIELD = os.path.join(d, "osk.field")
+        self.addCleanup(setattr, G, "OSK_FIELD", saved)
+        dm = G.Daemon.__new__(G.Daemon)
+        dm.osk, dm.dry, dm.done = G.Osk(), False, []
+        dm.osk_overlay = G.overlay_apps({})
+        dm.layer_has_keyboard = lambda: layer
+        dm.keyboard_present = lambda: False
+        dm.pin_lock_up = lambda: False
+        dm.sway_state = lambda: (app, "default", False, 1)
+        dm.osk_do = lambda what: what and dm.done.append(what)
+        return dm
+
+    def test_the_helper_asks_for_the_overlay_in_reader_and_note_apps(self):
+        with tempfile.TemporaryDirectory() as d:
+            for app, want in (("KOReader", "show --overlay"), ("com.github.xournalpp.xournalpp", "show --overlay"),
+                              ("omaview", "show --overlay"), ("foot", "show"), ("brave-browser", "show"), ("", "show")):
+                dm = self.daemon(d, app)
+                dm.text_field(True)
+                dm.text_field(False)
+                self.assertEqual(dm.done, [want, "hide"], app)
+            dm = self.daemon(d, "KOReader", layer=True)       # a menu's or Settings' field over KOReader
+            dm.osk.text_field = lambda *a, **k: "show"
+            dm.text_field(True)
+            self.assertEqual(dm.done, ["show"])
+        self.assertEqual(G.overlay_apps({}), ("koreader", "xournalpp", "omaview"))
+        self.assertEqual(G.overlay_apps({"OMK_OSK_OVERLAY_APPS": "KOReader, foot"}), ("koreader", "foot"))
+        self.assertEqual(G.overlay_apps({"OMK_OSK_OVERLAY_APPS": ""}), ())
+        self.assertFalse(G.overlay_app("", ("koreader",)))
+
+    def test_switches_are_in_the_registry_and_restart_the_keyboard(self):
+        D = self.display()
+        for name in ("osk-longpress", "osk-overlay"):
+            key = "OMK_FEAT_" + name.upper().replace("-", "_")
+            self.assertEqual(D.FEATURES[name][0], key)
+            self.assertIn(key, D.OSK_FEATURES)
+            self.assertFalse(D.feature_on({}, key))                    # off by default
+
+    def display(self):
+        src = os.path.join(REPO, "rootfs", "bin", "omarkable-display")
+        ld = importlib.machinery.SourceFileLoader("omkdisplay_patches", src)
+        D = importlib.util.module_from_spec(importlib.util.spec_from_loader("omkdisplay_patches", ld))
+        ld.exec_module(D)
+        return D
+
+    def test_a_switch_restarts_the_keyboard_with_the_new_switch(self):
+        # lane osknow's finding: the root helper saves in the background and the restart started at
+        # once, so omarkable-osk read session.conf before the switch was in it (osk-layout restarted
+        # wvkbd-mobintl). A slow root helper here; the restart must start wvkbd-omarkable.
+        from unittest import mock
+        D = self.display()
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        conf = os.path.join(d, "session.conf")
+        b = self.fakes(d, {"wvkbd-mobintl": 'echo wvkbd-mobintl > "%s/ran"' % d,
+                           "wvkbd-omarkable": 'echo wvkbd-omarkable > "%s/ran"' % d,
+                           "pgrep": "exit 1", "pkill": "exit 0", "swaymsg": "exit 0",
+                           "setsid": '[ "$1" = -f ] && shift; exec bash "$@"',   # its #! is /usr/bin/bash
+                           "omarkable-osk": 'exec bash "%s" "$@"' % self.OSK,
+                           "slow-root-helper": 'sleep 1; printf "%%s=%%s\\n" "$2" "$3" >> "%s"' % conf})
+        env = self.env(d, b, [], None)
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf = dict(D.DEFAULTS)
+        dm.reload_conf = lambda: None
+        dm.write_state = dm.apply_ink = lambda *a, **k: None
+        dm.ctl = lambda *a: None
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(D, "ROOT_HELPER", ["bash", os.path.join(b, "slow-root-helper")]):
+            self.assertIsNone(dm.command("feature on osk-layout"))
+            ran = os.path.join(d, "ran")
+            for _ in range(100):
+                if os.path.exists(ran) and os.path.getsize(ran):
+                    break
+                time.sleep(0.1)
+        with open(ran) as f:
+            self.assertEqual(f.read().strip(), "wvkbd-omarkable")
+        with open(conf) as f:
+            self.assertIn("OMK_FEAT_OSK_LAYOUT=on", f.read())
 
 
 class Config(unittest.TestCase):

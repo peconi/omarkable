@@ -46,7 +46,7 @@ def conf(path):
 
 class Files(unittest.TestCase):
     def test_grid_files_tile_prefers_folio(self):
-        tree = ast.parse(open(os.path.join(ROOTFS, "bin", "omarkable-grid"), encoding="utf-8").read())
+        tree = ast.parse(open(os.path.join(ROOTFS, "lib", "omarkable_grid.py"), encoding="utf-8").read())
         tiles = None
         for node in ast.walk(tree):
             if isinstance(node, ast.Tuple) and node.elts and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "files" \
@@ -356,7 +356,7 @@ class BraveOnly(unittest.TestCase):
                  "full/keep.txt", "full/slim-packages.txt", "full/lib/data-apps.txt",
                  "full/overlay/etc/pacman.d/hooks/00-omarkable-data-apps.hook",
                  "full/overlay/etc/pacman.d/hooks/zz-omarkable-data-apps.hook",
-                 "rootfs/bin/omarkable-grid", "rootfs/bin/omarkable-launch"]
+                 "rootfs/bin/omarkable-grid", "rootfs/lib/omarkable_grid.py", "rootfs/bin/omarkable-launch"]
         for f in files:
             with open(os.path.join(REPO, f), encoding="utf-8") as fh:
                 code = "\n".join(ln for ln in fh.read().splitlines()
@@ -859,7 +859,7 @@ class OnePassword(unittest.TestCase):
         self.assertNotIn("1password", slim)
 
     def test_grid_tile(self):
-        tree = ast.parse(open(os.path.join(ROOTFS, "bin", "omarkable-grid"), encoding="utf-8").read())
+        tree = ast.parse(open(os.path.join(ROOTFS, "lib", "omarkable_grid.py"), encoding="utf-8").read())
         tile = None
         for node in ast.walk(tree):
             if isinstance(node, ast.Tuple) and len(node.elts) == 5 and isinstance(node.elts[0], ast.Constant) \
@@ -941,6 +941,121 @@ class KeyBindingsScreen(unittest.TestCase):
         # portrait at Medium (77 x 46) and landscape at Large (90 x 30)
         for rows, cols in ((46, 77), (30, 90)):
             self.check_whole("pc", rows, cols)
+
+
+
+class ReopenAfterRestart(unittest.TestCase):
+    """A session restart (a deploy, an update) brings KOReader back on the book it had open, not its
+    library (rootfs/bin/omarkable-reopen, run by device/omk-apply.sh around the restart)."""
+    REOPEN = os.path.join(REPO, "rootfs", "bin", "omarkable-reopen")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        d = self.d
+        self.ko = os.path.join(d, "cfg", "koreader")
+        self.books = os.path.join(d, "Books")
+        self.run_dir = os.path.join(d, "run")
+        for x in (self.ko, self.books, self.run_dir, os.path.join(d, "bin"), os.path.join(d, "proc", "77", "fd")):
+            os.makedirs(x)
+        self.reading = os.path.join(self.books, "Moby Dick; or, the \"Whale\".epub")
+        self.older = os.path.join(self.books, "Older.pdf")
+        for b in (self.reading, self.older):
+            open(b, "w").write("book")
+        # KOReader holds its fonts, its caches and the book open
+        os.symlink(os.path.join(d, "NotoSans.ttf"), os.path.join(d, "proc", "77", "fd", "3"))
+        os.symlink(os.path.join(self.ko, "settings", "bookinfo_cache.sqlite3"), os.path.join(d, "proc", "77", "fd", "4"))
+        os.symlink(self.reading, os.path.join(d, "proc", "77", "fd", "9"))
+        self.write_bin("swaymsg", 'echo "$*" >> "%s/sway"\nif [ "$2" = get_tree ]; then cat "%s/tree"; fi\nexit 0'
+                       % (d, d))
+        self.write_bin("koreader", 'for a in "$@"; do echo "$a"; done > "%s/koreader"' % d)
+
+    def write_bin(self, name, body):
+        f = os.path.join(self.d, "bin", name)
+        open(f, "w").write("#!/bin/bash\n" + body + "\n")
+        os.chmod(f, 0o755)
+
+    def tree(self, title="Moby Dick", pid=77):
+        t = {"type": "root", "nodes": [{"type": "output", "nodes": [
+            {"type": "workspace", "name": "3", "nodes": [
+                {"type": "con", "app_id": "rocks.koreader.KOReader", "pid": pid, "name": title, "nodes": []}]},
+            {"type": "workspace", "name": "1", "nodes": [
+                {"type": "con", "app_id": "foot", "pid": 12, "name": "foot", "focused": True, "nodes": []}]}]}]}
+        open(os.path.join(self.d, "tree"), "w").write(__import__("json").dumps(t))
+
+    def reopen(self, *args, stdin=None):
+        env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + "/usr/bin:/bin",
+                   XDG_CONFIG_HOME=os.path.join(self.d, "cfg"), XDG_RUNTIME_DIR=self.run_dir,
+                   OMK_PROC=os.path.join(self.d, "proc"), OMK_SHARE=os.path.join(REPO, "rootfs"))
+        return subprocess.run([sys.executable, self.REOPEN] + list(args), env=env, input=stdin,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+
+    def history(self, entries):
+        body = "".join('    [%d] = {\n        ["file"] = "%s",\n        ["time"] = %d,\n    },\n'
+                       % (i + 1, f.replace("\\", "\\\\").replace('"', '\\"'), t) for i, (f, t) in enumerate(entries))
+        open(os.path.join(self.ko, "history.lua"), "w").write("return {\n" + body + "}\n")
+
+    def round_trip(self):
+        """save, then restore, then what sway's exec would run: KOReader's arguments."""
+        saved = self.reopen("save")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        r = self.reopen("restore", stdin=saved.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmds = open(os.path.join(self.d, "sway")).read().splitlines()
+        exe = [c.split("; ", 1)[1] for c in cmds if c.startswith('workspace "3" ; ')]
+        self.assertEqual(len(exe), 1, cmds)
+        self.assertEqual(cmds[-1], 'workspace "1"')            # focus back where it was
+        words = exe[0].split()
+        self.assertEqual(words[0], "exec")
+        if words[1:] == ["koreader"]:                          # its library: no book to hand over
+            subprocess.run(["bash", "-c", "koreader"], env=dict(os.environ, PATH=os.path.join(self.d, "bin") + ":/usr/bin:/bin"))
+        else:
+            self.assertEqual(words[1:3], [self.REOPEN, "open"])
+            self.assertNotIn(self.books, exe[0])               # the path never enters a sway command
+            self.reopen(*words[2:])
+            self.assertFalse(os.path.exists(words[3]))          # its hand-over file is gone
+        return open(os.path.join(self.d, "koreader")).read().splitlines()
+
+    def test_the_book_it_holds_open_comes_back(self):
+        self.tree()
+        self.history([(self.older, 2000), (self.reading, 1000)])  # the history does not decide here
+        self.assertEqual(self.round_trip(), [self.reading])
+
+    def test_history_when_no_book_file_is_held_open(self):
+        self.tree(pid=78)                                           # no fd list: the newest history entry
+        self.history([(self.reading, 1000), (self.older, 3000)])
+        self.assertEqual(self.round_trip(), [self.older])
+        os.unlink(os.path.join(self.ko, "history.lua"))             # no history: KOReader's lastfile
+        open(os.path.join(self.ko, "settings.reader.lua"), "w").write(
+            'return {\n    ["lastfile"] = "%s",\n}\n' % self.reading.replace('"', '\\"'))
+        os.unlink(os.path.join(self.d, "sway"))
+        self.assertEqual(self.round_trip(), [self.reading])
+
+    def test_library_stays_library(self):
+        self.tree(title="KOReader", pid=78)                         # never opened a book this run
+        self.history([(self.reading, 1000)])
+        self.assertEqual(self.round_trip(), [])
+
+    def test_nothing_to_reopen_without_koreader(self):
+        open(os.path.join(self.d, "tree"), "w").write('{"type": "root", "nodes": []}')
+        saved = self.reopen("save")
+        r = self.reopen("restore", stdin=saved.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("exec", open(os.path.join(self.d, "sway")).read())
+
+    def test_koreader_files_only_read(self):
+        self.tree(pid=78)
+        self.history([(self.reading, 1000)])
+        before = {f: open(os.path.join(self.ko, f), "rb").read() for f in os.listdir(self.ko)}
+        self.round_trip()
+        self.assertEqual({f: open(os.path.join(self.ko, f), "rb").read() for f in os.listdir(self.ko)}, before)
+
+    def test_apply_saves_before_and_restores_after_the_session_restart(self):
+        src = open(os.path.join(REPO, "device", "omk-apply.sh")).read()
+        branch = src.split("do_restart() {", 1)[1].split("    reload)", 1)[0]
+        save, restart, restore = (branch.find('omarkable-reopen" save'), branch.find("systemctl restart omarkable-session"),
+                                  branch.find('omarkable-reopen" restore'))
+        self.assertTrue(0 <= save < restart < restore, branch)
 
 
 if __name__ == "__main__":

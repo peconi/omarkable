@@ -40,6 +40,7 @@ typedef unsigned long (*swap4_fn)(void *self, qrect_t rect, int content, int mod
 typedef unsigned long (*swap3_fn)(void *self, qrect_t rect, int mode, int flags);
 typedef void (*member_void_fn)(void *self);
 typedef int (*member_int_fn)(const void *self);
+typedef void (*ghost_fn)(void *self, int mode);
 typedef void (*process_events_fn)(int flags, int maxtime);
 typedef const char *(*version_fn)(void);
 
@@ -49,6 +50,7 @@ typedef const char *(*version_fn)(void);
 #define SYM_INSTANCE "_ZN13EPFramebuffer8instanceEv"
 #define SYM_SWAP4 "_ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE"
 #define SYM_SWAP3 "_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE"
+#define SYM_GHOST "_ZN13EPFramebuffer12ghostControlENS_16GhostControlModeE"
 #define SYM_SYNC "_ZN19EPFramebufferSwtcon4syncEv"
 #define SYM_TEMP "_ZNK19EPFramebufferSwtcon11temperatureEv"
 #define SYM_PROCESS_EVENTS "_ZN16QCoreApplication13processEventsE6QFlagsIN10QEventLoop17ProcessEventsFlagEEi"
@@ -77,6 +79,7 @@ static swap4_fn fn_swap4;
 static swap3_fn fn_swap3;
 static member_void_fn fn_sync;
 static member_int_fn fn_temp;
+static ghost_fn fn_ghost;
 static process_events_fn fn_process_events;
 
 static qimage_ctor_fn resolve_ctor(const char *name, qimage_ctor_fn *slot) {
@@ -220,6 +223,10 @@ int omk_engine_open(struct omk_engine *e, const char *vendor_dir, int verbose) {
     }
     fn_sync = (member_void_fn)resolve(eng, SYM_SYNC);
     fn_temp = (member_int_fn)resolve(eng, SYM_TEMP);
+    /* Optional: the ghost removal behind reMarkable's GhostBuster (flash-on-view, src/feat.h). The base
+     * class's ghostControl handles BlinkNow and BlinkLater itself; EPFramebufferAcep2's override only adds
+     * modes 2 and 3 and passes the others on to it. */
+    fn_ghost = (ghost_fn)resolve(eng, SYM_GHOST);
     fn_process_events = (process_events_fn)resolve(core, SYM_PROCESS_EVENTS);
 
     /* The engine expects a Qt application object. Like quill, keep it alive for the
@@ -284,6 +291,7 @@ int omk_engine_open(struct omk_engine *e, const char *vendor_dir, int verbose) {
     e->format = valid[choice].format;
     e->has_sync = fn_sync != NULL;
     e->has_temperature = fn_temp != NULL;
+    e->has_ghost = fn_ghost != NULL;
     return 0;
 }
 
@@ -314,6 +322,13 @@ long omk_engine_sync(struct omk_engine *e) {
     fn_sync(vendor_instance);
     clock_gettime(CLOCK_MONOTONIC, &b);
     return (long)((b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000L);
+}
+
+int omk_engine_ghost(struct omk_engine *e, int mode) {
+    (void)e;
+    if (!fn_ghost || !vendor_instance) return -1;
+    fn_ghost(vendor_instance, mode);
+    return 0;
 }
 
 int omk_engine_temperature(struct omk_engine *e) {

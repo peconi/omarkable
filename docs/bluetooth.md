@@ -50,7 +50,7 @@ and firmware; see "Full mode" below.
 ## A controller that stops answering (full mode, 2026-12-27)
 
 The fault behind docs/hardware.md section 7, "Bluetooth controller wedged after an off and on", and how
-omarkable-kernel `patches/0008` (release `v6.12.49-omk5`, the pinned kernel) handles it. Everything below was read or run on
+omarkable-kernel `patches/0008` (release `v6.12.49-omk5` and later) handles it. Everything below was read or run on
 the tablet the same day.
 
 - **The off and on does not wedge a healthy controller**: on omk4, 14 of 14 cycles of upstream's

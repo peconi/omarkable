@@ -14,7 +14,9 @@
 #
 # Each suite runs from the repository root with this shell's environment and stdin, as the chain did.
 # A new host test goes into SUITES below and into the AGENTS.md table in the same commit
-# (tools/tests/test-dev.sh checks that the two agree).
+# (tools/tests/test-dev.sh checks that the two agree). device/tests/test-display.py runs as one suite
+# per group of its classes (its GROUPS, each well under 360 s on the Mac); test-dev.sh checks that every
+# group is here once and that every class of the file is in a group.
 # Exit: 0 every selected suite passed, 1 a suite failed or a pattern matched nothing, 2 usage.
 set -u
 
@@ -37,20 +39,32 @@ SUITES=(
   "sh full/tests/test-install-full.sh"
   "sh full/tests/test-storage.sh"
   "sh full/tests/test-boot.sh"
+  "sh full/tests/test-ttyleak.sh"
   "sh full/stock-launcher/tests/test-stock-launcher.sh"
   "device/tests/test-grid-client.sh"
   "sh device/tests/test-gpu.sh"
   "device/tests/test-omarchy-profile.sh"
   "bash device/tests/test-update.sh"
   "python3 device/tests/test-themes.py"
-  "python3 device/tests/test-display.py"
+  "python3 device/tests/test-display.py --group sleep"
+  "python3 device/tests/test-display.py --group power"
+  "python3 device/tests/test-display.py --group lock"
+  "python3 device/tests/test-display.py --group net"
+  "python3 device/tests/test-display.py --group bar"
+  "python3 device/tests/test-display.py --group rest"
   "python3 device/tests/test-settings-scroll.py"
   "python3 device/tests/test-settings-gpu-bar.py"
+  "python3 device/tests/test-settings-fast.py"
+  "python3 device/tests/test-grid-socket.py"
+  "python3 device/tests/test-settings-pen-asleep.py"
+  "python3 device/tests/test-slumber.py"
   "python3 device/tests/test-firstrun-screens.py"
   "python3 device/tests/test-gestures.py"
+  "python3 device/tests/test-priority.py"
   "bash device/tests/test-folio-patch.sh"
   "python3 device/tests/test-grid-drag.py"
   "python3 device/tests/test-light-parity.py"
+  "python3 device/tests/test-power-quickwins.py"
   "python3 device/tests/test-speedtest.py"
   "python3 device/tests/test-bar-and-windows.py"
   "python3 device/tests/test-app-defaults.py"
@@ -74,6 +88,9 @@ SUITES=(
   "apps/radio/tests/test-radio.sh"
   "python3 tools/sim/tests/test_sim.py"
   "python3 tools/dev/tests/test_review_diff.py"
+  "python3 tools/bench/battery/tests/test_battbench.py"
+  "python3 tools/bench/pen/tests/test_swap_trace.py"
+  "python3 tools/bench/perf/tests/test_perf_tablet.py"
   "python3 tools/render-modes.py --check"
   "python3 tools/render-commands.py --check"
 )

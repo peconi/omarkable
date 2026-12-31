@@ -90,6 +90,9 @@ exec_always omarkable-display reapply
 exec omarkable-bar --supervise
 exec omarkable-session-init
 exec omarkable-osk start
+# The keyboard's shortcut row (developer switch osk-shortcuts): its keys are bound at run time by
+# omarkable-osk, and again after each reload (a reload drops run-time bindings).
+exec_always omarkable-osk keys
 # Pen and finger gestures (edge swipes: menu, app grid, workspaces; two-finger tap: the Window
 # menu; long press: right-click) and the on-screen keyboard for text fields while the Type Folio is
 # detached: omarkable-gestures, docs/pen.md "Gestures".

@@ -49,7 +49,7 @@ Gestures were tested with synthetic touches and pen strokes written into the tab
 - No cursor follows the pen while it hovers: on e-ink every cursor move would be a screen update.
 - A mouse or touchpad (Bluetooth or USB) brings the cursor: it shows while one is connected and goes away the moment the last one is unpaired or unplugged. Typing hides it until the mouse moves. While a mouse is connected the pen moves the same cursor.
 - Pressure and the eraser end reach the apps that use them, such as Xournal++.
-- The pen battery shows in the bar while the pen is connected or charges in its holder; tap it for its panel (charge, holder).
+- The pen battery shows in the bar while the pen is connected or charges in its holder; tap it for its panel (charge, holder). A pen resting in its holder with no charge due reads "In its holder, not charging" with the last charge the tablet read (the holder's charger stays off until the pen drops below the charge level set in Settings).
 
 ## Writing and reading
 
@@ -69,8 +69,11 @@ Two apps are made for the pen. Both open from the app grid.
 - Long-press to select text, then use the highlight menu with the pen for highlights and notes.
 - Your books go in `~/Documents/Books`. It starts with a few public-domain books: Walden, Pride and Prejudice, Alice's Adventures in Wonderland, Frankenstein, The Adventures of Sherlock Holmes, The Time Machine, Meditations and The Art of War from [Standard Ebooks](https://standardebooks.org), and the King James Bible from [eBible.org](https://ebible.org). They come with omarkable itself, no download needed. Delete any you do not want; they do not come back.
 - More books, on the tablet, over Wi-Fi: in KOReader's file browser open the top menu, tap the search (magnifier) tab, then OPDS catalog, then Standard Ebooks. Browse by subject, author or newest, or search, tap a book and choose the EPUB download. It lands in `~/Documents/Books`. The same list has Project Gutenberg, ManyBooks, Internet Archive, textos.info (Spanish) and Gallica (French), and the + button adds your own. omarkable adds Standard Ebooks only once: if you remove it, it stays removed. Internet Archive's and Project Gutenberg's old addresses in KOReader's own list are changed once to the new ones; catalogs you added stay as they are.
-- Searching: open a catalog, tap the menu button at the top left of the catalog list, then Search, type the words and tap Search. Each catalog searches only itself (KOReader has no search across all catalogs), so search Project Gutenberg, Standard Ebooks and Internet Archive one after the other. Internet Archive finds the most, often as PDF scans of old printed books.
-- Example, Saint Athanasius's On the Incarnation: Project Gutenberg does not have it (its search for Athanasius lists six other books). In Internet Archive search for `St. Athanasius on the incarnation` and take Archibald Robertson's 1891 English translation, or a Greek text edition, as a PDF.
+- Searching every catalog at once: tap "Search all catalogs", the first row of the catalog list (it is also the first entry of the list's top-left menu), type the words and tap Search. omarkable searches each catalog of your list one after another, yours included, and shows one list: each book as "Title - Author [Catalog]", grouped by catalog. Tap a book for its download choices, exactly as inside that catalog. A catalog that has no search, finds nothing or does not answer within 15 seconds gets one line at the end, and never holds up the others; tap the progress message to stop early. Internet Archive finds the most, often as PDF scans of old printed books.
+- Searching one catalog: open it, tap the menu button at the top left of the catalog list, then Search, type the words and tap Search.
+- CCEL (Christian Classics Ethereal Library) is last in the list: its books are clean EPUBs made from the library's own text (church fathers, classics, commentaries). It has no catalog of its own, so omarkable reads its list of ePub books; Search there looks through that list by title and author words. omarkable adds it once; if you remove it, it stays removed.
+- EPUB or PDF: when a book is offered in both, take the EPUB (KOReader shows it first). An EPUB reflows: the text follows your font, size and margins. A PDF keeps the printed page, which is small on this screen; for a PDF with a text layer, KOReader's reflow (bottom menu, the reflow toggle) re-flows the text, and for a scan without text it can only zoom. Internet Archive's books are scans: its catalog offers the PDF only.
+- Example, Saint Athanasius's On the Incarnation: Project Gutenberg does not have it (its search for Athanasius lists six other books). CCEL has it as a clean EPUB (search `athanasius` in CCEL: "On the Incarnation of the Word", a modern English translation; "NPNF2-04. Athanasius: Select Works and Letters" holds Archibald Robertson's translation among Athanasius's other works). In Internet Archive search for `St. Athanasius on the incarnation` for Robertson's 1891 edition as a scanned PDF. If Internet Archive's server fails a download, omarkable tries it again on its own.
 - Page layout: books open with KOReader's **Render mode** on **book** (KOReader's own default is web) and left and right margins of 20, top and bottom 15. omarkable sets these once as KOReader's defaults (what a hold on an option and Set as default does), only where you have no default of your own, and never for a book you already opened: each book keeps its own settings, so change an older book in its own bottom menu (Render mode, and the margins under the crop icon).
 - From a terminal: `koreader book.epub`.
 
@@ -123,5 +126,14 @@ Without the Type Folio, the on-screen keyboard appears by itself when you tap in
 The bar's keyboard button shows or hides the keyboard (with a menu or panel open, the tap closes it as well, like any tap outside it). To put the keyboard away while you are typing, tap the round X just above its top right corner. It comes back with the next text field you tap into, a tap on the menu's search line, or the bar's keyboard button.
 
 To keep it from showing by itself, set `OMK_OSK_AUTO=off` in `state/session.conf`.
+
+On a new install the keyboard looks and works like the reMarkable's own:
+
+- black keys with white letters, the same height at every Interface size (about 62 mm upright, 49 mm on its side);
+- Super next to Space, and shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all): a row of them when the tablet is upright, columns at the sides when it lies on its side. Each app gets the shortcut it understands; in a terminal only Copy and Paste act. The Hide key puts the keyboard away (in place of the round X);
+- hold a letter for a moment to see its accents, then tap the one you want; hold Shift for Caps Lock;
+- in KOReader, Xournal++ and the viewer the keyboard lies over the page instead of making the window smaller.
+
+An install from an earlier version keeps the white keyboard until you turn these on ([Developer switches](display-and-power.md#developer-switches)). After `omarkable update`, `osk-dark` and `osk-compact` work at once; the layout with its shortcut keys, the long press and the keyboard over the page also need the keyboard program built again on the tablet, which an update does not do (docs/development.md, Developer switches, has the steps). Until then those switches change nothing.
 
 Settings > Network uses it for Wi-Fi passwords. On the lock screen the PIN pad works by touch, but a passphrase needs the Type Folio.

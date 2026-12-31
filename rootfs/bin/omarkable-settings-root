@@ -35,9 +35,19 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                theme's background color behind the bar)
         OMK_BAR_BATTERY_PCT    on | off (the battery's percent in the status bar; always under 5 %)
         OMK_BAR_LIGHT_PCT      on | off (the front light's percent in the status bar)
-  omarkable-settings-root profile NAME         apply a power profile's system part: CPU governor and
-                                               limits, Wi-Fi power save, Bluetooth off when unused
-                                               (JSON report on stdout)
+        OMK_PEN_ASLEEP_BELOW   off | 25 | 50 | 60 | 75 (Charge the Marker when it is below; off = only on
+                               wall power), awake and asleep
+        OMK_PEN_ASLEEP_TABLET  10 | 25 | 50 | 75 | 90 (Only if the tablet is above)
+        OMK_CHARGE             full | limit (Charging: to 100 %, or stop at OMK_CHARGE_LIMIT)
+        OMK_CHARGE_LIMIT       80 | 90 (Limit to; charging again 5 points below it)
+        OMK_CHARGE_OVERNIGHT   off | on (under Full: on a wall charger hold at 80 % from 00:00, full by 07:00)
+        OMK_FEAT_<NAME>        on | off (a developer switch from omarkable-display's FEATURES registry,
+                               off by default, not in Settings: omarkable-display feature)
+  omarkable-settings-root profile NAME [--start]
+                                               apply a power profile's system part: CPU governor and
+                                               limits, Wi-Fi power save, Bluetooth off when unused and
+                                               nothing is connected (--start: a session start or a
+                                               re-apply, the radio stays as left; JSON report on stdout)
   omarkable-settings-root sensor read|watch    the motion sensor's orientation: one reading, or one
                                                line per change from its orientation (4D) events
   omarkable-settings-root suspend [--abortable] [--no-charger-wake] [--owner | --allow-lock NAME...] [--wake-after SECS]
@@ -47,7 +57,31 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                                asked: the power key, the folio, `omarkable sleep`; no
                                                app's lock stops that) and for each --allow-lock NAME
                                                (an app's lock the idle sleep waited out: at most
-                                               10 minutes); SECS arms the RTC wake (tests)
+                                               10 minutes); SECS arms the RTC wake (tests); with Wake
+                                               on LAN off (no WoWLAN trigger armed) the Wi-Fi and
+                                               Bluetooth drivers are unloaded for the sleep and loaded
+                                               again in the background after it (radios-reload); with
+                                               it armed Wi-Fi power save is on for the sleep and the
+                                               profile's value is back at the wake; on a
+                                               computer's USB port with the link configured it stays
+                                               awake in the dark instead until the cable or the host
+                                               goes (never with SECS: an agent's test sleep is real)
+  omarkable-settings-root panel-hold off|restore|status
+                                               the panel power IC's power-down delay (G2194
+                                               vpdd_length): off saves it and writes 0 right before
+                                               the sleep screen's last update, restore puts it back
+  omarkable-settings-root radios-reload        load the drivers the last sleep unloaded
+  omarkable-settings-root wifi-ps-reapply      after a charger change (99-omarkable-wifi-powersave.rules):
+                                               the power profile's Wi-Fi power save back over upstream
+                                               Omarchy's charger rule (on during a Wake-on-LAN sleep)
+  omarkable-settings-root usb-leftover         the USB gadgets a killed suspend helper left off the bus
+                                               back on it (the display daemon's start; a helper that
+                                               still runs keeps its own)
+  omarkable-settings-root marker               the Marker's charger while the tablet is awake (full
+                                               mode, omarkable-marker.service): the same rule as the
+                                               sleep's (reMarkable's marker-manager: a docked Marker
+                                               below the setting charges to 80 %, 95 % on wall power,
+                                               30 min at most; the NFC chip off otherwise)
   omarkable-settings-root poweroff-request     ask the stock side to power off when the session
                                                ends (state/requests/poweroff; the session then
                                                leaves with `swaymsg exit`)
@@ -85,9 +119,11 @@ omarkable.wifi).
 """
 import fcntl
 import json
+import math
 import os
 import re
 import select
+import struct
 import subprocess
 import sys
 import tempfile
@@ -123,7 +159,10 @@ def allowed():
             "OMK_WAKE_NET": ["off", "on"],
             "OMK_WAKE_NET_FILTER": ["magic", "any"], "OMK_PALM": ["auto", "on"],
             "OMK_BAR_BACKGROUND": ["transparent", "solid"],
-            "OMK_BAR_BATTERY_PCT": ["on", "off"], "OMK_BAR_LIGHT_PCT": ["on", "off"]}
+            "OMK_BAR_BATTERY_PCT": ["on", "off"], "OMK_BAR_LIGHT_PCT": ["on", "off"],
+            PEN_BELOW_KEY: list(PEN_BELOW_CHOICES), PEN_TABLET_KEY: list(PEN_TABLET_CHOICES),
+            CHARGE_KEY: list(CHARGE_CHOICES), CHARGE_LIMIT_KEY: list(CHARGE_LIMITS),
+            CHARGE_NIGHT_KEY: list(CHARGE_NIGHT_CHOICES)}
 
 
 # Settings whose value is a list rather than a choice: the whole value must match.
@@ -132,10 +171,15 @@ PATTERNS = {"OMK_COLOR_APPS_ADD": APP_IDS, "OMK_COLOR_APPS_REMOVE": APP_IDS,
             "OMK_COLOR_LAST": r"none|(bar|wallpaper|apps|all-apps)(\+(bar|wallpaper|apps|all-apps)){0,3}"}
 
 
+# Developer switches (omarkable-display feature): any OMK_FEAT_<NAME>, on or off only.
+FEATURE_KEY = r"OMK_FEAT_[A-Z][A-Z0-9_]{0,40}"
+
+
 def cmd_set(pairs):
     ok = allowed()
     for key, value in pairs:
-        if value not in ok.get(key, []) and not (key in PATTERNS and re.fullmatch(PATTERNS[key], value)):
+        if (value not in ok.get(key, []) and not (key in PATTERNS and re.fullmatch(PATTERNS[key], value))
+                and not (re.fullmatch(FEATURE_KEY, key) and value in ("on", "off"))):
             die("not allowed: %s=%s" % (key, value), 2)
     # One writer at a time (omarkable-firstrun-root takes the same lock): Settings and the display
     # daemon start a helper per choice, and two of them reading the file at once each wrote it back
@@ -608,14 +652,22 @@ def wifi(args):
 # --- power profiles: the system part (the session part is omarkable-display) ---
 # cpufreq: the i.MX 8M Mini's operating points are 600, 1200 and 1800 MHz (docs/hardware.md 8.3).
 PROFILES = {
-    "saver": {"governor": "schedutil", "min": 600000, "max": 1200000, "wifi_powersave": "on", "bluetooth": "off"},
+    "saver": {"governor": "schedutil", "min": 600000, "max": 1800000, "wifi_powersave": "on", "bluetooth": "off"},
     "balanced": {"governor": "schedutil", "min": 600000, "max": 1800000, "wifi_powersave": "on", "bluetooth": "unused-off"},
-    "performance": {"governor": "schedutil", "min": 1200000, "max": 1800000, "wifi_powersave": "off", "bluetooth": "keep"},
+    "performance": {"governor": "schedutil", "min": 600000, "max": 1800000, "wifi_powersave": "off", "bluetooth": "keep"},
 }
+# Every profile keeps the CPU's whole range (600 to 1800 MHz under schedutil), as reMarkable's own OS does: it
+# writes no cpufreq limit at all. Measured on the tablet (drain lane, 2026-12-30): a 1.2 GHz cap made each CPU
+# burst cost 43 % more energy over idle and run 19 % slower (race to idle), and a 1.2 GHz floor drew 0.27 W
+# more at idle without being faster. Saver saves through the refresh level, Wi-Fi power save, Bluetooth and the
+# bar's timers instead; Performance keeps Wi-Fi power save off and Bluetooth as left.
 # Bluetooth per profile: off (saver) switches the radio off; unused-off (balanced) only while nothing is
 # paired or connected, so a paired keyboard can still reconnect after a restart; keep (performance)
 # leaves the user's own on or off. A profile never switches the radio ON: that is the user's choice
-# (the bar's Bluetooth panel or Settings > Bluetooth), kept by systemd-rfkill in full mode.
+# (the bar's Bluetooth panel or Settings > Bluetooth), kept by systemd-rfkill in full mode. No profile blocks
+# while a device is connected, and a session start (`profile NAME --start`: boot, session restart, deploy) or a
+# re-apply of the profile in force blocks nothing: the radio stays as he left it (systemd-rfkill's saved
+# state). Only a switch into a profile, with nothing connected, turns it off (the owner, 2026-12-30).
 CPUFREQ = os.environ.get("OMK_CPUFREQ_DIR", "/sys/devices/system/cpu/cpufreq")
 
 
@@ -636,8 +688,11 @@ def read(path, default=""):
         return default
 
 
-def bluetooth_profile_action(policy, paired, connected):
-    """What a profile does to the Bluetooth radio's rfkill switch: "block", or None to leave it."""
+def bluetooth_profile_action(policy, paired, connected, start=False):
+    """What a profile does to the Bluetooth radio's rfkill switch: "block", or None to leave it. START: a
+    session start or a re-apply, not a switch into the profile."""
+    if connected or start:
+        return None
     if policy == "off":
         return "block"
     if policy == "unused-off" and not paired and not connected:
@@ -679,7 +734,21 @@ def bluetooth_in_use():
         return False
 
 
-def cmd_profile(name):
+def profile_bluetooth(policy, start=False, rfkill="/sys/class/rfkill"):
+    """The profile's Bluetooth step: an rfkill soft block when bluetooth_profile_action says so; otherwise the
+    user's own on or off stays (never unblocked here). Returns the report's text."""
+    bt = [d for d in sorted(os.listdir(rfkill)) if read(os.path.join(rfkill, d, "type")) == "bluetooth"] \
+        if os.path.isdir(rfkill) else []
+    if not bt:
+        return "no bluetooth radio registered"
+    if bluetooth_profile_action(policy, bluetooth_paired(), bluetooth_in_use(), start) == "block":
+        for d in bt:
+            write(os.path.join(rfkill, d, "soft"), "1")
+        return "blocked"
+    return "kept " + ("off" if all(read(os.path.join(rfkill, d, "soft")) == "1" for d in bt) else "on")
+
+
+def cmd_profile(name, start=False):
     if name not in PROFILES:
         die("unknown profile %s (saver, balanced, performance)" % name, 2)
     p = PROFILES[name]
@@ -714,18 +783,9 @@ def cmd_profile(name):
             rep["wifi_powersave"] = got or (r.stderr.strip() or "unknown")
         except (OSError, subprocess.SubprocessError) as e:
             rep["wifi_powersave"] = "iw missing: %s" % e
-    # Bluetooth: an rfkill soft block when the profile says off, or (balanced) while nothing is paired
-    # or connected; otherwise the user's own on or off stays (never unblocked here).
-    bt = [d for d in sorted(os.listdir("/sys/class/rfkill")) if read("/sys/class/rfkill/%s/type" % d) == "bluetooth"] \
-        if os.path.isdir("/sys/class/rfkill") else []
-    if not bt:
-        rep["bluetooth"] = "no bluetooth radio registered"
-    elif bluetooth_profile_action(p["bluetooth"], bluetooth_paired(), bluetooth_in_use()) == "block":
-        for d in bt:
-            write("/sys/class/rfkill/%s/soft" % d, "1")
-        rep["bluetooth"] = "blocked"
-    else:
-        rep["bluetooth"] = "kept " + ("off" if all(read("/sys/class/rfkill/%s/soft" % d) == "1" for d in bt) else "on")
+    # Bluetooth: an rfkill soft block when the profile says off, or (balanced) while nothing is paired, never
+    # while a device is connected or at a start; otherwise the user's own on or off stays.
+    rep["bluetooth"] = profile_bluetooth(p["bluetooth"], start)
     print(json.dumps(rep))
 
 
@@ -821,7 +881,7 @@ def cmd_sensor(args):
 
 
 # --- suspend to RAM (full mode) ---
-OWN_LOCKS = {"omarkable", "omarkable-panel"}
+OWN_LOCKS = {"omarkable", "omarkable-panel", "omarkable-usb-host"}
 
 
 PMIC_BUDGET_S = 180  # the whole suspend: the panel's power-down timer may run three times (30 s each)
@@ -849,6 +909,399 @@ def pmic_wakeup_source(timer):
         if read(os.path.join(w, "name")) == name:
             return os.path.join(w, "active_time_ms")
     return None
+
+
+def pmic_attr(name):
+    """One of the G2194's sysfs files (vpdd_length, vpdd_timeout_ms) under OMK_SYSFS, or None without one."""
+    import glob
+    return next(iter(sorted(glob.glob(os.path.join(SYSFS, "bus", "i2c", "devices", "*", name)))), None)
+
+
+# --- the panel's power hold around a sleep (Power R3, stock study 2026-12-30) ---
+# reMarkable's engine (libqsgepaper) writes vpdd_length 30000 once, in its framebuffer's set-up right after
+# the panel rails ("pmic: setting PDD duration to 30000ms"; one caller, a constant), never per update. The
+# G2194 then keeps the panel's supply up for 30 s after each update, which only makes the next update start
+# sooner (no power-up wait); the picture itself needs no power (e-paper keeps it), and the driver powers
+# the panel down at once at the end of an update when the length is 0 (g2194_vcom_disable, the same path
+# as a device tree without gmt,enable-pdd). While that timer runs the driver refuses a suspend, so the
+# sleep waited about 55 s after the request. panel-hold off, written right before the sleep screen's last
+# update (whose start deletes any timer still running), lets the suspend start as that update ends.
+PANEL_HOLD_STATE = os.environ.get("OMK_PANEL_HOLD_STATE", "/run/omarkable/panel-hold.json")
+PANEL_HOLD_ENGINE_MS = 30000   # what the engine writes at its start
+
+
+def cmd_panel_hold(what):
+    """panel-hold off|restore|status: off saves vpdd_length (once: a second off keeps the first value) and
+    writes 0; restore writes the saved value back (the engine's 30000 when the saved one is not a positive
+    number) and forgets it, and does nothing when nothing was saved. Prints one JSON object."""
+    if what not in ("off", "restore", "status"):
+        die("usage: panel-hold off|restore|status", 2)
+    f = pmic_attr("vpdd_length")
+    rep = {"vpdd_length": None, "saved": None}
+    if not f:
+        print(json.dumps(rep))
+        return
+    saved = None
+    try:
+        with open(PANEL_HOLD_STATE) as fh:
+            saved = json.load(fh).get("vpdd_length")
+        had = True
+    except (OSError, ValueError, AttributeError):
+        had = False
+    if what == "off":
+        if not had:
+            cur = read(f)
+            os.makedirs(os.path.dirname(PANEL_HOLD_STATE), exist_ok=True)
+            tmp = PANEL_HOLD_STATE + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"vpdd_length": int(cur) if cur.isdigit() else None}, fh)
+            os.replace(tmp, PANEL_HOLD_STATE)
+            saved = int(cur) if cur.isdigit() else None
+        write(f, "0")
+    elif what == "restore" and had:
+        val = saved if isinstance(saved, int) and saved > 0 else PANEL_HOLD_ENGINE_MS
+        write(f, str(val))
+        try:
+            os.unlink(PANEL_HOLD_STATE)
+        except OSError:
+            pass
+        saved = None
+    now = read(f)
+    rep.update(vpdd_length=int(now) if now.isdigit() else now, saved=saved)
+    print(json.dumps(rep))
+
+
+# --- Wi-Fi and Bluetooth drivers around a deep sleep with Wake on LAN off (Power R4) ---
+# reMarkable's sleep-wifi.sh (system-sleep hook, 3.29.1.0) does this for every deep sleep: rmmod btnxpuart (when
+# loaded), wlan0 down, rmmod iw61x_sdw61x; after the wake both are loaded again in the background (systemd-run).
+# Here only while Wake on LAN is off (no WoWLAN trigger armed for this sleep): with one, the card must stay
+# associated in host sleep. iw61x_mlan stays loaded, so its omk_wake_filters parameter is kept.
+WIFI_MODULE = "iw61x_sdw61x"
+BT_MODULE = "btnxpuart"
+RADIOS_STATE = os.environ.get("OMK_RADIOS_STATE", "/run/omarkable/radios-unloaded.json")
+RADIOS_WAIT_S = 15
+
+
+def module_loaded(name):
+    return any(ln.split(" ", 1)[0] == name for ln in read(os.path.join(PROC, "modules")).splitlines())
+
+
+def wireless_netdevs():
+    base = os.path.join(SYSFS, "class", "net")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [n for n in names if os.path.isdir(os.path.join(base, n, "wireless"))]
+
+
+def netdev_up(dev):
+    try:
+        return int(read(os.path.join(SYSFS, "class", "net", dev, "flags"), "0"), 16) & 1 == 1
+    except ValueError:
+        return False
+
+
+def bt_rfkill():
+    base = os.path.join(SYSFS, "class", "rfkill")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [os.path.join(base, n) for n in names if read(os.path.join(base, n, "type")) == "bluetooth"]
+
+
+def wowlan_armed():
+    """True when a Wi-Fi phy has a WoWLAN trigger for this sleep (Wake on LAN on: omarkable-wakenet arm), or
+    when that cannot be told (then the drivers stay, today's behavior)."""
+    try:
+        phys = sorted(os.listdir(os.path.join(SYSFS, "class", "ieee80211")))
+    except OSError:
+        return False
+    for phy in phys:
+        try:
+            out = subprocess.run(["iw", "phy", phy, "wowlan", "show"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if out.returncode != 0 or "WoWLAN is disabled" not in out.stdout:
+            return True
+    return False
+
+
+def run_quiet(cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              timeout=timeout).returncode
+    except (OSError, subprocess.SubprocessError):
+        return -1
+
+
+def radios_down():
+    """Before a deep sleep: with Wake on LAN off, unload Bluetooth's driver, then take the Wi-Fi interface
+    down and unload its driver (reMarkable's order). Wi-Fi switched off by its owner (the interface down) is
+    left loaded, so iwd keeps that choice. Returns what was unloaded (also in RADIOS_STATE for the reload)."""
+    if wowlan_armed():
+        return {"unloaded": [], "kept": "wake on lan armed"}
+    rec = {"unloaded": [], "bt_soft": None}
+    try:   # a driver an earlier reload could not load again (radios_reload kept it): this wake tries again
+        with open(RADIOS_STATE) as fh:
+            left = json.load(fh)
+        rec["unloaded"] = [x for x in left.get("unloaded", []) if x in (BT_MODULE, WIFI_MODULE)]
+        rec["bt_soft"] = left.get("bt_soft")
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    if module_loaded(BT_MODULE):
+        rf = bt_rfkill()
+        rec["bt_soft"] = read(os.path.join(rf[0], "soft")) if rf else None
+        if run_quiet(["rmmod", BT_MODULE]) == 0 and BT_MODULE not in rec["unloaded"]:
+            rec["unloaded"].append(BT_MODULE)
+    if module_loaded(WIFI_MODULE):
+        devs = wireless_netdevs()
+        if devs and all(netdev_up(d) for d in devs):
+            for d in devs:
+                run_quiet(["ip", "link", "set", d, "down"], 10)
+            if run_quiet(["rmmod", WIFI_MODULE]) == 0 and WIFI_MODULE not in rec["unloaded"]:
+                rec["unloaded"].append(WIFI_MODULE)
+        else:
+            rec["kept"] = "wi-fi off" if devs else "no wi-fi interface"
+    if rec["unloaded"]:
+        try:
+            os.makedirs(os.path.dirname(RADIOS_STATE), exist_ok=True)
+            with open(RADIOS_STATE + ".tmp", "w") as fh:
+                json.dump(rec, fh)
+            os.replace(RADIOS_STATE + ".tmp", RADIOS_STATE)
+        except OSError:
+            pass
+    return rec
+
+
+def wait_for(cond, secs):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return cond()
+
+
+def power_profile():
+    conf = os.path.join(os.environ.get("OMK_STATE_DIR", "/var/lib/omarkable/state"), "session.conf")
+    for ln in read(conf).splitlines():
+        if ln.startswith("OMK_POWER_PROFILE="):
+            v = ln.split("=", 1)[1].strip().strip("'\"")
+            return v if v in PROFILES else "balanced"
+    return "balanced"
+
+
+# Wi-Fi power save against upstream Omarchy's charger rule. Its /etc/udev/rules.d/99-omarchy-wifi-powersave.rules
+# runs `omarchy-network-wifi-powersave auto` (a transient unit) at every change of a Mains or USB power supply:
+# power save off on a charger, and off on battery too for a radio not on its allowlist (Intel and Qualcomm only;
+# the IW61x is not), over the power profile's on (Saver, Balanced). On 2026-12-30 that left it off through an
+# 8.6 h sleep: about 0.49 W asleep against 89 mW with it on. Upstream's files stay as they are:
+# 99-omarkable-wifi-powersave.rules (sorted after upstream's) runs wifi-ps-reapply, which puts the profile's
+# value back after upstream's run, and a sleep that keeps the radio associated (Wake on LAN armed) has power
+# save on for the whole sleep and the profile's value back at the wake.
+WIFI_PS_LOCK = os.environ.get("OMK_WIFI_PS_LOCK", "/run/omarchy-wifi-powersave.lock")   # upstream's own lock
+WIFI_PS_SLEEP = os.environ.get("OMK_WIFI_PS_SLEEP", "/run/omarkable/wifi-ps-sleep.json")   # a sleep holds it on
+# Developer A/B only (tools/bench/battery, wifi_ps=off): the value a Wake-on-LAN sleep uses instead of on.
+# On the /run tmpfs, so a restart forgets it; the bench removes it when its sleep ends.
+WIFI_PS_DEV = os.environ.get("OMK_WIFI_PS_DEV", "/run/omarkable/dev-wifi-ps-sleep")
+WIFI_PS_PASSES = (1.0, 4.0)   # wifi-ps-reapply: seconds before each pass (upstream's unit may start after ours)
+_WIFI_PS = {}                 # this sleep's record (cmd_suspend): set before it, ensured before each suspend
+
+
+def wifi_ps_get(dev):
+    try:
+        out = subprocess.run(["iw", "dev", dev, "get", "power_save"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"Power save:\s*(on|off)", out)
+    return m.group(1) if m else ""
+
+
+def wifi_ps_set(want):
+    """Power save WANT (on, off) on every Wi-Fi interface that reads otherwise; returns {dev: value after}."""
+    got = {}
+    for d in wireless_netdevs():
+        now = wifi_ps_get(d)
+        if now != want:
+            run_quiet(["iw", "dev", d, "set", "power_save", want], 10)
+            now = wifi_ps_get(d)
+        got[d] = now or "unknown"
+    return got
+
+
+def wifi_ps_lock(wait_s):
+    """Upstream's own lock (omarchy-network-wifi-powersave takes it with flock for its whole run): taken, a
+    run of upstream's that started first has ended. None when it cannot be had within WAIT_S (go on anyway)."""
+    try:
+        fd = os.open(WIFI_PS_LOCK, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    except OSError:
+        return None
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def wifi_ps_unlock(fd):
+    if fd is not None:
+        os.close(fd)
+
+
+def wifi_ps_sleeping():
+    """A Wake-on-LAN sleep holds power save on: its helper's record, that helper still running."""
+    try:
+        with open(WIFI_PS_SLEEP) as fh:
+            rec = json.load(fh)
+        return isinstance(rec, dict) and (rec.get("pid") == os.getpid() or usb_record_live(rec))
+    except (OSError, ValueError):
+        return False
+
+
+def wifi_ps_dev_value():
+    v = read(WIFI_PS_DEV)
+    return v if v in ("on", "off") else "on"
+
+
+def wifi_ps_target():
+    """What power save should read now: on during a Wake-on-LAN sleep, else the power profile's value."""
+    return wifi_ps_dev_value() if wifi_ps_sleeping() else PROFILES[power_profile()]["wifi_powersave"]
+
+
+def cmd_wifi_ps_reapply(passes=None):
+    """wifi-ps-reapply: after a charger change (99-omarkable-wifi-powersave.rules), put back the power
+    profile's Wi-Fi power save that upstream's rule just changed. Twice, each pass behind upstream's lock."""
+    out = []
+    for delay in WIFI_PS_PASSES if passes is None else passes:
+        time.sleep(delay)
+        fd = wifi_ps_lock(10)
+        try:
+            want = wifi_ps_target()
+            out.append({"want": want, "wifi": wifi_ps_set(want)})
+        finally:
+            wifi_ps_unlock(fd)
+    print(json.dumps({"wifi_powersave": out}))
+
+
+def wifi_ps_sleep_on(radios):
+    """Right before a sleep that keeps the radio associated (Wake on LAN armed): power save on, whatever the
+    profile or upstream's charger rule left (the IW61x then wakes for beacons instead of listening all the
+    time; WoWLAN stays armed with it on: the 89 mW sleep of 2026-12-30 had both). Records it in _WIFI_PS and,
+    for wifi-ps-reapply during the sleep's dark wakes, in WIFI_PS_SLEEP."""
+    _WIFI_PS.clear()
+    if not isinstance(radios, dict) or radios.get("kept") != "wake on lan armed" or not wireless_netdevs():
+        return
+    want = wifi_ps_dev_value()
+    try:
+        os.makedirs(os.path.dirname(WIFI_PS_SLEEP), exist_ok=True)
+        with open(WIFI_PS_SLEEP + ".tmp", "w") as fh:
+            json.dump({"pid": os.getpid(), "start": proc_start(os.getpid())}, fh)
+        os.replace(WIFI_PS_SLEEP + ".tmp", WIFI_PS_SLEEP)
+    except OSError:
+        pass
+    fd = wifi_ps_lock(2)
+    try:
+        before = {d: wifi_ps_get(d) or "unknown" for d in wireless_netdevs()}
+        _WIFI_PS.update(want=want, before=before, sleep=wifi_ps_set(want), resets=0)
+    finally:
+        wifi_ps_unlock(fd)
+
+
+def wifi_ps_sleep_ensure():
+    """Right before each suspend of a Wake-on-LAN sleep (the first, and again after each dark wake for the
+    Marker or the battery care): upstream's charger rule may have run meanwhile. Sets it again if so."""
+    if not _WIFI_PS.get("want"):
+        return
+    try:
+        if any(wifi_ps_get(d) != _WIFI_PS["want"] for d in wireless_netdevs()):
+            _WIFI_PS["sleep"] = wifi_ps_set(_WIFI_PS["want"])
+            _WIFI_PS["resets"] = _WIFI_PS.get("resets", 0) + 1
+    except Exception as e:   # never a reason not to sleep
+        print("wifi power save: %s" % e, file=sys.stderr)
+
+
+def wifi_ps_wake():
+    """At the wake (also on the way out of an aborted or stopped sleep): the profile's value back."""
+    if not _WIFI_PS.get("want"):
+        return
+    try:
+        os.unlink(WIFI_PS_SLEEP)
+    except OSError:
+        pass
+    fd = wifi_ps_lock(2)
+    try:
+        _WIFI_PS["wake"] = wifi_ps_set(PROFILES[power_profile()]["wifi_powersave"])
+    finally:
+        wifi_ps_unlock(fd)
+
+
+def radios_reload(rec):
+    """After the wake: load the Wi-Fi driver, then Bluetooth's (reMarkable's order), and put back what a fresh
+    driver does not know: the profile's Wi-Fi power save (the driver starts with it on) and a Bluetooth soft
+    block (systemd-rfkill restores it too)."""
+    done, failed = [], []
+
+    def load(mod):
+        for i in range(2):   # once more after 2 s: a firmware download can fail once
+            if run_quiet(["modprobe", mod], 60) == 0 and module_loaded(mod):
+                done.append(mod)
+                return True
+            if i == 0:
+                time.sleep(2)
+        failed.append(mod)
+        return False
+
+    if WIFI_MODULE in rec.get("unloaded", ()):
+        load(WIFI_MODULE)
+        if wait_for(lambda: bool(wireless_netdevs()), RADIOS_WAIT_S):
+            ps = PROFILES[power_profile()]["wifi_powersave"]
+            for d in wireless_netdevs():
+                run_quiet(["iw", "dev", d, "set", "power_save", ps], 10)
+    if BT_MODULE in rec.get("unloaded", ()) and load(BT_MODULE):
+        if rec.get("bt_soft") == "1" and wait_for(lambda: bool(bt_rfkill()), RADIOS_WAIT_S):
+            for rf in bt_rfkill():
+                write(os.path.join(rf, "soft"), "1")
+    try:
+        if failed:   # kept for the next wake (radios_down reads it) and for a radios-reload by hand
+            with open(RADIOS_STATE + ".tmp", "w") as fh:
+                json.dump(dict(rec, unloaded=failed), fh)
+            os.replace(RADIOS_STATE + ".tmp", RADIOS_STATE)
+        else:
+            os.unlink(RADIOS_STATE)
+    except OSError:
+        pass
+    return done
+
+
+def radios_up(rec):
+    """Start radios_reload in the background (systemd-run, as reMarkable does), so the wake is not held up by
+    the firmware downloads; OMK_RADIOS_SYNC=1 (tests) or no systemd-run: here and now."""
+    if not rec or not rec.get("unloaded"):
+        return
+    if os.environ.get("OMK_RADIOS_SYNC") != "1":
+        me = os.path.realpath(__file__)
+        if run_quiet(["systemd-run", "--no-block", "--collect", "--quiet", "--unit",
+                      "omarkable-radios-reload-%d" % int(time.time()), sys.executable, me, "radios-reload"], 10) == 0:
+            return
+    radios_reload(rec)
+
+
+def cmd_radios_reload():
+    """radios-reload: load the drivers the last sleep unloaded (RADIOS_STATE), if any."""
+    try:
+        with open(RADIOS_STATE) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        rec = {}
+    print(json.dumps({"reloaded": radios_reload(rec) if isinstance(rec, dict) else []}))
 
 
 class SuspendAborted(Exception):
@@ -901,6 +1354,11 @@ def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None
     still running."""
     f = pmic_timer()
     ws = pmic_wakeup_source(f)
+    # With no power-down delay (vpdd_length 0, panel-hold off before the sleep screen's last update) the timer
+    # never runs and vpdd_timeout_ms reads 0 even during an update (the driver returns vpdd_length while the
+    # PMIC is on); the PMIC's wakeup source is then active exactly while an update runs, so that is followed
+    # to its end instead of PMIC_FIRE_SLACK_S.
+    hold0 = bool(f) and read(pmic_attr("vpdd_length") or "", "") == "0"
     t0 = time.monotonic()
     base = t0 if origin is None else origin
     prev = 0 if was_off else None
@@ -917,7 +1375,7 @@ def epd_pmic_wait(limit_s=PMIC_BUDGET_S, rearms=None, was_off=False, origin=None
                 firing = ws is not None and int(read(ws, "0") or 0) > 0
             except ValueError:
                 firing = False
-            if firing and now - zero_at < PMIC_FIRE_SLACK_S and now - t0 < limit_s:
+            if firing and (hold0 or now - zero_at < PMIC_FIRE_SLACK_S) and now - t0 < limit_s:
                 abort_wait(min(0.02, max(0.0, limit_s - (now - t0))))
                 continue
             if seen is not None:
@@ -1060,6 +1518,1070 @@ def wake_restore(changes):
         write(path, old)
 
 
+# The charger's input limit through a sleep. On a 3 A wall charger the pack took +1299 mA awake and about
+# 9 mA through a 20 min sleep (night1, 2026-12-30), the limit reading 3075 mA before the sleep and 3 s after.
+# The cause is in the kernel's suspend (reMarkable's drivers, up to omk7; since omk8 fusb303b keeps the limit
+# through a sleep, kernel patches/0010): the USB controller's suspend
+# (chipidea udc_suspend) takes a gadget that is on the bus off it, the gadget's disconnect asks for 0 mA
+# (composite_disconnect -> usb_gadget_vbus_draw(0) -> usb_phy_set_power -> usb_phy_set_charger_current), the
+# PHY tells its charger users, and the USB-C controller's driver (fusb303b) answers every such notice by
+# writing its safe 50 mA into the charger's input limit at once and reading the port again 1 s later
+# (negotiate_entry_work). fusb303b_suspend cancels that second step, so the whole sleep charges at 50 mA; the
+# wake's USB re-detect puts the limit back within about a second, so every awake reading looks right.
+# Taking the gadget off the bus awake (the UDC's soft_connect, "disconnect") runs that same renegotiation
+# while the tablet is still awake, so the limit is back where it was before the sleep, and the suspend then
+# finds no gadget on the bus to pull. After the wake it goes back on the bus ("connect") and the port is read
+# again, as the gadget's own start does (usb-gadget, stock's usb-ether-once). Only with a charger online and
+# a gadget on the bus; a sleep on battery changes nothing. It happens as late as it can (usb_sleep_ready:
+# after the panel's power-IC wait, right before the suspend write), so the host's USB link drops only for a
+# sleep that happens and only as long as the settle before it; every way out (an abort, a refused write, a
+# stop signal, the wake) puts the gadget back, and a helper killed outright leaves a record that the next
+# sleep or the display daemon's start (usb-leftover) puts back. Two helpers (the second past the Marker
+# lock's timeout) never touch each other's gadget: the record names its helper.
+UDC_CLASS = os.path.join("class", "udc")
+USB_SLEEP_STATE = os.environ.get("OMK_USB_SLEEP_STATE", "/run/omarkable/usb-sleep-disconnected.json")
+USB_RENEGOTIATE_S = 1.5    # fusb303b's USB_DEBOUNCE_DURATION_MS (1000) plus room for its I2C writes
+USB_SETTLE_MAX_S = 4.0     # a port that gives less without a gadget (a computer's): sleep with what it gives
+USB_RESUME_QUIET_S = 1.0   # after a wake: the limit back this long, or dropped and back twice (usb_sleep_settle)
+CHARGER_SUPPLY = "max77963-charger"
+# this helper's part: allowed (it holds the Marker's lock), rec (its gadgets off the bus now), last (the
+# answer's record), handlers (the stop signals' before), leaving / signal (cmd_suspend's way out)
+_USB_SLEEP = {}
+
+
+def charger_limit_ua(sysfs):
+    """The charger's input limit (CHGIN_ILIM) in uA as max77963 reports it (current_max), None if unknown."""
+    try:
+        return int(read(os.path.join(sysfs, "class", "power_supply", CHARGER_SUPPLY, "current_max")))
+    except ValueError:
+        return None
+
+
+def usb_sleep_reconnect(sysfs, rec):
+    """After the sleep: the gadgets usb_sleep_disconnect took off the bus back on it, the port read again.
+    Returns the ones that did not come back (kept on the record for usb_sleep_leftover)."""
+    import glob
+    if not rec:
+        return []
+    left = [u for u in rec.get("udcs") or [] if isinstance(u, str)
+            and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}", u)
+            and not write(os.path.join(sysfs, UDC_CLASS, u, "soft_connect"), "connect")]
+    for q in sorted(glob.glob(os.path.join(sysfs, "bus", "i2c", "drivers", "fusb303b", "*",
+                                           "queue_charging_negotiation"))):
+        write(q, "1")
+    try:
+        with open(USB_SLEEP_STATE) as fh:
+            cur = json.load(fh)
+    except (OSError, ValueError):
+        cur = None
+    if isinstance(cur, dict) and cur.get("pid") != rec.get("pid"):
+        return left   # another helper's record: its gadgets are its own to put back
+    try:
+        if left:   # not back on the bus: the next sleep tries again (usb_sleep_leftover)
+            with open(USB_SLEEP_STATE + ".tmp", "w") as fh:
+                json.dump(dict(rec, udcs=left), fh)
+            os.replace(USB_SLEEP_STATE + ".tmp", USB_SLEEP_STATE)
+        else:
+            os.unlink(USB_SLEEP_STATE)
+    except OSError:
+        pass
+    return left
+
+
+def proc_start(pid):
+    """A process's start time (/proc/PID/stat field 22, clock ticks since the boot), None where unknown."""
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            return fh.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def usb_record_live(rec):
+    """Whether another helper that wrote REC still runs: its pid lives and, where /proc tells, started when
+    the record says (a reused pid is not it)."""
+    pid = rec.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass   # EPERM: it runs
+    start, now = rec.get("start"), proc_start(pid)
+    return start is None or now is None or now == start
+
+
+def usb_sleep_leftover(sysfs):
+    """A record a killed helper left (gadgets still off the bus): put them back now. A helper that still runs
+    (one past the Marker lock's timeout, on its way to its suspend) keeps its own. Returns None (no record),
+    "busy" (a running helper's), "back" or "left" (some did not come back)."""
+    try:
+        with open(USB_SLEEP_STATE) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    rec = rec if isinstance(rec, dict) else {}
+    if usb_record_live(rec):
+        return "busy"
+    return "left" if usb_sleep_reconnect(sysfs, rec) else "back"
+
+
+def usb_sleep_disconnect(sysfs):
+    """Before a sleep on a charger: every UDC with a VBUS session off the bus. Returns the record for
+    usb_sleep_settle and usb_sleep_reconnect (also in USB_SLEEP_STATE), or None when nothing was done."""
+    import glob
+    if not on_external_power(sysfs):
+        return None
+    before = charger_limit_ua(sysfs)
+    live = [os.path.basename(d) for d in sorted(glob.glob(os.path.join(sysfs, UDC_CLASS, "*")))
+            if read(os.path.join(d, "state")) not in ("", "not attached")]
+    if not live or os.path.exists(USB_SLEEP_STATE):   # a record: another helper's gadgets are off the bus
+        return None
+    rec = {"udcs": live, "limit_before": before, "pid": os.getpid(), "start": proc_start(os.getpid())}
+    try:   # the record first: a helper killed right after a disconnect leaves it for the next sleep
+        os.makedirs(os.path.dirname(USB_SLEEP_STATE), exist_ok=True)
+        with open(USB_SLEEP_STATE + ".tmp", "w") as fh:
+            json.dump(rec, fh)
+        os.replace(USB_SLEEP_STATE + ".tmp", USB_SLEEP_STATE)
+    except OSError:   # no record, no disconnect: a killed helper would leave the gadget off the bus
+        return None
+    done = [u for u in live if write(os.path.join(sysfs, UDC_CLASS, u, "soft_connect"), "disconnect")]
+    if not done:   # refused with no gadget bound
+        try:
+            os.unlink(USB_SLEEP_STATE)
+        except OSError:
+            pass
+        return None
+    rec["udcs"] = done
+    rec["t"] = time.monotonic()
+    return rec
+
+
+def usb_sleep_settle(sysfs, rec):
+    """Wait for the renegotiation the disconnect started: USB_RENEGOTIATE_S at least, then until the limit is
+    back where it was (USB_SETTLE_MAX_S at most; at once when the charger is unplugged). After a wake
+    (rec["woke"], a Marker dark wake) the kernel notifies twice: the charger absent before userspace runs and
+    present again after the thaw plus its BC1.2 run (ci_power_lost_work, about 0.1 to 0.25 s), each a 50 mA
+    drop and a port read 1 s later, and the first read can be back before the second notice: there the limit
+    must also have dropped and come back twice, or stayed back USB_RESUME_QUIET_S. A read that fails counts
+    as neither. The owner's press ends it (abort_wait). Records the limit the sleep starts with."""
+    if not rec or "t" not in rec:
+        return
+    t0 = rec.pop("t")
+    woke = rec.pop("woke", False)
+    lim, back_since, drops = None, None, 0
+    while True:
+        now = time.monotonic()
+        waited = now - t0
+        cur = charger_limit_ua(sysfs)
+        lim = cur if cur is not None else lim
+        if rec.get("limit_before") is None:
+            back = True
+        else:
+            back = None if cur is None else cur >= rec["limit_before"]
+        if back is False:
+            if back_since is not None or not drops:
+                drops += 1
+            back_since = None
+        elif back and back_since is None:
+            back_since = now
+        done = back is True and waited >= USB_RENEGOTIATE_S and (
+            not woke or drops >= 2 or now - back_since >= USB_RESUME_QUIET_S)
+        if done or waited >= USB_SETTLE_MAX_S or not on_external_power(sysfs):
+            break
+        abort_wait(0)
+        time.sleep(0.1)
+    rec["limit_at_sleep"] = lim
+    rec["settle_s"] = round(time.monotonic() - t0, 1)
+
+
+def _usb_stop(signum, _frame):
+    """SIGTERM, SIGINT or SIGHUP while this helper's gadget may be off the bus (a session restart or a deploy
+    stops the display daemon's cgroup; sudo relays it): leave through cmd_suspend's way out, which puts the
+    gadget back. One that comes on that way out waits for its end (cmd_suspend exits with it then)."""
+    _USB_SLEEP.setdefault("signal", signum)
+    if not _USB_SLEEP.get("leaving"):
+        _USB_SLEEP["leaving"] = True
+        raise SystemExit(128 + signum)
+
+
+def usb_sleep_signals(on):
+    """The stop signals to _usb_stop (ON) or back to what they were."""
+    import signal
+    if on and "handlers" not in _USB_SLEEP:
+        _USB_SLEEP["handlers"] = {s: signal.signal(s, _usb_stop)
+                                  for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    elif not on and "handlers" in _USB_SLEEP:
+        for s, h in _USB_SLEEP.pop("handlers").items():
+            signal.signal(s, h if h is not None else signal.SIG_DFL)
+
+
+def usb_sleep_ready(sysfs):
+    """Right before the suspend write, after the panel's power IC is off: on a charger the gadgets off the bus
+    and the port's renegotiation waited for (usb_sleep_disconnect, usb_sleep_settle), or after a Marker dark
+    wake the wake's re-detect. Only with the Marker's lock (allowed). Never a reason not to sleep; the
+    owner's press during the settle (SuspendAborted) still stops it."""
+    if not _USB_SLEEP.get("allowed"):
+        return
+    try:
+        if not _USB_SLEEP.get("rec"):
+            if not on_external_power(sysfs):
+                return
+            usb_sleep_signals(True)
+            rec = usb_sleep_disconnect(sysfs)
+            if not rec:
+                if not _USB_SLEEP.get("held_signals"):   # cmd_suspend holds them for its whole way
+                    usb_sleep_signals(False)
+                return
+            _USB_SLEEP["rec"] = _USB_SLEEP["last"] = rec
+        usb_sleep_settle(sysfs, _USB_SLEEP["rec"])
+    except SuspendAborted:
+        raise
+    except Exception as e:
+        print("usb: %s" % e, file=sys.stderr)
+
+
+def usb_sleep_back(sysfs):
+    """The gadgets this helper took off the bus back on it: before a refused write's next wait, after the
+    last wake and on every way out. One that does not come back stays on the record for the next try."""
+    rec = _USB_SLEEP.pop("rec", None)
+    if rec:
+        left = usb_sleep_reconnect(sysfs, rec)
+        if left:
+            _USB_SLEEP["rec"] = dict(rec, udcs=left)
+
+
+def cmd_usb_leftover():
+    """usb-leftover: the display daemon's start. A suspend helper killed outright (SIGKILL) while its gadget
+    was off the bus left it off, and a cable replug does not bring it back (the UDC has no driver after
+    soft_connect): put back what a helper that no longer runs left."""
+    print(json.dumps({"usb_leftover": usb_sleep_leftover(SYSFS)}))
+
+
+# The Marker's wireless charger (reMarkable's CTN730 under the pen's magnetic strip, driver ctn730_rm), awake
+# and asleep: ONE rule, reMarkable's own (penstock lane, 2026-12-30). Its marker-manager service runs
+# `marker-manager 60 80 300 0 1800 0 3` (read from the stock root) and keeps the chip powered only to look
+# for a docked Marker and to charge it. The chip's `nfc` rfkill switch powers it off (ctn730_down: NFC_PWR_EN
+# off) and on (ctn730_up: boot, then detection every 128 ms; while it is on it charges a Marker it finds):
+# - the pen holder's Hall switch (SW_PEN_INSERTED in gpio-hall-sensors) closes ("Maybe docked"): the chip is
+#   powered to look for the Marker, up to PEN_READ_TRIES x PEN_READ_STEP_S (stock's NFC enable timeout); no
+#   Marker found: off again. A Marker below Settings' "Charge the Marker when it is below" (default 60 %,
+#   stock's lowBattery) while the tablet is above "Only if the tablet is above" (default 25 %): charging;
+# - a charge stops at MARKER_ENOUGH (80 %, stock's highBattery: "Charged enough"), after MARKER_MAX_CHARGE_S
+#   (30 min, stock's maxChargeTime), when the tablet falls to its setting (stock stops at its critically low
+#   battery) and when the Marker leaves ("Stopping charging, due to undocking");
+# - wall power (a USB or mains supply online) with the Marker docked: it charges to MARKER_USB_TARGET (95 %)
+#   whatever the settings ("USB is connected, charge unconditionally to 95%"); unplugged, 80 % at most;
+# - while it charges the rule is checked every PEN_CHECK_S (300 s, stock's shortTimeout), while it does not,
+#   never (stock's longTimeout 0): a new charge takes a dock or wall power.
+# Awake, omarkable-marker.service (`omarkable-settings-root marker`) applies it on the Hall switch's events and
+# the power supplies' uevents. Asleep, `suspend` applies the same marker_update at the sleep and at each dark
+# wake: the chip wakes nothing asleep (ctn730_suspend disables its interrupt and its device tree node is no
+# wakeup-source), so while it charges the RTC wakes the tablet every PEN_CHECK_S for a dark check (stock's
+# charging timer does the same), and the Hall switch wakes it on a dock or an undock. Dark = nothing drawn,
+# the light off, no lock: the helper decides and suspends again inside this one `suspend`; the owner's wakes,
+# a charger plugged in and the low power alarm return as before. Both deciders keep the charge in
+# MARKER_RUN/marker.json (its start and next check in CLOCK_BOOTTIME seconds, which count the time asleep)
+# under MARKER_RUN/marker.lock; `suspend` holds the lock for the whole sleep, so the daemon (thawed for a
+# dark wake too) never decides at the same time. Nothing of the charger is put back at the wake: the rule's
+# state is the awake state too.
+PEN_CHARGER_RFKILL_TYPE = "nfc"
+WALL_POWER_TYPES = ("USB", "Mains", "USB_C", "USB_PD", "USB_DCP", "USB_CDP", "USB_ACA")
+# The keys keep their first build's names (the owner's saved values); they now hold awake and asleep.
+PEN_BELOW_KEY, PEN_TABLET_KEY = "OMK_PEN_ASLEEP_BELOW", "OMK_PEN_ASLEEP_TABLET"
+PEN_BELOW_CHOICES = ("off", "25", "50", "60", "75")
+PEN_TABLET_CHOICES = ("10", "25", "50", "75", "90")
+PEN_BELOW_OLD = {"100": "75"}   # an older build's choice reads as the nearest one offered now
+# Defaults: the reMarkable OS's 60 %; the tablet's 25 % is the owner's (stock stops only at critically low).
+PEN_BELOW_DEFAULT, PEN_TABLET_DEFAULT = "60", "25"
+# The stop at 80 % is fixed, as stock (the owner's decision, 2026-12-30 16:15), as are 95 % and 30 min.
+MARKER_ENOUGH, MARKER_USB_TARGET, MARKER_MAX_CHARGE_S = 80, 95, 1800
+PEN_CHECK_S = 300               # the check while it charges: marker-manager's shortTimeout
+PEN_READ_TRIES, PEN_READ_STEP_S = 40, 0.25   # up to 10 s for the chip's boot and detection after a dock
+PEN_FRESH_TRIES = 4             # up to 1 s for a newer charging report after the check's wake
+PEN_WAKES_MAX = 200             # dark Marker wakes in one sleep; more and the next wake is the normal one
+PEN_SUPPLY = "nfc-marker-battery"
+TABLET_GAUGE = "max1726x_battery"
+HALL_INPUT = "Hall effect sensors"   # gpio-hall-sensors' input device (its label in reMarkable's device tree)
+SW_LID, SW_PEN_INSERTED = 0x00, 0x0f
+EV_SW = 0x05
+EVIOCGSW_8 = 0x8008451b              # _IOC(_IOC_READ, 'E', 0x1b, 8): the switches' state bits
+INPUT_EVENT = struct.Struct("llHHi")  # struct input_event: 24 bytes on the tablet's aarch64
+PROC = os.environ.get("OMK_PROC", "/proc")
+MARKER_RUN = os.environ.get("OMK_MARKER_RUN", "/run/omarkable")
+MARKER_LOCK_WAIT_S = 20         # a sleep waits this long for the daemon's look (10 s at most) to end
+_PEN = {}
+
+
+def on_external_power(sysfs):
+    """Whether a charger feeds the tablet: a USB or mains power supply reads online 1. The Marker's own
+    supplies (type Wireless) read online 1 while it sits in its holder and do not count."""
+    import glob
+    for p in glob.glob(os.path.join(sysfs, "class", "power_supply", "*")):
+        if read(os.path.join(p, "type")) in WALL_POWER_TYPES and read(os.path.join(p, "online")) == "1":
+            return True
+    return False
+
+
+def conf_values(path=None):
+    """The saved choices (state/session.conf) as {key: value}."""
+    v = {}
+    try:
+        with open(path or CONF, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(OMK_[A-Z_]+)=[\"']?([^\"'#\s]*)", line)
+                if m:
+                    v[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return v
+
+
+def pen_settings(conf):
+    """(below, above): the Marker charges below BELOW % (None: Off, then only on wall power) while the tablet
+    is above ABOVE %. An older build's value reads as the nearest choice, an unknown one as the default."""
+    b = conf.get(PEN_BELOW_KEY, PEN_BELOW_DEFAULT)
+    a = conf.get(PEN_TABLET_KEY, PEN_TABLET_DEFAULT)
+    b = PEN_BELOW_OLD.get(b, b)
+    b = b if b in PEN_BELOW_CHOICES else PEN_BELOW_DEFAULT
+    a = a if a in PEN_TABLET_CHOICES else PEN_TABLET_DEFAULT
+    return (None if b == "off" else int(b)), int(a)
+
+
+def tablet_percent(sysfs):
+    """The tablet's charge in % from its fuel gauge (else any Battery supply), None when unknown."""
+    import glob
+    ps = os.path.join(sysfs, "class", "power_supply")
+    for p in [os.path.join(ps, TABLET_GAUGE)] + sorted(glob.glob(os.path.join(ps, "*"))):
+        if read(os.path.join(p, "type")) != "Battery":
+            continue
+        try:
+            return max(0, min(100, int(read(os.path.join(p, "capacity")))))
+        except ValueError:
+            continue
+    return None
+
+
+def pen_reading(sysfs):
+    """The Marker as its charger reads it: (present, percent or None, full). ctn730_rm reports capacity 0
+    and capacity_level Unknown until the Marker sent its level, and nothing while the chip is off."""
+    p = os.path.join(sysfs, "class", "power_supply", PEN_SUPPLY)
+    present = read(os.path.join(p, "present")) == "1"
+    try:
+        pct = int(read(os.path.join(p, "capacity")))
+    except ValueError:
+        pct = None
+    if not present or read(os.path.join(p, "capacity_level")) == "Unknown":
+        pct = None
+    full = present and (read(os.path.join(p, "status")) == "Full" or (pct is not None and pct >= 100))
+    return present, pct, full
+
+
+def hall_device(sysfs=None, dev="/dev/input"):
+    """The event node of gpio-hall-sensors' input device (the folio's and the pen holder's switches), or None."""
+    import glob
+    for d in sorted(glob.glob(os.path.join(sysfs or SYSFS, "class", "input", "input*"))):
+        if read(os.path.join(d, "name")) == HALL_INPUT:
+            for ev in sorted(glob.glob(os.path.join(d, "event*"))):
+                return os.path.join(dev, os.path.basename(ev))
+    return None
+
+
+def hall_switches(sysfs=None, dev="/dev/input"):
+    """{"lid": 0|1, "pen": 0|1}: the folio's and the pen holder's Hall switches (EVIOCGSW on gpio-hall-sensors'
+    input device; gpio_keys reports their state again at every resume), None when unreadable."""
+    node = hall_device(sysfs, dev)
+    if not node:
+        return None
+    try:
+        fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(8)
+        fcntl.ioctl(fd, EVIOCGSW_8, buf)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    bits = int.from_bytes(bytes(buf), "little")
+    return {"lid": bits >> SW_LID & 1, "pen": bits >> SW_PEN_INSERTED & 1}
+
+
+def marker_rule(st, ev, r, now, below, above):
+    """The one Marker charging rule, awake and asleep (no I/O). ST: the charge so far (marker.json: docked,
+    wall, charging, since, target, next); EV: what happened: "dock" (the holder's switch closed), "undock",
+    "usb-in", "usb-out" (wall power came or went), "seen" (the chip was powered to look and R holds what it
+    read) or "check" (the charge's check, or any other event); R: {docked, wall, tablet, present, pct, full}
+    now (docked None: unknown); NOW: CLOCK_BOOTTIME seconds; BELOW, ABOVE: the settings (below None: Off).
+    Returns (action, new state, why): "look" (power the chip, read the Marker, then call again with "seen"),
+    "on" or "off". The why texts follow marker-manager's own log lines."""
+    st = dict(st or {})
+    charging = bool(st.get("charging"))
+    wall, tablet, pct = bool(r.get("wall")), r.get("tablet"), r.get("pct")
+    target = MARKER_USB_TARGET if wall else MARKER_ENOUGH
+    st["wall"] = wall
+    if r.get("docked") is not None:
+        st["docked"] = r["docked"]
+    shown = "?" if pct is None else pct
+
+    def off(why):
+        st.update(charging=False, since=None, target=None, next=None)
+        return "off", st, why
+
+    def on(why, new=False):
+        if new or not charging or st.get("since") is None:
+            st["since"] = now
+        st.update(charging=True, target=target, next=min(now + PEN_CHECK_S, st["since"] + MARKER_MAX_CHARGE_S))
+        return "on", st, why
+
+    if ev == "undock" or r.get("docked") is False:
+        st["docked"] = False
+        return off("Stopping charging, due to undocking" if charging else "not docked: the charger off")
+    if ev == "dock":
+        st["docked"] = True
+    if not wall and below is None:
+        return off("Off in Settings: the Marker charges only on wall power")
+    if not wall and (tablet is None or tablet <= above):
+        return off("the tablet at %s %%, not above %d %%: not charging" % ("?" if tablet is None else tablet, above))
+    if ev == "usb-in" or ev == "dock" and not charging:
+        if ev == "usb-in" and st.get("docked") is False:
+            return off("USB is connected, no Marker in its holder: the charger off")
+        return "look", st, ("USB is connected: looking for the Marker" if ev == "usb-in"
+                            else "Maybe docked: looking for the Marker")
+    if ev == "seen":
+        if not r.get("present"):
+            return off("no Marker found in the holder, disabling NFC again")
+        if r.get("full") or pct is not None and pct >= target:
+            return off("Docked, but not expecting to charge (the Marker at %s %%): the charger off" % shown)
+        if wall:
+            return on("USB is connected, charge unconditionally to %d %% (the Marker at %s %%)" % (target, shown),
+                      new=True)
+        if pct is None:
+            return on("Starting charging: the Marker's charge unknown, to %d %% at most" % target, new=True)
+        if pct < below:
+            return on("Starting charging: the Marker at %d %%, below %d %%, to %d %%" % (pct, below, target), new=True)
+        return off("Docked, but not expecting to charge (the Marker at %d %%, not below %d %%): the charger off"
+                   % (pct, below))
+    # a check: the charge goes on until it is enough, its time is up or the Marker leaves
+    if not charging:
+        return off("not charging: the charger off")
+    if r.get("present") is False:
+        return off("no Marker in the holder: stopping charging")
+    if r.get("full") or pct is not None and pct >= target:
+        return off("Charged enough: the Marker %s, stopping charging" % (
+            "is full" if r.get("full") else "at %d %% (%d %%)" % (pct, target)))
+    if now - (st["since"] if st.get("since") is not None else now) >= MARKER_MAX_CHARGE_S:
+        return off("Reached maximum charging time of %d min, considering the Marker charged enough"
+                   % (MARKER_MAX_CHARGE_S // 60))
+    return on("charging: the Marker at %s %%, to %d %%" % (shown, target))
+
+
+def marker_now():
+    """CLOCK_BOOTTIME seconds (they count the time asleep, so a charge's 30 minutes do too)."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+def marker_state():
+    """The charge so far (MARKER_RUN/marker.json), {} when none (a boot starts fresh: /run is a tmpfs)."""
+    try:
+        with open(os.path.join(MARKER_RUN, "marker.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def marker_state_save(st):
+    p = os.path.join(MARKER_RUN, "marker.json")
+    try:
+        os.makedirs(MARKER_RUN, mode=0o755, exist_ok=True)
+        with open(p + ".new", "w", encoding="utf-8") as f:
+            json.dump(st, f, sort_keys=True)
+        os.replace(p + ".new", p)
+    except OSError:
+        pass
+
+
+def marker_lock(wait_s):
+    """The lock both deciders take: an open fd, -1 when no lock file can be made (decide anyway), None when
+    another holder kept it for WAIT_S (0: one try)."""
+    try:
+        os.makedirs(MARKER_RUN, mode=0o755, exist_ok=True)
+        fd = os.open(os.path.join(MARKER_RUN, "marker.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return -1
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return None
+            time.sleep(0.2)
+
+
+def marker_unlock(fd):
+    if fd is not None and fd >= 0:
+        os.close(fd)
+
+
+def pen_switches(sysfs):
+    """The soft files of the Marker charger's rfkill switches (type nfc)."""
+    import glob
+    return [os.path.join(d, "soft") for d in sorted(glob.glob(os.path.join(sysfs, "class", "rfkill", "rfkill*")))
+            if read(os.path.join(d, "type")) == PEN_CHARGER_RFKILL_TYPE]
+
+
+def pen_charger_set(sysfs, on):
+    """The charger's switches on or off (written only when they differ); returns whether it is on now."""
+    sw = pen_switches(sysfs)
+    for soft in sw:
+        want = "0" if on else "1"
+        if read(soft) != want:
+            write(soft, want)
+    return bool(on and sw)
+
+
+def pen_read_wait(sysfs, tries, until=None):
+    """Poll the charger's reading of the Marker (PEN_READ_STEP_S apart, TRIES times at most) until UNTIL(reading)
+    holds (default: present with a known charge); returns the last reading."""
+    r = pen_reading(sysfs)
+    for _ in range(tries):
+        if (until or (lambda x: x[0] and x[1] is not None))(r):
+            break
+        time.sleep(PEN_READ_STEP_S)
+        r = pen_reading(sysfs)
+    return r
+
+
+def marker_update(sysfs, ev=None, sw=None, conf=None, fresh=False):
+    """Apply marker_rule once (the caller holds marker_lock): read the holder's switch (SW SW, else EVIOCGSW),
+    the supplies and the saved charge; EV None means: a change of the holder's switch or of wall power since
+    the saved state, else a check (a switch change wins over a given "check" too). Powers the chip to look when
+    the rule asks, sets the charger, saves the state. FRESH (the check's dark wake): wait up to 1 s for a newer
+    report of the Marker. Returns {"ev", "on", "pen", "tablet", "wall", "why"}."""
+    if not pen_switches(sysfs):
+        _PEN.update(on=False, why="no Marker charger (no nfc rfkill switch)", next=None)
+        return {"ev": ev or "check", "on": False, "pen": None, "tablet": None, "wall": None, "why": _PEN["why"]}
+    below, above = pen_settings(conf if conf is not None else conf_values())
+    st = marker_state()
+    sw = hall_switches(sysfs) if sw is None else sw
+    docked = bool(sw["pen"]) if sw else None
+    wall, tablet = on_external_power(sysfs), tablet_percent(sysfs)
+    if ev in (None, "check"):
+        if docked is not None and docked != st.get("docked"):
+            ev = "dock" if docked else "undock"
+        elif ev is None and docked is None and "docked" not in st:
+            ev = "dock"                 # no switch to read: look once, as the chip's own detection would
+        elif ev is None and st.get("wall") is not None and wall != st.get("wall"):
+            ev = "usb-in" if wall else "usb-out"
+        else:
+            ev = "check"
+    if st.get("charging") and all(read(f) == "1" for f in pen_switches(sysfs)):
+        pen_charger_set(sysfs, True)    # charging, but the switch was found off: read the Marker again first
+        present, pct, full = pen_read_wait(sysfs, PEN_READ_TRIES)
+    elif fresh and st.get("charging"):
+        first = pen_reading(sysfs)
+        present, pct, full = pen_read_wait(sysfs, PEN_FRESH_TRIES,
+                                           lambda x: x[2] or (x[1] is not None and x[1] != first[1]))
+    else:
+        present, pct, full = pen_reading(sysfs)
+    r = {"docked": docked, "wall": wall, "tablet": tablet, "present": present, "pct": pct, "full": full}
+    action, st, why = marker_rule(st, ev, r, marker_now(), below, above)
+    if action == "look":
+        pen_charger_set(sysfs, True)    # the chip boots and looks for the Marker
+        present, pct, full = pen_read_wait(sysfs, PEN_READ_TRIES)
+        r.update(present=present, pct=pct, full=full)
+        action, st, why = marker_rule(st, "seen", r, marker_now(), below, above)
+    on = pen_charger_set(sysfs, action == "on")
+    st.update(why=why, pct=pct)
+    marker_state_save(st)
+    _PEN.update(on=on, why=why, next=st.get("next") if on else None)
+    return {"ev": ev, "on": on, "pen": pct, "tablet": tablet, "wall": wall, "why": why}
+
+
+def pen_charger_guard(sysfs, changes=None, conf=None):
+    """The Marker charger at the start of a sleep: the rule once (marker_update; cmd_suspend holds the lock).
+    Returns CHANGES untouched: the charger's state is the rule's, awake and asleep, so the wake puts
+    nothing of it back."""
+    changes = [] if changes is None else changes
+    _PEN.clear()
+    e = marker_update(sysfs, conf=conf)
+    _PEN["start"] = {"pen": e["pen"], "on": e["on"], "why": e["why"], "ev": e["ev"]}
+    return changes
+
+
+def pen_dark_wake(sysfs, kind, changes=None, sw=None):
+    """One dark wake for the Marker (kind: dock, undock or check): the rule once; returns the log entry.
+    Nothing is drawn and the front light stays off."""
+    t0 = time.monotonic()
+    e = marker_update(sysfs, kind if kind in ("dock", "undock") else "check", sw=sw, fresh=kind == "check")
+    return {"kind": kind, "pen": e["pen"], "tablet": e["tablet"], "wall": e["wall"], "on": e["on"],
+            "why": e["why"], "awake_s": round(time.monotonic() - t0, 1)}
+
+
+def marker_events(fd, kind):
+    """Drain FD (non-blocking); True when the rule may have something to do: the pen holder's switch moved
+    (kind "hall": EV_SW SW_PEN_INSERTED events, not the folio's), or a power supply sent a uevent (kind
+    "uevent": a charger plugged in or out, the tablet's or the Marker's charge). None: FD is gone (EOF, or
+    an error such as ENODEV from an input device that went away), so the caller stops watching it."""
+    hit = False
+    while True:
+        try:
+            data = os.read(fd, 8192)
+        except BlockingIOError:  # drained
+            return hit
+        except OSError:
+            return None
+        if not data:
+            return None
+        if kind == "hall":
+            for i in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
+                _s, _us, typ, code, _v = INPUT_EVENT.unpack_from(data, i)
+                hit = hit or (typ == EV_SW and code == SW_PEN_INSERTED)
+        else:
+            hit = hit or b"SUBSYSTEM=power_supply" in data.split(b"\0")
+
+
+def uevent_socket():
+    """A netlink socket for the kernel's uevents (NETLINK_KOBJECT_UEVENT, group 1), non-blocking, or None."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
+        s.bind((0, 1))
+        s.setblocking(False)
+        return s
+    except (OSError, AttributeError):
+        return None
+
+
+def marker_daemon(sysfs, hall_fd, uevent_fd, rounds=None, out=None):
+    """The rule while the tablet is awake (omarkable-marker.service): once at the start (the state of a boot
+    or of a restart), then after each pen holder switch event, each power supply uevent and each check that
+    falls due while it charges, under the lock (busy while a sleep runs: tried again every second). One
+    journal line per decision that changed something. ROUNDS bounds the loop (tests)."""
+    out = out or sys.stdout
+    fds = {fd: kind for fd, kind in ((hall_fd, "hall"), (uevent_fd, "uevent")) if fd is not None}
+    pending, last, n = True, None, 0
+    cpending, cdue, cheld = True, 0.0, None   # the battery care rule: an event to look at, its next look, held
+    while rounds is None or n < rounds:
+        n += 1
+        if pending:
+            lk = marker_lock(0)
+            if lk is not None:
+                try:
+                    e = marker_update(sysfs)
+                finally:
+                    marker_unlock(lk)
+                pending = False
+                key = (e["on"], e["why"])
+                if key != last or e["ev"] != "check":
+                    print("marker: %s: %s (charger %s; Marker %s %%, tablet %s %%, wall power %s)" % (
+                        e["ev"], e["why"], "on" if e["on"] else "off", "?" if e["pen"] is None else e["pen"],
+                        "?" if e["tablet"] is None else e["tablet"], "yes" if e["wall"] else "no"),
+                        file=out, flush=True)
+                last = key
+        if cpending or time.monotonic() >= cdue:
+            lk = marker_lock(0)
+            if lk is None:
+                cdue = time.monotonic() + 1.0   # a sleep holds it: tried again in a second
+            else:
+                try:
+                    c = charge_update(sysfs)
+                except Exception as e:   # never stops the Marker's rule
+                    c = {"why": "error: %s" % e, "wall": False, "held": cheld, "wrote": False, "pct": None}
+                finally:
+                    marker_unlock(lk)
+                cpending = False
+                cdue = time.monotonic() + (CHARGE_AWAKE_S if c.get("wall") or c.get("held") else CHARGE_IDLE_S)
+                if c.get("wrote") or (cheld is not None and c.get("held") != cheld):
+                    print("charge: %s (charger %s; tablet %s %%)" % (
+                        c["why"], c.get("mode"), "?" if c.get("pct") is None else c["pct"]), file=out, flush=True)
+                cheld = c.get("held")
+        st = marker_state()
+        timeout = None                  # the Marker's own wait, as before
+        if pending:
+            timeout = 1.0
+        elif st.get("charging") and st.get("next") is not None:
+            timeout = max(0.0, st["next"] - marker_now())
+        if rounds is not None:
+            timeout = 0.01 if timeout is None else min(timeout, 0.01)
+        if fds:                         # and the battery care's next look
+            ctimeout = max(0.0, cdue - time.monotonic())
+            ready = select.select(list(fds), [], [], ctimeout if timeout is None else min(timeout, ctimeout))[0]
+        else:                           # neither the switch nor uevents to watch: the checks and a minute's look
+            time.sleep(min(60 if timeout is None else timeout, max(0.0, cdue - time.monotonic())))
+            ready, pending = [], pending or not st.get("charging")
+        for fd in ready:
+            got = marker_events(fd, fds[fd])
+            if got is None:             # gone: never spun on; the checks and uevents (if any) go on
+                print("marker: %s events ended, no longer watched" % fds.pop(fd), file=out, flush=True)
+            pending = bool(got) or pending
+            cpending = bool(got) or cpending
+        if not ready and st.get("charging") and st.get("next") is not None and marker_now() >= st["next"]:
+            pending = True              # the charge's check is due
+
+
+def cmd_marker(args):
+    """marker: run marker_daemon on the tablet's own devices (full mode, omarkable-marker.service)."""
+    if args:
+        die("usage: marker", 2)
+    if not pen_switches(SYSFS):
+        print("marker: no Marker charger here (no nfc rfkill switch): nothing to do", flush=True)
+        return
+    node = hall_device(SYSFS)
+    hall = None
+    try:
+        hall = os.open(node, os.O_RDONLY | os.O_NONBLOCK) if node else None
+    except OSError:
+        pass
+    sock = uevent_socket()
+    below, above = pen_settings(conf_values())
+    print("marker: watching %s and the power supplies; charges below %s while the tablet is above %d %%, to %d %% "
+          "(%d %% on wall power), %d min at most, checked every %d s" % (
+              node or "no pen holder switch", "Off" if below is None else "%d %%" % below, above, MARKER_ENOUGH,
+              MARKER_USB_TARGET, MARKER_MAX_CHARGE_S // 60, PEN_CHECK_S), flush=True)
+    print("charge: battery care %s, checked on the power supplies' events and every %d s on a charger" % (
+        "Full" if charge_settings(conf_values())[0] is None else "Limit", CHARGE_AWAKE_S), flush=True)
+
+    import signal
+
+    def stop(signum, _frame):   # a stop (a deploy, the session's end) still gives back a held charger
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    try:
+        marker_daemon(SYSFS, hall, sock.fileno() if sock else None)
+    finally:
+        lk = marker_lock(2)
+        if lk is not None:   # a sleep holding it decides the charger itself
+            try:
+                charge_release(SYSFS)
+            finally:
+                marker_unlock(lk)
+
+
+# Battery care (Settings > Display & power, Charging; the owner, 2026-12-30 22:50 to 23:05). The reMarkable OS has
+# none: no charge limit or optimized charging in xochitl, libcslpower or syspower*, and its sleep-charger.sh writes
+# Charger before every suspend. The charger driver (max77963-charger) has no end threshold, and no raw register is
+# written. Its control, read at run time (charge_control):
+# - omk8 and later (kernel patches/0011): charge_behaviour, "auto" (MODE 0x5: its DC-DC and the charger on) or
+#   "inhibit-charge" (MODE 0x4: the DC-DC on, the charger off: the charger runs the tablet and the battery rests,
+#   neither charged nor drained); "force-discharge" is MODE 0x0, the same as charger_mode Off. It reads every value
+#   with the current one in brackets, and has no data while the tablet powers a USB device (OTG).
+# - omk7 and the reMarkable kernel: charger_mode, "Charger" (MODE 0x5) or "Off" (MODE 0x0: both off, the battery
+#   runs the tablet while it holds; "online" still reads the input, INOKB). MODE 0x4 has no name there.
+# Either way "OTG Supply" (the tablet powering a USB device) is never written over. fusb303b writes Charger itself
+# at every unplug, the driver's probe at every boot.
+# - Full (the default): the charger is never touched (today's behavior), except to give back a hold this wrote.
+# - Limit, to 80 or 90 %: hold at the limit, charge again CHARGE_RESUME_BELOW points under it, on any charger.
+# - Full with Overnight on: from 00:00 to 05:00 in the tablet's own time zone, on a wall charger (no computer's USB
+#   link), the 80 % hold; from 05:00 it charges to 100 % so it is full by 07:00 (night1: 80 to 100 % about 80 min
+#   on a 15 W charger). Outside that window: Full.
+# Awake, omarkable-marker.service applies it on the power supplies' uevents and every CHARGE_AWAKE_S on a charger;
+# asleep, `suspend` applies it at the sleep and wakes in the dark for its checks (never more often than
+# CHARGE_CHECK_MIN_S), under the Marker's lock both ways. The state (held: this wrote Off) is MARKER_RUN/charge.json.
+CHARGE_KEY, CHARGE_LIMIT_KEY, CHARGE_NIGHT_KEY = "OMK_CHARGE", "OMK_CHARGE_LIMIT", "OMK_CHARGE_OVERNIGHT"
+CHARGE_CHOICES, CHARGE_LIMITS, CHARGE_NIGHT_CHOICES = ("full", "limit"), ("80", "90"), ("off", "on")
+CHARGE_LIMIT_DEFAULT, CHARGE_RESUME_BELOW, NIGHT_HOLD = 80, 5, 80
+NIGHT_START_S, NIGHT_END_S, NIGHT_FINISH_S = 0, 7 * 3600, 2 * 3600   # 00:00 to 07:00, the finish from 05:00
+CHARGE_PCT_PER_MIN = 1.0        # faster than any charge seen (night1: 0.77 %/min at 3 A), so a check comes early
+# 120 s at most often: near the limit a sleeping tablet charging at 0.77 %/min passes it by 1.5 points at most
+CHARGE_CHECK_MIN_S, CHARGE_CHECK_MAX_S, CHARGE_HOLD_CHECK_S = 120, 1800, 4 * 3600
+CHARGE_AWAKE_S, CHARGE_IDLE_S = 30, 3600
+CHARGER_PSY = "max77963-charger"
+CHARGE_BUCK = "inhibit-charge"
+_CHG = {}
+
+
+def charge_settings(conf):
+    """(limit, overnight): limit 80 or 90 under Limit, None under Full (an unknown value reads as the default);
+    overnight only under Full."""
+    if conf.get(CHARGE_KEY) == "limit":
+        lim = conf.get(CHARGE_LIMIT_KEY)
+        return (int(lim) if lim in CHARGE_LIMITS else CHARGE_LIMIT_DEFAULT), False
+    return None, conf.get(CHARGE_NIGHT_KEY) == "on"
+
+
+def charge_rule(st, r, sod, limit, night):
+    """The battery care rule (no I/O). ST: {"held": this wrote Off}; R: {"wall": on external power, "host": a
+    computer's USB link configured, "pct": the tablet's charge or None}; SOD: seconds since local midnight;
+    LIMIT, NIGHT: charge_settings. Returns (want, state, why, next_s): want "Off" (hold), "Charger" or None (leave
+    the charger as it is); next_s: when to look again in seconds (asleep: the dark check), None: only on an event."""
+    st = dict(st or {})
+    held = bool(st.get("held"))
+    pct = r.get("pct")
+
+    def give_back(why, nxt=None):
+        st["held"] = False
+        return ("Charger" if held else None), st, why, nxt
+
+    if not r.get("wall"):
+        return give_back("unplugged: the charger on again" if held else "on battery")
+    cap, until = limit, None
+    if cap is None and night and not r.get("host"):
+        finish = NIGHT_END_S - NIGHT_FINISH_S
+        if NIGHT_START_S <= sod < finish:
+            cap, until = NIGHT_HOLD, finish - sod
+    if cap is None:
+        nxt = None
+        if night and not r.get("host"):   # Full by day: look again when the night's hold starts
+            nxt = max(CHARGE_CHECK_MIN_S, (NIGHT_START_S - sod) % 86400 or 86400)
+        return give_back("Full: charging to 100 %", nxt)
+    if pct is None:
+        return give_back("the charge unknown: charging", CHARGE_CHECK_MIN_S)
+    if pct >= cap or (held and pct > cap - CHARGE_RESUME_BELOW):
+        st["held"] = True
+        nxt = CHARGE_HOLD_CHECK_S if until is None else min(CHARGE_HOLD_CHECK_S, until)
+        return "Off", st, ("holding at %d %% overnight" % cap if until else "holding at %d %%" % cap), \
+            max(CHARGE_CHECK_MIN_S, nxt)
+    st["held"] = False
+    nxt = min(CHARGE_CHECK_MAX_S, int((cap - pct) * 60 / CHARGE_PCT_PER_MIN))
+    if until is not None:
+        nxt = min(nxt, until)
+    return "Charger", st, "charging to %d %%" % cap, max(CHARGE_CHECK_MIN_S, nxt)
+
+
+def local_sod(t=None):
+    """Seconds since midnight in the tablet's own time zone (/etc/localtime)."""
+    lt = time.localtime(time.time() if t is None else t)
+    return lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+
+
+def charge_state():
+    try:
+        with open(os.path.join(MARKER_RUN, "charge.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def charge_state_save(st):
+    p = os.path.join(MARKER_RUN, "charge.json")
+    try:
+        os.makedirs(MARKER_RUN, mode=0o755, exist_ok=True)
+        with open(p + ".new", "w", encoding="utf-8") as f:
+            json.dump(st, f, sort_keys=True)
+        os.replace(p + ".new", p)
+    except OSError as e:   # said; a lost "held" heals itself: Full gives an Off charger back (charge_update)
+        print("charge: state not saved: %s" % e, file=sys.stderr, flush=True)
+
+
+def charge_mode_file(sysfs):
+    return os.path.join(sysfs, "class", "power_supply", CHARGER_PSY, "charger_mode")
+
+
+def charge_control(sysfs):
+    """The charger driver's control for the battery care, read now: (file, its value, {"Off": the hold,
+    "Charger": charging}, the values that hold). charge_behaviour when it offers inhibit-charge (omk8), else
+    charger_mode; a charge_behaviour without data (OTG) falls back to charger_mode, which reads OTG Supply."""
+    f = os.path.join(sysfs, "class", "power_supply", CHARGER_PSY, "charge_behaviour")
+    raw = read(f)
+    words = raw.replace("[", " ").replace("]", " ").split()
+    if CHARGE_BUCK in words:
+        cur = [w[1:-1] for w in raw.split() if w.startswith("[") and w.endswith("]")]
+        return (f, cur[0] if len(cur) == 1 else (raw if len(words) == 1 else ""),
+                {"Off": CHARGE_BUCK, "Charger": "auto"}, (CHARGE_BUCK, "force-discharge"))
+    f = charge_mode_file(sysfs)
+    return f, read(f), {"Off": "Off", "Charger": "Charger"}, ("Off",)
+
+
+def charge_update(sysfs, conf=None, sod=None):
+    """Apply charge_rule once (the caller holds marker_lock): the charger's control (charge_control) is written
+    only between charging and the hold, and only when the rule wants a change. Returns {"want", "mode", "wrote",
+    "held", "why", "next_s", "wall", "pct", "limit"}; "mode" is the control's value."""
+    limit, night = charge_settings(conf if conf is not None else conf_values())
+    f, mode, vals, holds = charge_control(sysfs)
+    wall, pct = on_external_power(sysfs), tablet_percent(sysfs)
+    r = {"wall": wall, "host": host_link(sysfs) == "configured", "pct": pct}
+    want, st, why, nxt = charge_rule(charge_state(), r, local_sod() if sod is None else sod, limit, night)
+    if want is None and wall and mode in holds and not st.get("held"):
+        # Full (or Overnight outside its hold) on a charger that holds: nothing but this rule writes a hold (the
+        # kernel writes Charger at probe and unplug), so it is this rule's, its record lost; the reMarkable OS
+        # writes Charger before every sleep too
+        want, why = "Charger", why + " (the charger was off: on again)"
+    wrote = False
+    if want and mode != vals[want]:
+        if mode in holds or mode == vals["Charger"]:   # an Off from omk7 becomes the buck on omk8
+            wrote = write(f, vals[want])
+            if not wrote:
+                st["held"] = mode in holds   # what is really there: a hold stays this rule's to give back
+        else:   # OTG Supply (the tablet powers a USB device) or no driver: the kernel's, never this rule's
+            st["held"] = False
+            why += " (%s %s: left alone)" % (os.path.basename(f), mode or "unreadable")
+    st.update(why=why, pct=pct, limit=limit, night=night, next=(marker_now() + nxt) if nxt else None)
+    charge_state_save(st)
+    return {"want": want, "mode": charge_control(sysfs)[1] if wrote else mode, "wrote": wrote,
+            "held": bool(st.get("held")), "why": why, "next_s": nxt, "wall": wall, "pct": pct, "limit": limit}
+
+
+def charge_release(sysfs):
+    """Charging back when this rule left a hold (the daemon stops: a deploy, a session stop). Its next start
+    applies the rule again."""
+    st = charge_state()
+    if st.get("held"):
+        f, mode, vals, holds = charge_control(sysfs)
+        if mode not in holds or write(f, vals["Charger"]):
+            st["held"] = False
+            st["why"] = "released: the charger on"
+            charge_state_save(st)
+
+
+def charge_guard(sysfs):
+    """The rule at the start of a sleep (cmd_suspend holds the lock); its next check arms the dark RTC wake."""
+    _CHG.clear()
+    try:
+        e = charge_update(sysfs)
+    except Exception as ex:   # never a reason not to sleep
+        e = {"why": "error: %s" % ex, "next_s": None}
+    _CHG["start"] = {k: e.get(k) for k in ("want", "mode", "wrote", "held", "why", "pct", "limit")}
+    _CHG["next"] = marker_now() + e["next_s"] if e.get("next_s") else None
+
+
+def charge_dark_wake(sysfs):
+    """One dark wake for the battery care's check: the rule once; nothing drawn, the light stays off."""
+    t0 = time.monotonic()
+    try:
+        e = charge_update(sysfs)
+    except Exception as ex:
+        e = {"why": "error: %s" % ex, "next_s": None}
+    _CHG["next"] = marker_now() + e["next_s"] if e.get("next_s") else None
+    return {"kind": "charge", "tablet": e.get("pct"), "mode": e.get("mode"), "wrote": e.get("wrote"),
+            "why": e.get("why"), "awake_s": round(time.monotonic() - t0, 1)}
+
+
+# A computer's USB port (the owner, 2026-12-30 22:50): the reMarkable OS never sleeps on a USB charger in
+# Charger mode (43-charger.rules takes the wake lock udev.charger while ONLINE=1; syspowerguard exists only to let
+# it sleep for tests). omarkable sleeps on a wall charger (no USB host: the gadget never enumerates), but while a
+# computer has the link configured it stays awake in the dark like stock, so ssh and file transfer over the cable
+# go on: the Sleeping page stays, the light stays off, the radios and the rest stay as they were, a kernel wake
+# lock (HOST_LOCK, with a timeout, so a helper killed outright leaves none for long) keeps slumber off. It sleeps
+# once the cable is out, or the link has been down HOST_GONE_S (the computer slept: the bus suspended; a
+# re-enumeration passes through default and addressed in well under that). A host still enumerating at the
+# start (a charger wake onto a computer's port) gets HOST_ENUM_WAIT_S to configure; one that never does (a Mac
+# that did not allow the accessory: addressed) is no link.
+HOST_LOCK = "omarkable-usb-host"
+HOST_POLL_S, HOST_GONE_S, HOST_ENUM_WAIT_S = 2.0, 6.0, 5.0
+HOST_LOCK_S, HOST_LOCK_REFRESH_S = 120, 30
+UDC_ENUM_STATES = ("default", "addressed")
+
+
+def udc_states(sysfs):
+    import glob
+    return {os.path.basename(d): read(os.path.join(d, "state"))
+            for d in sorted(glob.glob(os.path.join(sysfs, "class", "udc", "*")))}
+
+
+def host_link(sysfs):
+    """"configured" (a computer uses the gadget), "enumerating" (a host is setting it up) or None."""
+    if not on_external_power(sysfs):
+        return None
+    states = set(udc_states(sysfs).values())
+    if "configured" in states:
+        return "configured"
+    return "enumerating" if states & set(UDC_ENUM_STATES) else None
+
+
+def host_link_idle(sysfs):
+    """Stay awake while a computer's USB link is configured (see above); None when there is none, else
+    {"idle_s", "end"}. The owner's press (abort_wait) raises SuspendAborted."""
+    t0 = time.monotonic()
+    link = host_link(sysfs)
+    while link == "enumerating" and time.monotonic() - t0 < HOST_ENUM_WAIT_S:
+        abort_wait(0.5)
+        link = host_link(sysfs)
+    if link != "configured":
+        return None
+    lockf, unlockf = os.path.join(sysfs, "power", "wake_lock"), os.path.join(sysfs, "power", "wake_unlock")
+    refreshed = gone = end = None
+    print("usb: a computer's link is configured: awake in the dark until it goes", file=sys.stderr, flush=True)
+    try:
+        while True:
+            now = time.monotonic()
+            if refreshed is None or now - refreshed >= HOST_LOCK_REFRESH_S:
+                # kernel/power/wakelock.c: "NAME NS", a u64 in nanoseconds, the same name refreshed (one lock)
+                if write(lockf, "%s %d" % (HOST_LOCK, HOST_LOCK_S * 10 ** 9)):
+                    refreshed = now
+                elif refreshed is None:
+                    print("usb: no wake lock to hold (%s): sleeping as on a wall charger" % lockf, file=sys.stderr)
+                    return None   # awake without one, slumber's autosleep could still take it mid-way
+                elif now - refreshed >= HOST_LOCK_S - HOST_LOCK_REFRESH_S:
+                    end = "the wake lock could not be held"   # tried every poll since; it lapses soon
+                    break
+            if not on_external_power(sysfs):
+                end = "unplugged"
+                break
+            if host_link(sysfs) == "configured":
+                gone = None
+            else:
+                gone = now if gone is None else gone
+                if now - gone >= HOST_GONE_S:
+                    end = "the host went away (%s)" % ",".join(sorted(set(udc_states(sysfs).values())))
+                    break
+            abort_wait(HOST_POLL_S)
+    finally:
+        write(unlockf, HOST_LOCK)
+    return {"idle_s": round(time.monotonic() - t0, 1), "end": end}
+
+
+def wakeup_irq():
+    """The /proc/interrupts line of the interrupt that woke the tablet (/sys/power/pm_wakeup_irq), lower case, or
+    "". The reMarkable OS tells a Marker wake the same way (libcslwakeup: "Pen holder Sensor (NFC)")."""
+    irq = read("/sys/power/pm_wakeup_irq")
+    if not irq.isdigit():
+        return ""
+    try:
+        with open(os.path.join(PROC, "interrupts"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.split(":", 1)[0].strip() == irq:
+                    return line.lower()
+    except OSError:
+        pass
+    return ""
+
+
+def pen_wake(before, after, sw_before, sw_after, alarm_due, irq=""):
+    """What a wake means for the Marker: "dock" or "undock" (the pen holder's Hall switch changed, or its
+    interrupt woke the tablet, and the folio's did not), "check" (the Marker check's RTC alarm), or None: the
+    owner (the power key, the folio), a charger plugged in, the low power alarm or anything else, which end
+    the sleep as before. IRQ: wakeup_irq()."""
+    if any(wake_rose(before, after, n) for n in (CHARGER_WS, LOW_POWER_WS, "30370000.snvs:snvs-powerkey",
+                                                  "RM_HWMON_WS_FOLIO_OPENED")):
+        return None
+    if sw_before and sw_after and sw_before["lid"] == sw_after["lid"] and \
+            (sw_before["pen"] != sw_after["pen"] or "pen holder" in irq):
+        return "dock" if sw_after["pen"] else "undock"
+    if wake_rose(before, after, "gpio-hall-sensors"):
+        return None
+    return "check" if alarm_due else None
+
+
+def rtc_wake(sysfs, guard, on):
+    """The RTC as a wake source for the next sleep (the Marker check's alarm), on or off; each change is recorded
+    once in GUARD, so wake_restore puts back what the sleep found."""
+    import glob
+    seen = {f for f, _old in guard}
+    for w in sorted(glob.glob(os.path.join(sysfs, "class", "wakeup", "wakeup*"))):
+        dev = os.path.realpath(os.path.join(w, "device"))
+        drv = os.path.join(dev, "driver")
+        if not (os.path.islink(drv) and os.path.basename(os.path.realpath(drv)) in WAKE_RTC_DRIVERS):
+            continue
+        f = os.path.join(dev, "power", "wakeup")
+        old, want = read(f), "enabled" if on else "disabled"
+        if old in ("enabled", "disabled") and old != want and write(f, want) and f not in seen:
+            guard.append((f, old))
+            seen.add(f)
+
+
 def blocking_locks(text, owner=False, allowed=()):
     """The wake locks in TEXT (/sys/power/wake_lock) that stop this suspend: none when the owner asked
     (the power key, the folio, `omarkable sleep`: his request wins over any app's lock), else every
@@ -1070,6 +2592,18 @@ def blocking_locks(text, owner=False, allowed=()):
 
 
 _SUSPEND_LOCKS = {"owner": False, "allowed": ()}
+
+
+def autosleep_off(sysfs=None):
+    """Slumber's autosleep off before a deep sleep: the kernel refuses a /sys/power/state write (EBUSY) while
+    /sys/power/autosleep is armed (the reMarkable OS's sleep-00-slumber.sh does the same). omarkable-slumber arms
+    it again once the deep sleep is over. Writes nothing unless it reads mem (slumber's switch off: never).
+    Returns what it found."""
+    path = os.path.join(sysfs or SYSFS, "power", "autosleep")
+    found = read(path)
+    if found and found != "off":
+        write(path, "off")
+    return found
 
 
 def cmd_suspend(args):
@@ -1115,17 +2649,139 @@ def cmd_suspend(args):
             "the owner asked" if owner else "held past the idle cap", " ".join(sorted(held))), file=sys.stderr)
     if "mem" not in read("/sys/power/state").split():
         die("the kernel offers no suspend to RAM", 3)
+    idle = None
+    if not wake_after:   # an agent's test sleep (--wake-after) is always a real one
+        try:
+            idle = host_link_idle(SYSFS)
+        except SuspendAborted:
+            die("the owner woke it while it stayed awake for a computer's USB link: not suspending", 5)
+        except Exception as e:   # never a reason not to sleep
+            print("usb: %s" % e, file=sys.stderr)
+    if autosleep_off() not in ("", "off"):
+        print("slumber's autosleep off for this sleep", file=sys.stderr)
     subprocess.run(["sync"], timeout=30)  # before the wait: nothing between the timer's 0 and the write
     guard = wake_guard(SYSFS, rtc=bool(wake_after), charger=charger)
+    # the Marker's rule is this sleep's for its whole length: the awake daemon (omarkable-marker), thawed for
+    # a dark wake too, waits for the lock; a look of its own (10 s at most) ends first
+    lk = marker_lock(MARKER_LOCK_WAIT_S)
+    radios = {}
+    _USB_SLEEP.clear()
+    # on a charger the gadget leaves the bus right before the suspend (usb_sleep_ready); without the Marker's
+    # lock another helper may be on its way to its own: its gadget and its record stay its own
+    _USB_SLEEP["allowed"] = lk is not None
+    # A stop signal (a session restart or a deploy stops the display daemon's cgroup, this helper with it) from
+    # here on leaves through the way out below, which loads the radios again and puts the wake sources and the
+    # gadget back: SIGTERM's default action ended the helper with the Wi-Fi and Bluetooth drivers out, the
+    # tablet awake with no Wi-Fi, and the next sleep could not arm Wake on LAN (no Wi-Fi interface).
+    _USB_SLEEP["held_signals"] = True
     try:
-        suspend_guarded(wake_after, guard)
+        usb_sleep_signals(True)   # inside the try: a signal right after it still leaves through the way out
+        if lk is not None:
+            try:
+                usb_sleep_leftover(SYSFS)
+            except Exception as e:   # never a reason not to sleep
+                print("usb: %s" % e, file=sys.stderr)
+        try:
+            radios = radios_down()   # Wake on LAN off: the Wi-Fi and Bluetooth drivers out for this sleep
+        except Exception as e:   # never a reason not to sleep
+            print("radios: %s" % e, file=sys.stderr)
+        try:
+            wifi_ps_sleep_on(radios)   # Wake on LAN armed: Wi-Fi power save on for this sleep
+        except Exception as e:   # never a reason not to sleep
+            print("wifi power save: %s" % e, file=sys.stderr)
+        pen_charger_guard(SYSFS, guard)
+        _CHG.clear()
+        if lk is not None:   # without the lock its holder (the awake daemon, another helper) decides the charger
+            charge_guard(SYSFS)   # the battery care rule (Settings > Charging) for this sleep, its dark checks
+        res = suspend_loop(wake_after, guard)
     except SuspendAborted:
         die("the owner woke it before the suspend (power key or folio): not suspending", 5)
     finally:
+        _USB_SLEEP["leaving"] = True   # a stop signal from here on waits for this way out
         wake_restore(guard)
+        try:
+            wifi_ps_wake()   # the profile's Wi-Fi power save back
+        except Exception as e:
+            print("wifi power save: %s" % e, file=sys.stderr)
+        try:   # under the Marker's lock, which serializes the sleeps: the next one never reads a stale record
+            usb_sleep_back(SYSFS)
+        except Exception as e:
+            print("usb: %s" % e, file=sys.stderr)
+        marker_unlock(lk)
+        radios_up(radios)
+        usb_sleep_signals(False)
+    if _USB_SLEEP.get("signal"):
+        sys.exit(128 + _USB_SLEEP["signal"])
+    res["pen_lock"] = lk is not None
+    res["radios"] = radios
+    res["usb"] = _USB_SLEEP.get("last")
+    res["host_idle"] = idle
+    res["charge"] = _CHG.get("start")
+    res["wifi_ps"] = dict(_WIFI_PS) or None
+    print(json.dumps(res))
+
+
+def suspend_loop(wake_after, guard):
+    """Suspend, and after a dark wake for the Marker (a dock, an undock, its check's RTC alarm: pen_wake) set its
+    charger, or for the battery care's check (charge_dark_wake) set the tablet's charger, and suspend again, until any other wake (the owner's, a charger, the low power alarm, the network,
+    an agent's --wake-after). Returns the last suspend's answer with the Marker's part."""
+    until = time.time() + wake_after if wake_after else None
+    wakes, armed = [], False
+    while True:
+        alarm = max(1, int(round(until - time.time()))) if until else 0
+        # the charge's next check (the rule's, in CLOCK_BOOTTIME seconds): the RTC wakes the tablet for it
+        left = max(1, int(math.ceil(_PEN["next"] - marker_now()))) if _PEN.get("on") and _PEN.get("next") else None
+        # the battery care's next check (Settings > Charging; never more often than CHARGE_CHECK_MIN_S)
+        cleft = max(1, int(math.ceil(_CHG["next"] - marker_now()))) if _CHG.get("next") else None
+        left = min(x for x in (left, cleft) if x) if (left or cleft) else None
+        check_at = time.time() + left if left and (not alarm or left < alarm) else None
+        if check_at:
+            alarm = left
+        if not wake_after:
+            rtc_wake(SYSFS, guard, bool(check_at))
+            if armed and not check_at:
+                write("/sys/class/rtc/rtc0/wakealarm", "0")   # the last check's alarm, never needed now
+            armed = bool(check_at)
+        sw = hall_switches()
+        res, before, after = suspend_guarded(alarm, guard)
+        woke = time.monotonic()
+        irq = wakeup_irq() or ""
+        # the check's own RTC alarm; by the clock only when the kernel did not say which interrupt woke it
+        due = bool(check_at) and ("rtc" in irq or (not irq and time.time() >= check_at - 3))
+        sw_after = hall_switches()
+        kind = pen_wake(before, after, sw, sw_after, due, irq)
+        if kind is None or len(wakes) >= PEN_WAKES_MAX or (until and time.time() >= until - 3):
+            break
+        if kind == "check":
+            # whose check: by CLOCK_BOOTTIME; when neither reads due, each one armed (the alarm was one of them)
+            nb = marker_now()
+            pen_armed, chg_armed = bool(_PEN.get("on") and _PEN.get("next")), bool(_CHG.get("next"))
+            pen_due = pen_armed and nb >= _PEN["next"] - 3
+            chg_due = chg_armed and nb >= _CHG["next"] - 3
+            if not (pen_due or chg_due):
+                pen_due, chg_due = pen_armed or not chg_armed, chg_armed
+            if pen_due:
+                wakes.append(pen_dark_wake(SYSFS, kind, guard, sw_after))
+            if chg_due:
+                wakes.append(charge_dark_wake(SYSFS))
+        else:
+            wakes.append(pen_dark_wake(SYSFS, kind, guard, sw_after))
+        if _USB_SLEEP.get("rec"):
+            # the wake's USB re-detect drops the limit to 50 mA and reads the port 1 s later, twice: a sleep
+            # before those reads would keep the 50 mA (usb_sleep_settle waits, right before the next write)
+            _USB_SLEEP["rec"]["t"] = woke
+            _USB_SLEEP["rec"]["woke"] = True
+    res["pen"] = dict(_PEN.get("start") or {}, now_on=_PEN.get("on", False), now=_PEN.get("why", ""))
+    res["pen_wakes"] = wakes
+    # The agent's own test alarm ended the sleep (not the power key, the folio or another source): the
+    # display daemon keeps the front light off for it. By the clock only when the kernel named no interrupt.
+    res["rtc_wake"] = bool(wake_after) and ("rtc" in irq or (not irq and time.time() >= until - 3))
+    return res
 
 
 def suspend_guarded(wake_after, guard):
+    """One suspend after the panel's power IC is off; WAKE_AFTER (seconds) arms the RTC alarm. Returns (answer,
+    wake counts before, after)."""
     start = time.monotonic()
     tries, ok, waits, rearms, t0, off, counts = 0, False, [], [], time.time(), False, {}
     while tries < PMIC_TRIES and not ok:
@@ -1142,6 +2798,8 @@ def suspend_guarded(wake_after, guard):
             die("a wake lock appeared, not suspending", 4)
         abort_wait(0)   # a press that came during the last step of the wait: no suspend either
         tries += 1
+        usb_sleep_ready(SYSFS)   # on a charger: the gadget off the bus now, as late as it can
+        wifi_ps_sleep_ensure()   # Wake on LAN armed: power save still on (upstream's charger rule may have run)
         if wake_after:
             write("/sys/class/rtc/rtc0/wakealarm", "0")
             write("/sys/class/rtc/rtc0/wakealarm", "+%d" % wake_after)
@@ -1149,6 +2807,7 @@ def suspend_guarded(wake_after, guard):
         t0 = time.time()
         ok = write_once("/sys/power/state", "mem")  # returns after the wake
         if not ok:
+            usb_sleep_back(SYSFS)   # the gadget back on the bus for the next wait: no sleep, no link drop
             abort_wait(1.0)  # another device refused, or the timer re-armed: look at the timer again
     if not ok:
         if waits and waits[-1] is None:
@@ -1156,13 +2815,14 @@ def suspend_guarded(wake_after, guard):
                 % (PMIC_BUDGET_S, len(rearms), tries), 1)
         die("suspend failed %d times (kernel log: PM: ... failed to suspend)" % tries, 1)
     after = wake_counts(SYSFS)
-    print(json.dumps({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waits[0], "pmic_waits": waits,
+    return ({"slept_s": round(time.time() - t0, 1), "pmic_wait_s": waits[0], "pmic_waits": waits,
                       "pmic_rearms": len(rearms), "pmic_rearm_at": rearms, "tries": tries,
                       "wakeup_irq": read("/sys/power/pm_wakeup_irq"), "mem_sleep": read("/sys/power/mem_sleep"),
                       "charger_wake": woke_by_charger(counts, after),
                       "low_power_wake": woke_by_low_power(counts, after),
                       "wake_guard": [os.path.basename(os.path.dirname(os.path.dirname(f))) if f.endswith("/power/wakeup")
-                                     else "%s:%s" % (os.path.basename(os.path.dirname(f)), read(f)) for f, _old in guard]}))
+                                     else "%s:%s" % (os.path.basename(os.path.dirname(f)), read(f)) for f, _old in guard]},
+            counts, after)
 
 
 def cmd_wakenet(what):
@@ -1190,12 +2850,22 @@ def main():
         die("must run as root (sudo)", 2)
     if len(a) >= 3 and a[0] == "set" and len(a) % 2 == 1:
         cmd_set(list(zip(a[1::2], a[2::2])))
-    elif len(a) == 2 and a[0] == "profile":
-        cmd_profile(a[1])
+    elif len(a) in (2, 3) and a[0] == "profile" and a[2:] in ([], ["--start"]):
+        cmd_profile(a[1], start=a[2:] == ["--start"])
     elif a and a[0] == "sensor":
         cmd_sensor(a[1:])
     elif a and a[0] == "suspend":
         cmd_suspend(a[1:])
+    elif a and a[0] == "marker":
+        cmd_marker(a[1:])
+    elif len(a) == 2 and a[0] == "panel-hold":
+        cmd_panel_hold(a[1])
+    elif a == ["radios-reload"]:
+        cmd_radios_reload()
+    elif a == ["wifi-ps-reapply"]:
+        cmd_wifi_ps_reapply()
+    elif a == ["usb-leftover"]:
+        cmd_usb_leftover()
     elif a == ["poweroff-request"]:
         cmd_request("poweroff")
     elif a == ["reboot-request"]:

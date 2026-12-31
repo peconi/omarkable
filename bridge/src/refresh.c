@@ -40,6 +40,18 @@ void omk_rf_reset(struct omk_rf *rf) {
 
 void omk_rf_drop_pending(struct omk_rf *rf) { rf->n_pending = 0; }
 
+void omk_rf_cover(struct omk_rf *rf, struct omk_rect r) {
+    for (int i = 0; i < rf->n_pending; i++) {
+        struct omk_rect p = rf->pending[i];
+        if (p.x < r.x || p.y < r.y || p.x + p.w > r.x + r.w || p.y + p.h > r.y + r.h) continue;
+        rf->n_pending--;
+        rf->pending[i] = rf->pending[rf->n_pending];
+        rf->t_last[i] = rf->t_last[rf->n_pending];
+        rf->t_first[i] = rf->t_first[rf->n_pending];
+        i--;
+    }
+}
+
 /* The tiles a rectangle touches, clipped to the map. */
 static int tile_span(const struct omk_rf *rf, struct omk_rect r, int *tx0, int *ty0, int *tx1, int *ty1) {
     if (!rf->tiles || r.w <= 0 || r.h <= 0) return 0;

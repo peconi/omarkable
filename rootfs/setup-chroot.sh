@@ -118,25 +118,39 @@ pacman -Su --needed --noconfirm "${avail[@]}"
 
 # 4b. wvkbd (touch keyboard) is not in the Arch Linux ARM repos: build the pinned release from
 # source into /usr/local, then remove the build tools again. Optional: a failure only warns.
+# $S/wvkbd/build-wvkbd.sh builds wvkbd's own layout (wvkbd-mobintl, the keyboard by default) and
+# omarkable's (wvkbd-omarkable, the developer switch osk-layout: rootfs/wvkbd) from the same tarball;
+# wvkbd-omarkable is built again when its three layout files changed (their sha256 kept beside it).
+# Both are built with omarkable's TEMPORARY patches for the pinned version (rootfs/wvkbd/patches/
+# <version>, owner-approved; none for another version), whose list goes to WVKBD_PATCHES for
+# omarkable-osk; a changed patch builds both again too.
 WVKBD_VER=0.21.1
 WVKBD_SHA256=b49506ef1f03247bbd62347c4a50c9312ac1205f1015dd0babbcaaac37ed5c12
+WVKBD_STAMP=/usr/local/lib/omarkable/wvkbd-omarkable.sha256
+WVKBD_PATCHES=/usr/local/lib/omarkable/wvkbd-patches
+wvkbd_layout_sha() {
+  cat "$S/wvkbd/layout.omarkable.h" "$S/wvkbd/keymap.omarkable.h" "$S/wvkbd/config.omarkable.h" \
+    "$S/wvkbd/patches/$WVKBD_VER"/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1
+}
 build_wvkbd() {
-  local tools=(gcc make pkgconf wayland-protocols) added=() t src=/tmp/omk-wvkbd
+  local tools=(gcc make pkgconf wayland-protocols patch) added=() t src=/tmp/omk-wvkbd
   for t in "${tools[@]}"; do pacman -Q "$t" >/dev/null 2>&1 || added+=("$t"); done
   [ "${#added[@]}" -eq 0 ] || pacman -S --needed --noconfirm --asdeps "${added[@]}" || return 1
   rm -rf "$src" && mkdir -p "$src"
   curl -fsSL -o "$src/w.tar.gz" "https://github.com/jjsullivan5196/wvkbd/archive/refs/tags/v$WVKBD_VER.tar.gz" &&
-    echo "$WVKBD_SHA256  $src/w.tar.gz" | sha256sum -c --quiet &&
-    tar -xzf "$src/w.tar.gz" -C "$src" &&
-    make -C "$src/wvkbd-$WVKBD_VER" -j4 wvkbd-mobintl >/dev/null &&
-    install -m 0755 "$src/wvkbd-$WVKBD_VER/wvkbd-mobintl" /usr/local/bin/wvkbd-mobintl
+    WVKBD_VER=$WVKBD_VER WVKBD_SHA256=$WVKBD_SHA256 bash "$S/wvkbd/build-wvkbd.sh" "$src/w.tar.gz" "$src/out" &&
+    install -m 0755 "$src/out/wvkbd-mobintl" /usr/local/bin/wvkbd-mobintl &&
+    install -m 0755 "$src/out/wvkbd-omarkable" /usr/local/bin/wvkbd-omarkable &&
+    install -D -m 0644 "$src/out/wvkbd-patches" "$WVKBD_PATCHES" &&
+    install -D -m 0644 /dev/null "$WVKBD_STAMP" && wvkbd_layout_sha > "$WVKBD_STAMP"
   local rc=$?
   rm -rf "$src"
   [ "${#added[@]}" -eq 0 ] || pacman -Rns --noconfirm "${added[@]}" >/dev/null || true
   return "$rc"
 }
-if ! command -v wvkbd-mobintl >/dev/null 2>&1; then
-  log "building wvkbd $WVKBD_VER from source (not packaged for aarch64)"
+if ! command -v wvkbd-mobintl >/dev/null 2>&1 || ! command -v wvkbd-omarkable >/dev/null 2>&1 ||
+   [ "$(cat "$WVKBD_STAMP" 2>/dev/null)" != "$(wvkbd_layout_sha)" ]; then
+  log "building wvkbd $WVKBD_VER from source (not packaged for aarch64): wvkbd-mobintl and wvkbd-omarkable"
   build_wvkbd || log "warning: wvkbd build failed; the on-screen keyboard is unavailable"
 fi
 # Drop the downloaded packages. 'pacman -Scc --noconfirm' keeps them all: that prompt defaults to no.
@@ -295,6 +309,12 @@ fi
 # Autostart snippets from apps (sway syntax); the placeholder keeps the glob from matching nothing.
 install -D -m 0644 "$S/config/sway/autostart.d/00-readme.conf" /etc/omarkable/autostart.d/00-readme.conf
 for f in "$S"/bin/*; do ln -sfn "$f" "/usr/local/bin/$(basename "$f")"; done
+# share/lib's Python modules (the grid's UI, which the small omarkable-grid client imports) compiled to
+# bytecode here, as root: the session user cannot write in the share, and an uncompiled module is
+# compiled again at every import (0.25 s for the grid's on an A55 core, more on battery).
+if [ -d "$S/lib" ] && command -v python3 >/dev/null 2>&1; then
+  python3 -m compileall -q "$S/lib" >/dev/null || log "warning: python3 -m compileall $S/lib failed (the grid compiles at each start)"
+fi
 # Shims for upstream commands that need a stand-in in this session (hyprctl on sway, systemd-cat
 # without journald); each runs the real command where that one works.
 for f in "$S"/shims/*; do [ -f "$f" ] && ln -sfn "$f" "/usr/local/bin/$(basename "$f")"; done

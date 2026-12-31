@@ -11,7 +11,7 @@
 #   APPS/bluetui.desktop
 #   APPS/wiremix.desktop    (wiremix: Omarchy 3's audio mixer TUI, on the session user's PipeWire)
 # The Omarchy menu rows (Setup > Wi-Fi, Setup > Bluetooth) are in rootfs/config/omarchy/extensions/
-# omarchy-menu.jsonc and the Settings rows in rootfs/bin/omarkable-grid; both call omarkable-nettui.
+# omarchy-menu.jsonc and the Settings rows in rootfs/lib/omarkable_grid.py; both call omarkable-nettui.
 # Environment:
 #   OMK_DRY_RUN=1          print the plan, change nothing
 #   OMK_APPS_DIR=DIR       where the entries go (default /usr/local/share/applications; tests)

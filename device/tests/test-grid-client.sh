@@ -48,6 +48,24 @@ src = open(sys.argv[1]).read()
 head = src.split("import json  # noqa: E402")[0]
 sys.exit(1 if "gi.require_version" in head or "from gi" in head else 0)
 PY
+# Python compiles a script whole at every start (no cached bytecode for __main__): the per-tap client
+# is a small file of its own, and the UI (GTK, Settings) is a module it imports only when no resident
+# grid takes the call (157 KB compiled per tap cost 0.25 s on an A55 core, more at the Low memory bus).
+size=$(wc -c < "$GRID" | tr -d ' ')
+[ "$size" -lt 16384 ] && ok "the per-tap client is small: $size bytes (compiled at every call)" || bad "the per-tap client is $size bytes (compiled at every call; keep it under 16 KB)"
+XDG_RUNTIME_DIR=$T python3 -X importtime "$GRID" apps 2> "$T/imports"; rc=$?
+heavy=$(awk -F'|' 'NF == 3 { gsub(/^ +| +$/, "", $3); print $3 }' "$T/imports" | grep -E '^(omarkable_grid|gi|json|subprocess|threading|re)$' | tr '\n' ' ')
+[ "$rc" = 0 ] && [ -z "$heavy" ] && ok "a call the resident grid takes imports no UI module, GTK, json, subprocess or threading" || bad "a taken call imported: rc=$rc '$heavy'"
+python3 - "$GRID" "$HERE/../../rootfs/lib/omarkable_grid.py" <<'PY' && ok "the client and the UI module agree on the runtime paths; the module has main(mode, daemon)" || bad "the client and the UI module disagree"
+import re, sys
+cl, mod = (open(p, encoding="utf-8").read() for p in sys.argv[1:])
+for name in ("RUN", "PIDF", "SOCK"):
+    a = re.findall(r"^%s = .*$" % name, cl, re.M)
+    b = re.findall(r"^%s = .*$" % name, mod, re.M)
+    assert a and a == b, (name, a, b)
+assert re.search(r"^def main\(mode, daemon\):", mod, re.M), "no main(mode, daemon)"
+assert "import omarkable_grid" in cl
+PY
 kill "$FAKE"; wait "$FAKE" 2>/dev/null; FAKE=""; rm -f "$T/omarkable-grid.sock"
 
 fake no || exit 1

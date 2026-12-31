@@ -188,7 +188,12 @@ OMK_MAX_USED_BYTES=3200000000
 OMK_INODES=131072
 OMK_UPDATER_UNITS="swupdate.service swupdate.socket update-engine.service rm-apply-ota.service mdm-software-force-restart.service"
 OMK_SLEEP_UNITS="sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
-OMK_MASK_IN_FULL="sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service systemd-hibernate-resume.service systemd-networkd-wait-online.service systemd-firstboot.service systemd-backlight@backlight:rm_frontlight.service"
+# getty@ (Arch enables getty@tty1) and autovt@ (logind's getty on a VT switch): no login prompt on any
+# text console (VT), because every tablet keyboard also types into the active VT whenever sway does not
+# hold it, and a getty resets its VT to text mode with the keyboard on as it starts: a PIN typed on the
+# lock screen reached login on tty1 and landed in the journal as a login name (docs/full-mode.md,
+# "Keyboards and the text consoles"). serial-getty@ (a serial cable) stays, as does SSH.
+OMK_MASK_IN_FULL="sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service systemd-hibernate-resume.service systemd-networkd-wait-online.service systemd-firstboot.service systemd-backlight@backlight:rm_frontlight.service getty@.service getty@tty1.service autovt@.service"
 # Time zone when the reMarkable has none set (it ships Universal); the first-run wizard asks.
 OMK_DEFAULT_ZONE=${OMK_DEFAULT_ZONE:-America/New_York}
 OMK_MASK_GENERATORS="systemd-gpt-auto-generator systemd-hibernate-resume-generator"
@@ -202,7 +207,7 @@ OMK_USER_MASK_IN_FULL=""
 # lets D-Bus start it where the running kernel has FUSE and skips it, with no failed unit, where it has
 # none (docs/app-integration.md).
 OMK_USER_UNMASK_IN_FULL="xdg-document-portal.service"
-OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
+OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service omarkable-marker.service omarkable-slumber.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
 
 cmd=plan; execute=0; plan_id_given=${OMK_FULL_PLAN_ID:-}; confirm_given=${OMK_FULL_CONFIRM:-}; backup_arg=; auto_update_decision=
 backup_choice=keep
@@ -944,6 +949,21 @@ stock_zone() {
   echo "$z"
 }
 
+# A new install's session.conf (no light-mode settings copied): color in the apps only, and the
+# developer switches measured on the owner's tablet on (the owner's ruling of 2026-12-31; slumber and
+# color-ink-final stay off). The same switch lines as install-light.sh's template (its commented-out
+# off lines and per-line notes are left out here). A session.conf that exists is never rewritten, so an
+# install from before keeps its own switches (no line = off).
+new_session_conf() {
+  printf '%s\n' \
+    '# Color: the apps only for new installs (Settings > Display & power > Color)' \
+    'OMK_COLOR=off' \
+    '# New installs start with these switches on (omarkable-display feature list)' \
+    'OMK_FEAT_DRAW_ONCE=on' 'OMK_FEAT_FLASH_ON_VIEW=on' 'OMK_FEAT_DIRECT_INK=on' \
+    'OMK_FEAT_OSK_DARK=on' 'OMK_FEAT_OSK_COMPACT=on' 'OMK_FEAT_OSK_LAYOUT=on' 'OMK_FEAT_OSK_SHORTCUTS=on' \
+    'OMK_FEAT_OSK_LONGPRESS=on' 'OMK_FEAT_OSK_OVERLAY=on'
+}
+
 do_keys_and_state() {   # target
   mkdir -p "$1/root/.ssh" && chmod 700 "$1/root/.ssh" || return 1
   cp /home/root/.ssh/authorized_keys "$1/root/.ssh/authorized_keys" && chmod 600 "$1/root/.ssh/authorized_keys" || return 1
@@ -962,7 +982,7 @@ do_keys_and_state() {   # target
   # without OMK_COLOR comes from an older build, which showed the bar and the wallpaper in color, and
   # keeps that (rootfs/bin/omarkable-display, LEGACY_PARTS).
   if [ ! -f "$sc" ]; then
-    printf '# Color: the apps only for new installs (Settings > Display & power > Color)\nOMK_COLOR=off\n' > "$sc" || return 1
+    new_session_conf > "$sc" || return 1
   fi
   if ! grep -q '^[[:space:]]*OMK_TIMEZONE=' "$sc" 2>/dev/null; then
     tz=$(readlink "$1/etc/localtime" 2>/dev/null); tz=${tz#*/zoneinfo/}

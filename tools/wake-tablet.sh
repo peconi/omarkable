@@ -10,13 +10,18 @@
 # frame), from this computer or, with --via HOST, from HOST over ssh (a computer on the tablet's
 # network, for example the Mac mini: `--via macmini`). Only `ssh HOST python3 -` runs there; the
 # sender is tools/wake-tablet.py, fed on stdin. --wait SECS then waits until the tablet's SSH port
-# answers (exit 1 if it does not).
+# answers (exit 1 if it does not), at IP=, at the address the sending host's neighbor table holds for
+# the MAC and at NAME (mDNS), so a tablet the router gave another address is still found.
+#
+# A plain ssh never wakes a sleeping tablet: omarkable's kernel wakes only for a magic packet (Wakes on:
+# Magic packet, the default), and a network wake goes back to sleep after 30 s with no SSH session.
+# A check of a sleeping tablet is `tools/wake-tablet.sh --wait 30`, then ssh to the address it printed.
 #
 # The tablet's Wi-Fi MAC and IP come from a private config outside the repository, never from the
 # command line and never committed (the MAC identifies one tablet):
 #   ${OMK_WAKE_CONF:-$HOME/.config/omarkable/wake.conf}, mode 600, lines KEY=value:
 #   MAC (required), IP, VIA (default sending host), BROADCAST (default 255.255.255.255),
-#   PORT (default 9), SSH_PORT (default 22).
+#   PORT (default 9), SSH_PORT (default 22), NAME (default omarkable.local; NAME=none for no lookup).
 # --setup TABLET_SSH_HOST writes it: reads the address and IP of the tablet's Wi-Fi interface over
 # ssh while the tablet is awake, and saves them without printing them.
 #
@@ -28,7 +33,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CONF=${OMK_WAKE_CONF:-$HOME/.config/omarkable/wake.conf}
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "wake-tablet.sh: $1" >&2; exit "${2:-2}"; }
 
 MODE=both WAIT=0 VIA_OPT="" LOCAL=0 SETUP=""
@@ -85,6 +90,8 @@ VIA=$(conf_get VIA)
 BCAST=$(conf_get BROADCAST)
 PORT=$(conf_get PORT)
 SSH_PORT=$(conf_get SSH_PORT)
+NAME=$(conf_get NAME)
+case "$NAME" in none) NAME="" ;; "") NAME=omarkable.local ;; *[!A-Za-z0-9.-]*) die "NAME in $CONF is not a host name" ;; esac
 valid_mac "$MAC" || die "MAC in $CONF is not a MAC address"
 if [ -n "$IP" ] && ! valid_ip "$IP"; then die "IP in $CONF is not an IPv4 address"; fi
 if [ -n "$BCAST" ] && ! valid_ip "$BCAST"; then die "BROADCAST in $CONF is not an IPv4 address"; fi
@@ -93,7 +100,7 @@ if [ -n "$VIA_OPT" ]; then VIA=$VIA_OPT; fi
 if [ "$LOCAL" = 1 ]; then VIA=""; fi
 
 args=(--mac "$MAC" --broadcast "${BCAST:-255.255.255.255}" --port "${PORT:-9}" --ssh-port "${SSH_PORT:-22}"
-      --mode "$MODE" --wait "$WAIT")
+      --mode "$MODE" --wait "$WAIT" --name "$NAME")
 if [ -n "$IP" ]; then args+=(--ip "$IP"); fi
 
 if [ -n "$VIA" ]; then

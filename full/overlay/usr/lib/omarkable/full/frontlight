@@ -5,8 +5,9 @@
 # power off - always start with no backlight"): restore writes 0. The panel's driver starts at a level of
 # its own (20 of 2047, under 1 %), which would otherwise stay on. The user turns the light on from the bar
 # or the keys; a sleep keeps the level the user had (omarkable-display) and gives it back at the wake.
-# save, at every shutdown and reboot, keeps the last level in state/frontlight (for the record; nothing
-# reads it back at start any more) and then turns the light off, after the session drew its blank page.
+# save, at every shutdown and reboot, keeps the user's last level in state/frontlight (the start does not
+# restore it; omarkable-display gives it to the first wake the owner makes, Off included) and then turns
+# the light off, after the session drew its blank page.
 # systemd-backlight@backlight:rm_frontlight is masked so the two never race (it would put a level back).
 set -u
 DEV=${OMK_FRONTLIGHT_DEV:-/sys/class/backlight/rm_frontlight}
@@ -28,6 +29,11 @@ case "${1:-}" in
   save)
     wait_dev || exit 0
     v=$(cat "$DEV/brightness") || exit 1
+    # The level the user set (the bar, the keys, the lock's sun; omarkable-display's LIGHT_USER) wins over
+    # what the light reads now: a power off during a sleep or a dark wake reads the sleep's own 0, and Off
+    # the user chose must stay Off at the first wake after the next start (it reads this file then).
+    u=$(head -n 1 "${OMK_LIGHT_USER:-/run/user/1000/omarkable-light-user}" 2>/dev/null)
+    case $u in ''|*[!0-9]*) ;; *) v=$u ;; esac
     mkdir -p "$STATE" && echo "$v" > "$F.new" && mv -f "$F.new" "$F" || exit 1
     echo 0 > "$DEV/brightness" || exit 1
     echo "frontlight: saved $v of $(cat "$DEV/max_brightness"), then off"

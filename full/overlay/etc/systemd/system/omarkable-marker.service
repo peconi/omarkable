@@ -1,0 +1,19 @@
+# omarkable full mode: the Marker's charger while the tablet is awake (the CTN730 NFC charger under the
+# pen's magnetic strip), with reMarkable's own rule: its marker-manager service (`marker-manager 60 80 300 0
+# 1800 0 3`) keeps the chip off except to find a docked Marker and to charge it (below 60 % up to 80 %, 95 %
+# on wall power, 30 min at most, checked every 300 s). The sleep applies the same rule
+# (omarkable-settings-root suspend) and holds its lock meanwhile. docs/hardware.md 8.6.
+[Unit]
+Description=omarkable: the Marker's charger (reMarkable's marker-manager rule)
+After=local-fs.target systemd-udev-trigger.service
+ConditionPathExists=/usr/local/share/omarkable/bin/omarkable-settings-root
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/share/omarkable/bin/omarkable-settings-root marker
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

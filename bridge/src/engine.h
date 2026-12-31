@@ -22,6 +22,12 @@
 
 #define OMK_FLAG_FULL 0x01
 
+/* EPFramebuffer::GhostControlMode (the 3.29.1.0 plugin's enum strings in order; its ghostControl
+ * takes 1 as deferred and 0 and 3 at once, EPFramebufferAcep2's 2 and 3 its own bleach and factory
+ * reset blink). */
+#define OMK_GHOST_BLINK_NOW 0
+#define OMK_GHOST_BLINK_LATER 1
+
 struct omk_engine {
     uint8_t *pixels;   /* RGB32: bytes B, G, R, 0xFF */
     int width;         /* 1620 on the Paper Pro */
@@ -30,6 +36,7 @@ struct omk_engine {
     int format;        /* QImage::Format, 4 = RGB32 */
     int has_sync;      /* EPFramebufferSwtcon::sync() resolved */
     int has_temperature;
+    int has_ghost;     /* EPFramebuffer::ghostControl(GhostControlMode) resolved */
     int swap_abi;      /* 3: swapBuffers(QRect, mode, flags) (Codex 6.0); 4: with content type (OS 3.27) */
     char qt_version[32];
     char library[512]; /* path of the engine that was loaded */
@@ -52,6 +59,10 @@ long omk_engine_sync(struct omk_engine *e);
 
 /* Panel temperature in degrees C as the engine reads it, or -1000 when unavailable. */
 int omk_engine_temperature(struct omk_engine *e);
+
+/* The engine's own ghost removal: EPFramebuffer::ghostControl(mode), a flash of what its framebuffer
+ * holds. Returns 0, or -1 when the engine has none (has_ghost 0). */
+int omk_engine_ghost(struct omk_engine *e, int mode);
 
 /* Runs pending Qt events on the calling (main) thread. */
 void omk_engine_pump(struct omk_engine *e);

@@ -180,7 +180,7 @@ grep -h -v -E '^[a-z_0-9]+ [^ ]+$' "$HERE/config/default.cfg" "$HERE/config/choc
 dt=$(cat "$HERE/org.omarkable.doom.desktop")
 for l in "Name=DOOM" "Exec=omarkable-doom" "TryExec=chocolate-doom" "StartupWMClass=org.omarkable.doom"; do has "tile: $l" "$dt" "$l"; done
 contains "tile: a game" "$dt" "Categories=Game;"
-g=$(cat "$REPO/rootfs/bin/omarkable-grid")
+g=$(cat "$REPO/rootfs/lib/omarkable_grid.py")
 contains "grid: the doom glyph (the skull)" "$g" 'GL.update({"doom": g(0xF068C)})'
 contains "grid: DOOM's tile takes it" "$g" '("doom", "doom")'
 pk=$(sed 's/#.*//' "$REPO/packages/default.txt" | awk NF | awk '{print $1}')

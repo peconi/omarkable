@@ -3,26 +3,143 @@
 # bar or with Super+Ctrl+K.
 #
 #   omarkable-osk [toggle]   show it, or hide it when it is shown (starts it first when needed)
-#   omarkable-osk show|hide  show or hide it
+#   omarkable-osk show|hide  show or hide it (show --overlay: over the window, with osk-overlay)
 #   omarkable-osk state      print shown or hidden
 #   omarkable-osk start      start it hidden
+#   omarkable-osk restart    start it again with the current switches (shown again if it was shown)
+#   omarkable-osk keys       bind or unbind the shortcut row's keys in sway (sway's exec_always)
 #
 # Whether it shows is kept in $XDG_RUNTIME_DIR/omarkable-osk.state (shown or hidden): a toggle is an
 # explicit show or hide, and the bar draws the keyboard's dismiss button (an X just above its top
-# right corner, rootfs/config/omarchy/bar/OskDismiss.qml) exactly while it shows.
+# right corner, rootfs/config/omarchy/bar/OskDismiss.qml) exactly while it shows. `start` also writes
+# $XDG_RUNTIME_DIR/omarkable-osk.geom (JSON: the keyboard's logical heights in portrait and
+# landscape, whether it is dark, whether the X is drawn), so the X follows the keyboard.
 # OMK_OSK_BIN names the keyboard program (tests); default wvkbd-mobintl.
 # wvkbd draws fully opaque (--alpha, --bg-alpha 255) and without its key-press popup (--no-popup):
 # the popup is a full-width surface over the keyboard's top row height above it, where a pressed key's
 # preview shows in the press color; on e-ink it read as a gray band across the X's row and left a
 # dark blob beside the X.
-case ${1:-} in -h | --help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
-kb=${OMK_OSK_BIN:-wvkbd-mobintl}
-state=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarkable-osk.state
+#
+# Developer switches (omarkable-display feature on|off NAME, OMK_FEAT_<NAME> in session.conf, off
+# when the line is missing; all off = the arguments and layout as before, byte for byte; new installs
+# start with all six on); docs/development.md, Developer switches.
+#   osk-dark       stock reMarkable's colors: black base, white glyphs, a pressed key white with a black
+#                  glyph, no gray; a bold font of stock's size (a 40 px em on the panel) at every
+#                  Interface size, drawn without antialiasing (rootfs/wvkbd/fonts-mono.conf)
+#   osk-compact    heights fixed in millimetres: 560 px (62 mm) portrait, 440 px (49 mm) landscape on
+#                  the panel, at every Interface size (wvkbd's -H/-L are logical: physical / OMK_SCALE)
+#   osk-layout     omarkable's own layout (wvkbd-omarkable, rootfs/wvkbd): Super next to Space, no
+#                  Compose key on the letters, a shortcut row (portrait) or side columns (landscape);
+#                  its font is stock's size too, so the word keys fit
+#   osk-shortcuts  the shortcut row acts (Undo, Redo, Copy, Paste, Cut, Select all through
+#                  omarkable-key, chosen per app) and its Hide key replaces the X; needs osk-layout
+#   osk-longpress  stock's long press (--longpress 300): a key with alternates types on release, held
+#                  0.3 s it shows them, the next tap types one; Shift held is Caps Lock
+#   osk-overlay    `show --overlay` (the input-method helper, for OMK_OSK_OVERLAY_APPS) lays the
+#                  keyboard over the window instead of shrinking it (SIGRTMIN+2; any other show
+#                  reserves its height again with SIGRTMIN+1)
+# The last two need omarkable's TEMPORARY wvkbd patches (rootfs/wvkbd/patches/<pinned version>):
+# they act only when the build's list ($OMK_WVKBD_PATCHES, written by build-wvkbd.sh) names the
+# patch, since a wvkbd without it does not know --longpress and dies on SIGRTMIN+1/+2.
+case ${1:-} in -h | --help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+conf=${OMK_STATE_CONF:-/var/lib/omarkable/state/session.conf}
+share=${OMK_SHARE:-/usr/local/share/omarkable}
+run=${XDG_RUNTIME_DIR:-/run/user/$UID}
+state=$run/omarkable-osk.state
+geom=$run/omarkable-osk.geom
+# The value of KEY in session.conf (the last line wins, quotes dropped), else $2.
+conf_get() {
+  local v
+  v=$(sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([^\"'#[:space:]]*\).*/\1/p" "$conf" 2>/dev/null | tail -n 1)
+  printf '%s\n' "${v:-$2}"
+}
+feat() { [[ $(conf_get "OMK_FEAT_$1" off) == on ]]; }
+patches=${OMK_WVKBD_PATCHES:-/usr/local/lib/omarkable/wvkbd-patches}
+patched() { grep -qx "$1" "$patches" 2>/dev/null; }
+longpress_on() { feat OSK_LONGPRESS && patched 0001-longpress; }
+overlay_on() { feat OSK_OVERLAY && patched 0002-overlay-signals; }
+LAYOUT_BIN=wvkbd-omarkable
+if [ -n "${OMK_OSK_BIN:-}" ]; then kb=$OMK_OSK_BIN
+elif feat OSK_LAYOUT && command -v "$LAYOUT_BIN" >/dev/null 2>&1; then kb=$LAYOUT_BIN
+else kb=wvkbd-mobintl; fi
+# the keyboard programs a restart stops (a switch may have changed which one runs)
+ALL_KB=(wvkbd-mobintl "$LAYOUT_BIN")
+[[ " ${ALL_KB[*]} " == *" $kb "* ]] || ALL_KB+=("$kb")
+# Our layout runs (tests: OMK_OSK_BIN plus the switch stand for it).
+layout_on() { [[ $kb == "$LAYOUT_BIN" ]] || { [ -n "${OMK_OSK_BIN:-}" ] && feat OSK_LAYOUT; }; }
+shortcuts_on() { layout_on && feat OSK_SHORTCUTS; }
+
+# The Interface size (sway's output scale), 1.75 (Medium) when unset or not a number in 1..3.
+scale() {
+  local s; s=$(conf_get OMK_SCALE 1.75)
+  awk -v s="$s" 'BEGIN { if (s ~ /^[0-9]+(\.[0-9]+)?$/ && s + 0 >= 1 && s + 0 <= 3) print s; else print "1.75" }'
+}
+# round(physical px / scale): a logical size that is $1 panel pixels at the current Interface size
+logical() { awk -v p="$1" -v s="$(scale)" 'BEGIN { printf "%d\n", p / s + 0.5 }'; }
+
+# wvkbd's arguments for the current switches; all off = exactly the arguments of before the switches.
+args() {
+  local land=420 port=560 fn="DejaVu Sans 22"
+  local colors=(--bg ffffff --fg ffffff --fg-sp eeeeee --press 000000 --press-sp 000000
+    --text 000000 --text-sp 000000)
+  if feat OSK_COMPACT; then
+    port=$(logical 560)   # 62 mm: 5 rows of 12.4 mm with osk-layout (stock's are 13.3 mm)
+    land=$(logical 440)   # 49 mm: 4 rows of 12.2 mm
+  fi
+  if feat OSK_DARK || layout_on; then
+    # stock's glyph size at every Interface size: a 40 px em on the panel (30 pt at 96 dpi / scale),
+    # which also fits our layout's word keys (Paste, Super) in landscape's 144 px units
+    fn="DejaVu Sans $(awk -v s="$(scale)" 'BEGIN { printf "%d", 30 / s + 0.5 }')"
+  fi
+  if feat OSK_DARK; then
+    # pure black and white (gray dithers in the fast waveform), bold glyphs as stock's
+    colors=(--bg 000000 --fg 000000 --fg-sp 000000 --press ffffff --press-sp ffffff
+      --text ffffff --text-sp ffffff --text-press 000000 --text-press-sp 000000)
+    fn="DejaVu Sans Bold ${fn##* }"
+  fi
+  printf '%s\n' --hidden -L "$land" -H "$port" --fn "$fn" "${colors[@]}" \
+    --alpha 255 --bg-alpha 255 --no-popup
+  if longpress_on; then printf '%s\n' --longpress 300; fi   # stock's 300 ms
+}
+# args into the array a (a read loop: macOS's bash 3.2, which the host tests may run, has no mapfile)
+args_array() { local l; a=(); while IFS= read -r l; do a+=("$l"); done < <(args); }
+write_geom() {
+  local a=() dark=false dismiss=true
+  args_array
+  feat OSK_DARK && dark=true
+  shortcuts_on && dismiss=false
+  printf '{"portrait": %s, "landscape": %s, "dark": %s, "dismiss": %s}\n' "${a[4]}" "${a[2]}" "$dark" \
+    "$dismiss" > "$geom.$$" && mv -f "$geom.$$" "$geom"
+}
+
+# The shortcut row's keys (keysyms of wvkbd's own keymap, rootfs/wvkbd/layout.omarkable.h) and what
+# sway runs for them. Bound at run time (sway's `bindsym` over IPC), so the switch decides without a
+# config change; `exec_always omarkable-osk keys` binds them again after a sway reload. Hide acts on
+# the key's release, so its pressed state draws before the keyboard goes (stock waits 50 ms).
+KEYS=("Undo:omarkable-key undo" "Redo:omarkable-key redo" "XF86Copy:omarkable-key copy"
+  "XF86Paste:omarkable-key paste" "XF86Cut:omarkable-key cut" "XF86Launch8:omarkable-key selectall"
+  "--release XF86Launch9:omarkable-key hide")
+keys() {
+  local k sym
+  command -v swaymsg >/dev/null 2>&1 || return 0
+  for k in "${KEYS[@]}"; do
+    sym=${k%%:*}
+    if shortcuts_on; then swaymsg -q "bindsym --no-warn $sym exec ${k#*:}" >/dev/null 2>&1
+    else swaymsg -q "unbindsym $sym" >/dev/null 2>&1; fi
+  done
+  return 0
+}
+
+case ${1:-} in args) args; exit 0 ;; keys) keys; exit 0 ;; esac
 command -v "$kb" >/dev/null 2>&1 || exit 0
 put() { printf '%s\n' "$1" > "$state.$$" && mv -f "$state.$$" "$state"; }  # one temp name per call
 shown() { [[ $(cat "$state" 2>/dev/null) == shown ]] && pgrep -x "$kb" >/dev/null; }
 show() {
   pgrep -x "$kb" >/dev/null || { setsid -f "$0" start; sleep 1; }
+  # osk-overlay: over the window (--overlay) or its height reserved again, before it shows
+  if overlay_on; then
+    if [ "${1:-}" = --overlay ]; then pkill -RTMIN+2 -x "$kb"; else pkill -RTMIN+1 -x "$kb"; fi
+  fi
   pkill -USR2 -x "$kb" && put shown
 }
 hide() { pkill -USR1 -x "$kb"; put hidden; }
@@ -30,10 +147,30 @@ case "${1:-toggle}" in
   start)
     pgrep -x "$kb" >/dev/null && exit 0
     put hidden
-    exec "$kb" --hidden -L 420 -H 560 --fn "DejaVu Sans 22" \
-      --bg ffffff --fg ffffff --fg-sp eeeeee --press 000000 --press-sp 000000 \
-      --text 000000 --text-sp 000000 --alpha 255 --bg-alpha 255 --no-popup >/dev/null 2>&1 ;;
-  show) show ;;
+    write_geom
+    keys
+    args_array
+    # osk-dark: glyphs without antialiasing (an antialiased edge is gray); wvkbd only, via fontconfig
+    if feat OSK_DARK && [ -f "$share/wvkbd/fonts-mono.conf" ]; then
+      export FONTCONFIG_FILE=$share/wvkbd/fonts-mono.conf
+    fi
+    exec "$kb" "${a[@]}" >/dev/null 2>&1 ;;
+  restart)
+    # shown before? The state file and whichever keyboard program runs (a switch may have changed
+    # which one this start runs, so not only $kb)
+    was=hidden
+    if [[ $(cat "$state" 2>/dev/null) == shown ]]; then
+      for p in "${ALL_KB[@]}"; do pgrep -x "$p" >/dev/null && was=shown; done
+    fi
+    for p in "${ALL_KB[@]}"; do pkill -x "$p" 2>/dev/null; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      up=0; for p in "${ALL_KB[@]}"; do pgrep -x "$p" >/dev/null && up=1; done
+      [ "$up" = 0 ] && break; sleep 0.2
+    done
+    put hidden
+    setsid -f "$0" start
+    if [ "$was" = shown ]; then sleep 1; pkill -USR2 -x "$kb" && put shown; fi ;;
+  show) show "${2:-}" ;;
   hide) hide ;;
   state) if shown; then echo shown; else echo hidden; fi ;;
   toggle) if shown; then hide; else show; fi ;;

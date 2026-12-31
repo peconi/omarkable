@@ -7,7 +7,8 @@ Synthetic pen and finger input goes into the REAL digitizer nodes (writing input
 real pen takes: the bridge's own pen reader, libinput in sway, the app. Output pixels are turned into
 raw digitizer coordinates with the bridge's rotation (its status file), like device/tests/omk-touchtap.py.
 
-  pen-panel.py write [--mode on|off|0..5] [--strokes N] [--rate HZ] [--box X,Y,W,H]
+  pen-panel.py write [--mode on|off|0..5] [--strokes N] [--rate HZ] [--box X,Y,W,H] [--ink on|off]
+                     [--dump DIR]
         write handwriting-like strokes (lines and waves, the pen hovering between them) and report,
         as one JSON line: the bridge's ink latency for the stroke group (evdev event to the swap that
         held the ink: points, p50, p90, max, not swapped), the bridge's update counters during the
@@ -15,6 +16,12 @@ raw digitizer coordinates with the bridge's rotation (its status file), like dev
         controller's interrupts: what the panel really drove) during the writing and in the 3 s after.
         --mode on: the pen fast path (pen waveform, mode 0), off: the bridge without it (as before
         0.3.0), a number: the pen path with that engine mode.
+        --ink on: direct ink (the bridge side of OMK_FEAT_DIRECT_INK) with the box as its ink zone,
+        off: without it; the JSON then splits the latency: ink_last (evdev event to the provisional
+        swap: swaps, p50, p90, max ms) beside pen_last (evdev event to the swap of the app's frame), and
+        the reconcile's counts (ink_confirmed, ink_expired, ink_gate). Without --ink the switch stays as
+        it is. --dump DIR: the panel image (the bridge's `dump`) mid-stroke and 3 s after the lift, as
+        DIR/mid.ppm and DIR/after.ppm (no leftovers: after.ppm against a dump of the app's frame).
   pen-panel.py hold SECS [--x X --y Y]      the pen tip down and still for SECS (rotation hold test)
   pen-panel.py hover SECS                   the pen near the panel, tip up, for SECS
   pen-panel.py edge top|bottom|left|right [--pen]   an edge swipe (finger, or the pen)
@@ -212,8 +219,28 @@ def counters(st):
     return {k: int(st.get("updates_" + k, 0) or 0) for k in ("pen", "fast", "gray", "color", "full")}
 
 
+def panel_dump(dest):
+    """The bridge's panel image (its `dump` command) copied to dest."""
+    src = os.path.join(RUN, "omarkable-panel.ppm")
+    try:
+        before = os.stat(src).st_mtime
+    except OSError:
+        before = 0
+    ctl("dump")
+    for _ in range(40):
+        time.sleep(0.05)
+        try:
+            if os.stat(src).st_mtime != before:
+                break
+        except OSError:
+            pass
+    time.sleep(0.1)
+    with open(src, "rb") as a, open(dest, "wb") as b:
+        b.write(a.read())
+
+
 def write(args):
-    mode, n, rate, box = "on", 4, 240, None
+    mode, n, rate, box, ink, dump = "on", 4, 240, None, None, None
     while args:
         o = args.pop(0)
         if o == "--mode":
@@ -224,19 +251,32 @@ def write(args):
             rate = int(args.pop(0))
         elif o == "--box":
             box = tuple(int(v) for v in args.pop(0).split(","))
+        elif o == "--ink":
+            ink = args.pop(0)
+        elif o == "--dump":
+            dump = args.pop(0)
     rot, w, h = geometry()
     box = box or (int(w * 0.30), int(h * 0.35), int(w * 0.40), int(h * 0.35))
     if mode == "off":
         ctl("pen off")
     else:
         ctl("pen on", "pen-mode %d" % (0 if mode == "on" else int(mode)), "pen-stats on")
+    if ink == "on":
+        ctl("ink-zone %d,%d,%d,%d" % box, "ink on")
+    elif ink == "off":
+        ctl("ink off", "ink-zone none")
     time.sleep(1.5)
     pen = Pen()
     st0 = fresh_status()
     f0 = lcdif()
     t0 = time.monotonic()
     points = 0
-    for s in handwriting(box, n):
+    strokes = list(handwriting(box, n))
+    if dump and strokes:
+        os.makedirs(dump, exist_ok=True)
+        # mid-stroke: halfway through the first stroke's reports
+        threading.Timer(len(strokes[0]) / 2.0 / rate, lambda: panel_dump(os.path.join(dump, "mid.ppm"))).start()
+    for s in strokes:
         pen.stroke(s, rate)
         points += len(s)
         time.sleep(0.2)  # hovering between words
@@ -247,11 +287,16 @@ def write(args):
     time.sleep(3.0)
     st2 = fresh_status()
     f2 = lcdif()
+    if dump:
+        panel_dump(os.path.join(dump, "after.ppm"))
     c0, c1, c2 = counters(st0), counters(st1), counters(st2)
     out = {"mode": mode, "pen_mode": st2.get("pen_mode"), "rotate": rot, "strokes": n, "points": points,
            "rate": rate, "seconds": round(t1 - t0, 2), "pen_last": st2.get("pen_last", ""),
            "writing": {k: c1[k] - c0[k] for k in c0}, "after_lift": {k: c2[k] - c1[k] for k in c0},
-           "lcdif_writing": f1 - f0, "lcdif_after": f2 - f1, "pen_state": st2.get("pen")}
+           "lcdif_writing": f1 - f0, "lcdif_after": f2 - f1, "pen_state": st2.get("pen"),
+           "ink": st2.get("ink", "absent"), "ink_last": st2.get("ink_last", ""), "ink_gate": st2.get("ink_gate"),
+           "ink_swaps": int(st2.get("updates_ink", 0) or 0) - int(st0.get("updates_ink", 0) or 0),
+           "ink_confirmed": st2.get("ink_confirmed"), "ink_expired": st2.get("ink_expired")}
     print(json.dumps(out), flush=True)
 
 

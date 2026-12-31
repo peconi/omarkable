@@ -71,10 +71,13 @@ seed_koreader() {
     mkdir -p "$d/settings" "$CFG/omarkable"
     "$KO_DIR/lib/koreader/luajit" "$SHARE/koreader/omarkable-defaults.lua" "$d" "$HOME" "$CFG/omarkable/koreader-defaults" || true
   fi
-  # The user patches (omarkable's files, kept current): downloads from Standard Ebooks, and search in
-  # catalogs whose search description is gone (Project Gutenberg's "Catalog not found.").
+  # The user patches (omarkable's files, kept current): downloads from Standard Ebooks, search in
+  # catalogs whose search description is gone (Project Gutenberg's "Catalog not found."), the
+  # CCEL catalog, Internet Archive's download retries and the download buttons' order, and
+  # "Search all catalogs" at the top of the catalog list.
   local p
-  for p in patches/2-omarkable-standardebooks.lua patches/2-omarkable-opds-search.lua; do
+  for p in patches/2-omarkable-standardebooks.lua patches/2-omarkable-opds-search.lua patches/2-omarkable-opds-catalogs.lua \
+           patches/2-omarkable-searchall.lua; do
     if [ -f "$SHARE/koreader/$p" ] && { [ ! -f "$d/$p" ] || [ "$(sha256sum < "$SHARE/koreader/$p")" != "$(sha256sum < "$d/$p")" ]; }; then
       mkdir -p "$d/patches" && cp "$SHARE/koreader/$p" "$d/$p"
     fi

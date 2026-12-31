@@ -150,7 +150,7 @@ grep -qx 'Exec=omarkable-discord' "$D" && ok "tile opens omarkable-discord" || b
 grep -qx 'Name=Discord' "$D" && ok "tile is named Discord" || bad "tile Name"
 grep -qx 'TryExec=discordo' "$D" && ok "tile only while discordo is installed" || bad "tile TryExec"
 grep -qx 'X-omarkable-app=discord' "$D" && ok "tile is marked as omarkable's" || bad "tile marker"
-G=$HERE/../../rootfs/bin/omarkable-grid
+G=$HERE/../../rootfs/lib/omarkable_grid.py  # the grid's UI module (rootfs/bin/omarkable-grid is its per-tap client)
 grep -q '("discord", "discord")' "$G" && grep -q '"discord": g(0x' "$G" && ok "the grid draws Discord's mark" || bad "grid glyph for discord"
 
 # 6. the e-ink configuration

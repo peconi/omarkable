@@ -1,0 +1,61 @@
+omarkable's TEMPORARY patch to wvkbd 0.21.1 (https://github.com/jjsullivan5196/wvkbd), the overlay signals: SIGRTMIN+1 reserve, SIGRTMIN+2 overlay.
+License: GPL-3.0, as wvkbd. Applied by rootfs/wvkbd/build-wvkbd.sh to exactly this version only.
+
+--- a/main.c
++++ b/main.c
+@@ -142,6 +142,7 @@
+ static void im_unavailable(void *data, struct zwp_input_method_v2 *zwp_input_method_v2);
+ static void redimension_keyboard();
+ static void show();
++static void set_exclusive(bool on);
+ static void hide();
+ 
+ /* event handlers */
+@@ -685,6 +686,8 @@
+     fprintf(stderr, "  -R [int]    - Rounding radius in pixels\n");
+     fprintf(stderr, "  --fn [font] - Set font (e.g: DejaVu Sans 20)\n");
+     fprintf(stderr, "  --hidden    - Start hidden (send SIGUSR2 to show)\n");
++    fprintf(stderr, "  (SIGRTMIN+1 / SIGRTMIN+2: reserve the keyboard's height (an exclusive zone) "
++                    "or lie over the windows, from the next show on and at once when shown)\n");
+     fprintf(stderr, "  --no-popup             - Disable the key-press popup\n");
+     fprintf(stderr, "  --no-highlight         - Don't highlight a key while pressed\n");
+     fprintf(stderr, "  --no-feedback          - Disable all key-press feedback "
+@@ -795,6 +798,18 @@
+     hidden = true;
+ }
+ 
++/* omarkable 0002-overlay-signals: reserve the keyboard's height (sway shrinks the tiled windows) or
++ * lie over the windows (no exclusive zone), for the next show; also at once while shown. */
++static void
++set_exclusive(bool on)
++{
++    keyboard.exclusive = on;
++    if (layer_surface && !hidden) {
++        zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, on ? (int32_t)height : 0);
++        wl_surface_commit(draw_surf.surf);
++    }
++}
++
+ void
+ show()
+ {
+@@ -1292,6 +1307,8 @@
+     sigaddset(&signal_mask, SIGUSR1);
+     sigaddset(&signal_mask, SIGUSR2);
+     sigaddset(&signal_mask, SIGRTMIN);
++    sigaddset(&signal_mask, SIGRTMIN + 1);
++    sigaddset(&signal_mask, SIGRTMIN + 2);
+     sigaddset(&signal_mask, SIGPIPE);
+     if (sigprocmask(SIG_BLOCK, &signal_mask, NULL) == -1) {
+         die("Failed to disable handled signals: %d\n", errno);
+@@ -1326,6 +1343,10 @@
+                 show();
+             else if (si.ssi_signo == SIGRTMIN)
+                 toggle_visibility();
++            else if ((int)si.ssi_signo == SIGRTMIN + 1)
++                set_exclusive(true);
++            else if ((int)si.ssi_signo == SIGRTMIN + 2)
++                set_exclusive(false);
+             else if (si.ssi_signo == SIGPIPE)
+                 pipewarn();
+         }

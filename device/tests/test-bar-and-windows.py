@@ -262,7 +262,7 @@ class GearMenu(unittest.TestCase):
         disp = read(REPO, "rootfs", "bin", "omarkable-display")
         self.assertIn("omarkable-display wake-net on|off", disp)
         self.assertIn('"wake_net": c["OMK_WAKE_NET"]', disp)            # the state file's key the switch reads
-        grid = read(REPO, "rootfs", "bin", "omarkable-grid")
+        grid = read(REPO, "rootfs", "lib", "omarkable_grid.py")
         self.assertIn('FULL_MARK = "/usr/lib/omarkable/full/boot-ok"', grid)
         self.assertIn('path: "/usr/lib/omarkable/full/boot-ok"', read(GEAR, "Panel.qml"))
         self.assertIn("Needs full mode", grid)
@@ -280,7 +280,7 @@ class AppOrder(unittest.TestCase):
     """The operator saw Terminal, Omawrite and the other pinned apps ahead of 1Password."""
 
     def list_apps(self, desktop):
-        src = read(REPO, "rootfs", "bin", "omarkable-grid")
+        src = read(REPO, "rootfs", "lib", "omarkable_grid.py")
         tree = ast.parse(src)
         want = {"App", "app_key", "list_apps", "hidden_ids", "find_koreader"}
         consts = {"PINNED", "GLYPH_BY_WORD", "HIDDEN_PREFIX", "KEEP", "HIDE_IDS", "SHOW_IDS"}

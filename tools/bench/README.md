@@ -1,5 +1,7 @@
 # tools/bench
 
+`battery/` is the repeatable battery bench (plans, the on-tablet runner, analysis and run-to-run comparison; docs/battery-tests.md).
+
 `perf/` holds the published benchmarks (docs/benchmarks.md and docs/benchmarks.json, which the website reads):
 
 | File | Runs on | What |
@@ -8,6 +10,8 @@
 | `perf/perf-host.py` | computer | pushes the tablet side, drives restarts and the reMarkable-side switch, iperf3 against a peer computer, the CDN download, scp over the cable; holds a wake lock on the tablet throughout |
 | `perf/perf-report.py` | computer | medians, methods and conditions into `docs/benchmarks.json`, rendered to `docs/benchmarks.md`; `--check` |
 | `results/2026-12-25-perf/` | | `results.jsonl` (every run), `raw/` (systemd-analyze output) |
+
+Launch times depend several fold on the memory bus (docs/hardware.md 8.3): a cable to a computer or a charger holds it High (3000 MT/s), on battery it is Low (100 MT/s) until something asks for it, and `launch` starts the app with `swaymsg exec`, which is no input event, so the kernel's one-second input boost a real tap gives never comes. The published 2026-12-25 launch numbers ran on the cable (`busfreq_time_in_mode` High 100 % in that day's info record). So `launch` prints a `launch-conditions` line first (USB link, charger, CPU limit, power profile, busfreq's switch and its input boosts) and every run carries `bus_to_first` and `bus_low_share_to_first` (the bus from the start to the first frame); `--bus high` holds the bus High for the runs (busfreq `enable` 0) and puts back the value found afterwards. Compare only runs with the same conditions. Host test: `tests/test_perf_tablet.py`.
 
 Disk encryption cost on the reMarkable Paper Pro; the results and the design built on them are in `docs/encryption.md`.
 

@@ -151,7 +151,11 @@ def save_state(st):
 
 def wake_filter():
     """Wake on LAN's choice from session.conf: "magic" (the default, also for a missing file or an
-    unknown value) or "any"."""
+    unknown value) or "any". OMK_WAKE_FILTER_FORCE (magic or any) wins: omarkable-slumber keeps Wi-Fi
+    with any while the tablet slumbers, whatever the deep sleep's choice is."""
+    force = os.environ.get("OMK_WAKE_FILTER_FORCE", "")
+    if force in FILTERS:
+        return force
     try:
         with open(CONF, encoding="utf-8") as f:
             for line in f:

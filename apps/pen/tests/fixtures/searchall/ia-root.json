@@ -1,0 +1,43 @@
+{
+ "@context": "https://readium.org/webpub-manifest/context.jsonld",
+ "metadata": {
+  "title": "Archive.org"
+ },
+ "links": [
+  {
+   "href": "https://archive.org/services/opds/catalog{?query}&type=search",
+   "type": "application/opds+json",
+   "rel": "search",
+   "templated": true
+  },
+  {
+   "href": "https://archive.org/services/loans/loan/?action=user_bookshelf&opds=1",
+   "type": "application/opds+json",
+   "rel": "http://opds-spec.org/shelf"
+  },
+  {
+   "href": "https://archive.org/services/loans/loan/?action=user_profile&opds=1",
+   "type": "application/opds-profile+json",
+   "rel": "profile"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=navigation&nav_key=main",
+   "type": "application/opds+json",
+   "rel": "self"
+  }
+ ],
+ "navigation": [
+  {
+   "href": "https://archive.org/services/opds/catalog?type=navigation&nav_key=page_ebooks",
+   "title": "eBooks",
+   "type": "application/opds+json",
+   "rel": "collection"
+  },
+  {
+   "href": "https://archive.org/services/opds/catalog?type=navigation&nav_key=page_audiobooks",
+   "title": "Audiobooks",
+   "type": "application/opds+json",
+   "rel": "collection"
+  }
+ ]
+}

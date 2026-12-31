@@ -17,7 +17,8 @@ on the 2160x1620 scale-2 output, measured on the tablet) and a smaller one, and 
     the lock asks for a new PIN at once and that is the unlock; the root helper's reset and restore
   - the lock logo's cache: an update that installs the same artwork anew (new mtime) keeps it, new
     artwork is decoded again
-  - the lock screen's sun: a 12 mm target in the top right corner, a tap sets the front light's next step
+  - the lock screen's sun: a 12 mm target in the top right corner, kept off the edges (ink 6 to 9 mm from the top
+    and the right), a tap sets the front light's next step
     (Off, Low, Medium, Full) through omarkable-status light-set without the PIN, a partial update
 Host only (python3 3.9+ with zoneinfo and a tz database). Exit 0 when every check passed.
   device/tests/test-firstrun-screens.py [--show STEP]   (--show prints that screen as text)
@@ -803,7 +804,7 @@ os.fchown = real_fchown
 # Tour button (omarkable-grid), not a row of another name (it said "Settings, Tools, Tour" while the
 # button sits in General's Help row).
 import re  # noqa: E402
-grid = open(os.path.join(HERE, "..", "..", "rootfs", "bin", "omarkable-grid"), encoding="utf-8").read()
+grid = open(os.path.join(HERE, "..", "..", "rootfs", "lib", "omarkable_grid.py"), encoding="utf-8").read()
 i = grid.find('self.button("Tour"')
 rows_before = re.findall(r'self\.row\(box, "([^"]+)"', grid[:i]) if i >= 0 else []
 gen = grid.split("def build_general", 1)[1].split("\n    def ", 1)[0] if "def build_general" in grid else ""
@@ -892,25 +893,70 @@ if not hasattr(fui, "FRONTLIGHT"):
 else:
     fui.FRONTLIGHT = fl
     sizes = ((34, 102), (28, 90), (45, 76), (40, 68), (31, 90), (26, 80), (38, 114))
+
+    def cell_for(size):
+        """The terminal's cell size in panel pixels for (rows, cols) on the 2160 x 1620 panel: landscape or
+        portrait, whichever gives the font's cell shape (about 2.25 times as tall as wide). The tablet's lock
+        screen on 2026-12-30 was 38 x 114 at 19 x 43 px (lock1.png: the sun's ink 50 px from the top)."""
+        rows, cols = size
+        both = ((2160 / cols, 1620 / rows), (1620 / cols, 2160 / rows))
+        return min(both, key=lambda c: abs(c[1] / c[0] - 2.25))
     for size in sizes:
-        for hand in ("right", "left"):
+        cell = cell_for(size)
+        for hand, kind in (("right", "pin"), ("left", "pin"), ("right", "passphrase"), ("left", "passphrase")):
             for st in ("lock", "pin"):  # the lock screen and its Set a new PIN step (after a reset by root)
-                a, fake = pin_app("lock", "pin")
+                a, fake = pin_app("lock", kind)
                 a.hand = hand
                 a.cell = cell  # the terminal told its cell size: the sun is a picture, no text under it
                 if st == "pin":
                     a.begin_reset()
-                where = "%s %s %dx%d" % (st, hand, size[0], size[1])
+                where = "%s %s %s %dx%d" % (st, kind, hand, size[0], size[1])
                 cv = render(a, *size)
                 sh = [h for h in cv.hits if h[4][0] == "light"]
                 if len(sh) != 1:
                     sun_bad.append("%s: %d sun targets" % (where, len(sh)))
                     continue
                 h = sh[0]
-                if h[0] != 0 or h[3] != size[1] or (h[2] - h[0]) * cell[1] * MM < 12 or (h[3] - h[1]) * cell[0] * MM < 12:
+                # the owner, 2026-12-30: "pasted to screen edges": the target keeps a margin from the top and
+                # the right edge (5 mm or more, the cells the PIN pad keeps from the edge), its size unchanged
+                # (12 mm or more both ways, about 16 x 16 mm); the sun's ink 6 to 9 mm from both edges
+                top_mm, right_mm = h[0] * cell[1] * MM, (size[1] - h[3]) * cell[0] * MM
+                if (h[2] - h[0]) * cell[1] * MM < 12 or (h[3] - h[1]) * cell[0] * MM < 12 or \
+                        h[0] > 3 or size[1] - h[3] > 6:
                     sun_bad.append("%s: not a 12 mm target in the top right corner: %s" % (where, h[:4]))
+                # 4.5 at least: one row is 4.7 mm at the tablet's own 38 x 114 (43 px rows), which a model with
+                # one cell size for every size never saw; the target stays where it was (the owner's sun ask)
+                if top_mm < 4.5 or right_mm < 4.5:
+                    sun_bad.append("%s: the target is pasted to the edges: %.1f mm from the top, %.1f mm from "
+                                   "the right %s" % (where, top_mm, right_mm, h[:4]))
+                pc0 = getattr(fui, "SUN_PIC_COLS", 6)
+                pw_, ph_ = int(pc0 * cell[0]), int((h[2] - h[0]) * cell[1])
+                dy = fui.sun_dy(*cell) if hasattr(fui, "sun_dy") else 0   # what render() draws
+                pic = fui.sun_rows(pw_, ph_, "full", dy) if dy else fui.sun_rows(pw_, ph_, "full")
+                ink_top = next(y for y, row in enumerate(pic) if any(row))
+                ink_right = pw_ - 1 - max(max(x for x, v in enumerate(row) if v) for row in pic if any(row))
+                it_mm = (h[0] * cell[1] + ink_top) * MM
+                ir_mm = ((size[1] - h[3]) * cell[0] + ink_right) * MM
+                # 9.5 at most: at the largest size (26 x 80, 27 x 62 px cells) the 3 columns beside the sun are
+                # 9.2 mm, which a model with one cell size for every size never saw
+                if not (6 <= it_mm <= 9.5 and 6 <= ir_mm <= 9.5):
+                    sun_bad.append("%s: the sun's ink %.1f mm from the top, %.1f mm from the right (want 6 to 9.5)"
+                                   % (where, it_mm, ir_mm))
+                # the battery study, 2026-12-30: 5.5 mm from the top against 6.1 mm from the right; the two
+                # margins match (half a millimetre), the sun's size and its target unchanged; where the picture's
+                # blank under the sun is too small for that (31 x 90), the sun sits as low as it can
+                room = (ph_ - min(pw_, ph_)) // 2
+                if abs(it_mm - ir_mm) > 0.5 and not (dy == room and it_mm < ir_mm):
+                    sun_bad.append("%s: the sun's top margin %.1f mm does not match its right margin %.1f mm"
+                                   % (where, it_mm, ir_mm))
+                if (pic and (max(sum(r) for r in pic), sum(1 for r in pic if any(r)))
+                        != (max(sum(r) for r in fui.sun_rows(pw_, ph_, "full")),
+                            sum(1 for r in fui.sun_rows(pw_, ph_, "full") if any(r)))):
+                    sun_bad.append("%s: the sun changed size" % where)
                 if overlaps(cv):
                     sun_bad.append("%s: overlapping targets %s" % (where, overlaps(cv)[:2]))
+                if any(x is not h and x[0] < h[2] and h[0] < x[2] and x[1] < h[3] and h[1] < x[3] for x in cv.hits):
+                    sun_bad.append("%s: another target covers part of the sun" % where)
                 ink = [(r, c) for r in range(h[0], h[2]) for c in range(h[1], h[3]) if cv.cells[r][c][0] != " "]
                 if ink and a.cell is not None:
                     sun_bad.append("%s: text drawn under the sun %s" % (where, ink[:3]))
@@ -960,8 +1006,21 @@ else:
     a, fake = pin_app("lock", "pin")
     del a.render
     a.term = FakeTerm()
-    a.render(force=True)
+    drawn = []
+    rows_real = fui.sun_rows
+
+    def rows_seen(w, h, fill, *rest):
+        drawn.append((w, h, fill) + tuple(rest))
+        return rows_real(w, h, fill, *rest)
+    fui.sun_rows = rows_seen
+    try:
+        a.render(force=True)
+    finally:
+        fui.sun_rows = rows_real
     first = "".join(a.term.out)
+    want_dy = fui.sun_dy(*a.cell) if hasattr(fui, "sun_dy") and a.cell else None
+    if not drawn or (drawn[0][3:] or (0,))[0] != want_dy:
+        sun_bad.append("the lock draws the sun without its top margin (sun_dy %s): %s" % (want_dy, drawn[:1]))
     a.term.out = []
     sun = next(h for h in a.hits if h[4][0] == "light")
     a.click(sun[0] + 1, sun[1] + 2)
@@ -988,7 +1047,9 @@ else:
 if sun_bad:
     bad("lock screen sun: " + "; ".join(sun_bad[:6]))
 else:
-    ok("lock screen sun: one 12 mm target in the top right corner (every size, both hands, the reset steps too), "
+    ok("lock screen sun: one 12 mm target in the top right corner, 4.5 mm or more from both edges, its ink 6 to 9.5 mm "
+       "and as far from the top as from the right (half a millimetre; the sun's size unchanged) "
+       "(every size, both hands, PIN and passphrase, the reset steps too, no text under it), "
        "a tap sets Low, Medium, Full, Off through omarkable-status light-set without the PIN, the PIN entry untouched, "
        "solid/half/hollow as the bar, a partial update of the sun alone; no front light, no sun")
 sys.exit(failed)

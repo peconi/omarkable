@@ -17,6 +17,8 @@
 #   ~/.local/state/omarkable/lock-dnd survives a crash, so a later unlock still restores it); (4) every
 #   2 s closes what took the keyboard anyway (sway's seat focus is 0 while a layer surface holds it),
 #   and cancels Omarchy Shell's authentication dialog with Escape when it is what holds it.
+# - The on-screen keyboard (wvkbd, a layer surface too) goes away while a PIN is asked and comes back after
+#   the right PIN when it was up before (osk_off below); a passphrase lock keeps it.
 # - Never a way to lose the tablet: the lock lives inside the omarkable session only, and restarting
 #   the tablet always returns to the stock reMarkable OS (the screen says so in small print).
 set -u
@@ -84,6 +86,24 @@ cover_off() {
   pkill -x fuzzel 2>/dev/null; pkill -x wmenu 2>/dev/null
   return 0
 }
+# The on-screen keyboard (wvkbd, a layer surface sway draws over the lock window) away while a PIN is asked:
+# shown, it covered the PIN pad's lower rows (battery study, 2026-12-30). Not for a passphrase: without the
+# Type Folio the on-screen keyboard is how a passphrase is typed. `osk_off keep` (the lock's start) marks a
+# keyboard the owner had shown in ~/.local/state/omarkable/lock-osk, which survives a crash of the lock like
+# the Do Not Disturb mark, and the right PIN shows it again; the watcher's `osk_off` hides one shown while
+# the lock is up (a tap through, a script) without marking it. The state file is read by the shell itself
+# (no fork every round); omarkable-osk keeps it.
+oskstate=$run/omarkable-osk.state
+oskmark=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/lock-osk
+osk_off() {
+  [ "$kind" = passphrase ] && return 0
+  s=""
+  { read -r s < "$oskstate"; } 2>/dev/null
+  [ "$s" = shown ] || return 0
+  [ "${1:-}" = keep ] && { mkdir -p "${oskmark%/*}" && : > "$oskmark"; }
+  omarkable-osk hide >/dev/null 2>&1 9>&-
+  return 0
+}
 # sway's seat focus: 0 while a layer surface (a menu, a panel, the authentication dialog) holds the keyboard.
 seat_focus() {
   swaymsg -t get_seats -r 2>/dev/null | grep -Eo '"focus": *[0-9]+' | head -n 1 | grep -Eo '[0-9]+$'
@@ -103,6 +123,10 @@ unlocked() {
     omarchy-shell -q notifications setDnd off >/dev/null 2>&1 9>&-
     rm -f "$dndmark"
   fi
+  if [ -e "$oskmark" ]; then   # the owner's on-screen keyboard again (osk_off keep)
+    rm -f "$oskmark"
+    omarkable-osk show >/dev/null 2>&1 9>&- &
+  fi
 }
 trap 'unlocked' EXIT
 # A TERM, INT or HUP ends the lock only once sway no longer answers: the desktop is going (the session's
@@ -116,6 +140,7 @@ trap 'gone' INT TERM HUP
 
 rm -f "$run/omarkable-lock-drawn"   # this lock's first frame is still to come (omarkable-bar waits for it)
 echo "$$" > "$guard"
+osk_off keep
 # Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
 # live lock; this covers a lock that comes up before the daemon).
 swaymsg -q input type:touch events enabled 2>/dev/null || true
@@ -154,6 +179,7 @@ cover_off
       ! printf '%s' "$tree" | grep -Eq '"fullscreen_mode": *2'; then
       swaymsg -q '[app_id="^omarkable-lock$"] fullscreen enable global, focus' 2>/dev/null
     fi
+    osk_off
     if [ "$(seat_focus)" = 0 ]; then
       cover_off
       # Still a layer surface on the keyboard after that: one hideAll cannot close, Omarchy Shell's

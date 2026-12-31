@@ -9,7 +9,7 @@
   nothing; the first run writes the polkit rule for the session user, upstream's hardened CUPS
   policy (once cups owns the file), the mdns_minimal hosts line and enables cups.socket, cups.path and
   avahi-daemon; a rerun changes nothing and enables nothing; a booted root also starts them.
-- Settings > Network > Printers in rootfs/bin/omarkable-grid: the row's states, the printer count from
+- Settings > Network > Printers in rootfs/lib/omarkable_grid.py: the row's states, the printer count from
   `lpstat -e`, and its place between Wake on LAN and the network list.
 
 Run: python3 apps/printing/tests/test_printing.py   (expected last line: OK)
@@ -29,7 +29,7 @@ REPO = os.path.dirname(os.path.dirname(APP))
 INSTALL = os.path.join(APP, "install.sh")
 DEFAULTS = os.path.join(REPO, "apps", "defaults", "default.txt")
 KEEP = os.path.join(REPO, "full", "keep.txt")
-GRID = os.path.join(REPO, "rootfs", "bin", "omarkable-grid")
+GRID = os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")
 PRINTING_SET = ["avahi", "nss-mdns", "cups", "cups-filters", "ghostscript", "cups-pk-helper", "system-config-printer"]
 UPSTREAM_HOSTS = "hosts: mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] files myhostname dns"
 ARCH_HOSTS = "hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns"

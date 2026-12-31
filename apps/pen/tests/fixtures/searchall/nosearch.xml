@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<id>https://old.example.org/opds</id>
+<title>Old Library</title>
+<updated>2026-12-30T00:00:00Z</updated>
+<link rel="self" type="application/atom+xml;profile=opds-catalog" href="/opds"/>
+<entry>
+<title>Everything</title>
+<id>https://old.example.org/opds/all</id>
+<updated>2026-12-30T00:00:00Z</updated>
+<link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="/opds/all"/>
+</entry>
+</feed>

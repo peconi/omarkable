@@ -384,8 +384,9 @@ verify_stage() { # STAGE VERSION
   [ -f "$t/share/bin/omarkable-version" ] || { log "the new version has no omarkable-version"; return 1; }
   [ "$(head -n 1 "$t/share/VERSION" 2>/dev/null)" = "$v" ] || { log "staged share/VERSION is not $v"; return 1; }
   for f in "$t/share/setup-chroot.sh" "$t/device/omk-apply.sh" "$t"/share/bin/* "$t"/share/libexec/* "$t"/share/shims/* \
-    "$t/full/install-full.sh" "$t"/full/lib/*; do
+    "$t/full/install-full.sh" "$t"/full/lib/* "$t"/share/lib/*.py; do
     [ -f "$f" ] || continue
+    case $f in "$t"/share/lib/*.py) pys="$pys $f"; continue ;; esac  # Python modules (the grid's UI): no #! line
     IFS= read -r first < "$f" || first=""
     case $first in
       '#!'*bash*) bash -n "$f" 2>/dev/null || { log "${f#"$t"/} does not parse (bash -n)"; return 1; } ;;

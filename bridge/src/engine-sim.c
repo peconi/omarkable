@@ -467,4 +467,12 @@ int omk_engine_temperature(struct omk_engine *e) {
     return 24;
 }
 
+/* The simulated engine has no ghost removal of its own (has_ghost 0): flash-on-view then uses the
+ * bridge's own full refresh, which the update log shows. */
+int omk_engine_ghost(struct omk_engine *e, int mode) {
+    (void)e;
+    (void)mode;
+    return -1;
+}
+
 void omk_engine_pump(struct omk_engine *e) { (void)e; }

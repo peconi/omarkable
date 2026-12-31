@@ -1127,5 +1127,190 @@ class Activation(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(r, "usr/share/dbus-1/system-services/%s.service" % name)))
 
 
+# The bar's battery figure over three hours of a fake power supply (bar/BatteryGauge.js, run in node):
+# the gauge's capacity falls from 70 % to 50 % (one percent every 9 minutes, at odd seconds) and its
+# status turns Charging at the end, while UPower's DisplayDevice stays at 79 % Discharging, as the
+# battery study saw on 2026-12-30. Each bar refresh happens where BatteryWatch.qml makes one: on the
+# minute boundary the bar clock ticks on (upstream's Model.msUntilNextTick), plus an UPower change.
+FOLLOW_JS = r"""
+const G = require(process.argv[1]), P = require(process.argv[2]);
+const gaugeFollowed = process.argv[3] === "1";
+const t0 = Date.UTC(2026, 11, 30, 15, 0, 17);                  // 15:00:17, mid-minute
+const cap = t => t < 0 ? 79 : Math.max(50, 70 - Math.floor(t / 540000));   // ms since t0 -> percent
+const status = t => t >= 3 * 3600000 - 90000 ? "Charging" : "Discharging";
+const up = {fraction: 0.79, state: "discharging"};               // UPower: frozen
+const out = {lags: [], labels: [], states: [], ticks: [], clock: []};
+let shown = null, now = t0, end = t0 + 3 * 3600000;
+const read = t => {
+  shown = gaugeFollowed ? G.reading(String(cap(t - t0)) + "\n", status(t - t0) + "\n", up.fraction, up.state)
+                        : {gauge: false, fraction: up.fraction, state: up.state};
+};
+read(now);                                                      // Component.onCompleted
+let next = now + G.msToNextTick(now, G.STEP_MS);
+let lastChange = {pct: cap(0), at: t0};
+for (let t = t0; t <= end; t += 1000) {                          // one second at a time
+  const pct = cap(t - t0);
+  if (pct !== lastChange.pct) lastChange = {pct: pct, at: t};
+  if (t >= next) { read(t); out.ticks.push(t % 60000); next = t + G.msToNextTick(t, G.STEP_MS); }
+  const label = P.barLabel(shown.fraction, true);
+  if (label !== pct + "%") out.lags.push([t - lastChange.at, label, pct]);
+  if ((t - t0) % 1800000 === 0) out.labels.push(label);
+}
+out.states = [shown.state, P.barGlyph(shown.fraction, shown.state).codePointAt(0).toString(16)];
+for (const ms of [0, 1, 59999, 60000, 1798647690740, 1798647712345]) out.clock.push(G.msToNextTick(ms, 60000));
+out.fallback = [G.reading("", "", 0.42, "charging"), G.reading("garbage", "Unknown", 0.42, "discharging"),
+                G.reading("101", "Full", 0.9, "discharging"), G.reading("0", "Not charging", 0.9, "discharging")];
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+# One hour on the charger as on the tablet (nightbugs, 2026-12-30): the gauge's whole percent rises one
+# step every 78 s (46 %/h), UPower polls every 30 s (7 s past an odd half minute) and reports a figure with
+# decimals, so its percentage changes at every poll; at 40:13 the charger is unplugged (a uevent: UPower's
+# state changes at once). argv: BatteryGauge.js, PowerFull.js, read on a percentage change (1/0), read on
+# a state change (1/0), as BatteryWatch.qml is wired. Prints the times the bar's label changed.
+UPOLL_JS = r"""
+const G = require(process.argv[1]), P = require(process.argv[2]);
+const onPct = process.argv[3] === "1", onState = process.argv[4] === "1";
+const t0 = Date.UTC(2026, 11, 30, 20, 0, 17), end = t0 + 3600000, unplug = t0 + 40 * 60000 - 4000;
+const exact = t => 40 + (t - t0) / 78000;                          // the pack's charge, percent
+const status = t => t >= unplug ? "Discharging" : "Charging";
+let shown = null, label = null, state = null;
+const out = {changes: [], lags: [], unplugged_shown_after_ms: null};
+const read = t => {
+  shown = G.reading(String(Math.floor(exact(t))) + "\n", status(t) + "\n", exact(t) / 100, "charging");
+  const l = P.barLabel(shown.fraction, true);
+  if (label !== null && l !== label) out.changes.push([t % 60000, l]);
+  label = l;
+  if (shown.state !== state && state !== null && shown.state === "discharging")
+    out.unplugged_shown_after_ms = t - unplug;
+  state = shown.state;
+};
+read(t0);
+let next = t0 + G.msToNextTick(t0, G.STEP_MS), lastPoll = null, behind = 0;
+for (let t = t0 + 1000; t <= end; t += 1000) {
+  const poll = (t - t0) % 30000 === 7000;
+  if (onPct && poll && lastPoll !== null && exact(t).toFixed(1) !== exact(lastPoll).toFixed(1)) read(t);
+  if (poll) lastPoll = t;
+  if (onState && t === unplug) read(t);
+  if (t >= next) { read(t); next = t + G.msToNextTick(t, G.STEP_MS); }
+  // how long the label has trailed the gauge's whole percent (ms), at each second
+  const whole = Math.floor(exact(t)) + "%";
+  behind = label !== whole ? behind + 1000 : 0;
+  if (behind) out.lags.push(behind);
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+class BarBatteryFollowsGauge(unittest.TestCase):
+    """The bar's battery text follows the battery within a minute, with no wakeup of its own (the
+    battery study, 2026-12-30: the bar read 79 % at 15:00, 15:07, 15:54 and 16:19 while the gauge and
+    omarkable-status battery read 70 down to 50 %)."""
+
+    BAR = os.path.join(os.path.dirname(os.path.dirname(APP)), "rootfs", "config", "omarchy", "bar")
+    UPCLOCK = os.path.join(os.path.dirname(os.path.dirname(APP)), "upstream", "omarchy", "shell", "plugins",
+                           "panels", "clock", "Model.js")
+
+    def read(self, name):
+        with open(os.path.join(self.BAR, name), encoding="utf-8") as f:
+            return f.read()
+
+    def watch_reads_the_gauge(self):
+        """Whether BatteryWatch.qml takes the bar's figure from the gauge's files, re-read on the
+        minute tick and on UPower's change signals (the wiring the node run below models)."""
+        bw = self.read("BatteryWatch.qml")
+        need = ('import "BatteryGauge.js" as Gauge', 'root.supply + "/capacity"', 'root.supply + "/status"',
+                "Gauge.msToNextTick(Date.now(), Gauge.STEP_MS)",
+                "function onStateChanged() { root.read() }", "onTriggered: root.read()",
+                "Component.onCompleted: read()", "Gauge.reading(String(root.capFile.text()",
+                "onLoaded: root.take(); onLoadFailed: root.take()",
+                "readonly property real fraction: gauge.gauge ? gauge.fraction : upFraction")
+        missing = [n for n in need if n not in bw]
+        if bw.count("onLoaded: root.take()") != 2:
+            missing.append("both files taken when their load finished")
+        # the front light's lesson: text() right after reload() is the previous load, one refresh behind
+        if "text()" in bw.split("function read() {", 1)[-1].split("}", 1)[0]:
+            missing.append("read() takes text() right after reload()")
+        return missing
+
+    def run_js(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        gauge = os.path.join(self.BAR, "BatteryGauge.js")
+        self.assertTrue(os.path.isfile(gauge), "bar/BatteryGauge.js: the bar reads no fuel gauge")
+        missing = self.watch_reads_the_gauge()
+        p = subprocess.run([node, "-e", FOLLOW_JS, gauge, os.path.join(self.BAR, "PowerFull.js"),
+                            "0" if missing else "1"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout), missing
+
+    def test_bar_follows_a_falling_battery_within_a_minute(self):
+        o, missing = self.run_js()
+        self.assertEqual(missing, [], "BatteryWatch.qml does not read the gauge")
+        # every half hour: 17 s after a tick, so a change of the last 17 s is still to come (61 for 60)
+        self.assertEqual(o["labels"], ["70%", "67%", "64%", "61%", "57%", "54%", "51%"])
+        late = [x for x in o["lags"] if x[0] >= 60000]
+        self.assertEqual(late, [], "the bar lagged the battery by a minute or more: %s" % late[:3])
+        # on the charger at the end: the bolt, from the gauge's own status (UPower still says discharging)
+        self.assertEqual(o["states"][0], "charging")
+
+    def test_refresh_shares_the_clocks_minute(self):
+        o, _missing = self.run_js()
+        self.assertEqual(set(o["ticks"]), {0})            # every refresh on a minute boundary
+        self.assertEqual(len(o["ticks"]), 180)            # once a minute, nothing more
+        self.assertEqual(o["clock"], [60000, 59999, 1, 60000, 29260, 7655])
+        if os.path.isfile(self.UPCLOCK):                  # the same boundary as upstream's bar clock
+            with open(self.UPCLOCK) as f:
+                self.assertIn("return step - nowMs % step", f.read())
+
+    def test_unreadable_gauge_falls_back_to_upower(self):
+        o, _missing = self.run_js()
+        fb = o["fallback"]
+        self.assertEqual((fb[0]["gauge"], fb[0]["fraction"], fb[0]["state"]), (False, 0.42, "charging"))
+        self.assertEqual((fb[1]["gauge"], fb[1]["fraction"], fb[1]["state"]), (False, 0.42, "discharging"))
+        self.assertEqual((fb[2]["gauge"], fb[2]["state"]), (False, "fully-charged"))   # no 101 %
+        self.assertEqual((fb[3]["gauge"], fb[3]["fraction"], fb[3]["state"]), (True, 0, "pending-charge"))
+
+    def wiring(self):
+        """What BatteryWatch.qml reads on: UPower's percentage change, its state change (each 1/0)."""
+        bw = self.read("BatteryWatch.qml")
+        conn = bw.split("property Connections upower", 1)[-1].split("property Timer", 1)[0]
+        def reads(sig):
+            body = conn.split("function %s()" % sig, 1)
+            return 1 if len(body) == 2 and "root.read()" in body[1].split("}", 1)[0] else 0
+        return reads("onPercentageChanged"), reads("onStateChanged")
+
+    def test_percent_changes_are_drawn_on_the_clocks_minute(self):
+        # nightbugs 2026-12-30: the idle desktop on the charger drove 572 LCDIF frames a minute. Every bar
+        # change is a panel update with a burst of about 300 frames (waveform plus the engine's tail), the
+        # clock's minute one of them; UPower's percentage has decimals and changes at every poll (30 s), so
+        # a read on it drew the battery percent off the minute, a second burst each time the whole percent
+        # moved (every 78 s at 46 %/h). The percent waits for the minute; the charger's state still shows
+        # at once.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        on_pct, on_state = self.wiring()
+        p = subprocess.run([node, "-e", UPOLL_JS, os.path.join(self.BAR, "BatteryGauge.js"),
+                            os.path.join(self.BAR, "PowerFull.js"), str(on_pct), str(on_state)],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        o = json.loads(p.stdout)
+        self.assertGreater(len(o["changes"]), 30)                   # the percent did move (charging)
+        off = [c for c in o["changes"] if c[0] % 60000]
+        self.assertEqual(off, [], "the bar's percent changed off the clock's minute (a burst of its own): %s"
+                         % off[:3])
+        late = [x for x in o["lags"] if x >= 60000]
+        self.assertEqual(late, [], "the percent lagged the gauge by a minute or more")
+        self.assertEqual(o["unplugged_shown_after_ms"], 0)           # the bolt goes at once
+
+    def test_bar_binds_the_watch(self):
+        tb = self.read("TouchBar.qml")
+        self.assertIn('Qt.resolvedUrl("BatteryWatch.qml")', tb)
+        self.assertIn("PowerFull.barGlyph(w.fraction, w.state)", tb)
+
+
 if __name__ == "__main__":
     unittest.main()

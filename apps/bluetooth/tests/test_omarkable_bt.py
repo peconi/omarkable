@@ -204,7 +204,7 @@ class PowerProfiles(unittest.TestCase):
 
     def test_policy(self):
         act = self.r.bluetooth_profile_action
-        self.assertEqual(act("off", paired=True, connected=True), "block")      # saver
+        self.assertEqual(act("off", paired=True, connected=False), "block")     # saver, chosen
         self.assertEqual(act("unused-off", paired=False, connected=False), "block")
         self.assertIsNone(act("unused-off", paired=True, connected=False))     # a keyboard to reconnect
         self.assertIsNone(act("unused-off", paired=False, connected=True))
@@ -212,6 +212,68 @@ class PowerProfiles(unittest.TestCase):
         self.assertEqual(self.r.PROFILES["balanced"]["bluetooth"], "unused-off")
         self.assertEqual(self.r.PROFILES["saver"]["bluetooth"], "off")
         self.assertEqual(self.r.PROFILES["performance"]["bluetooth"], "keep")
+
+    # The owner (2026-12-30 19:35): Saver blocked the radio at every session start (boot, session restart,
+    # deploy) and every profile change, even with a keyboard or headset connected or after he had turned
+    # Bluetooth on himself. Now Saver never blocks a connected device, a session start keeps the radio state
+    # systemd-rfkill restored, and only an explicit switch into Saver with nothing connected turns it off.
+    def test_saver_never_blocks_a_connected_device(self):
+        act = self.r.bluetooth_profile_action
+        self.assertIsNone(act("off", paired=True, connected=True))
+        self.assertIsNone(act("off", paired=False, connected=True))
+        self.assertEqual(act("off", paired=False, connected=False), "block")
+
+    def test_a_session_start_keeps_the_radio_he_left(self):
+        act = self.r.bluetooth_profile_action
+        for pol in ("off", "unused-off", "keep"):
+            self.assertIsNone(act(pol, paired=False, connected=False, start=True), pol)
+
+    def rfkill(self, soft):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "rfkill3"))
+        for name, v in (("type", "bluetooth"), ("soft", soft)):
+            with open(os.path.join(d, "rfkill3", name), "w") as f:
+                f.write(v + "\n")
+        self.addCleanup(shutil.rmtree, d)
+        return d
+
+    def soft(self, d):
+        with open(os.path.join(d, "rfkill3", "soft")) as f:
+            return f.read().strip()
+
+    def test_start_path_and_switch_on_a_fake_rfkill(self):
+        from unittest import mock
+        d = self.rfkill("0")                                   # he turned it on (systemd-rfkill restored it)
+        with mock.patch.object(self.r, "bluetooth_paired", return_value=False), \
+                mock.patch.object(self.r, "bluetooth_in_use", return_value=False):
+            self.assertEqual(self.r.profile_bluetooth("off", start=True, rfkill=d), "kept on")
+            self.assertEqual(self.soft(d), "0")
+            self.assertEqual(self.r.profile_bluetooth("off", start=False, rfkill=d), "blocked")   # switch into Saver
+            self.assertEqual(self.soft(d), "1")
+        d = self.rfkill("0")
+        with mock.patch.object(self.r, "bluetooth_paired", return_value=True), \
+                mock.patch.object(self.r, "bluetooth_in_use", return_value=True):
+            self.assertEqual(self.r.profile_bluetooth("off", start=False, rfkill=d), "kept on")   # a keyboard connected
+            self.assertEqual(self.soft(d), "0")
+        self.assertEqual(self.r.profile_bluetooth("off", start=False, rfkill=tempfile.gettempdir() + "/omk-none-rf"),
+                         "no bluetooth radio registered")
+
+    def test_the_start_and_a_reapply_pass_start(self):
+        from unittest import mock
+        with mock.patch.object(self.r.os, "geteuid", return_value=0), \
+                mock.patch.object(self.r, "cmd_profile") as cp, \
+                mock.patch.object(self.r.sys, "argv", ["omarkable-settings-root", "profile", "saver", "--start"]):
+            self.r.main()
+        cp.assert_called_once_with("saver", start=True)
+        with mock.patch.object(self.r.os, "geteuid", return_value=0), \
+                mock.patch.object(self.r, "cmd_profile") as cp, \
+                mock.patch.object(self.r.sys, "argv", ["omarkable-settings-root", "profile", "saver"]):
+            self.r.main()
+        cp.assert_called_once_with("saver", start=False)
+        src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-display")).read()
+        self.assertIn('ROOT_HELPER + ["profile", self.conf["OMK_POWER_PROFILE"], "--start"]', src)
+        body = src.split("    def apply_profile(self, name):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn('["--start"] if name == self.conf.get("OMK_POWER_PROFILE")', body)
 
     def test_paired_from_bluez_storage(self):
         d = tempfile.mkdtemp()
@@ -229,8 +291,11 @@ class PowerProfiles(unittest.TestCase):
     def test_profile_never_unblocks(self):
         src = open(os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root")).read()
         body = src.split("def cmd_profile(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("profile_bluetooth(", body)
+        body = src.split("def profile_bluetooth(", 1)[1].split("\ndef ", 1)[0]
         self.assertIn("bluetooth_profile_action(", body)
         self.assertNotIn('"1" if block else "0"', body)   # the old write that also unblocked
+        self.assertNotIn('"0")', body)
 
 
 class FullModeWiring(unittest.TestCase):

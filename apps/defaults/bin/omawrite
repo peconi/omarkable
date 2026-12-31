@@ -1,4 +1,9 @@
 #!/usr/bin/bash
-# omarkable: Omawrite without a GPU (Qt Quick's software renderer, native Wayland).
+# omarkable: Omawrite without a GPU (Qt Quick's software renderer, native Wayland), with a steady
+# caret: Qt's blinking caret redraws and commits the whole window twice a second while nothing
+# changes (+580 mW on the tablet); the shim answers Qt's cursor flash time with 0 (no blink) and
+# leaves the environment of programs Omawrite starts alone (apps/defaults/lib/omk-qt-noblink.c).
 export QT_QUICK_BACKEND=${QT_QUICK_BACKEND:-software} QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-wayland}
+noblink=/usr/local/lib/omarkable/omk-qt-noblink.so
+[ -f "$noblink" ] && export LD_PRELOAD="$noblink${LD_PRELOAD:+:$LD_PRELOAD}"
 exec /usr/bin/omawrite "$@"

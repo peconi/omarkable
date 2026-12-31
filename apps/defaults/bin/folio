@@ -1,0 +1,10 @@
+#!/usr/bin/bash
+# omarkable: Folio with a steady text caret. Qt's blinking caret makes a focused text field redraw and
+# commit the whole window 2 times a second while nothing changes (apps/defaults/lib/README.md); the
+# shim answers Qt's cursor flash time with 0 (no blink) and leaves the environment of programs Folio
+# starts alone (apps/defaults/lib/omk-qt-noblink.c). Qt's own renderer choice stays. It is also
+# what Folio's D-Bus services start (the file chooser portal, FileManager1): apps/defaults/install.sh
+# overrides them in /usr/local/share/dbus-1/services.
+noblink=/usr/local/lib/omarkable/omk-qt-noblink.so
+[ -f "$noblink" ] && export LD_PRELOAD="$noblink${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /usr/bin/folio "$@"

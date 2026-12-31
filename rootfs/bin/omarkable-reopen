@@ -1,0 +1,185 @@
+#!/usr/bin/python3
+"""omarkable-reopen: bring the reader back on its book after a session restart (a deploy, an update).
+
+  omarkable-reopen save > FILE      before the restart, in the running session: what to reopen
+  omarkable-reopen restore < FILE   after it, in the new session: reopen it there, focus back
+  omarkable-reopen open FILE        (sway's exec) start KOReader on the book named in FILE, then delete FILE
+
+KOReader started with no file opens its library (Home), so a restart lost the owner's page. save reads
+the book from the running KOReader itself: the document it holds open (/proc/PID/fd); else, when its
+window shows a book (any title but KOReader's own), the newest entry of KOReader's history.lua (written
+at every open) or its lastfile setting. KOReader's files are only read; KOReader reopens the book at
+its own saved page. The path never goes into a sway command: restore hands it over in a file of its own.
+SPDX-License-Identifier: MIT
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+KOREADER = "rocks.koreader.KOReader"
+PROC = os.environ.get("OMK_PROC", "/proc")
+CFG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+KO_CFG = os.path.join(CFG, "koreader")
+SHARE = os.environ.get("OMK_SHARE", "/usr/local/share/omarkable")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+# KOReader's document types (its own list, frontend/document/*): fonts, its sqlite caches and its Lua
+# files, which it also holds open, are none of these.
+DOC_EXT = {"epub", "pdf", "djvu", "djv", "cbz", "cbt", "cb7", "fb2", "fb3", "fbz", "mobi", "azw", "azw3",
+           "prc", "pdb", "pml", "tcr", "txt", "rtf", "doc", "docx", "odt", "chm", "xps", "oxps", "htm", "html",
+           "xhtml", "md"}
+
+
+def sway(*args):
+    try:
+        r = subprocess.run(["swaymsg"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):   # a wedged or missing sway: nothing to ask
+        return 1, ""
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def windows(node, ws=None):
+    """(workspace name, window node) for every window in sway's tree."""
+    if node.get("type") == "workspace":
+        ws = node.get("name")
+    if node.get("pid") and node.get("type") in ("con", "floating_con"):
+        yield ws, node
+    for k in ("nodes", "floating_nodes"):
+        for c in node.get(k) or []:
+            yield from windows(c, ws)
+
+
+def focused_workspace(node, ws=None):
+    if node.get("type") == "workspace":
+        ws = node.get("name")
+    if node.get("focused"):
+        return ws
+    for k in ("nodes", "floating_nodes"):
+        for c in node.get(k) or []:
+            f = focused_workspace(c, ws)
+            if f:
+                return f
+    return None
+
+
+def open_document(pid):
+    """The book file the process holds open, or None."""
+    d = os.path.join(PROC, str(pid), "fd")
+    try:
+        fds = os.listdir(d)
+    except OSError:
+        return None
+    for fd in sorted(fds, key=lambda s: int(s) if s.isdigit() else 0):
+        try:
+            p = os.readlink(os.path.join(d, fd))
+        except OSError:
+            continue
+        if (p.rsplit(".", 1)[-1].lower() in DOC_EXT and not p.startswith(KO_CFG + os.sep)
+                and os.path.isfile(p)):
+            return p
+    return None
+
+
+def lua_str(s):
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
+
+
+def last_document():
+    """KOReader's last opened book: the newest history.lua entry, else settings.reader.lua's lastfile."""
+    try:
+        with open(os.path.join(KO_CFG, "history.lua"), encoding="utf-8", errors="replace") as f:
+            hist = f.read()
+        best = None
+        for entry in re.findall(r"\{[^{}]*\}", hist):
+            m = re.search(r'\["file"\]\s*=\s*"((?:[^"\\]|\\.)*)"', entry)
+            t = re.search(r'\["time"\]\s*=\s*(\d+)', entry)
+            if m and t and (best is None or int(t.group(1)) > best[0]):
+                best = (int(t.group(1)), lua_str(m.group(1)))
+        if best and os.path.isfile(best[1]):
+            return best[1]
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(KO_CFG, "settings.reader.lua"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r'\["lastfile"\]\s*=\s*"((?:[^"\\]|\\.)*)"', f.read())
+        if m and os.path.isfile(lua_str(m.group(1))):
+            return lua_str(m.group(1))
+    except OSError:
+        pass
+    return None
+
+
+def save():
+    rc, out = sway("-t", "get_tree")
+    if rc != 0:
+        return 0
+    tree = json.loads(out)
+    plan = {"focus": focused_workspace(tree), "koreader": []}
+    for ws, w in windows(tree):
+        if w.get("app_id") != KOREADER or not ws or ws.startswith("__"):
+            continue
+        doc = open_document(w["pid"])
+        if doc is None and (w.get("name") or "KOReader") != "KOReader":
+            doc = last_document()
+        plan["koreader"].append({"workspace": ws, "document": doc})
+    json.dump(plan, sys.stdout)
+    sys.stdout.write("\n")
+    return 0
+
+
+def restore(wait=60):
+    try:
+        plan = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if not plan.get("koreader"):
+        return 0
+    end = time.time() + wait
+    while sway("-t", "get_version")[0] != 0:
+        if time.time() > end:
+            print("omarkable-reopen: no session to reopen KOReader in", file=sys.stderr)
+            return 1
+        time.sleep(1)
+    me = os.path.join(SHARE, "bin", "omarkable-reopen")
+    for i, k in enumerate(plan["koreader"]):
+        ws = str(k.get("workspace") or "1").replace('"', "")
+        cmd = "exec koreader"
+        if k.get("document"):
+            f = os.path.join(RUN, "omarkable-reopen.%d.%d" % (os.getpid(), i))
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(k["document"])
+            cmd = "exec %s open %s" % (me, f)
+        sway('workspace "%s"' % ws, ";", cmd)
+        print("reopened KOReader on workspace %s%s" % (ws, " at its book" if k.get("document") else ""))
+    if plan.get("focus"):
+        time.sleep(1)
+        sway('workspace "%s"' % str(plan["focus"]).replace('"', ""))
+    return 0
+
+
+def open_book(f):
+    try:
+        with open(f, encoding="utf-8") as fh:
+            doc = fh.read()
+    except OSError:
+        doc = ""
+    try:
+        os.unlink(f)
+    except OSError:
+        pass   # the book still opens
+    args = ["koreader"] + ([doc] if doc and os.path.isfile(doc) else [])
+    os.execvp(args[0], args)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a == ["save"]:
+        sys.exit(save())
+    if a == ["restore"]:
+        sys.exit(restore())
+    if len(a) == 2 and a[0] == "open":
+        open_book(a[1])
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    sys.exit(2)

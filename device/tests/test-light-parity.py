@@ -13,7 +13,7 @@ two fixes found while checking light mode against full mode.
 - Settings > Network shows Wake on LAN disabled ("Needs full mode"), and Settings > Display & power
   leaves out the rows light mode cannot do (Auto-sleep: the reMarkable
   OS owns sleep and the session holds a wake lock; Graphics acceleration: reMarkable's kernel has no
-  GPU driver) instead of showing them dead (rootfs/bin/omarkable-grid display_rows);
+  GPU driver) instead of showing them dead (rootfs/lib/omarkable_grid.py display_rows);
 - KOReader gets SDL_PEN_TOUCH_EVENTS=0 (apps/pen/bin/omarkable-pen): SDL3 also sends every pen
   contact as a synthetic touch, KOReader's SDL3 input handles both, and one pen tap turned two
   pages;
@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 LIB = os.path.join(REPO, "device", "lib", "omk-light.sh")
 LAUNCHER = os.path.join(REPO, "device", "bin", "omarkable")
-GRID = os.path.join(REPO, "rootfs", "bin", "omarkable-grid")
+GRID = os.path.join(REPO, "rootfs", "lib", "omarkable_grid.py")
 PEN = os.path.join(REPO, "apps", "pen", "bin", "omarkable-pen")
 OVERLAY = os.path.join(REPO, "rootfs", "config", "omarchy", "bar", "ShellOverlay.qml")
 RULE = os.path.join(REPO, "rootfs", "config", "udev", "91-omarkable-pen-touch.rules")

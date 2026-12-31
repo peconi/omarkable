@@ -523,8 +523,13 @@ def sixel(rows, accent_rows=None, accent=None):
 FRONTLIGHT = os.environ.get("OMK_FRONTLIGHT_DEV", "/sys/class/backlight/rm_frontlight")
 LIGHT_STEPS = (0, 20, 50, 100)
 # The touch area in the top right corner: 3 rows x 7 columns, about 16 x 16 mm at the panel's cell size
-# (a finger finds it in the dark); the picture takes its right 6 columns.
+# (a finger finds it in the dark); the picture takes its right 6 columns. It keeps a margin from the edges
+# (the owner, 2026-12-30: "pasted to screen edges"): SUN_TOP rows from the top and SUN_RIGHT columns from
+# the right, the 3 columns the PIN pad keeps from the edge; with the picture's own blank the sun's ink sits
+# about 6 to 7 mm from both edges, the same from the top as from the right (sun_dy). The margin is no
+# target: a tap there does nothing.
 SUN_ROWS, SUN_COLS, SUN_PIC_COLS = 3, 7, 6
+SUN_TOP, SUN_RIGHT = 1, 3
 SUN_RAMP_S = 1.5  # the LED driver ramps for 640 ms: a read sooner gives a level on the way
 
 
@@ -559,12 +564,24 @@ def light_set(pct):
         return False
 
 
-def sun_rows(w, h, fill):
-    """1-bit rows (a byte per pixel, 1 = ink) of a w x h picture: a sun in the middle, its round middle a
-    ring with 8 rays around it, like the bar's Material Design sun; fill "full" fills the middle, "half" its
-    right half (brightness-6), "none" leaves it hollow (brightness-5)."""
+def sun_dy(cw, ch):
+    """Pixels the sun sits below the middle of its picture, so that its ink is as far from the top edge as
+    from the right one at this cell size (cw x ch panel pixels). The picture is 3 rows tall and 6 columns
+    wide, so the round sun has blank above and below it; centred, the row above it gave less than the 3
+    columns beside it (the battery study, 2026-12-30: 5.5 mm from the top against 6.1 mm from the right at
+    19 x 43 px cells). It moves only inside that blank: the sun's size and its tap target stay as they are."""
+    pw, ph = int(SUN_PIC_COLS * cw), int(SUN_ROWS * ch)
+    room = max(0, (ph - min(pw, ph)) // 2)
+    dy = int(round(SUN_RIGHT * cw - SUN_TOP * ch + (pw - ph) / 2.0))
+    return max(-room, min(room, dy))
+
+
+def sun_rows(w, h, fill, dy=0):
+    """1-bit rows (a byte per pixel, 1 = ink) of a w x h picture: a sun in the middle (dy pixels lower,
+    sun_dy), its round middle a ring with 8 rays around it, like the bar's Material Design sun; fill "full"
+    fills the middle, "half" its right half (brightness-6), "none" leaves it hollow (brightness-5)."""
     s = min(w, h)
-    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0 + dy
     ro2, ri2 = (0.25 * s) ** 2, (0.165 * s) ** 2
     a2, b2, half = (0.34 * s) ** 2, (0.49 * s) ** 2, 0.06 * s
     d = math.sqrt(0.5)
@@ -584,16 +601,16 @@ def sun_rows(w, h, fill):
     return rows
 
 
-def sun_sixel(w, h, fill, cache=None):
+def sun_sixel(w, h, fill, cache=None, dy=0):
     """The sun as sixel bytes, kept in the logo's cache folder (about 0.1 s to draw on the tablet, once)."""
-    path = os.path.join(cache, "sun-v1-%dx%d-%s.six" % (w, h, fill)) if cache else None
+    path = os.path.join(cache, "sun-v2-%dx%d-%s-%d.six" % (w, h, fill, dy)) if cache else None
     if path:
         try:
             with open(path, "rb") as f:
                 return f.read()
         except OSError:
             pass
-    data = sixel(sun_rows(w, h, fill))
+    data = sixel(sun_rows(w, h, fill, dy))
     if path:
         try:
             os.makedirs(cache, exist_ok=True)
@@ -952,7 +969,7 @@ class App:
         self.mark = None
         self.light = None          # the lock screen's sun: the front light's level (percent), None without one
         self.light_at = 0.0        # when the sun last set it (the LED ramps; no read-back before SUN_RAMP_S)
-        self.sun_edge = None       # the sun's first column while it shows (text above SUN_ROWS stays left of it)
+        self.sun_edge = None       # the sun's first column while it shows (text in its rows stays left of it)
         self.sun_drawn = None      # the sun picture on the screen now: (row, col, w, h, fill)
 
     # ------------------------------------------------------------------ flow
@@ -1475,13 +1492,14 @@ class App:
         lock = self.step == "lock"
         # The sun (the lock screen and its Set a new PIN steps): the top right corner, whichever hand.
         sun = self.mode == "lock" and self.light is not None
-        self.sun_edge = cols - SUN_COLS if sun else None
+        self.sun_edge = cols - SUN_RIGHT - SUN_COLS if sun else None
         # The lock screen: Forgot PIN? at the bottom under the logo; a tap puts its two lines in its
         # place, the whole width, and a tap on them (or any key) brings the button back.
         low = 3 if lock else 0
         logo_box = (2, lc + 5, rows - 6 - low, lw - 10)
         if sun and self.hand == "left":  # the logo's half has the sun's corner: the logo starts below it
-            logo_box = (SUN_ROWS + 1, lc + 5, rows - 5 - low - SUN_ROWS, lw - 10)
+            top = SUN_TOP + SUN_ROWS + 1
+            logo_box = (top, lc + 5, rows - 4 - low - top, lw - 10)
         avail = rows - (low if lock else 1)
         if self.step in ("pin", "pin2", "lock", "current"):
             self.draw_entry(cv, pc, pw, avail)
@@ -1503,11 +1521,11 @@ class App:
         if sun:
             # the last target, so it wins; the picture comes from render() (a sixel, its own partial
             # update), or without the terminal's cell size the bar's glyph as text
-            c0 = cols - SUN_COLS
+            c0 = cols - SUN_RIGHT - SUN_COLS
             if not self.cell:
                 fill = light_fill(self.light)
-                cv.put(1, c0 + 3, "\U000f00df" if fill == "half" else "\u25cf" if fill == "full" else "\U000f00de", BOLD)
-            cv.hit(0, c0, SUN_ROWS, SUN_COLS, ("light",))
+                cv.put(SUN_TOP + 1, c0 + 3, "\U000f00df" if fill == "half" else "\u25cf" if fill == "full" else "\U000f00de", BOLD)
+            cv.hit(SUN_TOP, c0, SUN_ROWS, SUN_COLS, ("light",))
         # the lock screen and its Set a new PIN steps are whole redraws apart (the logo box moves)
         return ("side", self.hand, rows, cols, lock, lock and self.hint, sun), logo_box
 
@@ -1529,11 +1547,11 @@ class App:
         # under it wrapped shorter (the Set a new PIN step's reason, narrow screens)
         edge = self.sun_edge
         tw = pw
-        if edge is not None and r < SUN_ROWS and pc + (pw + len(title)) // 2 >= edge - 1:
+        if edge is not None and r < SUN_TOP + SUN_ROWS and pc + (pw + len(title)) // 2 >= edge - 1:
             tw = max(10, edge - 1 - pc)
         cv.center(r, pc, tw, title, BOLD)
         sw = pw - 4
-        if edge is not None and sub and r + 1 < SUN_ROWS and pc + 2 + sw >= edge - 1:
+        if edge is not None and sub and r + 1 < SUN_TOP + SUN_ROWS and pc + 2 + sw >= edge - 1:
             sw = max(10, edge - 2 - (pc + 2))
         n = cv.wrap(r + 1, pc + 2, sw, sub, max_lines=max_sub) if sub else 0
         return 1 + n
@@ -1573,9 +1591,14 @@ class App:
                 break
         r = max(1 if need < avail else 0, (avail - need) // 2)
         r += self.head(cv, r, pc, pw, title, sub) + 1
+        # a short screen puts the PIN slots in the sun's rows (they start below the top margin): there they
+        # end left of the sun, a column apart, like the title (a passphrase line never comes that high)
+        edge = self.sun_edge if self.sun_edge is not None and r < SUN_TOP + SUN_ROWS else None
         if pin:  # six slots: outlined while empty, solid once entered
             sw, sg = 4, 2
             x = pc + (pw - (6 * sw + 5 * sg)) // 2
+            if edge is not None:
+                x = max(pc, min(x, edge - 1 - (6 * sw + 5 * sg)))
             for i in range(6):
                 sx = x + i * (sw + sg)
                 if i < len(self.entry):
@@ -1902,15 +1925,16 @@ class App:
         sun = None
         if self.mode == "lock" and self.light is not None and self.cell and self.cell[0] and self.cell[1]:
             cw, ch = self.cell
-            sun = (cols - SUN_PIC_COLS, int(SUN_PIC_COLS * cw), int(SUN_ROWS * ch), light_fill(self.light))
+            sun = (cols - SUN_RIGHT - SUN_PIC_COLS, int(SUN_PIC_COLS * cw), int(SUN_ROWS * ch), light_fill(self.light),
+                   sun_dy(cw, ch))
         if sun and (full or sun != self.sun_drawn):
-            c0, sw, sh, fill = sun
+            c0, sw, sh, fill, dy = sun
             if not full:
                 out.append(SGR[NORMAL])
-                for r in range(SUN_ROWS):
+                for r in range(SUN_TOP, SUN_TOP + SUN_ROWS):
                     out.append("\x1b[%d;%dH" % (r + 1, c0 + 1) + " " * SUN_PIC_COLS)
-            out.append("\x1b[1;%dH" % (c0 + 1))
-            out.append(sun_sixel(sw, sh, fill, self.logo.cache))
+            out.append("\x1b[%d;%dH" % (SUN_TOP + 1, c0 + 1))
+            out.append(sun_sixel(sw, sh, fill, self.logo.cache, dy))
         self.sun_drawn = sun
         self.term.write("".join(x if isinstance(x, str) else x.decode("latin-1") for x in out))
         self.prev, self.layout = cv, layout

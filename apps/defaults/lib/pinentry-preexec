@@ -1,0 +1,7 @@
+# omarkable: sourced by Arch's /usr/bin/pinentry before it picks a backend (apps/defaults/install.sh).
+# A steady caret in pinentry-qt (its blinking caret commits twice a second while the dialog waits):
+# preload the Qt no-blink shim (apps/defaults/lib/omk-qt-noblink.c). The other backends never call it,
+# and it removes itself from LD_PRELOAD at load.
+noblink=/usr/local/lib/omarkable/omk-qt-noblink.so
+[ -f "$noblink" ] && export LD_PRELOAD="$noblink${LD_PRELOAD:+:$LD_PRELOAD}"
+unset noblink

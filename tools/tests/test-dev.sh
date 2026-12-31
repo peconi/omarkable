@@ -227,6 +227,29 @@ while IFS= read -r s; do
   grep -q -F -- "| \`$s\` |" "$REPO/AGENTS.md" || missing="$missing [$s]"
 done < "$T/suites"
 eq "every suite of test-all.sh ($n) is a row of the AGENTS.md table" "${missing:-none}" "none"
+# device/tests/test-display.py runs as groups of its classes, each well under the 360 s a test-all
+# chunk may take: test-all.sh runs every group once and never the whole file, and every TestCase
+# class is in exactly one group (--check-groups), so a new class cannot be left out.
+TD="python3 device/tests/test-display.py"
+groups=$(cd "$REPO" && $TD --groups 2>/dev/null | tr '\n' ' ')
+eq "test-display.py has more than one group" "$(echo "$groups" | wc -w | awk '{print ($1 > 1) ? "yes" : "no"}')" "yes"
+missing=""
+for g in $groups; do
+  c=$(grep -c -x -F -- "$TD --group $g" "$T/suites")
+  [ "$c" = 1 ] || missing="$missing [$g: $c]"
+done
+eq "test-all.sh runs every group of test-display.py once" "${missing:-none}" "none"
+extra=""
+for g in $(grep -F -- "$TD --group " "$T/suites" | sed 's/.* --group //'); do
+  case " $groups " in *" $g "*) ;; *) extra="$extra [$g]" ;; esac
+done
+eq "test-all.sh names no group test-display.py lacks" "${extra:-none}" "none"
+eq "test-all.sh never runs test-display.py whole" "$(grep -c -x -F -- "$TD" "$T/suites")" "0"
+if (cd "$REPO" && $TD --check-groups > "$T/out" 2>&1); then
+  ok "every TestCase class of test-display.py is in exactly one group"
+else
+  bad "every TestCase class of test-display.py is in exactly one group" "$(tail -n 5 "$T/out" | tr '\n' '|')"
+fi
 sed -n '/All of the table/,/ALL GREEN/p' "$REPO/AGENTS.md" | grep -v '^```' | grep -v 'All of the' > "$T/chain.sh"
 has "the merge gate's extraction calls tools/test-all.sh" "tools/test-all.sh" "$T/chain.sh"
 eq "the merge gate's extraction ends in echo ALL GREEN" "$(grep -v '^ *$' "$T/chain.sh" | tail -n 1 | sed 's/.*&& *//')" "echo ALL GREEN"

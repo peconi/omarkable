@@ -1,0 +1,43 @@
+#!/usr/bin/bash
+# omarkable-key: the on-screen keyboard's shortcut keys (Undo, Redo, Copy, Paste, Cut, Select all,
+# Hide), sent as the chord the focused app understands. sway runs it for the shortcut row's keys while
+# the developer switch osk-shortcuts is on (omarkable-osk keys binds them).
+#
+#   omarkable-key undo|redo|copy|paste|cut|selectall|hide
+#
+# Copy and Paste are Omarchy's universal clipboard chords (Ctrl+Insert, Shift+Insert: the same as
+# Super+C and Super+V in sway's config), which terminals take too. In a terminal Undo, Redo, Cut and
+# Select all do nothing: Ctrl+Z would suspend the program and Ctrl+A moves to the line's start.
+# wtype is a virtual keyboard of its own, so the shortcut key still held on wvkbd's does not mix in.
+case ${1:-} in -h | --help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+TERMINALS=" foot footclient org.omarchy.terminal Alacritty kitty com.mitchellh.ghostty "
+focused() {
+  local tree; tree=$(swaymsg -t get_tree 2>/dev/null) || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '[.. | objects | select(.focused? == true)][0] | .app_id // .window_properties.class // empty' <<<"$tree"
+  else
+    python3 -c 'import json, sys
+def walk(n):
+    if n.get("focused"):
+        return n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+    for k in n.get("nodes", []) + n.get("floating_nodes", []):
+        r = walk(k)
+        if r is not None:
+            return r
+print(walk(json.load(sys.stdin)) or "")' <<<"$tree"
+  fi
+}
+gui_only() {   # the chord in a GUI app, nothing in a terminal
+  [[ $TERMINALS == *" $(focused) "* ]] && return 0
+  wtype "$@"
+}
+case ${1:-} in
+  undo) gui_only -M ctrl -k z -m ctrl ;;
+  redo) gui_only -M ctrl -M shift -k z -m shift -m ctrl ;;
+  cut) gui_only -M ctrl -k x -m ctrl ;;
+  selectall) gui_only -M ctrl -k a -m ctrl ;;
+  copy) wtype -M ctrl -k Insert -m ctrl ;;
+  paste) wtype -M shift -k Insert -m shift ;;
+  hide) omarkable-osk hide ;;
+  *) echo "omarkable-key: undo, redo, copy, paste, cut, selectall or hide" >&2; exit 2 ;;
+esac
