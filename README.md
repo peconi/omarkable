@@ -19,18 +19,18 @@ omarkable puts an Omarchy-style Linux desktop on your reMarkable Paper Pro: Arch
 
 **Full mode is a dual boot.** omarkable runs as its own system from the tablet's spare system slot, and the reMarkable OS stays on the other slot with your notebooks, a restart away. **Light mode. Try it: runs as an app on your reMarkable OS.**
 
-It is an independent, MIT-licensed community project. Home page: [omarkable.org](https://omarkable.org). What is in this release: [v1.0 release notes](docs/releases/v1.0.md). A release is a build we publish; its number is the build number, the one the tablet shows (omarkable 1.0.N).
+It is an independent, MIT-licensed community project. Home page: [omarkable.org](https://omarkable.org). The latest release is [omarkable 1.0.1215](https://github.com/peconi/omarkable/releases/latest), with kernel [v6.12.49-omk8](https://github.com/peconi/omarkable-kernel/releases/tag/v6.12.49-omk8); what the first release brought: [v1.0 release notes](docs/releases/v1.0.md). A release is a build we publish; its number is the build number, the one the tablet shows (omarkable 1.0.N).
 
 > [!IMPORTANT]
 > Turning on Developer Mode erases the tablet once. Sync your notebooks to the reMarkable cloud or export them before you begin. Full mode changes how your tablet starts: read the [Disclaimer](docs/disclaimer.md) and [Recovery](docs/recovery.md) first.
 
-![The omarkable desktop: Omarchy Shell's bar on a white page with the omarkable logo](docs/img/readme/desktop.png)
+![The omarkable desktop: Omarchy Shell's bar across the top of a paper-toned page with the omarkable mark and lettering](docs/img/readme/desktop.png)
 
 | The app grid | About this tablet |
 | --- | --- |
-| ![The touch app grid with Terminal, Omawrite, KOReader, Xournal++, Brave and more](docs/img/readme/app-grid.png) | ![fastfetch showing the tablet's hardware and software](docs/img/readme/about.png) |
+| ![The touch app grid: 1Password, About this tablet, Bluetui, Brave, btop++, Document Viewer, DOOM, Files, Impala, KOReader, LocalSend, Mail, Media Viewer, Music, Neovim, Omawrite, Print Settings, Radio Atlas, reMarkable, Settings and more](docs/img/readme/app-grid.png) | ![About this tablet in color over Kanagawa's Great Wave: the omarkable mark beside the Paper Pro's hardware and software](docs/img/readme/about.jpg) |
 
-Screenshots taken inside the session on a Paper Pro: the desktop and the app grid in full mode, About this tablet in light mode.
+Screenshots taken inside the session on a Paper Pro in full mode, shown the way [omarkable.org](https://omarkable.org) shows them by default: muted toward the Paper Pro's color e-ink, with a faint paper grain. The captures themselves are as bright as an LCD would show them.
 
 ## What you get
 
@@ -121,12 +121,14 @@ Add `--dry-run` to see what an installer would do without changing anything, and
 Works, tested on a Paper Pro with reMarkable OS 3.29.1.0:
 
 - Full mode on the spare slot: install and uninstall from a Mac or a Linux computer, booting into the Omarchy Shell desktop, back to reMarkable and back to omarkable again. The whole round trip (remove everything, a fresh light install, a full install) passed on 2026-12-25.
-- Full mode on omarkable's own kernel, built from reMarkable's published source: switching to it and back to reMarkable's, from either side, was verified on 2026-12-25. New installs start omarkable's kernel by default (release v6.12.49-omk6, downloaded from its public GitHub release); reMarkable's kernel stays a choice (`--kernel stock`).
+- Full mode on omarkable's own kernel, built from reMarkable's published source: switching to it and back to reMarkable's, from either side, was verified on 2026-12-25. New installs start omarkable's kernel by default (release v6.12.49-omk8, downloaded from its public GitHub release); reMarkable's kernel stays a choice (`--kernel stock`). A tablet on an older omarkable kernel moves to it with `omarkable update --kernel` ([Updates](docs/guide/updates.md#a-new-kernel)).
 - Full mode's home and its large apps on the reMarkable's encrypted data partition, opened at every start with the tablet's own hardware-held key, so full mode has the same apps as light mode (Brave, 1Password, Codex and the compiler included).
 - Back to omarkable from the reMarkable OS with the Type Folio (Ctrl + Alt + the reMarkable key, twice), into full mode. The launcher starts with every start of the reMarkable OS; tested with the key presses injected into the keyboard's input, also across a restart of the reMarkable side.
 - The Omarchy Shell desktop on the panel in full mode: the bar with Omarchy's dropdown panels (battery and power profiles, calendar, weather, LocalSend, front light, refresh level, color), the Omarchy menu, the touch app grid, Settings (Display & power, Network, General), the power menu with confirmations, the PIN lock, the first-run questions and eight e-ink themes, each in a paper and a color variant. Interface size Medium by default.
 - The e-ink bridge: fast black and white updates while you type, a gray cleanup when the screen is idle, a full refresh on demand, three refresh levels, color where you tick it (status bar, wallpaper, color apps; a key typed over a color wallpaper stays fast), and a pen mode that draws ink as solid lines while you write.
 - Pen and finger gestures (menus, app grid, workspaces, a Window menu, right-click), the on-screen keyboard for text fields, palm rejection and auto-rotation, tested on the panel in full mode with synthetic touches and pen strokes.
+- Charging in full mode on kernel v6.12.49-omk8: asleep on a 15 W charger about 1.4 A goes into the battery instead of 9 mA (64 % to 77 % in a 15-minute sleep), and Battery care (Settings > Display & power > Charging: Full by default, with an Overnight hold at 80 %, or Limit to 80 % or 90 %) holds the battery flat while the charger runs the tablet. The Marker charges in its holder the way the reMarkable OS charges it, up to 80 % (95 % on a charger) and at most 30 minutes at a time: [Display and power](docs/guide/display-and-power.md).
+- The screen and the on-screen keyboard, on by default for new installs: a menu, a window or a page is drawn once in its final gray or color, the full refresh that clears ghosting comes right after a change you made, never while you read, and Xournal++ draws ink under the pen at once; the keyboard has black keys, Super and shortcut keys, accents on a held letter, and lies over the page in KOReader, Xournal++ and the viewer. An updated tablet keeps its own settings and installs the keyboard's program by itself; [six switches](docs/guide/display-and-power.md#developer-switches) turn the new keyboard on.
 - Power profiles, and sleep in full mode: auto-sleep (5, 15, 30, 45 or 60 minutes, or Never; 30 by default), the power button and the folio cover (so far only a timed sleep and wake was tested).
 - The tablet as a USB drive (full mode on omarkable's kernel, Settings > USB): a Mac mounted it and wrote to it, and the tablet went back to its network link by itself after 120 seconds.
 - reMarkable sync: pairing with a real reMarkable account, a copy of the library as PDFs, uploads, and new pages and strokes written into a notebook.
@@ -144,7 +146,7 @@ In progress:
 
 - Touch, pen and gestures by hand. Synthetic taps land within 1 pixel; tests with a real finger and the real pen are next.
 - Light mode on the panel for this release's new parts: themes, gestures, palm rejection and the light-mode Settings were checked on the panel in full mode only.
-- Bluetooth keyboards and mice; full mode does not run Bluetooth yet.
+- Pairing a Bluetooth keyboard or mouse: in full mode the radio comes up at every start and finds devices nearby, but pairing one has not been tried on a tablet yet ([Bluetooth](docs/guide/bluetooth.md)).
 - Starting light mode from the reMarkable screen (today it takes one SSH command).
 - The bar's Wi-Fi panel (full mode) on the tablet: tried in the session simulator against a stand-in for the tablet's Wi-Fi.
 - A page printed on a real printer.
@@ -160,7 +162,7 @@ omarkable runs Arch Linux ARM on the tablet. A headless sway compositor draws an
 
 ## Documentation
 
-- User guides: [Getting started](docs/guide/getting-started.md), [Keyboard shortcuts](docs/guide/keyboard.md), [Pen and touch](docs/guide/pen-and-touch.md), [Display and power](docs/guide/display-and-power.md), [Network](docs/guide/network.md), [Updates](docs/guide/updates.md), [Printing](docs/guide/printing.md), [Themes](docs/guide/themes.md), [Apps](docs/guide/apps.md), [reMarkable sync](docs/guide/remarkable-sync.md), [LocalSend](docs/guide/localsend.md), [USB modes](docs/guide/usb.md), [Bluetooth](docs/guide/bluetooth.md), [Troubleshooting](docs/guide/troubleshooting.md).
+- User guides: [Installing, step by step](docs/guide/install-step-by-step.md), [Getting started](docs/guide/getting-started.md), [Keyboard shortcuts](docs/guide/keyboard.md), [Pen and touch](docs/guide/pen-and-touch.md), [Display and power](docs/guide/display-and-power.md), [Network](docs/guide/network.md), [Updates](docs/guide/updates.md), [Printing](docs/guide/printing.md), [Themes](docs/guide/themes.md), [Apps](docs/guide/apps.md), [reMarkable sync](docs/guide/remarkable-sync.md), [LocalSend](docs/guide/localsend.md), [Tailscale](docs/guide/tailscale.md), [USB modes](docs/guide/usb.md), [Bluetooth](docs/guide/bluetooth.md), [Troubleshooting](docs/guide/troubleshooting.md).
 - Commands: [every command omarkable adds](docs/commands.md), on the tablet and on your computer, with where it runs and its own `--help` text.
 - Found a problem? [Report it](docs/guide/troubleshooting.md#report-a-problem).
 - Every document, with one line each: [docs/README.md](docs/README.md).

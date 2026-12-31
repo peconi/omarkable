@@ -37,6 +37,9 @@ Every document in the project, with one line each. New here? Start with [Getting
 - [The reMarkable-side launcher](stock-launcher.md): Ctrl + Alt + the reMarkable key twice on the Type Folio switches from the reMarkable OS to omarkable; installing and removing it, the one startup file that makes it start with every reMarkable start, and the options considered.
 - [Session simulator](simulator.md): the real full-mode root and session in an arm64 VM when the tablet is asleep or busy (`tools/sim/sim.sh`), its simulated e-ink panel and input, what it covers and what still needs the tablet.
 - [Development on your own tablet](development.md): keep your Bluetooth pairings, Wi-Fi, cloud pairing and files between test installs (`tools/dev/devstate.sh`), and how saved state stays out of the repository.
+- [Battery tests](battery-tests.md): the battery bench (`tools/bench/battery/`): how it measures the tablet's draw, how to run the same tests again after a change and compare two runs phase by phase, and A/B runs for one switch.
+- [Install speed](install-speed.md): where a full install's time goes, measured, the install design decisions and what changed.
+- [Encrypting the system slot](encryption-system.md): the design for encrypting full mode's system slot with the tablet's own chip (a design; nothing here has written a slot yet).
 - [Testing on the tablet](testing.md): device test runs on a real Paper Pro with commands, results and timings (the kernel choice and the GPU kernel in full mode, 2026-12-25; updates pushed over Wi-Fi and rolled back, 2026-12-26).
 
 ## How it is built

@@ -19,6 +19,8 @@ From a terminal, the same: `omarkable update` (add `--yes` to skip the question)
 
 If the tablet cannot reach the repository (no internet, or GitHub asks for a login), the check says so: update from a computer instead (below).
 
+An update also installs the on-screen keyboard's program, a ready-made build of wvkbd, when the tablet does not have it yet: it is downloaded from omarkable's releases and checked against the sha256 the update carries, and nothing is compiled on the tablet. An updated tablet keeps the keyboard and screen settings it had; [Developer switches](display-and-power.md#developer-switches) turns on the new keyboard and the smoother screen that new installs have.
+
 ## Settings > Update
 
 The gear at the top right of the bar, then System Settings and the **Update** tab (or `omarkable-grid settings update`). It has a section for each:
@@ -49,6 +51,16 @@ The channel is the line of development you follow: `main` by default, or a branc
 `omarkable update --system` and the omarkable menu's **Update Omarchy and system packages** run the same `omarchy update`. **System packages channel** picks Omarchy's stable (the default, its tested snapshot), rc or edge.
 
 Omarchy's own check asks for 10 GiB free, which full mode's 4 GiB system never has; omarkable's version of that check asks for what an update here needs: 500 MiB on the system and 2 GiB where the downloads go, which in full mode is the reMarkable's data partition. If it says there is not enough room, it says where and how to make some.
+
+## A new kernel
+
+Full mode on omarkable's own kernel only. An update can bring a newer kernel (1.0.1205 brought v6.12.49-omk8: a sleeping tablet keeps charging at full current, and Battery care can hold the battery while the charger runs the tablet). The update never installs it by itself; it says that a new kernel is waiting. Then, in a terminal:
+
+```
+omarkable update --kernel
+```
+
+It downloads the kernel from its GitHub release, checks it, shows the plan and asks you to type `KERNEL root_b`, then restarts the tablet into the new kernel. A kernel that does not come up falls back to the reMarkable OS by itself. Without internet, copy it from a computer with `./install-omarchy-full.sh` instead. Details: [Updates](../update.md), section 7.
 
 ## Going back
 

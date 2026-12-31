@@ -53,7 +53,7 @@
       {
         "claim": "Full gets its own kernel.",
         "verdict": "Mostly right",
-        "fact": "Full can start omarkable's own kernel, built from reMarkable's published 3.29.1.0 source (release v6.12.49-omk4), and switch back to reMarkable's from either side: verified on the tablet on 2026-12-25, with the display engine, Wi-Fi and the session working on it. New installs start omarkable's kernel by default; reMarkable's stays a choice. Light mode always runs reMarkable's kernel."
+        "fact": "Full can start omarkable's own kernel, built from reMarkable's published 3.29.1.0 source (release v6.12.49-omk8 today; the switching was verified with v6.12.49-omk4), and switch back to reMarkable's from either side: verified on the tablet on 2026-12-25, with the display engine, Wi-Fi and the session working on it. New installs start omarkable's kernel by default; reMarkable's stays a choice. Light mode always runs reMarkable's kernel."
       },
       {
         "claim": "Light will always be slower.",
@@ -323,7 +323,7 @@
         {
           "topic": "Kernel",
           "light": "reMarkable's 6.12.49, always: it is the running OS.",
-          "full": "omarkable's own kernel by default (`6.12.49-omarkable-3.29.1.0`, release v6.12.49-omk4, built from reMarkable's published source); or reMarkable's, booted byte for byte from the stock `fitImage`, chosen at install (`--kernel stock`) or later (`omarkable-kernel set`), one armed attempt per change.",
+          "full": "omarkable's own kernel by default (`6.12.49-omarkable-3.29.1.0`, release v6.12.49-omk8, built from reMarkable's published source); or reMarkable's, booted byte for byte from the stock `fitImage`, chosen at install (`--kernel stock`) or later (`omarkable-kernel set`), one armed attempt per change.",
           "status": "VERIFIED",
           "source": "tablet read 2026-12-24 (uname); docs/full-mode.md sections 4, 11 and 14"
         },

@@ -175,7 +175,7 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 </li>
 <li>
 <p class="claim"><span class="verdict v-right">Mostly right</span><span>Full gets its own kernel.</span></p>
-<p class="fact">Full can start omarkable's own kernel, built from reMarkable's published 3.29.1.0 source (release v6.12.49-omk4), and switch back to reMarkable's from either side: verified on the tablet on 2026-12-25, with the display engine, Wi-Fi and the session working on it. New installs start omarkable's kernel by default; reMarkable's stays a choice. Light mode always runs reMarkable's kernel.</p>
+<p class="fact">Full can start omarkable's own kernel, built from reMarkable's published 3.29.1.0 source (release v6.12.49-omk8 today; the switching was verified with v6.12.49-omk4), and switch back to reMarkable's from either side: verified on the tablet on 2026-12-25, with the display engine, Wi-Fi and the session working on it. New installs start omarkable's kernel by default; reMarkable's stays a choice. Light mode always runs reMarkable's kernel.</p>
 </li>
 <li>
 <p class="claim"><span class="verdict v-wrong">Wrong</span><span>Light will always be slower.</span></p>
@@ -410,7 +410,7 @@ footer { margin: 56px 0 0; padding: 16px 0 48px; border-top: 2px solid var(--ink
 <tr class="row">
 <th scope="row" class="topic">Kernel</th>
 <td class="side" data-label="Light"><div><span class="lbl verified inl">Verified</span>reMarkable's 6.12.49, always: it is the running OS.</div></td>
-<td class="side" data-label="Full"><div><span class="lbl verified inl">Verified</span>omarkable's own kernel by default (<code>6.12.49-omarkable-3.29.1.0</code>, release v6.12.49-omk4, built from reMarkable's published source); or reMarkable's, booted byte for byte from the stock <code>fitImage</code>, chosen at install (<code class="multi"><span class="w">--kernel</span> <span class="w">stock</span></code>) or later (<code class="multi"><span class="w">omarkable-kernel</span> <span class="w">set</span></code>), one armed attempt per change.</div></td>
+<td class="side" data-label="Full"><div><span class="lbl verified inl">Verified</span>omarkable's own kernel by default (<code>6.12.49-omarkable-3.29.1.0</code>, release v6.12.49-omk8, built from reMarkable's published source); or reMarkable's, booted byte for byte from the stock <code>fitImage</code>, chosen at install (<code class="multi"><span class="w">--kernel</span> <span class="w">stock</span></code>) or later (<code class="multi"><span class="w">omarkable-kernel</span> <span class="w">set</span></code>), one armed attempt per change.</div></td>
 <td class="status"><span class="both"><span class="lbl verified">Verified</span></span></td>
 <td class="src"><span class="s">tablet read 2026-12-24 (uname)</span><span class="s">docs/full-mode.md sections 4, 11 and 14</span></td>
 </tr>

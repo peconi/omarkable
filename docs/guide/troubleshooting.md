@@ -160,6 +160,15 @@ Do not delete the reMarkable OS's entry to get past the message. More: [Recovery
 
 **omarkable is gone after a reMarkable update.** A reMarkable OS update installs into the spare slot, which is omarkable's. Your notebooks are safe. Reinstall full mode, and keep reMarkable's automatic updates off: [Full mode](../full-mode.md), section 6, and [Recovery](../recovery.md), section 8.
 
+**You typed your PIN on the Type Folio right after a restart (1.0.1030 or earlier).** On those versions, keys typed in the moments after a restart could reach a hidden text login behind the screen, which wrote them to the system log as failed login names. 1.0.1205 and later take no keyboard input on text consoles in full mode. After updating, clear those logs in a terminal:
+
+```
+sudo journalctl --rotate && sudo journalctl --vacuum-time=1s
+sudo truncate -s 0 /var/log/btmp
+```
+
+Changing your PIN afterwards (Settings > General) does no harm. How it was fixed: [Full mode](../full-mode.md).
+
 **Full mode does not start.** A failed first start falls back to the reMarkable OS by itself. After a good start, three failed starts in a row do the same. A start that does not reach a working screen and SSH within 10 minutes restarts and counts as failed. What to do next: [Recovery](../recovery.md), sections 3 and 4.
 
 ## Report a problem
