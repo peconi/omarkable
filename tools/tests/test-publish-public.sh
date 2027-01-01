@@ -3,8 +3,9 @@
 # a bare fake public remote (no network, no GitHub): the first publish, a dry run that pushes nothing,
 # NBASE keeping the version, a second publish on top, no development commit ever reaching the public
 # repository, the refusals (a leak-scan finding, a private key, a shared history, an AI attribution, no
-# scanner), a public pull request brought back with `incoming` and a documentation-only publish. Runs
-# under bash 3.2 and 4+.
+# scanner), a public pull request brought back with `incoming`, a documentation-only publish, and a pull
+# request merged on GitHub right before the release on top of it (its identities, a public commit the release
+# would undo). Runs under bash 3.2 and 4+.
 set -u
 export LC_ALL=C
 REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -21,12 +22,23 @@ export GIT_CONFIG_NOSYSTEM=1 HOME=$T/home GIT_AUTHOR_NAME=x GIT_COMMITTER_NAME=x
 mkdir -p "$HOME" && git config --global init.defaultBranch main && git config --global advice.detachedHead false
 unset GIT_AUTHOR_NAME GIT_COMMITTER_NAME
 
-# the fake scanner: records each call, a finding when the tree holds the word PLANTED
+# the fake scanner: records each call, a finding when the tree holds the word PLANTED; while scan.idents
+# lists the allowed identities, the real scanner's identity pass too (its FINDING line format)
 cat > "$T/scan.sh" <<'EOF'
 #!/usr/bin/env bash
-d=${!#}; echo "scan $*" >> "$(dirname "$0")/scan.calls"
+d=${!#}; h=$(dirname "$0"); echo "scan $*" >> "$h/scan.calls"
+out=""
 if git -C "$d" grep -q PLANTED HEAD -- . 2>/dev/null || git -C "$d" log --all --format=%B | grep -q PLANTED; then
-  printf 'FINDING\tx\ttree\tplanted\tfile\tPLAN...\n'; printf 'SUMMARY\tx\tfindings=1\n'; exit 1; fi
+  out=$(printf 'FINDING\tx\ttree\tplanted\tfile\tPLAN...'); fi
+if [ -f "$h/scan.idents" ]; then
+  ids=$(git -C "$d" log --all --format='%H%x09%an <%ae>%x09%cn <%ce>' | awk -F'\t' -v ok="$h/scan.idents" '
+    BEGIN { while ((getline l < ok) > 0) a[l] = 1 }
+    !($2 in a) { printf "FINDING\tx\tidentity\tidentity-not-allowed\tauthor\t%s\t%s\t1\n", $2, substr($1, 1, 12) }
+    !($3 in a) { printf "FINDING\tx\tidentity\tidentity-not-allowed\tcommitter\t%s\t%s\t1\n", $3, substr($1, 1, 12) }')
+  [ -z "$ids" ] || out=${out:+$out$'\n'}$ids
+fi
+if [ -n "$out" ]; then
+  printf '%s\n' "$out"; printf 'SUMMARY\tx\tfindings=%s\n' "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"; exit 1; fi
 printf 'SUMMARY\tx\tfindings=0 locations=0\n'; exit 0
 EOF
 chmod +x "$T/scan.sh"
@@ -322,7 +334,62 @@ has "its notes say why there is no new image" "^- No new base image for this rel
 has "the ledger says why" " $t3 no-image a one-line fix$" "$L"
 eq "nothing waits for an image" "$(git -C "$D" config publish.public.pendingImage || echo none)" "none"
 
-# 8 the push is a plain fast-forward: no force anywhere in the script
+# 8 a pull request merged on GitHub right before the release that ships it (the contributor shows as
+# merged): his commit was cherry-picked into development with -x earlier, its conflict resolved and a fix
+# put on top; GitHub's merge commit (GitHub as its committer) lands on the public main, then the release
+# goes on top of it. The scan's identity findings on commits already public are not this release's.
+printf 'peconi <59170+peconi@users.noreply.github.com>\n' > "$T/scan.idents"
+git -C "$T/contrib" fetch -q origin && git -C "$T/contrib" checkout -q -b pr2 origin/main
+git -C "$T/contrib" config user.name "a contributor" && git -C "$T/contrib" config user.email contributor@example.invalid
+printf 'pr2\n' > "$T/contrib/pr2.txt" && git -C "$T/contrib" add pr2.txt && git -C "$T/contrib" commit -q -m "a second contributor's fix"
+prsha=$(git -C "$T/contrib" rev-parse HEAD)
+git -C "$T/contrib" push -q origin "$prsha:refs/pull/2/head"
+git -C "$D" fetch -q public refs/pull/2/head && (cd "$D" && git cherry-pick -x FETCH_HEAD > /dev/null 2>&1)
+printf 'pr2 resolved\n' > "$D/pr2.txt" && git -C "$D" commit -q -a --amend --no-edit
+commit pr2.txt "pr2 fixed" "our fix on top of his"
+has "the development commit names his" "cherry picked from commit $prsha" <(git -C "$D" log -1 --format=%B main^)
+git -C "$T/contrib" checkout -q main && git -C "$T/contrib" pull -q --ff-only origin main
+(cd "$T/contrib" && GIT_AUTHOR_NAME=peconi GIT_AUTHOR_EMAIL=59170+peconi@users.noreply.github.com GIT_COMMITTER_NAME=GitHub \
+  GIT_COMMITTER_EMAIL=noreply@github.com git merge -q --no-ff pr2 -m "Merge pull request #2 from contributor/pr2") &&
+  git -C "$T/contrib" push -q origin main
+merge=$(git -C "$T/public.git" rev-parse main)
+rc=$(run); eq "a release on top of a pull request merged on GitHub, dry run: exit 0" "$rc" 0
+has "the public commits' identities are named, not refused" "only on commits already on the public main" "$T/out"
+has "the merged pull request is in the release" "the public commits since the last publish are in main" "$T/out"
+rc=$(run --execute); eq "a release on top of a pull request merged on GitHub: exit 0" "$rc" 0
+eq "the release's parent is GitHub's merge" "$(git -C "$T/public.git" rev-parse main^)" "$merge"
+eq "his commit stays in the public history" "$(git -C "$T/public.git" merge-base --is-ancestor "$prsha" main && echo yes)" yes
+eq "the release holds the fixed file" "$(git -C "$T/public.git" show main:pr2.txt)" "pr2 fixed"
+# a public commit that never reached development: the release would undo it, so it refuses
+git -C "$T/contrib" pull -q --ff-only origin main
+printf 'pr3\n' > "$T/contrib/pr3.txt" && git -C "$T/contrib" add pr3.txt && git -C "$T/contrib" commit -q -m "a third fix, not brought back"
+git -C "$T/contrib" push -q origin main
+commit pr3-dev.txt four "a development change"
+before=$(git -C "$T/public.git" rev-parse main)
+rc=$(run --execute); eq "a public commit the release does not hold: exit 1" "$rc" 1
+has "it names the commit the release would undo" "a third fix, not brought back" "$T/out"
+eq "nothing pushed" "$(git -C "$T/public.git" rev-parse main)" "$before"
+(cd "$D" && git fetch -q public main && git cherry-pick -x "$before" > /dev/null 2>&1)
+# the release's own identity is never excused, even when earlier public commits carry it
+: > "$T/scan.idents"
+rc=$(run); eq "the publishing identity not allowed by the scanner: exit 1" "$rc" 1
+has "its finding is shown" "identity-not-allowed.author.peconi" "$T/out"
+printf 'peconi <59170+peconi@users.noreply.github.com>\n' > "$T/scan.idents"
+rc=$(run --execute); eq "brought back with cherry-pick -x, it publishes: exit 0" "$rc" 0
+# a two-commit pull request brought back as its merge (incoming's cherry-pick -x -m 1) is in the release
+git -C "$T/contrib" fetch -q origin && git -C "$T/contrib" checkout -q -b pr4 origin/main
+printf 'a\n' > "$T/contrib/pr4a.txt" && git -C "$T/contrib" add pr4a.txt && git -C "$T/contrib" commit -q -m "pr4 part one"
+printf 'b\n' > "$T/contrib/pr4b.txt" && git -C "$T/contrib" add pr4b.txt && git -C "$T/contrib" commit -q -m "pr4 part two"
+git -C "$T/contrib" checkout -q main && git -C "$T/contrib" pull -q --ff-only origin main
+(cd "$T/contrib" && GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git merge -q --no-ff pr4 -m "Merge pull request #4") &&
+  git -C "$T/contrib" push -q origin main
+(cd "$D" && git fetch -q public main && git cherry-pick -x -m 1 FETCH_HEAD > /dev/null 2>&1)
+commit pr4-dev.txt five "another development change"
+rc=$(run); eq "a two-commit pull request brought back as its merge: exit 0" "$rc" 0
+has "both of its commits count" "are in main (2 commit(s)" "$T/out"
+rm -f "$T/scan.idents"
+
+# 9 the push is a plain fast-forward: no force anywhere in the script
 eq "one push in the script, a plain fast-forward" "$(grep -E '^([^#]*[^a-z])?g(it)? push ' "$P" | grep -v -c -E ' -f( |$)|--force|\+')" 1
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

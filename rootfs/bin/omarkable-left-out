@@ -6,7 +6,9 @@
 # that list, so they fetch those from their official sources exactly as the on-tablet install does
 # ([omarchy] for the packages). In full mode the large apps land on the
 # data partition by omarkable-storage's pacman hooks. The computer's installer runs it after the first
-# start when the tablet is online; offline, run it later on the tablet.
+# start when the tablet is online; offline, run it later on the tablet. After a reinstall that kept
+# full mode's data, an earlier install's copy of such an app there (no package owns it, so pacman
+# would refuse it as conflicting files) is set aside first and deleted once the package is installed.
 #
 #   omarkable-left-out           show what is left out, then ask before installing
 #   omarkable-left-out --yes     install without asking
@@ -40,6 +42,43 @@ if [ "$mode" = ask ]; then
   case $ans in y | Y | yes) ;; *) echo "nothing installed"; exit 0 ;; esac
 fi
 failed=''
+# A reinstall that kept full mode's data (the reMarkable's own update over full mode's slot, or an
+# uninstall without REMOVE DATA, then an install) finds the earlier install's large apps on the data
+# partition (data-apps.txt: /opt/1Password, /usr/lib/claude-code), bound over their places in the
+# new slot, whose pacman never installed them: pacman refuses each such file ("failed to commit
+# transaction (conflicting files) ... 1password: /opt/1Password/1password exists in filesystem",
+# 3.30 reinstall 2027-01-01). So before the installers run, the files in each data-apps directory of
+# a package left out here that is not installed (no package owns them) are moved aside inside that
+# directory (a rename on the same mount), pacman installs into an empty directory, and the copy is
+# deleted once the installers succeed; after a failure that wrote nothing there it is put back.
+# Nothing else is touched: other apps, single-file entries, packages that are installed, and a root
+# without full mode's data-apps.txt (light mode).
+DATA_APPS=$R/usr/lib/omarkable/full/data-apps.txt
+ASIDE=.omarkable-earlier-install
+pkg_installed() { ls -d "$R/var/lib/pacman/local/$1"-[0-9]* > /dev/null 2>&1; }
+# "PATH PACKAGE" for each directory of data-apps.txt whose package is left out here
+left_out_dirs() {
+  [ -f "$DATA_APPS" ] || return 0
+  local pkgs; pkgs=$(printf '%s\n' "$rows" | awk '$1 == "package" { printf "%s ", $2 }')
+  sed 's/#.*//' "$DATA_APPS" | awk -v pkgs="$pkgs" '
+    BEGIN { n = split(pkgs, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    NF >= 2 && $3 != "file" && ($2 in want) && $1 ~ /^\/[A-Za-z0-9_.+\/-]+$/ && $1 !~ /(^|\/)\.\.?(\/|$)/ { print $1, $2 }'
+}
+# the entries of a directory apart from earlier set-aside copies, one per line
+own_entries() { local e; for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$e" ] || [ -L "$e" ] || continue; case ${e##*/} in "$ASIDE"*) continue ;; esac; printf '%s\n' "$e"; done; }
+aside=()
+while read -r path pkg; do
+  [ -n "$path" ] || continue
+  d=$R$path
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  pkg_installed "$pkg" && continue
+  [ -n "$(own_entries "$d")" ] || continue
+  s=$d/$ASIDE.$$
+  mkdir -m 0700 "$s" || { log "could not set $path aside"; exit 1; }
+  while IFS= read -r e; do mv "$e" "$s/" || { log "could not set $e aside"; exit 1; }; done < <(own_entries "$d")
+  aside+=("$path $pkg")
+  log "$path holds files no package owns (left by an earlier install on the data partition; pacman would refuse them as conflicting files): set aside, deleted once $pkg is installed"
+done < <(left_out_dirs)
 for app in $(printf '%s\n' "$rows" | awk '{ print $3 }' | awk '!seen[$0]++'); do
   case $app in *[!a-z0-9-]* | '') log "skipping a malformed app name"; continue ;; esac
   inst=$APPS/$app/install.sh
@@ -50,6 +89,27 @@ for app in $(printf '%s\n' "$rows" | awk '{ print $3 }' | awk '!seen[$0]++'); do
   # is omarkable's own, so it is let through (the same variable omarkable's docs give for pacman).
   if ! env -u OMK_LEAVE_OUT OMARCHY_ALLOW_DIRECT_PACMAN=1 OMK_USER="${OMK_USER:-omk}" bash "$inst"; then failed="$failed $app"; fi
 done
+# After the installers: the copies set aside (now or by an earlier run) of a package that is installed
+# now are deleted; a package still not installed whose directory got nothing new gets its copy back.
+while read -r path pkg; do
+  [ -n "$path" ] || continue
+  d=$R$path
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  if pkg_installed "$pkg"; then
+    for s in "$d/$ASIDE".*; do
+      [ -d "$s" ] && [ ! -L "$s" ] || continue
+      rm -rf -- "$s" && log "$path: the earlier install's copy is deleted ($pkg is installed)"
+    done
+  elif [ -d "$d/$ASIDE.$$" ]; then
+    s=$d/$ASIDE.$$
+    if [ -z "$(own_entries "$d")" ]; then
+      while IFS= read -r e; do mv "$e" "$d/" || log "could not put $e back"; done < <(own_entries "$s")
+      rmdir "$s" && log "$path: $pkg is not installed; the earlier install's copy is put back as it was"
+    else
+      log "$path: $pkg is not installed and the directory holds new files; the earlier install's copy stays in $path/$ASIDE.$$ until $pkg is installed"
+    fi
+  fi
+done < <(left_out_dirs)
 if [ -n "$failed" ]; then log "not finished:$failed (run omarkable-left-out again when online)"; exit 1; fi
 mv -f "$LIST" "${LIST%.txt}.done"
 echo "installed everything the base image left out"

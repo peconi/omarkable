@@ -50,7 +50,9 @@ Both modes give you the same desktop, apps, look and PIN lock. The full comparis
 ## Requirements
 
 - A reMarkable Paper Pro (the 11.8 inch color model with the Type Folio keyboard). The Paper Pro Move, Paper Pure, reMarkable 1 and reMarkable 2 are not supported.
-- reMarkable OS 3.29.1.0 (tested). On a newer release the installer checks what omarkable needs from it and goes on when everything is there, or names what is missing ([docs/compat.md](docs/compat.md)).
+- Any reMarkable OS release that has what full mode needs (the installer checks). Tested on 3.29.1.0 (production) and 3.30.0.121 (beta). On a release outside its own tested list, 3.30.0.121 included for now, the installer warns once and asks `Continue? [Y/n]`. If something omarkable needs is missing, the installer stops and names it ([docs/compat.md](docs/compat.md)).
+- On reMarkable OS 3.30: 3.30 runs reMarkable's own 6.18 kernel, so omarkable's fixes for charging while asleep and Bluetooth sleep wait until reMarkable publishes its kernel source. The features below that need omarkable's kernel are not on 3.30 either.
+- If you use a reMarkable passcode, unlock your reMarkable on its own lock screen before running the installer so your computer can reach it over USB. On reMarkable OS 3.30, if you've ever set a passcode, full mode can't open your files yet and starts with a temporary home folder. While the passcode is set, full mode uses none of your 7 tries. If you turned it off again, the first start counts as one failed try. Full mode doesn't try again. Your files stay untouched and still open in reMarkable OS. A fix is being tested.
 - Developer Mode on the tablet: Settings > General > Paper tablet > Software > Advanced > Developer mode. Turning it on erases the tablet once, so sync your notebooks to the reMarkable cloud first.
 - A Mac or a Linux computer with `git`, `ssh`, `curl` and `tar`. macOS has them (it offers to install `git` with Apple's command line tools the first time you run it).
 - A USB-C cable that carries data. A charge-only cable will not work, and neither will Apple's USB-C to Lightning cable.
@@ -128,7 +130,7 @@ Works, tested on a Paper Pro with reMarkable OS 3.29.1.0:
 - The e-ink bridge: fast black and white updates while you type, a gray cleanup when the screen is idle, a full refresh on demand, three refresh levels, color where you tick it (status bar, wallpaper, color apps; a key typed over a color wallpaper stays fast), and a pen mode that draws ink as solid lines while you write.
 - Pen and finger gestures (menus, app grid, workspaces, a Window menu, right-click), the on-screen keyboard for text fields, palm rejection and auto-rotation, tested on the panel in full mode with synthetic touches and pen strokes.
 - Charging in full mode on kernel v6.12.49-omk8: asleep on a 15 W charger about 1.4 A goes into the battery instead of 9 mA (64 % to 77 % in a 15-minute sleep), and Battery care (Settings > Display & power > Charging: Full by default, with an Overnight hold at 80 %, or Limit to 80 % or 90 %) holds the battery flat while the charger runs the tablet. The Marker charges in its holder the way the reMarkable OS charges it, up to 80 % (95 % on a charger) and at most 30 minutes at a time: [Display and power](docs/guide/display-and-power.md).
-- The screen and the on-screen keyboard, on by default for new installs: a menu, a window or a page is drawn once in its final gray or color, the full refresh that clears ghosting comes right after a change you made, never while you read, and Xournal++ draws ink under the pen at once; the keyboard has black keys, Super and shortcut keys, accents on a held letter, and lies over the page in KOReader, Xournal++ and the viewer. An updated tablet keeps its own settings and installs the keyboard's program by itself; [six switches](docs/guide/display-and-power.md#developer-switches) turn the new keyboard on.
+- The screen and the on-screen keyboard, on by default for new installs: a menu, a window or a page is drawn once in its final gray or color, the full refresh that clears ghosting comes right after a change you made, never while you read, and Xournal++ draws ink under the pen at once; the keyboard has black keys, Super and shortcut keys, accents on a held letter, and lies over the page in KOReader, Xournal++ and the viewer. An updated tablet gets them too and installs the keyboard's program by itself; each one can be turned off, or back on, from the command line ([Display and power](docs/guide/display-and-power.md#change-it-from-the-command-line)).
 - Power profiles, and sleep in full mode: auto-sleep (5, 15, 30, 45 or 60 minutes, or Never; 30 by default), the power button and the folio cover (so far only a timed sleep and wake was tested).
 - The tablet as a USB drive (full mode on omarkable's kernel, Settings > USB): a Mac mounted it and wrote to it, and the tablet went back to its network link by itself after 120 seconds.
 - reMarkable sync: pairing with a real reMarkable account, a copy of the library as PDFs, uploads, and new pages and strokes written into a notebook.
@@ -141,6 +143,8 @@ Works, tested on a Paper Pro with reMarkable OS 3.29.1.0:
 - Updates in full mode: an update sent from a computer over Wi-Fi (`./install-omarchy.sh --update`) installed by the tablet's own updater, and a rollback and back (`omarkable update --rollback`). The tablet's own check (`omarkable update`, Omarchy menu > Update > omarkable) pulls from this repository, public from v1.0 on.
 - Light mode: install, rerun and uninstall from a Mac or a Linux computer. A light-mode session with this release's desktop ran on the panel on 2026-12-25; what light mode does differently (palm rejection set up for the session, Settings rows it leaves out, the reMarkable OS's power settings given back) is covered by tests on a computer.
 - The default apps, each opened on the panel alone and tiled two and three across: [Apps](docs/guide/apps.md), [App audit](docs/app-audit.md).
+
+On a Paper Pro running reMarkable OS 3.30.0.121 (beta) that had never had a reMarkable passcode, a full install from the base image took about 14.5 minutes. Full mode ran on reMarkable's 6.18.37 kernel, the desktop filled the screen, the tablet's files opened and the PIN lock worked. After the update to 3.30, full mode's slot still has the 3.29 bootloader and OP-TEE. On a test tablet, reMarkable's key store refused the correct passcode under those versions and counted it as a failed try. Full mode now makes no unlock attempt while a passcode is set. If you turned it off again, full mode makes one attempt without a passcode on its first start. That counts as one failed try and isn't repeated. In both cases, full mode starts with a temporary home folder. Your files stay untouched and still open in reMarkable OS. A fix is being tested.
 
 In progress:
 
@@ -216,6 +220,8 @@ reMarkable and Paper Pro are trademarks of reMarkable AS. Omarchy is a trademark
 ## Credits
 
 Developed and ported to the reMarkable Paper Pro by [Petar Smilajkov (Peconi)](https://github.com/peconi).
+
+You can find everyone who has contributed to omarkable in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 Made possible by [Cloud Propeller](https://cloudpropeller.com/?ref=omarkable), where I work, and [1PodcastApp](https://1podcastapp.com/go/omarkable), my podcast app.
 

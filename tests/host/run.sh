@@ -936,6 +936,73 @@ FULL
   finish_case
 }
 
+# Older production releases (owner 2027-01-01: nothing may break them). Each one's IMG_VERSION,
+# reMarkable kernel and display engine as reMarkable's update files hold them (tools/compat/fetch-stock.sh,
+# docs/compat.md "Older releases"): 3.29.0.153 and 3.28.0.172 have the ABI 3 swapBuffers, 3.27.3.0 the
+# ABI 4 one with EPContentType. Light mode goes on after the untested-release question with the display
+# check passed; full mode takes reMarkable's own kernel (omarkable's is built beside 3.29.1.0's) and says
+# so; omarkable's kernel by name is refused with the reason. OMK_TEST_STOCK_DIR=DIR (DIR/VERSION/root as
+# fetch-stock.sh extracts it) puts the release's real os-release and engine on the fake tablet instead.
+older_release() {   # version kernel abi(3|4)
+  local v=$1 k=$2 s r=${OMK_TEST_STOCK_DIR:-}/$1/root
+  mkdir -p "$C/dev/usr/lib/plugins/scenegraph" "$C/dev/proc/sys/kernel"
+  echo "$k" >"$C/dev/proc/sys/kernel/osrelease"
+  if [ -n "${OMK_TEST_STOCK_DIR:-}" ] && [ -f "$r/etc/os-release" ] && [ -f "$r/usr/lib/plugins/scenegraph/libqsgepaper.so" ]; then
+    cp "$r/etc/os-release" "$C/dev/etc/os-release"
+    cp "$r/usr/lib/plugins/scenegraph/libqsgepaper.so" "$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
+    return 0
+  fi
+  sed "s/3.29.1.0/$v/" "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  if [ "$3" = 4 ]; then s=_ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE
+  else s=_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE; fi
+  printf '\177ELF\000%s\000%s\000' "_ZN13EPFramebuffer8instanceEv" "$s" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
+}
+
+t_older_releases() {
+  local row v k a
+  for row in 3.29.0.153:6.12.49+git-imx8mm-ferrari-gc333ea43397c:3 3.28.0.172:6.12.49+git-imx8mm-ferrari-g2418a6dae57b:3 \
+    3.27.3.0:6.12.49+git-imx8mm-ferrari-g68b95e858a0a:4; do
+    v=${row%%:*} a=${row##*:}; k=${row#*:}; k=${k%:*}
+    new_case "older-release-light-$v"
+    preseed_key
+    older_release "$v" "$k" "$a"
+    inst "" --light --yes --wait 0
+    expect_rc 0
+    has "Your tablet runs reMarkable OS $v. omarkable was tested only on 3.29.1.0."
+    has "Your display passed the check, so omarkable will most likely work."
+    has "Continue? [Y/n] yes (--yes)"
+    file_has "$LOG/device-scripts.log" "install-light OMK_YES=1"
+    finish_case
+
+    new_case "older-release-full-$v"
+    preseed_key
+    with_full
+    with_kernel_pin
+    light_installed
+    older_release "$v" "$k" "$a"
+    EXTRA_ENV="OMK_KERNEL_DIR=$C/kart" inst "off
+FULL
+" --full --yes --wait 0
+    expect_rc 0
+    has "this tablet runs kernel $k, so full mode gets reMarkable's own kernel"
+    grep -q '^install-full prepare execute=1 .*kernel=stock' "$LOG/device-scripts.log" || bad "prepare did not get --kernel stock on $v"
+    file_lacks "$LOG/device-scripts.log" "kernel=omarkable"
+    finish_case
+  done
+  new_case older-release-kernel-by-name
+  preseed_key
+  with_full
+  with_kernel_pin
+  light_installed
+  older_release 3.27.3.0 6.12.49+git-imx8mm-ferrari-g68b95e858a0a 4
+  EXTRA_ENV="OMK_KERNEL_DIR=$C/kart" inst "" --full --yes --kernel omarkable --wait 0
+  expect_rc 14
+  has "is built from reMarkable's source for OS 3.29.1.0"
+  has "this tablet runs kernel 6.12.49+git-imx8mm-ferrari-g68b95e858a0a (reMarkable OS 3.27.3.0)"
+  file_lacks "$LOG/device-scripts.log" "execute=1"
+  finish_case
+}
+
 # Full mode, second part (split so each part runs well under the gate time on a loaded Mac).
 t_full_b() {
   # Full mode runs, and this computer's key has another name than the default: the default key file
@@ -1871,7 +1938,7 @@ UPSTREAM=$WORK/upstream
 mkdir -p "$UPSTREAM"
 awk 'BEGIN { srand(7); for (i = 0; i < 30000; i++) printf "%08x\n", int(rand() * 4294967295) }' >"$UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz"
 
-CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_uninstall t_cli t_keys t_ssh_alias"
+CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_older_releases t_uninstall t_cli t_keys t_ssh_alias"
 for FLAVOR in bsd gnu; do
   for pair in $BASHES; do
     BASHV=bash${pair%%=*}

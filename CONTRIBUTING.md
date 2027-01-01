@@ -2,6 +2,8 @@
 
 Welcome! We would love your pull requests and bug reports.
 
+When your pull request is merged, we add your name and your GitHub and X links to [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 omarkable brings an Omarchy-style Linux desktop to the reMarkable Paper Pro. It runs Arch Linux ARM and Omarchy Shell on sway, with terminal and pen apps tuned for the color e-ink screen and the Type Folio keyboard.
 
 You can help with or without a tablet.

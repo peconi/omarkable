@@ -656,6 +656,82 @@ else bad "omarkable-left-out (rc=$rc1/$rc2/$rc3/$rc4)" "$W/lo2"; fi
 if [ "$(grep -c '^defaults direct=1$' "$L/ran-direct")" = 2 ] && ! grep -q 'direct=unset' "$L/ran-direct"; then
   ok "omarkable-left-out: the apps' installers run with OMARCHY_ALLOW_DIRECT_PACMAN=1 (Omarchy's hook refused their pacman -Su)"
 else bad "omarkable-left-out: installers without OMARCHY_ALLOW_DIRECT_PACMAN=1" "$L/ran-direct"; fi
+# A reinstall that kept full mode's data (the reMarkable's own update, or an uninstall without REMOVE
+# DATA, then an install) finds the earlier install's /opt/1Password and /usr/lib/claude-code on the
+# data partition, bound in the new slot whose pacman never installed them: pacman refused them
+# ("1password: /opt/1Password/1password exists in filesystem", 3.30 reinstall 2027-01-01). The fake
+# installer below refuses the same way while a file of a package it installs is there and unowned.
+L2=$W/leftout-stale
+mkdir -p "$L2/var/lib/omarkable" "$L2/usr/local/share/omarkable/apps/defaults" "$L2/usr/lib/omarkable/full" \
+  "$L2/opt/1Password/locales" "$L2/usr/lib/claude-code" "$L2/usr/lib/openai-codex" "$L2/opt/brave-bin" "$L2/usr/bin" \
+  "$L2/var/lib/pacman/local/brave-bin-1.85-1" "$L2/var/lib/pacman/local/1password-cli-2.44.0-1"
+cp "$REPO/full/lib/data-apps.txt" "$L2/usr/lib/omarkable/full/data-apps.txt"
+printf 'package claude-code defaults LicenseRef-claude-code\npackage 1password defaults LicenseRef-1Password-Proprietary\npackage 1password-cli defaults custom\n' > "$L2/var/lib/omarkable/image-left-out.txt"
+stale_seed() {
+  printf 'old\n' > "$L2/opt/1Password/1password"; printf 'old\n' > "$L2/opt/1Password/only-in-the-old-version"
+  printf 'old\n' > "$L2/opt/1Password/locales/en.pak"; printf 'old\n' > "$L2/opt/1Password/.hidden-old"
+  printf 'old\n' > "$L2/usr/lib/claude-code/claude"
+}
+stale_seed
+printf 'codex\n' > "$L2/usr/lib/openai-codex/codex"; printf 'brave\n' > "$L2/opt/brave-bin/brave"; printf 'op\n' > "$L2/usr/bin/op"
+cat > "$L2/usr/local/share/omarkable/apps/defaults/install.sh" <<EOF
+#!/bin/bash
+R=$L2
+for pair in 1password:/opt/1Password/1password claude-code:/usr/lib/claude-code/claude; do
+  p=\${pair%%:*} f=\${pair#*:}
+  ls -d "\$R/var/lib/pacman/local/\$p"-[0-9]* >/dev/null 2>&1 && continue
+  [ -e "\$R\$f" ] && { echo "error: failed to commit transaction (conflicting files)"; echo "\$p: \$f exists in filesystem"; exit 1; }
+done
+[ "\${FAIL_STALE:-0}" = 1 ] && { echo "error: failed retrieving file (network)"; exit 1; }
+for pair in 1password-8.12.50-1:/opt/1Password/1password claude-code-2.1.358-1:/usr/lib/claude-code/claude; do
+  mkdir -p "\$R/var/lib/pacman/local/\${pair%%:*}"; printf 'new\n' > "\$R\${pair#*:}"
+done
+exit 0
+EOF
+sum_tree() { (cd "$1" && find . -print | LC_ALL=C sort | while IFS= read -r f; do if [ -f "$f" ]; then printf '%s %s\n' "$f" "$(cat "$f")"; else printf '%s\n' "$f"; fi; done); }
+before=$(sum_tree "$L2/opt/1Password"; sum_tree "$L2/usr/lib/claude-code")
+OMK_ROOT=$L2 FAIL_STALE=1 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo5" 2>&1; rc5=$?
+after=$(sum_tree "$L2/opt/1Password"; sum_tree "$L2/usr/lib/claude-code")
+OMK_ROOT=$L2 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo6" 2>&1; rc6=$?
+if [ $rc5 = 1 ] && [ "$before" = "$after" ] && grep -q 'failed retrieving file' "$W/lo5" && grep -q 'put back' "$W/lo5" \
+  && [ $rc6 = 0 ] && [ "$(cat "$L2/opt/1Password/1password")" = new ] && [ "$(cat "$L2/usr/lib/claude-code/claude")" = new ] \
+  && [ "$(ls -A "$L2/opt/1Password")" = 1password ] && [ "$(ls -A "$L2/usr/lib/claude-code")" = claude ] \
+  && grep -q '/opt/1Password holds files no package owns' "$W/lo6" && grep -q '/usr/lib/claude-code holds files no package owns' "$W/lo6" \
+  && [ "$(cat "$L2/usr/lib/openai-codex/codex")" = codex ] && [ "$(cat "$L2/opt/brave-bin/brave")" = brave ] && [ "$(cat "$L2/usr/bin/op")" = op ] \
+  && [ -f "$L2/var/lib/omarkable/image-left-out.done" ]; then
+  ok "omarkable-left-out: an earlier install's copy in a data-apps directory of a package it installs (no package owns it) is moved aside, deleted after success and put back unchanged after a failure; other apps untouched"
+else bad "omarkable-left-out: stale data-apps copies (rc=$rc5/$rc6)" "$W/lo6"; fi
+# Only directories of the packages left out, only when that package is not installed, never outside
+# the data-apps list: a light-mode root (no data-apps.txt) and an installed package are left alone.
+L3=$W/leftout-light; mkdir -p "$L3/var/lib/omarkable" "$L3/usr/local/share/omarkable/apps/defaults" "$L3/opt/1Password"
+printf 'package 1password defaults LicenseRef-1Password-Proprietary\n' > "$L3/var/lib/omarkable/image-left-out.txt"
+printf 'x\n' > "$L3/opt/1Password/1password"; printf '#!/bin/bash\nexit 0\n' > "$L3/usr/local/share/omarkable/apps/defaults/install.sh"
+OMK_ROOT=$L3 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo7" 2>&1; rc7=$?
+L4=$W/leftout-owned; mkdir -p "$L4/var/lib/omarkable" "$L4/usr/local/share/omarkable/apps/defaults" "$L4/opt/1Password" \
+  "$L4/usr/lib/omarkable/full" "$L4/var/lib/pacman/local/1password-8.12.50-1"
+cp "$REPO/full/lib/data-apps.txt" "$L4/usr/lib/omarkable/full/data-apps.txt"
+printf 'package 1password defaults LicenseRef-1Password-Proprietary\n' > "$L4/var/lib/omarkable/image-left-out.txt"
+printf 'x\n' > "$L4/opt/1Password/1password"; printf '#!/bin/bash\nexit 0\n' > "$L4/usr/local/share/omarkable/apps/defaults/install.sh"
+OMK_ROOT=$L4 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo8" 2>&1; rc8=$?
+if [ $rc7 = 0 ] && [ "$(cat "$L3/opt/1Password/1password")" = x ] && ! grep -q 'no package owns' "$W/lo7" \
+  && [ $rc8 = 0 ] && [ "$(ls -A "$L4/opt/1Password")" = 1password ] && ! grep -q 'no package owns' "$W/lo8"; then
+  ok "omarkable-left-out: without full mode's data-apps.txt (light mode), or when the package is installed, nothing is moved"
+else bad "omarkable-left-out: moved files without data-apps.txt (rc=$rc7)" "$W/lo7"; fi
+# An install that wrote into the directory and then failed (pacman stopped midway): the earlier copy
+# stays aside (never mixed with the new files), and the next run that installs the package deletes it.
+L5=$W/leftout-partial; mkdir -p "$L5/var/lib/omarkable" "$L5/usr/local/share/omarkable/apps/defaults" "$L5/opt/1Password" "$L5/usr/lib/omarkable/full"
+cp "$REPO/full/lib/data-apps.txt" "$L5/usr/lib/omarkable/full/data-apps.txt"
+printf 'package 1password defaults LicenseRef-1Password-Proprietary\n' > "$L5/var/lib/omarkable/image-left-out.txt"
+printf 'old\n' > "$L5/opt/1Password/1password"
+printf '#!/bin/bash\nprintf "partial\\n" > %s/opt/1Password/partial\n[ "${FAIL_PART:-0}" = 1 ] && exit 1\nmkdir -p %s/var/lib/pacman/local/1password-8.12.50-1; printf "new\\n" > %s/opt/1Password/1password\n' "$L5" "$L5" "$L5" > "$L5/usr/local/share/omarkable/apps/defaults/install.sh"
+OMK_ROOT=$L5 FAIL_PART=1 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo9" 2>&1; rc9=$?
+kept9=$(cat "$L5"/opt/1Password/.omarkable-earlier-install.*/1password 2>/dev/null)
+OMK_ROOT=$L5 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo10" 2>&1; rc10=$?
+if [ $rc9 = 1 ] && [ "$kept9" = old ] && grep -q "copy stays in /opt/1Password/.omarkable-earlier-install" "$W/lo9" \
+  && [ $rc10 = 0 ] && [ "$(ls -A "$L5/opt/1Password" | LC_ALL=C sort | tr '\n' ' ')" = "1password partial " ] \
+  && [ "$(cat "$L5/opt/1Password/1password")" = new ] && grep -q "copy is deleted (1password is installed)" "$W/lo10"; then
+  ok "omarkable-left-out: an install that wrote into the directory and failed keeps the earlier copy aside; the run that installs the package deletes it"
+else bad "omarkable-left-out: partial install (rc=$rc9/$rc10)" "$W/lo10"; fi
 # build.sh: the native builder, the leave-out default and its list, the manifest and owner steps
 pr=$REPO/packages/proprietary.txt
 okpr=1
@@ -835,7 +911,9 @@ if [ $rc = 1 ] && grep -q 'keep-check: kept package sway is not in the image (no
   ok "release.sh: an image without a package full mode's keep list requires is refused before any upload (a tablet would refuse it: 'kept package ... is missing')"
 else bad "release.sh keep-check in bake (rc=$rc)" "$W/r2b"; fi
 : >"$FAKE_RSYNC_LOG"; rm -rf "$GA/v1.0.900"
-relrun all --execute --sha "$PSHA" --tag v1.0.900 --version "$PV" --tested-os 3.29.1.0 --repo-url "$PR" >"$W/r3" 2>&1; rc=$?
+rc=$(OMK_IMAGE_MIN_OS=3.26.0 relrun all --sha "$PSHA" --tag v1.0.900 --version "$PV" --repo-url "$PR" >/dev/null 2>&1; echo $?)
+if [ "$rc" = 2 ]; then ok "release.sh: a malformed OMK_IMAGE_MIN_OS is refused (exit 2)"; else bad "release.sh: OMK_IMAGE_MIN_OS=3.26.0 (rc=$rc)"; fi
+OMK_IMAGE_MIN_OS=3.26.0.68 relrun all --execute --sha "$PSHA" --tag v1.0.900 --version "$PV" --tested-os 3.29.1.0 --repo-url "$PR" >"$W/r3" 2>&1; rc=$?
 PF=omarkable-base-$PV-aarch64.tar.gz
 if [ $rc = 0 ] && grep -q "done: $PV is on every mirror and on v1.0.900, verified" "$W/r3" && cmp -s "$A/$PF" "$RB/cache/omarkable/release-images/$PV/$PF" && cmp -s "$B/$PF" "$A/$PF" \
    && grep -q "^image version=$PV channel=stable .* tested_remarkable_os=3.29.1.0 sources=file://$A/sources/$PV/" "$A/index.txt" && cmp -s "$A/index.txt" "$B/index.txt" \
@@ -843,6 +921,9 @@ if [ $rc = 0 ] && grep -q "done: $PV is on every mirror and on v1.0.900, verifie
    && cmp -s "$GA/v1.0.900/index.txt" "$A/index.txt" && cmp -s "$GA/v1.0.900/index.txt.sig" "$A/index.txt.sig" && cmp -s "$GA/v1.0.900/$PF" "$A/$PF" && [ -s "$GA/v1.0.900/$PF.sha256" ]; then
   ok "release.sh all --execute: baked from the public clone, the image and its sources on both mirrors, the signed index switched, the same four files on the GitHub release, verified"
 else bad "release.sh all --execute (rc=$rc)" "$W/r3"; fi
+if grep -q "^image version=$PV .* min_remarkable_os=3.26.0.68 tested_remarkable_os=3.29.1.0 " "$A/index.txt" && grep -q "publish: min_remarkable_os=3.26.0.68" "$W/r3"; then
+  ok "release.sh all: OMK_IMAGE_MIN_OS offers the image to older capable releases (min_remarkable_os), the tested list unchanged"
+else bad "release.sh all: min_remarkable_os from OMK_IMAGE_MIN_OS" "$A/index.txt"; fi
 if grep -q 'keep-check: every kept package is in the image or left out on purpose (1 left out: claude-code), every kept path is there' "$W/r3" && grep -q 'keep-check: optional (?) packages not in this image: quickshell' "$W/r3"; then
   ok "release.sh keep-check: kept packages installed or left out on purpose (claude-code), paths there, a missing ? package reported"
 else bad "release.sh keep-check report" "$W/r3"; fi

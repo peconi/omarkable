@@ -2,7 +2,7 @@
 # tools/image/release.sh: the base image of a release, in one command (docs/publishing.md section "The
 # base image of every release", docs/images.md). tools/publish-public.sh runs `all` after every release.
 #
-#   tools/image/release.sh all --sha SHA --tag TAG [--version V] [--tested-os V,...] [--repo-url URL] [--execute]
+#   tools/image/release.sh all --sha SHA --tag TAG [--version V] [--tested-os V,...] [--min-os V] [--repo-url URL] [--execute]
 #        bake, publish, github and verify, in that order; the first failure stops the run (the mirrors'
 #        index changes only after the image is on every mirror). Without --execute: the plan only.
 #   tools/image/release.sh bake --sha SHA [--version V] [--repo-url URL] [--out DIR]
@@ -11,10 +11,12 @@
 #        `sudo tools/image/build.sh all` with the leak scanner's private patterns (`audit_patterns`,
 #        `audit_allow`: copied for the build, removed after), then tools/image/sources.sh fetch; the image,
 #        its records and the sources folder come back into DIR (default ~/.cache/omarkable/release-images/V)
-#   tools/image/release.sh publish --version V [--out DIR] [--tested-os V,...]
+#   tools/image/release.sh publish --version V [--out DIR] [--tested-os V,...] [--min-os V]
 #        SOURCES.txt, the image's .sha256 and the sources folder to every target (rsync, verified), then
 #        tools/image/publish.sh --execute: the image on every mirror, verified, then the signed index.
 #        Default --tested-os: the tested list of the newest stable image the mirrors' index names.
+#        --min-os (default $OMK_IMAGE_MIN_OS, else the first tested release): the oldest reMarkable OS the
+#        index offers the image to (min_remarkable_os); older capable releases then install from it too.
 #   tools/image/release.sh github --version V --tag TAG
 #        the mirrors' signed index.txt and index.txt.sig (checked) with the image and its .sha256 as
 #        assets of GitHub release TAG (gh release upload --clobber): the installer's last resort
@@ -66,16 +68,16 @@ cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in all | bake | publish | github | verify | add-tested-os | check | keep-check | carry) ;;
   -h | --help | '') sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
   *) die "unknown command $cmd (--help)" 2 ;; esac
-SHA='' TAG='' VERSION='' TESTED='' URL='' OUT='' OS='' SIGNERS=${OMK_IMAGE_SIGNERS:-} IMGV='' EXECUTE=0 ADDOS=''
+MIN=${OMK_IMAGE_MIN_OS:-} SHA='' TAG='' VERSION='' TESTED='' URL='' OUT='' OS='' SIGNERS=${OMK_IMAGE_SIGNERS:-} IMGV='' EXECUTE=0 ADDOS=''
 if [ "$cmd" = add-tested-os ]; then ADDOS=${1:-}; [ $# -gt 0 ] && shift; fi
 CHECK=all; if [ "$cmd" = check ] && [ "${1:-}" = --carry ]; then CHECK=carry; shift; fi
 KC_ARCHIVE='' KC_KEEP=''
 if [ "$cmd" = keep-check ]; then KC_ARCHIVE=${1:-}; KC_KEEP=${2:-}; [ $# -gt 2 ] && die "keep-check ARCHIVE [KEEP]" 2; set --; fi
 while [ $# -gt 0 ]; do
   case $1 in
-    --sha | --tag | --version | --tested-os | --repo-url | --out | --os | --signers | --image)
+    --sha | --tag | --version | --tested-os | --min-os | --repo-url | --out | --os | --signers | --image)
       [ $# -ge 2 ] || die "$1 needs a value" 2
-      case $1 in --sha) SHA=$2 ;; --tag) TAG=$2 ;; --version) VERSION=$2 ;; --tested-os) TESTED=$2 ;; --repo-url) URL=$2 ;;
+      case $1 in --sha) SHA=$2 ;; --tag) TAG=$2 ;; --version) VERSION=$2 ;; --tested-os) TESTED=$2 ;; --min-os) MIN=$2 ;; --repo-url) URL=$2 ;;
         --out) OUT=$2 ;; --os) OS=$2 ;; --signers) SIGNERS=$2 ;; --image) IMGV=$2 ;; esac
       shift ;;
     --execute) EXECUTE=1 ;;
@@ -88,6 +90,8 @@ case $SHA in *[!0-9a-f]*) die "--sha takes a commit id" 2 ;; esac
 case $TAG in *[!A-Za-z0-9._-]* | .*) die "--tag: a release tag such as v1.0.1290" 2 ;; esac
 case $VERSION in '' | v[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) die "--version: vTRAIN.N-SHA7" 2 ;; esac
 case $TESTED in *[!0-9.,]*) die "--tested-os takes reMarkable OS versions such as 3.29.1.0, comma separated" 2 ;; esac
+case $MIN in '' | [0-9]*.[0-9]*.[0-9]*.[0-9]*) case $MIN in *[!0-9.]*) die "--min-os (OMK_IMAGE_MIN_OS) takes a reMarkable OS version such as 3.26.0.68" 2 ;; esac ;;
+  *) die "--min-os (OMK_IMAGE_MIN_OS) takes a reMarkable OS version such as 3.26.0.68" 2 ;; esac
 
 CONF=${OMK_PUBLISH_CONF:-$HOME/.config/omarkable/publish.conf}
 cval() { sed -n "s/^$1[[:space:]]\{1,\}//p" "$CONF" 2>/dev/null | head -n 1 | sed "s#^~#$HOME#"; }
@@ -294,6 +298,7 @@ do_publish() {
     say "publish: ${tdests[$i]}: $n.sha256 and sources/$VERSION uploaded and verified"
   done
   local ex=(); [ "$EXECUTE" = 1 ] && ex=(--execute)
+  [ -z "$MIN" ] || { ex+=(--min-os "$MIN"); say "publish: min_remarkable_os=$MIN (older capable releases get this image too)"; }
   OMK_PUBLISH_CONF=$CONF bash "$REPO/tools/image/publish.sh" ${ex[@]+"${ex[@]}"} --tested-os "$tl" --sources "${turls[0]}/sources/$VERSION/" "$d" "$VERSION" \
     || die "publish: tools/image/publish.sh failed (it changes no index before the image is on every mirror)"
 }

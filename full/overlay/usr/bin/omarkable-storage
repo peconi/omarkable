@@ -66,6 +66,7 @@ TRIES=$VAR/passcode-tries
 PASSCODE_MAX=3
 ULOCK=$RUN/storage-unlock.lock   # one unlock (or retry) at a time: the pad's and a terminal's
 ask=      # "passcode" while the reMarkable asks for its passcode (the state says so for the panel's pad)
+unchecked=   # 1 while full mode cannot check the reMarkable passcode (another OP-TEE than the slot's)
 SKEL=$VAR/skel                # small config files for a temporary home
 LOGDIR=$R/var/log/omarkable
 LOG=$LOGDIR/storage.log
@@ -109,6 +110,8 @@ write_state() {   # state reason
     if [ "$ask" = passcode ]; then
       echo "OMK_STORAGE_ASK=passcode"
       echo "OMK_STORAGE_PASSCODE_LEFT=$(passcode_left)"
+      # the pad stays away while the key store cannot check a passcode here (unlock_ns's exit 8)
+      echo "OMK_STORAGE_PASSCODE_CHECK=$([ "$unchecked" = 1 ] && echo unavailable || echo ok)"
     fi
   } > "$STATE_FILE.new" && mv -f "$STATE_FILE.new" "$STATE_FILE"
   log "state: $1${2:+ ($2)}"
@@ -199,7 +202,7 @@ while time.monotonic() < deadline:
                 sock_rel = line.split("=", 1)[1].strip()
         if not sock_rel:
             continue
-        if ask_id and ask_id != "homekey":
+        if ask_id != "homekey":   # only the ask that names homekey (an ask without Id= too is skipped)
             seen.add(name)
             continue
         norm = os.path.normpath("/" + sock_rel.lstrip("/"))
@@ -222,6 +225,34 @@ while time.monotonic() < deadline:
 ' "$1"
 }
 
+# The key store checks a passcode only inside the OP-TEE build that stored it. The PKCS#11 TA is built
+# into OP-TEE (an early TA in tee.bin, no /lib/optee_armtz), and OP-TEE comes with imx-boot from the boot
+# partition the tablet starts through: full mode starts through its own slot's boot partition, which a
+# reMarkable update leaves at the older release (tablet 2027-01-01: full mode on root_a ran 3.29's
+# imx-boot, OP-TEE 4.8 0f992e9626996f8e, while the reMarkable OS 3.30 runs 0c61cd7129875b4e, whose TA
+# stores the passcode differently; the right passcode was refused and counted as wrong). ok: the OP-TEE
+# running now is the reMarkable slot's own (its revision id is in the slot's tee.elf); mismatch: it is
+# not; unknown: either side is missing. Only ok ever hands a passcode to the key store.
+optee_revision() {   # the running OP-TEE's revision id (16 hex digits), or nothing
+  local id=
+  [ -r "$R/sys/class/tee/tee0/revision" ] && id=$(grep -oE '[0-9a-f]{16}' "$R/sys/class/tee/tee0/revision" 2>/dev/null | sed -n '1p')
+  [ -n "$id" ] || id=$(dmesg 2>/dev/null | sed -n 's/.*optee: revision [0-9.]* (\([0-9a-f]\{16\}\)).*/\1/p' | tail -n 1)
+  [ -n "$id" ] || id=$(journalctl -k -b -o cat 2>/dev/null | sed -n 's/.*optee: revision [0-9.]* (\([0-9a-f]\{16\}\)).*/\1/p' | tail -n 1)
+  [ -n "$id" ] && echo "$id"
+}
+passcode_check() {   # stock_root: ok | mismatch | unknown (logged)
+  local id f=$1/usr/lib/firmware/tee.elf c
+  id=$(optee_revision) || id=
+  if [ -z "$id" ] || [ ! -f "$f" ]; then c=unknown
+  elif grep -qaF "$id" "$f"; then c=ok
+  else c=mismatch; fi
+  case $c in
+    ok) log "unlock: passcode check: the running OP-TEE ($id) is the reMarkable slot's own" ;;
+    mismatch) log "unlock: passcode check: the running OP-TEE ($id) is not the one the reMarkable slot starts; the key store cannot check its passcode here" ;;
+    *) log "unlock: passcode check: unknown (running OP-TEE '${id:-?}', $f $( [ -f "$f" ] && echo present || echo missing)); no passcode is handed over" ;;
+  esac
+  echo "$c"
+}
 unlock_ns() {   # stock_dev
   local m=$STOCK_MNT
   trap 'cleanup_ns; exit 1' TERM INT HUP
@@ -234,11 +265,14 @@ unlock_ns() {   # stock_dev
     || { log "unlock: cannot prepare the reMarkable root"; return 1; }
   # p1 exactly as the reMarkable mounts it (its fstab): OP-TEE's key store lives in /data/tee.
   mount -t ext4 -o rw,sync,data=journal,journal_checksum /dev/mmcblk0p1 "$m/data" || { log "unlock: cannot mount /data (mmcblk0p1)"; return 1; }
-  chroot "$m" /usr/sbin/tee-supplicant >> "$LOG" 2>&1 &
+  chroot "$m" /usr/sbin/tee-supplicant < /dev/null >> "$LOG" 2>&1 &   # never the passcode pipe
   UNLOCK_SUPP=$!
   supplicant_ready "$m"
   kill -0 "$UNLOCK_SUPP" 2>/dev/null || { log "unlock: tee-supplicant did not stay up"; UNLOCK_SUPP=; return 1; }
   local size; size=$(cat "$R/sys/class/block/mmcblk0p5/size")
+  # A passcode only when the key store can check it here (above): otherwise exit 8 before homekey runs,
+  # so no try of the key store's 7 is spent.
+  if [ "${2:-0}" = 1 ] && [ "$(passcode_check "$m")" != ok ]; then return 8; fi
   # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
   # The reMarkable's passcode (docs/storage.md section 4a): once the reMarkable OS has set its key
   # store's user-token PIN to the user's passcode (3.30 does; raw ASCII digits, verified in xochitl,
@@ -269,7 +303,7 @@ unlock_ns() {   # stock_dev
     if [ "$pass" = 1 ]; then
       mkdir -p "$m/run/systemd/ask-password" || { echo "unlock: could not prepare ask-password directory"; exit 3; }
       exec 3<&0
-      "$self" _askpass-agent "$m" <&3 3<&- &
+      "$BASH" "$self" _askpass-agent "$m" <&3 3<&- &   # this bash: the tool is not executed through its #! line
       ap=$!
       exec 3<&-
     fi
@@ -287,6 +321,10 @@ unlock_ns() {   # stock_dev
     dmsetup create "$name" --table "0 $size crypt capi:xts(aes)-plain64 :32:trusted:homekey 0 /dev/mmcblk0p5 0 0"; rc=$?
     timeout -k 2 10 chroot "$m" /usr/sbin/homekey unload </dev/null || true
     exit $rc' _ "$0" "$m" "$MAPPER_NAME" "$size" "${2:-0}" >> "$LOG" 2>&1
+  local rc=$?
+  # homekey asked and none was given: say whether a passcode could be checked here at all (8: not)
+  if [ "$rc" = 5 ] && [ "$(passcode_check "$m")" != ok ]; then return 8; fi
+  return "$rc"
 }
 
 # Kill anything still running from the reMarkable root of an unlock (a stuck supplicant would keep
@@ -307,7 +345,7 @@ reap_unlock() {
 # (rw, nosuid, nodev, noatime: the reMarkable OS checks it with fsck and mounts it again at its
 # next start). Sets $reason on failure.
 open_data() {
-  reason='' ask='' wrong=''
+  reason='' ask='' wrong='' unchecked=''
   if ! is_mnt "$DATA_MNT"; then
     if [ ! -e "$MAPPER" ]; then
       [ -e "$FAILED" ] && { reason="an earlier unlock failed ($(sed -n '1p' "$FAILED")); not retried: omarkable-storage retry"; return 1; }
@@ -329,6 +367,7 @@ open_data() {
         # start, which never uses a passcode; only a failure of the key itself is not retried by itself.
         case $urc in
           5) ask=passcode; reason="the reMarkable asks for its passcode to open the data partition: sudo omarkable-storage unlock"; return 1 ;;
+          8) ask=passcode unchecked=1; reason="a reMarkable passcode was set. On this release, full mode can't open the data partition because the new key store needs its matching bootloader. Your files are safe and untouched and still open in reMarkable OS. A fix is being tested. Your home folder is temporary"; return 1 ;;
           6) ask=passcode wrong=1; reason="the reMarkable did not accept that passcode (its key store locks after 7 wrong ones in a row): sudo omarkable-storage unlock"; return 1 ;;
         esac
         mkdir -p "$VAR" && date '+%F %T unlock failed' > "$FAILED"
@@ -971,7 +1010,7 @@ case $cmd in
   apps-post) do_apps_post; exit 0 ;;
   status) do_status "$json"; exit 0 ;;
   _unlock-ns) unlock_ns "$1" "${2:-0}"; exit $? ;;
-  _askpass-agent) do_askpass_agent "$1"; exit $? ;;
+  _askpass-agent) [ -n "${1:-}" ] || { echo "usage: omarkable-storage _askpass-agent STOCK_ROOT" >&2; exit 2; }; do_askpass_agent "$1"; exit $? ;;
   unlock) do_unlock; exit $? ;;
   _switch-home) do_switch_home; exit 0 ;;
   retry)

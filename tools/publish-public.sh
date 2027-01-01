@@ -224,6 +224,32 @@ if [ -n "$PUB" ]; then
     exit 1
   fi
   okl "the public $BRANCH ($(g rev-parse --short=7 "$PUB"), $(g rev-list --count "$PUB") commits) shares no commit with $REF"
+  # The public commits since the last publish (pull requests merged there; GitHub's merge commits aside)
+  # must be in REF already: the release replaces the public tree with REF's, so it would undo any other.
+  # A commit is in REF when REF's history names it (cherry-pick -x) or holds the same change (git cherry).
+  lastpub=$(g config --get "publish.$REMOTE.lastPublic" 2>/dev/null || true)
+  if [ -n "$lastpub" ] && g cat-file -e "$lastpub^{commit}" 2>/dev/null; then
+    inc=$(g rev-list --no-merges "$lastpub..$PUB")
+    if [ -n "$inc" ]; then
+      { g log --format=%B "$SRC" | sed -n 's/.*cherry picked from commit \([0-9a-f]\{40\}\).*/\1/p'
+        g cherry "$SRC" "$PUB" "$lastpub" 2>/dev/null | sed -n 's/^- //p'; } | sort -u > "${TMPDIR:-/tmp}/publish-in.$$"
+      # a merge brought back whole (incoming's cherry-pick -x -m 1) holds every commit it merged
+      for c in $(g rev-list --merges "$lastpub..$PUB"); do
+        grep -q -x "$c" "${TMPDIR:-/tmp}/publish-in.$$" && g rev-list --no-merges "$c^1..$c" >> "${TMPDIR:-/tmp}/publish-in.$$"
+      done
+      miss=""
+      for c in $inc; do grep -q -x "$c" "${TMPDIR:-/tmp}/publish-in.$$" || miss="$miss $c"; done
+      rm -f "${TMPDIR:-/tmp}/publish-in.$$"
+      if [ -z "$miss" ]; then
+        okl "the public commits since the last publish are in $REF ($(printf '%s\n' $inc | wc -l | tr -d ' ') commit(s) of merged pull requests)"
+      else
+        bad "the public $BRANCH has commits since the last publish that $REF does not hold, and the release would undo them; bring them back first ($0 incoming):"
+        for c in $miss; do say "        $(g log -1 --format='%h %s (%an)' "$c")"; done
+      fi
+    fi
+  else
+    say "  note  no recorded publish for '$REMOTE' in this checkout: the public commits are not checked against $REF ($0 incoming)"
+  fi
 fi
 
 # the published tree: the development tree, plus NBASE when tools/version.sh reads one
@@ -421,9 +447,20 @@ big=$(git -C "$T/cand" ls-tree -r -l HEAD | awk -F'\t' '{ split($1, m, " "); if 
 "$SCANNER" $SCAN_OPTS "$T/cand" > "$T/scan.out" 2>&1
 rc=$?
 summary=$(grep '^SUMMARY' "$T/scan.out" | head -n 1 | cut -f3-)
+# An identity finding on a commit already on the public branch (a merged pull request's author, GitHub as
+# the committer of its merge) is public already, not this release's: named, not refused. The release's
+# own identity is never excused, and every other finding refuses.
+: > "$T/pubids"
+[ -z "$PUB" ] || g log --format='%an <%ae>%n%cn <%ce>' "$PUB" | sort -u > "$T/pubids"
+awk -F'\t' -v me="$an <$ae>" -v ex="$T/scan.public" 'FILENAME == ARGV[1] { p[$0] = 1; next }
+  /^FINDING/ { if ($3 == "identity" && $4 == "identity-not-allowed" && ($6 in p) && $6 != me) print > ex; else print }' \
+  "$T/pubids" "$T/scan.out" > "$T/scan.rest"
+[ "$rc" = 1 ] && [ -s "$T/scan.public" ] && [ ! -s "$T/scan.rest" ] && rc=public
 case $rc in
   0) okl "leak scan: 0 findings (${summary:-no summary})" ;;
-  1) bad "leak scan: findings (${summary:-}):"; grep -E '^(FINDING|BYID)' "$T/scan.out" | head -n 40 | sed 's/^/        /' ;;
+  public) okl "leak scan: none in what this release adds; $(wc -l < "$T/scan.public" | tr -d ' ') identity finding(s) only on commits already on the public $BRANCH (merged pull requests): $(cut -f5,6 "$T/scan.public" | tr '\t' ' ' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')" ;;
+  1) bad "leak scan: findings (${summary:-}):"; head -n 40 "$T/scan.rest" | sed 's/^/        /'
+     [ ! -s "$T/scan.public" ] || say "        (and $(wc -l < "$T/scan.public" | tr -d ' ') identity finding(s) only on commits already on the public $BRANCH)" ;;
   *) bad "leak scan did not complete (exit $rc): $(tail -n 3 "$T/scan.out" | tr '\n' ' ')" ;;
 esac
 

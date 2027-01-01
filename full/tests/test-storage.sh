@@ -87,6 +87,7 @@ case $(cat "$FAKE/unlock" 2>/dev/null || echo ok) in
   ok) mkdir -p "$OMK_STORAGE_ROOT/dev/mapper" && : > "$OMK_STORAGE_ROOT/dev/mapper/omarkable-rmhome" ;;
   hang) exec sleep 1000 ;;
   ask) exit 5 ;;   # the reMarkable's homekey asked for the passcode (unlock_ns's exit 5)
+  unchecked) exit 8 ;;   # it asked, and this OP-TEE is not the one the reMarkable slot starts (exit 8)
   pass:*)          # the passcode arrives on stdin (never an argument); the right one opens the partition
     want=$(sed -n 's/^pass://p' "$FAKE/unlock"); IFS= read -r got || [ -n "$got" ] || got=
     # the passcode never in the environment of what the unlock starts (only on this stdin)
@@ -395,6 +396,7 @@ case $1 in
       elif [ -f "$FAKE/keyring-userpin-u" ]; then
         got=$(cat "$FAKE/keyring-userpin-u"); echo "homekey got pin from keyring @u" >> "$FAKE/calls"
       else
+        [ -f "$FAKE/ask-no-id" ] && export FAKE_ASK_NO_ID=1
         got=$(python3 - "$root/run/systemd/ask-password" <<'PY'
 import os, socket, sys
 d = sys.argv[1]
@@ -407,7 +409,7 @@ try:
     if os.path.exists(sock_name): os.unlink(sock_name)
     s.bind(sock_name)
     with open(ask_name, "w") as f:
-        f.write("[Ask]\nPID=1234\nSocket=/run/systemd/ask-password//" + sock_name + "\nAcceptCached=1\nId=homekey\n")
+        f.write("[Ask]\nPID=1234\nSocket=/run/systemd/ask-password//" + sock_name + "\nAcceptCached=1\n" + ("" if os.environ.get("FAKE_ASK_NO_ID") else "Id=homekey\n"))
     data, _ = s.recvfrom(4096)
     if data.startswith(b"+"):
         sys.stdout.buffer.write(data[1:].split(b"\x00", 1)[0])
@@ -451,6 +453,11 @@ case $1 in
   unlink) echo "keyctl unlink $2 $3" >> "$FAKE/calls" ;;
 esac
 EOF
+cat > "$ub/dmesg" <<'EOF'
+#!/bin/sh
+cat "$FAKE/dmesg" 2>/dev/null
+EOF
+chmod +x "$ub/dmesg"
 cat > "$ub/sleep" <<'EOF'
 #!/bin/sh
 echo "$1" >> "$FAKE/sleeps"; exec /bin/sleep "$1"
@@ -460,6 +467,10 @@ unlock_tablet() {   # name
   tablet "$1"; : > "$FAKE/sleeps"
   mkdir -p "$T/run/omarkable/storage-stock/usr/sbin"
   for x in homekey tee-supplicant; do printf '#!/bin/sh\n' > "$T/run/omarkable/storage-stock/usr/sbin/$x"; chmod +x "$T/run/omarkable/storage-stock/usr/sbin/$x"; done
+  # the OP-TEE running now (the kernel's line) is the one in the reMarkable slot's firmware
+  echo "[    0.110301] optee: revision 4.8 (0c61cd7129875b4e)" > "$FAKE/dmesg"
+  mkdir -p "$T/run/omarkable/storage-stock/usr/lib/firmware"
+  printf 'ELF...4.8.0.imx\n0c61cd7129875b4e\n...' > "$T/run/omarkable/storage-stock/usr/lib/firmware/tee.elf"
 }
 slept() { awk '{ s += $1 } END { printf "%.2f", s }' "$FAKE/sleeps"; }
 unlock_tablet unlock-ready
@@ -478,8 +489,8 @@ check "passcode: a homekey that never asks (3.29.1.0) takes the old path: no key
   '[ $rc = 0 ] && called "homekey load" && ! called "keyctl padd" && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
 unlock_tablet unlock-asks; printf '%s' 246813 > "$FAKE/homekey-asks"
 PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
-check "passcode: homekey asks and none was given: exit 5, no login tried (no try of the 7 spent), nothing mapped" \
-  '[ $rc = 5 ] && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "asks for the reMarkable passcode" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+check "passcode: homekey asks and none was given: exit 5 at once (no agent waited for), no login tried (no try of the 7 spent), nothing mapped" \
+  '[ $rc = 5 ] && ! called "homekey login" && ! called "homekey waits for an agent" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "asks for the reMarkable passcode" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
 unlock_tablet unlock-pass; printf '%s' 246813 > "$FAKE/homekey-asks"
 printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
 check "passcode: the passcode from stdin reaches homekey via the ask-password agent (not keyring padd), cleans up, and opens the partition" \
@@ -490,11 +501,56 @@ unlock_tablet unlock-stale-u; printf '%s' 246813 > "$FAKE/homekey-asks"; printf 
 printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
 check "passcode: a stale userpin key in @u is revoked before homekey runs so it cannot hijack the login" \
   '[ $rc = 0 ] && called "keyctl revoke 4243" && called "homekey got pin from ask-password agent" && called "homekey login user-token accepted" && [ ! -e "$FAKE/keyring-userpin-u" ] && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+# review fixes: the agent answers only an ask that names homekey (Id=homekey); the internal command
+# without its argument is a usage error, not a crash
+unlock_tablet unlock-noid; printf '%s' 246813 > "$FAKE/homekey-asks"; : > "$FAKE/ask-no-id"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: an ask without Id=homekey gets no answer from the agent (no login, nothing mapped)" \
+  '[ $rc != 0 ] && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+st _askpass-agent < /dev/null > "$T/out" 2>&1; rc=$?
+check "passcode: _askpass-agent without the stock root is a usage error (exit 2), not an unbound variable" \
+  '[ $rc = 2 ] && ! grep -q "unbound variable" "$T/out"' "$T/out"
 unlock_tablet unlock-wrong; printf '%s' 246813 > "$FAKE/homekey-asks"
 printf '%s' 111111 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
 check "passcode: a passcode the token refuses: exit 6, one login, cleaned up, nothing mapped" \
   '[ $rc = 6 ] && [ "$(grep -c "homekey login" "$FAKE/calls")" = 1 ] && [ ! -e "$T/run/omarkable/storage-stock/run/systemd/ask-password" ] && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
 
+# The key store checks a passcode only inside the OP-TEE build that stored it (tablet 2027-01-01: full
+# mode on root_a started 3.29's imx-boot, OP-TEE 4.8 0f992e96, the reMarkable OS 3.30 its own, 0c61cd71;
+# the right passcode was refused and counted). So a passcode reaches homekey only while the OP-TEE
+# running now is the one in the reMarkable slot's firmware.
+unlock_tablet unlock-mismatch; printf '%s' 246813 > "$FAKE/homekey-asks"
+echo "[    0.110301] optee: revision 4.8 (0f992e9626996f8e)" > "$FAKE/dmesg"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: another OP-TEE than the reMarkable slot's: exit 8 before homekey runs (no try of the 7), the log says why" \
+  '[ $rc = 8 ] && ! called "homekey load" && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "0f992e9626996f8e.*not the one" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+unlock_tablet unlock-unknown; printf '%s' 246813 > "$FAKE/homekey-asks"; : > "$FAKE/dmesg"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: the running OP-TEE unknown: exit 8, homekey never runs" \
+  '[ $rc = 8 ] && ! called "homekey load"' "$FAKE/calls"
+unlock_tablet unlock-noelf; printf '%s' 246813 > "$FAKE/homekey-asks"; rm -f "$T/run/omarkable/storage-stock/usr/lib/firmware/tee.elf"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: no OP-TEE image in the reMarkable slot: exit 8, homekey never runs" \
+  '[ $rc = 8 ] && ! called "homekey load"' "$FAKE/calls"
+unlock_tablet unlock-sysfs; printf '%s' 246813 > "$FAKE/homekey-asks"; : > "$FAKE/dmesg"
+mkdir -p "$T/sys/class/tee/tee0"; echo "4.8 (0c61cd7129875b4e)" > "$T/sys/class/tee/tee0/revision"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: the revision from sysfs when the kernel has it: matching, the passcode logs in" \
+  '[ $rc = 0 ] && called "homekey login user-token accepted"' "$FAKE/calls"
+unlock_tablet unlock-asks-mismatch; printf '%s' 246813 > "$FAKE/homekey-asks"
+echo "[    0.110301] optee: revision 4.8 (0f992e9626996f8e)" > "$FAKE/dmesg"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "passcode: at boot homekey asks under another OP-TEE: exit 8 (not 5), no login" \
+  '[ $rc = 8 ] && called "homekey load" && ! called "homekey login"' "$FAKE/calls"
+
+tablet boot-unchecked; set_data; populate_data; echo unchecked > "$FAKE/unlock"
+st boot > /dev/null 2>&1
+check "passcode: at boot under another OP-TEE: temporary home, the state says the passcode cannot be checked (the pad stays away), the files are safe and a fix is being tested (turning the passcode off does not help: no such advice), no failed-unlock mark" \
+  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && [ "$(state OMK_STORAGE_ASK)" = passcode ] && [ "$(state OMK_STORAGE_PASSCODE_CHECK)" = unavailable ] && grep -q "safe and untouched" "$T/run/omarkable/storage.state" && grep -q "fix is being tested" "$T/run/omarkable/storage.state" && ! grep -qi -e "Security > Passcode" -e "passcode off" "$T/run/omarkable/storage.state" && [ ! -e "$T/var/lib/omarkable/storage/unlock-failed" ]' "$T/run/omarkable/storage.state"
+echo unchecked > "$FAKE/unlock"; : > "$FAKE/calls"
+printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "passcode: unlock under another OP-TEE tries nothing, counts nothing, says the files are safe and gives no turn-it-off advice" \
+  '[ $rc != 0 ] && [ ! -e "$T/var/lib/omarkable/storage/passcode-tries" ] && ! called "token login" && grep -q "safe and untouched" "$T/out" && ! grep -qi -e "Security > Passcode" -e "passcode off" "$T/out"' "$T/out"
 tablet boot-asks; set_data; populate_data; echo ask > "$FAKE/unlock"
 st boot > /dev/null 2>&1
 check "passcode: at boot the reMarkable asks: temporary home, the reason names omarkable-storage unlock, no failed-unlock mark (nothing was tried)" \

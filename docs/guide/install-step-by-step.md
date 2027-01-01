@@ -7,7 +7,7 @@ This guide takes you from a reMarkable Paper Pro with its own software to the om
 
 ## What you need
 
-- A reMarkable Paper Pro (11.8 inch, color) with the Type Folio keyboard, on reMarkable OS 3.29.1.0.
+- A reMarkable Paper Pro (11.8 inch, color) with the Type Folio keyboard, on any reMarkable OS release that has what full mode needs (the installer checks). Tested on 3.29.1.0 (production) and 3.30.0.121 (beta).
 - A Mac or a Linux computer with `git`, `ssh`, `curl` and `tar` (a Mac has them).
 - A USB-C cable that carries data, and the tablet's charger (keep the tablet charging during the install).
 - Wi-Fi on the tablet with internet access, and internet on the computer.
@@ -46,8 +46,9 @@ cd omarkable
 
 ## Step 4: run the installer
 
-1. Connect the tablet to the computer with the USB-C cable, and wake it (press the power button once).
-2. Run:
+1. With a reMarkable passcode, unlock the reMarkable on its own lock screen first, so your computer can reach it over the cable.
+2. Connect the tablet to the computer with the USB-C cable, and wake it (press the power button once).
+3. Run:
 
    ```
    ./install-omarchy-full.sh
@@ -55,11 +56,12 @@ cd omarkable
 
    To see what it would do first, without changing anything: `./install-omarchy-full.sh --dry-run`.
 
-The installer prints numbered steps, `[1/14]` to `[14/14]`. Lines that start with `ok:` are checks that passed. It asks you five things; nothing else needs an answer.
+The installer prints numbered steps, `[1/14]` to `[14/14]`. Lines that start with `ok:` are checks that passed. It asks you five things, plus `Continue? [Y/n]` on a release outside its tested list; nothing else needs an answer.
 
 | Question | What it means | Type |
 | --- | --- | --- |
 | `Type the tablet's root password (hidden) and press Enter:` (the first time only) | Just before, the installer created its own SSH key on your computer, `~/.ssh/omarkable_ed25519` (`ok: created ~/.ssh/omarkable_ed25519`); the password adds that key to the tablet, so it is never needed again. The letters do not show while you type, and the password is not stored. If the tablet already trusts a key of yours, run the installer with `--key FILE` and this question does not come. | the password from step 2 |
+| `Continue? [Y/n]` | Your release is outside the installer's tested list, which still includes only 3.29.1.0 (production). You'll also see this prompt on 3.30.0.121 (beta). The installer checked what it could; if something omarkable needs is missing, it stops and names it. | Enter (`n` stops before anything is written) |
 | `Install light mode now? [y/N]` | Full mode is built from light mode's system, so light mode comes first (4 GB in the tablet's home; the reMarkable OS is not changed). | `y` |
 | `Type OFF to switch them off, or KEEP to leave them on:` | reMarkable's automatic updates write into the slot full mode uses and would erase omarkable. `OFF` is recommended; the uninstaller puts the old setting back. | `OFF` |
 | `Build it now? [y/N]` | Builds full mode's system on the tablet. Nothing on the slots changes yet. | `y` |
@@ -77,7 +79,7 @@ What each part does and how long it took (the download depends on your connectio
 | `[10/14]` writing the slot | the backup of the spare slot (about 8 minutes), the write and its read-back check (about 3 minutes) | about 11 minutes |
 | `[11/14]` your files | full mode's home and its large apps go to the tablet's 48 GB data partition | about 2 minutes |
 | `[12/14]` the way back | the Type Folio chord back to omarkable from the reMarkable OS | seconds |
-| `[13/14]` and `[14/14]` | the tablet restarts; `ok: full mode answers at 10.11.99.1`, `ok: boot acknowledged`, `ok: full mode runs omarkable's kernel` | under 30 s |
+| `[13/14]` and `[14/14]` | the tablet restarts; `ok: full mode answers at 10.11.99.1`, `ok: boot acknowledged`, `ok: full mode runs omarkable's kernel` (on 3.30: `ok: full mode runs reMarkable's kernel 6.18.37...`) | under 30 s |
 
 It ends with:
 
@@ -85,7 +87,7 @@ It ends with:
 omarkable full mode is running on root_b.
 ```
 
-If you set a passcode on the reMarkable OS 3.30 or newer, the reMarkable asks for it before your files on the data partition can be opened. Full mode then shows a number pad as its first screen: type your reMarkable passcode (on the pad or the Type Folio; it shows as dots and is never stored or logged) and tap Unlock. The screen says Unlocking..., then the desktop comes back on your own files. A wrong passcode says how many tries are left: omarkable takes 3 wrong ones, then stops asking, because the reMarkable locks after 7 in a row; open the reMarkable OS with your passcode once, then run `sudo omarkable-storage retry`. Skip starts the desktop on a temporary home (the bar says `temp home`; what you save there is gone at the next start); `sudo omarkable-storage unlock` in a terminal or over SSH opens your files later.
+On reMarkable OS 3.30, full mode can't open your files if you've ever set a reMarkable passcode. Full mode still starts through the 3.29 bootloader and OP-TEE, and reMarkable's key store won't open your files under those versions. Your files stay untouched and still open in reMarkable OS. A fix is being tested. While the passcode is set, full mode makes no unlock attempt and uses none of your 7 tries. The first screen is titled "Files safe, temporary home until a fix". Choose Skip to start the desktop with a temporary home folder. If you turned the passcode off again, full mode makes one unlock attempt without a passcode on its first start. This counts as one failed try. Full mode reports that the unlock failed, starts with a temporary home folder and doesn't try again at later starts. Where full mode can check the passcode, the first screen is a number pad instead: type your passcode (on the pad or the Type Folio; it shows as dots and is never stored or logged) and tap Unlock. A wrong passcode says how many tries are left: omarkable takes 3 wrong ones, then stops asking, because the reMarkable locks after 7 in a row; open the reMarkable OS with your passcode once, then run `sudo omarkable-storage retry`. Skip starts the desktop on a temporary home (the bar says `temp home`; what you save there is gone at the next start); `sudo omarkable-storage unlock` in a terminal or over SSH opens your files later.
 
 The steps and times above are those of the on-tablet method (`--method tablet`). Since 2026-12-28 the installer first asks `Choose 1 or 2 [1]:` with both methods and their estimated times; Enter takes the base image (1), which needs no light mode (no `Install light mode now?` question), copies the image to the tablet (about 3 minutes) and adds the tablet's own pieces (about 6), then asks `Keep an exact copy of root_b first? [y/N]` (Enter: no, the uninstaller rebuilds root_b from the reMarkable slot) and FULL as above. Timed on the test tablet after a full uninstall on 2026-12-28: 15 minutes from the base image (16 with its download), 29 minutes on the tablet, from the first `ok:` to that line.
 
@@ -153,10 +155,10 @@ Nothing in the steps above can leave the tablet without a working system: the re
 
 | You see | Do this |
 | --- | --- |
-| `waiting up to 180 seconds for the tablet` and then exit code 4 | Check the cable (one that carries data), wake the tablet, check that Developer Mode is on. |
+| `waiting up to 180 seconds for the tablet` and then exit code 4 | Check the cable (one that carries data), wake the tablet, check that Developer Mode is on. With a reMarkable passcode, unlock the reMarkable on its own lock screen first, so your computer can reach it over the cable. |
 | The password is refused three times (exit code 5) | Read it again in the tablet's settings (step 2); it changes when Developer Mode is turned on again. |
 | `the tablet's SSH identity is not the one this computer pinned` (exit code 5) | After a reset or an OS update: `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts`, then run the installer again. |
-| `Your tablet runs reMarkable OS ... omarkable was tested only on ...` | Your release is newer than the tested one. Press Enter to go on: it will most likely work, and a failure stops the installer with the reason. Exit code 7 means you answered n, or the release's display engine lacks something omarkable needs: wait for an omarkable update then. |
+| `Your tablet runs reMarkable OS ... omarkable was tested only on ...` | Your release is outside the installer's tested list (3.30.0.121 included, for now). Press Enter at `Continue? [Y/n]` to go on: a failure stops the installer with the reason. Exit code 7 means you answered n, or the release's display engine lacks something omarkable needs: wait for an omarkable update then. |
 | The Wi-Fi check fails (exit code 16) | Join Wi-Fi on the tablet, press Enter to check again. |
 | `the light-mode installer on the tablet reported a failure` (exit code 12) | Read the lines above it; the full log is on the tablet in `/home/root/omarkable/state/logs/install.log`. Fix what it names (usually the tablet's internet) and run the installer again: what is done is skipped. |
 | The cable came out, the computer slept, or you pressed Ctrl-C | Run the same command again. Every step checks what is already done. |

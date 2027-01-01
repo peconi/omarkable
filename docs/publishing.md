@@ -101,6 +101,10 @@ which, in order, stops at the first failure:
    switched last. The index line says `tested_remarkable_os` = the newest image's list (it carries over;
    a new reMarkable release joins it with `add-tested-os` below, after its device start), or
    `--tested-os` when given to release.sh.
+   Its `min_remarkable_os` (the oldest release the installer offers the image to) is the first tested
+   release, unless `--min-os V` or `OMK_IMAGE_MIN_OS=V` names an older one the code supports: those
+   releases then install from the image too, after the untested-release question. For example
+   `OMK_IMAGE_MIN_OS=3.26.0.68 tools/publish-public.sh --execute` (the oldest release checked).
 3. github: the mirrors' `index.txt` and `index.txt.sig` (their signature checked) with the image and its
    `.sha256` as assets of the release (`gh release upload --clobber`). The installer's last resort is
    `github peconi/omarkable latest` in `host/image-mirrors.conf`: GitHub's Latest release. Every release
@@ -194,3 +198,16 @@ lists the public commits since the last publish, oldest last, with the command t
 `git format-patch -1 --stdout <commit> | git am -3`. Apply them oldest first, gate, and publish as usual.
 The next published commit is built on top of the public `main` that holds the pull request, so its history
 and its author stay in the public repository.
+
+A good pull request can also be merged on GitHub right before the release that ships it, so its author
+shows as a merged contributor: cherry-pick its commits into the development repository first, with `-x`
+and their authorship (fixes go on top as separate commits), gate and merge as usual, then merge the pull
+request on GitHub with a merge commit and publish on top of it. The publish checks both sides:
+
+- every public commit since the last publish must be in the release: named by a `cherry picked from
+  commit` line in the development history (a merge cherry-picked with `-m 1` counts for every commit it
+  merged) or holding the same change. One that is not would be undone by the release, so the publish
+  refuses and names it; bring it back with `incoming`.
+- the leak scan's identity findings on commits that were already on the public `main` before the release
+  (the contributor's address, GitHub as the committer of its merge) are public already: the publish names
+  them and goes on. The release commit's own identity and every other finding still refuse.

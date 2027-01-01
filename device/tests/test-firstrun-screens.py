@@ -1226,6 +1226,7 @@ with open(pc_tool, "w") as f:
             'n=$(cat "%(t)s/tries" 2>/dev/null || echo 0)\n'
             '[ "$n" -ge 3 ] && { echo "refused: 3 wrong passcodes here: sudo omarkable-storage retry" >&2; echo left=0; exit 7; }\n'
             'IFS= read -r code; echo "stdin read" >> "%(l)s"\n'
+            '[ -f "%(t)s/fail5" ] && { echo "not opened: the reMarkable asks for its passcode to open the data partition: sudo omarkable-storage unlock" >&2; exit 5; }\n'
             '[ "$code" = "$(cat "%(r)s")" ] && { echo "the data partition is open"; exit 0; }\n'
             'n=$((n + 1)); echo $n > "%(t)s/tries"\n'
             'echo "not opened: the reMarkable did not accept that passcode" >&2; echo "left=$((3 - n))"; exit 6\n'
@@ -1280,6 +1281,20 @@ try:
     a = pc_app()
     if a.finished or a.step != "passcode":
         pc_bad.append("asks: first screen %s, not the pad" % a.step)
+    # an unlock that fails for another reason (the tablet, 2027-01-01): the helper's long line must fit
+    # the pad's width (it ran off the panel's right edge), without repeating "not opened"
+    open(os.path.join(pc_tmp, "fail5"), "w").close()
+    a.entry = "2468"
+    a.unlock_data()
+    os.remove(os.path.join(pc_tmp, "fail5"))
+    for size in ((34, 102), (28, 90)):
+        cv = render(a, *size)
+        t = " ".join(text(cv).split())
+        row = next((ln for ln in text(cv).splitlines() if "Could not unlock" in ln), "")
+        if a.step != "passcode" or "Could not unlock: the reMarkable" not in t or "not opened" in t or "sudo" in t \
+                or len(row.rstrip()) > size[1] or not (row.rstrip().endswith("partition") or row.rstrip().endswith("...")) or overlaps(cv):
+            pc_bad.append("long unlock error %s: %r not whole on the pad (%s)" % (size, a.msg, a.step))
+    a = pc_app()
     for size in ((34, 102), (28, 90)):
         for hand in ("right", "left"):
             a.hand = hand
@@ -1349,6 +1364,22 @@ try:
     a = pc_app(ASKS % 0, tries=3)
     if a.step != "capped" or pc_calls():
         pc_bad.append("capped at start: %s, calls %s" % (a.step, pc_calls()))
+    # the key store cannot check a passcode here (omarkable-storage: another OP-TEE than the reMarkable
+    # slot's): no pad, no try; the files are safe, a fix is being tested, Skip to the temporary home.
+    # No advice to turn the passcode off: once one was set, turning it off does not help (tablet, 2027-01-01)
+    a = pc_app(ASKS % 3 + "OMK_STORAGE_PASSCODE_CHECK=unavailable\n")
+    t = " ".join(text(render(a)).split())
+    acts = [h[4][0] for h in render(a).hits]
+    if a.step != "unchecked" or "safe" not in t or "temporary" not in t or "fix" not in t \
+            or "Security > Passcode" in t or "turn" in t.lower() \
+            or "digit" in acts or "ok" in acts or "Skip" not in t or pc_calls():
+        pc_bad.append("unchecked: %s %r %s" % (a.step, t[:240], acts))
+    pc_tap(a, ("continue",))
+    if not (a.finished and a.rc == 0) or pc_calls():
+        pc_bad.append("unchecked: Skip does not go on to the desktop, or something was tried")
+    a = pc_app(ASKS % 3 + "OMK_STORAGE_PASSCODE_CHECK=ok\n")
+    if a.step != "passcode":
+        pc_bad.append("checkable: %s, want the pad" % a.step)
     # Skip: a clear note about the temporary home, then on; nothing tried; Back returns to the pad
     a = pc_app()
     pc_tap(a, ("skip",))

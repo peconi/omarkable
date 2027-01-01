@@ -82,6 +82,13 @@ PASSCODE_NOTES = {   # (title, text); the copy went through Astra (2027-01-01)
                "omarkable stopped asking to keep your reMarkable from locking. Unlock reMarkable OS once with "
                "your passcode, then run sudo omarkable-storage retry. Your home folder is temporary."),
     "stuck": ("Restart the tablet", "Your files are unlocked, but the desktop didn't restart."),
+    # omarkable-storage: full mode runs another OP-TEE than the reMarkable OS, so the key store cannot
+    # open the files here once a passcode was set (turning it off again does not help); no pad, no try
+    # (docs/storage.md section 4a). Copy through Astra (2027-01-01, omk-safecopy)
+    "unchecked": ("Files safe, temporary home until a fix",
+                  "On this reMarkable OS version, full mode can't open files if a passcode was ever set. "
+                  "Your files are safe and still open in reMarkable OS. We're testing a fix. Skip starts "
+                  "with a temporary home folder."),
 }
 
 
@@ -273,7 +280,8 @@ def root_helper(cmd, data=""):
 
 
 def storage_ask():
-    """(asks, tries left): whether omarkable-storage's state says the reMarkable asks for its passcode."""
+    """(asks, tries left, checkable): whether omarkable-storage's state says the reMarkable asks for its
+    passcode, and whether the key store can check one here (OMK_STORAGE_PASSCODE_CHECK; no pad if not)."""
     kv = {}
     try:
         with open(STORAGE_STATE) as f:
@@ -282,14 +290,14 @@ def storage_ask():
                     k, v = ln.rstrip("\n").split("=", 1)
                     kv[k] = v.strip('"')
     except OSError:
-        return False, 0
+        return False, 0, False
     if kv.get("OMK_STORAGE_ASK") != "passcode":
-        return False, 0
+        return False, 0, False
     try:
         left = int(kv.get("OMK_STORAGE_PASSCODE_LEFT", ""))
     except ValueError:
         left = PASSCODE_TRIES
-    return True, max(0, min(left, PASSCODE_TRIES))
+    return True, max(0, min(left, PASSCODE_TRIES)), kv.get("OMK_STORAGE_PASSCODE_CHECK", "ok") == "ok"
 
 
 def storage_unlock(code):
@@ -1117,12 +1125,12 @@ class App:
                 self.go("pin")
         elif self.mode == "passcode":
             # the first screen of full mode when the reMarkable asks for its passcode; nothing to do otherwise
-            ask, left = storage_ask()
+            ask, left, checkable = storage_ask()
             if not ask:
                 self.rc, self.finished = 0, True
                 return
             self.kind, self.left = "code", left
-            self.go("passcode" if left > 0 else "capped")
+            self.go("unchecked" if not checkable else "passcode" if left > 0 else "capped")
         elif self.mode == "tour":
             self.go("tour")
         elif self.mode == "timezone":
@@ -1324,7 +1332,10 @@ class App:
             self.left = left
             self.msg = "Wrong passcode. 1 try left." if left == 1 else "Wrong passcode. %d tries left." % left
         else:
-            self.msg = "Could not unlock: " + last_line(err, "no answer from omarkable-storage")
+            # the helper's reason without its "not opened: " and its command-line hint (the pad is the unlock)
+            why = last_line(err, "no answer from omarkable-storage")
+            why = why[len("not opened: "):] if why.startswith("not opened: ") else why
+            self.msg = "Could not unlock: " + why.split(": sudo omarkable-storage")[0]
 
     def verify(self, secret):
         self.msg = "Checking..."
@@ -1523,7 +1534,7 @@ class App:
                 self.action(("ok",))
             elif k == "esc":
                 self.back()
-        elif step in ("skipped", "capped", "stuck"):
+        elif step in ("skipped", "capped", "stuck", "unchecked"):
             if k == "enter" or ch == " ":
                 self.action(("continue",))
             elif k == "esc":
@@ -1768,7 +1779,9 @@ class App:
             cv.put(r, x, "\u2022" * min(len(self.entry), bw), BOLD)
             cv.put(r + 1, x, "─" * bw)
             r += 2
-        cv.center(r, pc, pw, self.msg, BOLD)
+        # one row under the entry: a longer line (a helper's reason) is cut with an ellipsis instead of
+        # running off the panel's right edge (tablet, 2027-01-01)
+        cv.center(r, pc, pw, self.msg if len(self.msg) <= pw else self.msg[:max(0, pw - 3)] + "...", BOLD)
         r += 2
         if keys:
             padw = 3 * key_w + 4
@@ -1850,7 +1863,7 @@ class App:
         if self.step in PASSCODE_NOTES:
             r += self.head(cv, r, pc, pw, *PASSCODE_NOTES[self.step], max_sub=6)
             cv.nav(avail - 3, pc + 1, pw - 2, back=("back",) if self.step == "skipped" else None,
-                   fwd=("continue",), fwd_label="Continue")
+                   fwd=("continue",), fwd_label="Skip" if self.step == "unchecked" else "Continue")
             return
         if self.step == "pindone":
             r += self.head(cv, r, pc, pw, self.note[0], self.note[1], max_sub=4)

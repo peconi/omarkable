@@ -10,10 +10,10 @@ Every stop prints a message and an exit code. The common ones:
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| 4 | The tablet does not answer on the cable | Use a cable that carries data, wake the tablet, and check Developer Mode is on. Then rerun. |
+| 4 | The tablet does not answer on the cable | Use a cable that carries data, wake the tablet, and check Developer Mode is on. With a reMarkable passcode, unlock the reMarkable on its own lock screen first, so your computer can reach it over the cable. Then rerun. |
 | 5 | The password was wrong three times, or the tablet's identity changed | The password is under Settings > General > Help > About > Copyrights and licenses. After a factory reset or a reMarkable update, run `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts` and rerun. |
 | 6 | Not a reMarkable Paper Pro | Only the Paper Pro is supported. |
-| 7 | reMarkable OS version refused (its display engine lacks what omarkable needs, or it could not be read) | The message names what is missing; see [Installing omarkable](../install.md), "A reMarkable OS omarkable does not support yet". |
+| 7 | reMarkable OS release refused: its display engine lacks what omarkable needs, or you answered n to `Continue? [Y/n]` on a release outside the tested list | If you answered n, rerun and press Enter at `Continue? [Y/n]`. Otherwise the message names what is missing; see [Installing omarkable](../install.md), "A reMarkable OS omarkable does not support yet". |
 | 8 | Not enough free space on the tablet | Free the amount the message names. |
 | 9 | Battery below 30% and not charging | Charge the tablet, or plug it in. |
 | 10 | The download failed | Check your computer's internet and rerun. The download resumes. |
@@ -168,6 +168,12 @@ sudo truncate -s 0 /var/log/btmp
 ```
 
 Changing your PIN afterwards (Settings > General) does no harm. How it was fixed: [Full mode](../full-mode.md).
+
+**The computer cannot reach the tablet on reMarkable OS 3.30.** With a passcode, unlock the reMarkable on its own lock screen first, so your computer can reach it over the cable. Then run the command again.
+
+**Full mode says "Files safe, temporary home until a fix" on reMarkable OS 3.30.** Once a reMarkable passcode has been set on 3.30, full mode can't open your files yet, even if you turned the passcode off again: the new key store needs its matching bootloader, and full mode still starts through the older one. Your files are safe and untouched and still open in reMarkable OS. A fix is being tested. Tap Skip to use full mode with a temporary home folder (what you save there is gone at the next start). Do not type your reMarkable passcode into full mode on 3.30 with an older omarkable release: the right one is refused and each try counts on the reMarkable.
+
+**Charging while asleep or Bluetooth sleep on reMarkable OS 3.30.** 3.30 runs reMarkable's own 6.18 kernel, so omarkable's fixes for charging while asleep and Bluetooth sleep wait until reMarkable publishes its kernel source. Using the tablet as a USB drive and Graphics acceleration also require omarkable's kernel.
 
 **Full mode does not start.** A failed first start falls back to the reMarkable OS by itself. After a good start, three failed starts in a row do the same. A start that does not reach a working screen and SSH within 10 minutes restarts and counts as failed. What to do next: [Recovery](../recovery.md), sections 3 and 4.
 
