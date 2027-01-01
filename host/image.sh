@@ -70,7 +70,8 @@ omk_idx_verify() {
 # ---- the installer side (needs host/common.sh and host/ssh.sh)
 
 # omk_image_github CONF: the last-resort source from a `github OWNER/REPO TAG` line, the GitHub release
-# that carries the same signed index and image: https://github.com/OWNER/REPO/releases/download/TAG
+# that carries the same signed index and image: https://github.com/OWNER/REPO/releases/download/TAG,
+# or https://github.com/OWNER/REPO/releases/latest/download for the tag `latest`
 # (OMK_IMAGE_GITHUB_URL replaces https://github.com for tests). Nothing for a malformed line.
 omk_image_github() {
   local line repo tag rest
@@ -81,6 +82,9 @@ EOF
   [ -z "$rest" ] || return 0
   case $repo in */*/* | .* | */.* | */ | /* | *[!A-Za-z0-9._/-]*) return 0 ;; */*) ;; *) return 0 ;; esac
   case $tag in '' | .* | *[!A-Za-z0-9._-]*) return 0 ;; esac
+  # latest: GitHub's Latest release (releases/latest/download/NAME redirects to its asset): every
+  # release carries its own image (docs/publishing.md), so the line never changes between releases
+  if [ "$tag" = latest ]; then printf '%s/%s/releases/latest/download\n' "${OMK_IMAGE_GITHUB_URL:-https://github.com}" "$repo"; return 0; fi
   printf '%s/%s/releases/download/%s\n' "${OMK_IMAGE_GITHUB_URL:-https://github.com}" "$repo" "$tag"
 }
 

@@ -211,7 +211,7 @@ elif ! plan "copy rootfs/ into the chroot ($OMK_SHARE_IN_ROOT) and run setup-chr
   [ -x "$OMK_ROOT/usr/bin/sway" ] && [ -x "$OMK_ROOT/usr/bin/foot" ] && [ -x "$OMK_ROOT/usr/bin/seatd" ] || omk_die "chroot setup failed (sway, foot or seatd missing)"
   grep -q "^$OMK_USER:" "$OMK_ROOT/etc/passwd" || omk_die "chroot setup failed (no $OMK_USER user)"
   if [ "$mounted_here" = 1 ]; then
-    "$_dir/omk-chroot.sh" umount || omk_log "warning: chroot still in use; left mounted"
+    "$_dir/omk-chroot.sh" umount || omk_log "The chroot stays mounted while those programs run. The install goes on."
     mounted_here=0
   fi
   echo "$payload_sum" > "$OMK_STATE/rootfs-setup.sum"
@@ -241,7 +241,7 @@ elif [ -d "$apps_dir" ] && { [ "$payload_sum" != "$apps_done" ] || [ "${OMK_UPGR
     fi
   done
   if [ "$mounted_here" = 1 ]; then
-    "$_dir/omk-chroot.sh" umount || omk_log "warning: chroot still in use; left mounted"
+    "$_dir/omk-chroot.sh" umount || omk_log "The chroot stays mounted while those programs run. The install goes on."
     mounted_here=0
   fi
   [ "$apps_ok" = 1 ] && echo "$payload_sum" > "$OMK_STATE/apps-setup.sum"

@@ -20,7 +20,14 @@
 #   omarkable-storage apps              move the app directories of data-apps.txt that are still in
 #                                       the slot to the data partition (plan; then --execute
 #                                       --plan-id ID --confirm "APPS root_b")
-#   omarkable-storage retry             forget an earlier failed unlock and try again
+#   omarkable-storage retry             forget an earlier failed unlock (and the wrong passcodes
+#                                       counted here) and try again
+#   omarkable-storage unlock            open the data partition with the reMarkable's passcode, when
+#                                       the reMarkable asks for it (read from the terminal without
+#                                       echo, or one line on stdin; never an argument), then move the
+#                                       desktop from its temporary home to the real one; at most 3
+#                                       wrong passcodes, then it asks for retry (the reMarkable locks
+#                                       after 7). Exit 6 wrong passcode (and a line left=N), 7 too many
 #   omarkable-storage bar               one short warning for the bar (empty when all is well)
 #   omarkable-storage boot | shutdown   omarkable-storage.service (at start and at shutdown)
 #   omarkable-storage ensure-home       the session's last check before it starts the desktop
@@ -53,6 +60,12 @@ SLOT_VIEW=$RUN/storage-slot   # / bound here without submounts: the slot's own /
 STOCK_MNT=$RUN/storage-stock  # the reMarkable slot, read-only, while it unlocks the partition
 VAR=$R/var/lib/omarkable/storage
 FAILED=$VAR/unlock-failed
+# Wrong passcodes given to `unlock` since the last one that opened the partition: a number only, never
+# the passcode. On disk, so that restarts cannot add up to the 7 that lock the reMarkable's token.
+TRIES=$VAR/passcode-tries
+PASSCODE_MAX=3
+ULOCK=$RUN/storage-unlock.lock   # one unlock (or retry) at a time: the pad's and a terminal's
+ask=      # "passcode" while the reMarkable asks for its passcode (the state says so for the panel's pad)
 SKEL=$VAR/skel                # small config files for a temporary home
 LOGDIR=$R/var/log/omarkable
 LOG=$LOGDIR/storage.log
@@ -63,6 +76,7 @@ PACMAN_DIR=$R/var/cache/pacman/pkg
 APPS_LIST=$R/usr/lib/omarkable/full/data-apps.txt   # app directories kept on the data partition
 UNLOCK_TIMEOUT=${OMK_STORAGE_UNLOCK_TIMEOUT:-60}
 TEMP_HOME_SIZE=256m
+SHARE=/usr/local/share/omarkable   # omarkable's defaults (the include files of a temporary home)
 PHRASE_SETUP="HOME root_b"; PHRASE_FREE="FREE root_b"; PHRASE_APPS="APPS root_b"
 
 mkdir -p "$LOGDIR" "$RUN" 2>/dev/null
@@ -91,10 +105,29 @@ write_state() {   # state reason
     echo "OMK_STORAGE_STATE=$1"
     echo "OMK_STORAGE_REASON=\"$2\""
     echo "OMK_STORAGE_SINCE=$(date '+%F %T')"
+    # the panel's passcode pad (omarkable-lock) shows only while this says so
+    if [ "$ask" = passcode ]; then
+      echo "OMK_STORAGE_ASK=passcode"
+      echo "OMK_STORAGE_PASSCODE_LEFT=$(passcode_left)"
+    fi
   } > "$STATE_FILE.new" && mv -f "$STATE_FILE.new" "$STATE_FILE"
   log "state: $1${2:+ ($2)}"
 }
 state_get() { sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tr -d '"' | sed -n '1p'; }
+passcode_tries() { local n=0; [ -f "$TRIES" ] && n=$(sed -n '1p' "$TRIES"); case $n in '' | *[!0-9]*) n=$PASSCODE_MAX ;; esac; echo "$n"; }
+# The unlock lock holds this process's pid; one whose process is gone (killed) is taken over.
+unlock_lock() {
+  local p
+  mkdir -p "$RUN" || return 1
+  if ! (set -C; echo "$$" > "$ULOCK") 2>/dev/null; then
+    p=$(sed -n '1p' "$ULOCK" 2>/dev/null)
+    case $p in '' | *[!0-9]*) ;; *) [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null && return 1 ;; esac
+    rm -f "$ULOCK"
+    (set -C; echo "$$" > "$ULOCK") 2>/dev/null || return 1
+  fi
+  trap 'rm -f "$ULOCK"' EXIT
+}
+passcode_left() { local n; n=$(passcode_tries); [ "$n" -ge "$PASSCODE_MAX" ] && n=$PASSCODE_MAX; echo $((PASSCODE_MAX - n)); }
 
 # ------------------------------------------------------------------ unlocking the data partition
 # Inside a private mount namespace (unshare -m): every mount below vanishes with it.
@@ -147,12 +180,31 @@ unlock_ns() {   # stock_dev
   kill -0 "$UNLOCK_SUPP" 2>/dev/null || { log "unlock: tee-supplicant did not stay up"; UNLOCK_SUPP=; return 1; }
   local size; size=$(cat "$R/sys/class/block/mmcblk0p5/size")
   # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
+  # The reMarkable's passcode (docs/storage.md, "A reMarkable passcode"): once the reMarkable OS has set
+  # its key store's user token to the user's passcode (3.30 does), the stock homekey asks for it with
+  # `systemd-ask-password --accept-cached --keyname=userpin --id=homekey` before it logs in. --accept-cached
+  # takes a "user" key "userpin" from this session keyring without asking anyone, so a passcode handed to
+  # `omarkable-storage unlock` (on this script's stdin when $2 is 1, never on a command line) goes there
+  # for the seconds homekey runs and is revoked right after. Without one the ask fails at once (no agent
+  # in this namespace's /run), homekey stops before it logs in (no try of the key store's 7 is spent) and
+  # says "Error retrieving PIN": exit 5. A passcode the token refused: exit 6. A release whose homekey
+  # never asks (3.29.1.0 here) takes exactly the path it took before.
   timeout -k 5 40 keyctl session omk-storage bash -c '
-    m=$1; name=$2; size=$3
-    timeout -k 2 25 chroot "$m" /usr/sbin/homekey load </dev/null || { echo "unlock: homekey load failed"; exit 3; }
+    m=$1; name=$2; size=$3; pass=$4; kid=
+    if [ "$pass" = 1 ]; then kid=$(keyctl padd user userpin @s) || { echo "unlock: could not hand the passcode to homekey"; exit 3; }; fi
+    out=$(timeout -k 2 25 chroot "$m" /usr/sbin/homekey load </dev/null 2>&1); hk=$?
+    if [ -n "$kid" ]; then keyctl revoke "$kid" >/dev/null 2>&1; keyctl unlink "$kid" @s >/dev/null 2>&1; fi
+    [ -z "$out" ] || printf "%s\n" "$out"
+    if [ "$hk" != 0 ]; then
+      case $out in
+        *"Error retrieving PIN"*) echo "unlock: homekey asks for the reMarkable passcode"; exit 5 ;;
+        *"failed to log in"*) [ "$pass" = 1 ] && { echo "unlock: the reMarkable did not accept the passcode"; exit 6; } ;;
+      esac
+      echo "unlock: homekey load failed"; exit 3
+    fi
     dmsetup create "$name" --table "0 $size crypt capi:xts(aes)-plain64 :32:trusted:homekey 0 /dev/mmcblk0p5 0 0"; rc=$?
     timeout -k 2 10 chroot "$m" /usr/sbin/homekey unload </dev/null || true
-    exit $rc' _ "$m" "$MAPPER_NAME" "$size" >> "$LOG" 2>&1
+    exit $rc' _ "$m" "$MAPPER_NAME" "$size" "${2:-0}" >> "$LOG" 2>&1
 }
 
 # Kill anything still running from the reMarkable root of an unlock (a stuck supplicant would keep
@@ -173,7 +225,7 @@ reap_unlock() {
 # (rw, nosuid, nodev, noatime: the reMarkable OS checks it with fsck and mounts it again at its
 # next start). Sets $reason on failure.
 open_data() {
-  reason=
+  reason='' ask='' wrong=''
   if ! is_mnt "$DATA_MNT"; then
     if [ ! -e "$MAPPER" ]; then
       [ -e "$FAILED" ] && { reason="an earlier unlock failed ($(sed -n '1p' "$FAILED")); not retried: omarkable-storage retry"; return 1; }
@@ -182,9 +234,21 @@ open_data() {
       local sdev; sdev=$(stock_dev) || { reason="the reMarkable slot is unknown (root= on the kernel command line)"; return 1; }
       if grep -q ' 179:1 ' "$R/proc/self/mountinfo" 2>/dev/null; then reason="/data (mmcblk0p1) is already mounted"; return 1; fi
       log "unlock: reMarkable slot $sdev"
-      timeout -k 5 "$UNLOCK_TIMEOUT" unshare -m --propagation private "$0" _unlock-ns "$sdev" >> "$LOG" 2>&1
+      local urc=0
+      if [ -n "${UNLOCK_PASSCODE:-}" ]; then
+        # printf is a shell builtin: the passcode reaches the namespace on a pipe, never on a command line.
+        printf '%s' "$UNLOCK_PASSCODE" | timeout -k 5 "$UNLOCK_TIMEOUT" unshare -m --propagation private "$0" _unlock-ns "$sdev" 1 >> "$LOG" 2>&1 || urc=$?
+      else
+        timeout -k 5 "$UNLOCK_TIMEOUT" unshare -m --propagation private "$0" _unlock-ns "$sdev" 0 < /dev/null >> "$LOG" 2>&1 || urc=$?
+      fi
       reap_unlock
       if [ ! -e "$MAPPER" ]; then
+        # No login was tried (5), or only the one the user asked for (6): nothing to hold back at the next
+        # start, which never uses a passcode; only a failure of the key itself is not retried by itself.
+        case $urc in
+          5) ask=passcode; reason="the reMarkable asks for its passcode to open the data partition: sudo omarkable-storage unlock"; return 1 ;;
+          6) ask=passcode wrong=1; reason="the reMarkable did not accept that passcode (its key store locks after 7 wrong ones in a row): sudo omarkable-storage unlock"; return 1 ;;
+        esac
         mkdir -p "$VAR" && date '+%F %T unlock failed' > "$FAILED"
         reason="the reMarkable's key did not unlock the data partition (see $LOG); not retried at the next start: omarkable-storage retry"
         return 1
@@ -372,6 +436,19 @@ temp_home() {   # reason
   mount -t tmpfs -o "size=$TEMP_HOME_SIZE,mode=0700,uid=$uid,gid=$gid,nosuid,nodev" omarkable-temp-home "$HOME_DIR" || return 1
   [ -d "$R/etc/skel" ] && cp -a "$R/etc/skel/." "$HOME_DIR/" 2>/dev/null
   [ -d "$SKEL" ] && cp -a "$SKEL/." "$HOME_DIR/" 2>/dev/null
+  # Without a saved copy (the unlock failed before `setup` ever saved one, as on a new install whose
+  # reMarkable asks for its passcode) the home had no sway file: sway then started on its own default
+  # config, without omarkable's settings and so without the output line of /etc/omarkable/session.conf,
+  # and drew its headless default of 1280x720 into the top-left corner of the panel. The same include
+  # files setup-chroot.sh writes for every user.
+  if [ ! -e "$HOME_DIR/.config/sway/config" ]; then
+    mkdir -p "$HOME_DIR/.config/sway"
+    printf '# A temporary home: omarkable'"'"'s defaults.\ninclude %s/config/sway/config\n' "$SHARE" > "$HOME_DIR/.config/sway/config"
+  fi
+  if [ ! -e "$HOME_DIR/.config/foot/foot.ini" ]; then
+    mkdir -p "$HOME_DIR/.config/foot"
+    printf '[main]\ninclude=%s/config/foot/foot.ini\n' "$SHARE" > "$HOME_DIR/.config/foot/foot.ini"
+  fi
   printf 'This is a temporary home: it lives in memory and is gone at the next start.\nYour files are not lost: %s\nDetails: omarkable-storage status, %s\n' "$1" "${LOG#"$R"}" > "$HOME_DIR/STORAGE-NOT-MOUNTED.txt"
   chown -R "$uid:$gid" "$HOME_DIR" 2>/dev/null
   return 0
@@ -474,6 +551,7 @@ do_status() {
   while read -r path pkg kind; do echo "app: $path ($pkg): $(app_place "$path" "$kind")"; done < <(apps_entries)
   unview
   [ -e "$FAILED" ] && echo "unlock_failed: $(cat "$FAILED") (omarkable-storage retry)"
+  [ -f "$TRIES" ] && echo "passcode_tries: $(passcode_tries) wrong of $PASSCODE_MAX here (omarkable-storage retry)"
   return 0
 }
 
@@ -721,6 +799,72 @@ apps_steps() {
   return 0
 }
 
+# ------------------------------------------------------------------ the reMarkable's passcode
+# `unlock`: one attempt with the passcode the user types (the reMarkable's key store counts every wrong
+# one and locks its token after 7 in a row, so nothing here ever retries by itself). The passcode lives
+# in this process's memory and, for the seconds homekey runs, in the unlock's own session keyring; it is
+# never an argument, never in a file, never logged. Only the data partition is opened here; moving the
+# desktop off its temporary home runs as a unit of its own (_switch-home), so a terminal in that desktop
+# may start it and be closed by it.
+do_unlock() {
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "refused: run as root (sudo omarkable-storage unlock)" >&2; return 3; }
+  [ "$(env_value)" = data ] || { echo "refused: the home is not kept on the data partition (storage.env)" >&2; return 3; }
+  if [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$DATA_MNT"; then echo "the data partition is already open"; return 0; fi
+  unlock_lock || { echo "refused: another unlock is running" >&2; return 3; }
+  # Before anything is read or tried: after 3 wrong passcodes here (restarts included) the reMarkable
+  # keeps at least 4 of its 7; only the passcode opening the reMarkable OS resets its count, so this
+  # waits for `retry` (the count is a number on disk, never the passcode).
+  if [ "$(passcode_tries)" -ge "$PASSCODE_MAX" ]; then
+    echo "refused: $PASSCODE_MAX wrong passcodes here, so the reMarkable does not lock; open the reMarkable OS with the passcode once, then: sudo omarkable-storage retry" >&2
+    echo "left=0"; log "unlock: refused, $PASSCODE_MAX wrong passcodes (nothing tried)"; return 7
+  fi
+  local pass=
+  if [ -t 0 ]; then
+    printf 'reMarkable passcode: ' >&2; IFS= read -rs pass || pass=; printf '\n' >&2
+  else
+    IFS= read -r pass || [ -n "$pass" ] || pass=
+  fi
+  [ -n "$pass" ] || { echo "refused: no passcode given" >&2; return 3; }
+  rm -f "$FAILED"
+  UNLOCK_PASSCODE=$pass; pass=
+  open_data; local ok=$?
+  UNLOCK_PASSCODE=
+  if [ "$ok" != 0 ] && [ "$wrong" = 1 ]; then
+    mkdir -p "$VAR" && echo $(($(passcode_tries) + 1)) > "$TRIES"
+    write_state fallback "$reason"
+    echo "not opened: $reason" >&2; echo "left=$(passcode_left)"
+    log "unlock: not opened: wrong passcode, $(passcode_left) left here"; return 6
+  fi
+  if [ "$ok" != 0 ]; then echo "not opened: $reason" >&2; log "unlock: not opened: $reason"; return 3; fi
+  rm -f "$TRIES"
+  log "unlock: the data partition is open (passcode given by the user)"
+  echo "the data partition is open; the desktop moves to your home now (it restarts)"
+  if [ -n "$R" ]; then do_switch_home; return 0; fi
+  systemd-run --no-block --collect --quiet --unit=omarkable-storage-switch "$0" _switch-home \
+    || { echo "could not start the switch: systemctl stop omarkable-session, then omarkable-storage retry" >&2; return 3; }
+  return 0
+}
+do_switch_home() {   # the desktop from its temporary home to the one on the opened data partition
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "refused: run as root" >&2; return 3; }
+  local was=0 user=0
+  if systemctl is-active --quiet omarkable-session 2>/dev/null; then systemctl stop omarkable-session; was=1; fi
+  # The lingering user manager works in the home (its working directory): it goes too, or the
+  # temporary home stays busy; it is ordered after the home and comes back after it.
+  if systemctl is-active --quiet user@1000.service 2>/dev/null; then systemctl stop user@1000.service; user=1; fi
+  if is_mnt "$HOME_DIR" && [ "$(state_get OMK_STORAGE_STATE)" = fallback ] && ! umount "$HOME_DIR"; then
+    # Never bind over a temporary home still in use, and never record the data partition as the home
+    # while the desktop would still run on that temporary one.
+    log "switch: the temporary home is busy; the desktop stays on it"
+    write_state fallback "the data partition is open but the temporary home was busy: restart the tablet, or systemctl restart omarkable-storage omarkable-session"
+  else
+    do_boot
+  fi
+  log "switch: home state $(state_get OMK_STORAGE_STATE)"
+  [ "$user" = 1 ] && systemctl start user@1000.service
+  [ "$was" = 1 ] && systemctl start omarkable-session
+  return 0
+}
+
 # ------------------------------------------------------------------ driver
 OMK_EXECUTE=0; plan_id_given=; confirm_given=; cmd=${1:-}
 [ $# -gt 0 ] && shift
@@ -744,9 +888,12 @@ case $cmd in
   apps-guard) do_apps_guard; exit $? ;;
   apps-post) do_apps_post; exit 0 ;;
   status) do_status "$json"; exit 0 ;;
-  _unlock-ns) unlock_ns "$1"; exit $? ;;
+  _unlock-ns) unlock_ns "$1" "${2:-0}"; exit $? ;;
+  unlock) do_unlock; exit $? ;;
+  _switch-home) do_switch_home; exit 0 ;;
   retry)
-    rm -f "$FAILED"
+    unlock_lock || { echo "refused: another unlock is running" >&2; exit 3; }
+    rm -f "$FAILED" "$TRIES"
     if [ "$(env_value)" = data ] && [ "$(state_get OMK_STORAGE_STATE)" != data ]; then
       is_mnt "$HOME_DIR" && [ "$(state_get OMK_STORAGE_STATE)" = fallback ] && { echo "the desktop runs on a temporary home: restart it after this (systemctl restart omarkable-session)"; umount "$HOME_DIR" 2>/dev/null; }
       do_boot; do_status

@@ -2,9 +2,9 @@
 # Tablet checks (model, Developer Mode, OS version, space, battery, Wi-Fi) and the install-state files.
 # Sourced by install-omarchy.sh. Needs host/common.sh and host/ssh.sh.
 
-# reMarkable OS versions omarkable was tested on (IMG_VERSION in /etc/os-release). Others need
-# --allow-untested-os or an interactive yes, because the display bridge depends on reMarkable's
-# display library, which an OS update can change.
+# reMarkable OS versions omarkable was tested on (IMG_VERSION in /etc/os-release). Others install
+# after one warning and Continue? [Y/n] (Enter, --yes or --allow-untested-os go on), because the
+# display bridge depends on reMarkable's display library, which an OS update can change.
 OMK_SUPPORTED_OS_VERSIONS="3.29.1.0"
 
 OMK_NEED_KB_LIGHT=4194304  # first light install: root tarball, unpacked root, packages (about 4 GB)
@@ -87,43 +87,48 @@ omk_os_supported() {
 }
 
 omk_check_os() {
-  local shown=${OMK_DEV_OS:-unknown}
+  local shown=${OMK_DEV_OS:-unknown} abi_read=1
   if [ -n "$OMK_DEV_OS" ] && omk_os_supported "$OMK_DEV_OS"; then
     omk_ok "reMarkable OS $OMK_DEV_OS (tested)"
     return 0
   fi
-  # Not on the tested list: decide on what the release has, not on its number (docs/compat.md). The
-  # probe read the display engine's entry points on the tablet (host/remote/probe.sh engine_abi).
+  # Not on the tested list: every release installs (owner, 2027-01-01) after one plain warning; only a
+  # missing capability refuses (docs/compat.md). The probe read the display engine's entry points on
+  # the tablet (host/remote/probe.sh engine_abi): 3 or 4 has all the bridge uses, 0 lacks one, empty
+  # could not be read. install-full.sh checks the rest of what full mode needs before it writes.
   case ${OMK_DEV_ENGINE_ABI:-} in
-    3 | 4)
-      OMK_OS_CAPABLE=1
-      omk_ok "reMarkable OS $shown: not yet tested (tested: $OMK_SUPPORTED_OS_VERSIONS), and its display engine has every entry point the bridge uses (swapBuffers ABI $OMK_DEV_ENGINE_ABI)"
-      omk_info "Light mode never changes the stock system, so a reboot always brings it back; full mode's first start returns to the reMarkable by itself if it fails."
-      return 0
-      ;;
+    3 | 4) OMK_OS_CAPABLE=1 ;;
     0)
       omk_die "$OMK_E_OSVERSION" "reMarkable OS $shown: its display engine lacks an entry point omarkable's display bridge needs" \
         "(EPFramebuffer::instance, or a swapBuffers overload it knows), so the desktop cannot show on this release yet." \
         "Nothing was changed. See docs/install.md, \"A reMarkable OS omarkable does not support yet\"."
       ;;
+    *) abi_read=0 ;;
   esac
-  omk_warn "reMarkable OS $shown has not been tested with omarkable (tested: $OMK_SUPPORTED_OS_VERSIONS)."
-  omk_info "The display bridge uses reMarkable's own display library, which an OS update can change; the desktop"
-  omk_info "may not show up. Light mode never changes the stock system, so a reboot always brings it back."
-  if [ "$OMK_ALLOW_UNTESTED_OS" = 1 ]; then
-    omk_info "continuing because of --allow-untested-os"
-    return 0
+  omk_warn "Your tablet runs reMarkable OS $shown. omarkable was tested only on $OMK_SUPPORTED_OS_VERSIONS."
+  if [ "$abi_read" = 1 ]; then
+    omk_info "Your display passed the check, so omarkable will most likely work. If installation fails, it stops and tells you why."
+  else
+    omk_info "The display check could not run on this release, so the desktop may not show. If installation fails, it stops and tells you why."
   fi
-  if [ "$OMK_DRY_RUN" = 1 ]; then
-    omk_info "[dry-run] a real run would ask whether to continue (or need --allow-untested-os with --yes)"
+  omk_info "Light mode leaves reMarkable OS unchanged. Restart to return to it. If full mode fails to start, it returns automatically."
+  if [ "$OMK_ALLOW_UNTESTED_OS" = 1 ]; then
+    omk_info "Continue? [Y/n] yes (--allow-untested-os)"
     return 0
   fi
   if [ "$OMK_YES" = 1 ]; then
-    omk_die "$OMK_E_OSVERSION" "refusing an untested reMarkable OS version ($shown) under --yes." \
-      "Add --allow-untested-os to try anyway."
+    omk_info "Continue? [Y/n] yes (--yes)"
+    return 0
   fi
-  omk_confirm "Try anyway on reMarkable OS $shown?" ||
-    omk_die "$OMK_E_OSVERSION" "stopped: reMarkable OS $shown is not on the tested list. Nothing was changed."
+  if [ "$OMK_DRY_RUN" = 1 ]; then
+    omk_info "[dry-run] a real run asks Continue? [Y/n] here (Enter or --yes goes on)"
+    return 0
+  fi
+  omk_ask "Continue? [Y/n]" || omk_die "$OMK_E_OSVERSION" "stopped: no answer. Nothing was changed."
+  case $(omk_lower "$OMK_ANSWER") in
+    '' | y | yes) return 0 ;;
+  esac
+  omk_die "$OMK_E_OSVERSION" "stopped at your request (reMarkable OS $shown is not on the tested list). Nothing was changed."
 }
 
 # omk_check_space NEED_KB WHAT

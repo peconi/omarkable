@@ -174,6 +174,17 @@ pkg() {   # name version size_bytes reason(0 explicit, 1 dependency)
 pkg sway 1.11-1 9000000 0; pkg foot 1.2-1 2000000 0; pkg btop 1.4-1 3000000 0; pkg hyprland 0.5-1 60000000 0
 pkg texinfo 7.0-1 9000000 0; pkg iwd 3.0-1 4000000 0; pkg 1password 8.11-1 400000000 0
 pkg grok-cli 0.9-1 209715200 0; pkg nodejs 24-1 80000000 1; pkg ripgrep-all 0.10-1 52428800 0; pkg tiny-tool 1-1 1048576 0
+# Fresh install test 2026-12-29: the list was padded with 0-7 MiB packages of the base system, the
+# keyring among them. Never named: anything under 8 MiB, anything another package depends on (by name
+# or by what it provides), and the base system and pacman's own (archlinuxarm-keyring above the floor).
+pkgdep() {   # name deps... : add a %DEPENDS% block to NAME's desc
+  _n=$1; shift; _d=$(ls -d "$S/var/lib/pacman/local/$_n"-* | head -n 1)
+  { printf '%%DEPENDS%%\n'; for _x in "$@"; do echo "$_x"; done; echo; } >> "$_d/desc"
+}
+pkgprov() { _d=$(ls -d "$S/var/lib/pacman/local/$1"-* | head -n 1); printf '%%PROVIDES%%\n%s\n\n' "$2" >> "$_d/desc"; }
+pkg archlinuxarm-keyring 20260101-1 9437184 0; pkg mpv 0.40-1 7340032 0; pkg which 2.21-1 40000 0
+pkg bigbase 1-1 20971520 0; pkg base 3-2 0 0; pkgdep base bigbase 'glibc>=2.40'
+pkg libfoo-git 1-1 20971520 0; pkgprov libfoo-git 'libfoo=1.2'; pkg needs-foo 1-1 1000 1; pkgdep needs-foo 'libfoo>=1'
 dd if=/dev/zero of="$S/usr/lib/grok-cli/blob" bs=1024 count=3072 2>/dev/null
 OMK_MAX_USED_BYTES=2097152   # 2 MiB: the 3 MiB stage is over
 slot_extra_kb() { echo 1024; }
@@ -181,7 +192,7 @@ if early_size_check "$S" > "$work/2a.out" 2>&1; then bad "a stage over the budge
 elif grep -q 'does not fit its slot: 4 MiB measured (3 MiB in the stage + 1 MiB still to come), the budget is 2 MiB: 3 MiB over' "$work/2a.out" \
    && grep -q '^    *200 MiB  grok-cli$' "$work/2a.out" && grep -q '^    *50 MiB  ripgrep-all$' "$work/2a.out" \
    && grep -q 'pacman -Rns grok-cli$' "$work/2a.out" \
-   && ! grep -Eq '  (sway|foot|btop|hyprland|texinfo|iwd|1password|nodejs)$' "$work/2a.out" \
+   && ! grep -Eq '  (sway|foot|btop|hyprland|texinfo|iwd|1password|nodejs|archlinuxarm-keyring|mpv|which|bigbase|base|libfoo-git|tiny-tool)$' "$work/2a.out" \
    && [ "$(grep -n 'grok-cli$' "$work/2a.out" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'ripgrep-all$' "$work/2a.out" | head -n 1 | cut -d: -f1)" ]; then
   ok "budget: refused with the measured size, the budget, the user's own packages largest first (not omarkable's, Omarchy's, data-apps' or dependencies) and the removal command"
 else bad "budget: the refusal does not say what to remove" "$work/2a.out"; fi
@@ -189,6 +200,11 @@ else bad "budget: the refusal does not say what to remove" "$work/2a.out"; fi
 if grep -q 'sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Rns grok-cli$' "$work/2a.out"; then
   ok "budget: the fix command removes only as many of the largest as needed"
 else bad "budget: fix command" "$work/2a.out"; fi
+# a size refusal is its own exit code of prepare (7), which the host tells apart from other failures
+if early_size_check "$S" >/dev/null 2>&1; then :; fi
+if [ "${too_big:-0}" = 1 ] && grep -q '"\$too_big" = 1' "$full/install-full.sh" && grep -q '7 full mode.s system does not fit its slot' "$full/install-full.sh"; then
+  ok "budget: prepare exits 7 on a size refusal (documented in the header)"
+else bad "budget: no own exit code for a size refusal"; fi
 # the final check says the same
 if do_size_check "$S" > "$work/2b.out" 2>&1; then bad "a stage over the budget passed the final check" "$work/2b.out"
 elif grep -q 'pacman -Rns grok-cli$' "$work/2b.out" && grep -q 'Nothing was written to a slot' "$work/2b.out"; then
@@ -198,6 +214,11 @@ else bad "budget: final check report" "$work/2b.out"; fi
 OMK_MAX_USED_BYTES=104857600
 if early_size_check "$S" > "$work/2c.out" 2>&1 && ! grep -q 'does not fit' "$work/2c.out"; then ok "budget: a stage that fits passes"
 else bad "budget: a fitting stage was refused" "$work/2c.out"; fi
+# the final check says how much room is left for packages added in light mode (fresh install test:
+# 376 MiB on 1.0.1290, nothing said it)
+if do_size_check "$S" > "$work/2c2.out" 2>&1 && grep -Eq '^You have 9[0-9] MiB left for packages you add in light mode before installing full mode.$' "$work/2c2.out"; then
+  ok "budget: the final check says the room left for the user's own packages"
+else bad "budget: no room line" "$work/2c2.out"; fi
 # without omarkable's own package list the report says it cannot tell the packages apart (never
 # names omarkable's own packages as the user's)
 mv "$OMK_PAYLOAD/rootfs/packages.txt" "$work/packages.txt.away"; OMK_MAX_USED_BYTES=2097152

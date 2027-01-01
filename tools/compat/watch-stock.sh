@@ -113,7 +113,7 @@ while read -r ch v; do
     ksrc="kernel unchanged"
   fi
   case $verdict in
-    PASS) line="NEW reMarkable $v ($ch): PASS against $base, supported with no change; add its stock-bases row after one device start ($r)" ;;
+    PASS) line="NEW reMarkable $v ($ch): PASS against $base, supported with no change; after one device start: add its stock-bases row and run tools/image/release.sh add-tested-os $v --execute ($r)" ;;
     *) line="NEW reMarkable $v ($ch): $verdict; $ksrc ($r)" ;;
   esac
   echo "$v" >> "$W/seen.txt"

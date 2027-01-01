@@ -58,6 +58,8 @@ echo "remarkable-production-image-3.30.1.5-ferrari-public.swu" >> "$W0/list"
 : > "$S/calls"; COMPAT_PASS=1 run
 if grep -q '^NEW reMarkable 3.30.1.5 (production): PASS against 3.29.1.0, supported with no change' "$W0/out" && grep -qx 'fetch 3.30.1.5 production' "$S/calls"; then
   ok "a passing production release says PASS"; else bad "passing release" "$W0/out"; fi
+if grep -q '^NEW reMarkable 3.30.1.5 (production): PASS .*after one device start: add its stock-bases row and run tools/image/release.sh add-tested-os 3.30.1.5 --execute' "$W0/out"; then
+  ok "a passing release names the one command that adds it to the image index's tested list"; else bad "PASS line without the add-tested-os command" "$W0/out"; fi
 # 5. a failed fetch: said once, retried each run, quiet while it fails the same way, reported when it works
 echo "remarkable-production-image-3.31.0.2-ferrari-public.swu" >> "$W0/list"
 FAIL_FETCH=1 run; o1=$(cat "$W0/out"); FAIL_FETCH=1 run; o2=$(cat "$W0/out")

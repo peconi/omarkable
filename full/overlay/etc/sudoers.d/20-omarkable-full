@@ -2,3 +2,6 @@
 # reMarkable OS, and nothing else, without a password (the menu asks the user first;
 # --check only runs the checks, for the Ctrl + Alt + reMarkable key chord).
 omk ALL=(root) NOPASSWD: /usr/bin/omarkable-reboot --yes, /usr/bin/omarkable-reboot-to-remarkable --yes, /usr/bin/omarkable-reboot-to-remarkable --warning, /usr/bin/omarkable-reboot-to-remarkable --check
+# The first screen's passcode pad hands the reMarkable's passcode to the storage unlock on stdin (never
+# an argument); the unlock itself stops after 3 wrong ones.
+omk ALL=(root) NOPASSWD: /usr/bin/omarkable-storage unlock

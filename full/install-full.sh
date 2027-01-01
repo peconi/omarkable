@@ -96,7 +96,8 @@
 #
 # Exit codes: 0 done (or dry run printed), 2 usage, 3 refused by a check, 4 plan id
 # mismatch, 5 confirmation missing or wrong, 6 a write or the check after it failed (the
-# boot selection is rolled back; a half-written inactive slot is left for a new install).
+# boot selection is rolled back; a half-written inactive slot is left for a new install),
+# 7 full mode's system does not fit its slot (prepare: the packages to remove are named above).
 
 set -eu
 
@@ -209,6 +210,7 @@ OMK_USER_MASK_IN_FULL=""
 OMK_USER_UNMASK_IN_FULL="xdg-document-portal.service"
 OMK_ENABLE_IN_FULL="omarkable-boot-ok.service omarkable-boot-deadline.timer omarkable-usb-gadget.service omarkable-session.service omarkable-storage.service omarkable-frontlight.service omarkable-marker.service omarkable-slumber.service omarkable-launchboost.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service sshd.service iwd.service omarkable-bluetooth-hw.service bluetooth.service"
 
+too_big=0
 cmd=plan; execute=0; plan_id_given=${OMK_FULL_PLAN_ID:-}; confirm_given=${OMK_FULL_CONFIRM:-}; backup_arg=; auto_update_decision=
 backup_choice=keep
 uninstall_from=
@@ -520,6 +522,22 @@ inventory_prepare_image() {
   return 0
 }
 
+# light_root_holders: the light root is mounted. Light mode's omk-chroot.sh tells who holds it: the
+# light install's own background picture prebuild (the pacman hook starts it) is omarkable's, not
+# the user's, so it gets no note, and the real prepare stops it and unmounts the root before the copy
+# (it makes its pictures again at the next session start); programs the user started get a note.
+light_root_holders() {
+  _tool=$OMK_PAYLOAD/device/omk-chroot.sh
+  _hold=
+  [ -f "$_tool" ] && _hold=$(OMK_HOME=$OMK_HOME OMK_CHROOT_PROC="$S/proc" sh "$_tool" holders 2>/dev/null) || _hold=
+  if printf '%s\n' "$_hold" | grep -q '^user '; then
+    echo "light_root_note=Programs you started are using the light-mode root (a light-mode session or a shell in the chroot). The installer skips their mounts, but it may copy a file before they finish writing it. For a clean copy, stop them with omarkable stop and run the install again."
+  elif [ "$execute" = 1 ] && [ -z "$S" ] && [ -f "$_tool" ]; then
+    OMK_HOME=$OMK_HOME sh "$_tool" umount >&2 || true
+  fi
+  return 0
+}
+
 inventory_prepare() {
   [ -n "$from_image" ] && { inventory_prepare_image; return 0; }
   for t in rsync mke2fs e2fsck dumpe2fs du df; do
@@ -535,7 +553,7 @@ inventory_prepare() {
   fi
   [ -e "$OMK_LIGHT_ROOT/var/lib/pacman/db.lck" ] && block "pacman is running in the light-mode root ($OMK_LIGHT_ROOT/var/lib/pacman/db.lck); wait for it to finish"
   if awk -v r="$OMK_LIGHT_ROOT" 'index($5, r "/") == 1 || $5 == r { found = 1 } END { exit found ? 0 : 1 }' "$S/proc/self/mountinfo"; then
-    echo "light_root_note=a light-mode session or chroot shell is running; the copy skips its mounts, but stop it (omarkable stop) before the final prepare so no file changes during the copy"
+    light_root_holders
   fi
   [ -d "$OMK_OVERLAY" ] || block "payload is incomplete: $OMK_OVERLAY is missing"
   if [ -f "$OMK_SLIM_PATHS" ] && [ -f "$OMK_SLIM_PKGS" ] && [ -f "$OMK_KEEP" ]; then
@@ -663,11 +681,14 @@ EOF
   return 0
 }
 keep_check_tree() {   # tree: every kept entry the light root has is in the tree
+  # A base image's tree is not built from the light root: a "?" package that image leaves out
+  # (image-left-out.txt, installed after the first start) is not missing there, even when light
+  # mode beside it has the package (1password in light mode's default set).
   keep_entries | while IFS= read -r k; do
     case $k in
       'path? '*) p=${k#path? }; if [ -e "$OMK_LIGHT_ROOT$p" ] && [ ! -e "$1$p" ]; then echo "kept path $p is missing in $1" >&2; exit 1; fi ;;
       'path '*) p=${k#path }; [ -e "$1$p" ] || { echo "kept path $p is missing in $1" >&2; exit 1; } ;;
-      '?'*) n=${k#?}; if pkg_in "$OMK_LIGHT_ROOT" "$n" && ! pkg_in "$1" "$n"; then echo "kept package $n is missing in $1" >&2; exit 1; fi ;;
+      '?'*) n=${k#?}; if pkg_in "$OMK_LIGHT_ROOT" "$n" && ! pkg_in "$1" "$n" && ! left_out "$1" "$n"; then echo "kept package $n is missing in $1" >&2; exit 1; fi ;;
       *) pkg_in "$1" "$k" || left_out "$1" "$k" || { echo "kept package $k is missing in $1" >&2; exit 1; } ;;
     esac
   done
@@ -1180,6 +1201,8 @@ do_size_check() {   # dir: the stage must fit the budget
   used_kb=$(du -sxk "$1" | cut -f1)
   echo "stage size: $((used_kb / 1024)) MiB (budget $((OMK_MAX_USED_BYTES / 1048576)) MiB)"
   [ $((used_kb * 1024)) -le "$OMK_MAX_USED_BYTES" ] || { stage_size_report "$1" "$used_kb" 0; return 1; }
+  # What a user may still add in light mode before the next full install (376 MiB on a fresh 1.0.1290).
+  echo "You have $(((OMK_MAX_USED_BYTES / 1024 - used_kb) / 1024)) MiB left for packages you add in light mode before installing full mode."
 }
 # The same gate as early as the stage's packages are final (after the package step and the move of
 # data-apps.txt's apps), minutes before the last steps: the stage plus what is still to come (the
@@ -1190,7 +1213,9 @@ early_size_check() {   # dir
   [ $(((used_kb + extra_kb) * 1024)) -le "$OMK_MAX_USED_BYTES" ] || { stage_size_report "$1" "$used_kb" "$extra_kb"; return 1; }
 }
 # Packages a user installed by name that omarkable does not know, largest first ("KIB NAME"): explicit
-# in pacman's records (%REASON% is not 1), named by none of omarkable's package lists (light mode's
+# in pacman's records (%REASON% is not 1), 8 MiB or more, needed by no other package (by name or by
+# what it provides), not the base system or pacman's own (base, filesystem, pacman, the kernel, any
+# *-keyring: a "remove these" list must never invite breaking pacman), named by none of omarkable's package lists (light mode's
 # rootfs/packages.txt, the default apps' lists, the full-mode additions and leave-outs, data-apps.txt,
 # whose apps go to the data partition anyway) nor Omarchy's own (the stage's
 # /usr/share/omarchy/install/*.packages). Sizes are pacman's installed sizes (%SIZE%).
@@ -1207,27 +1232,40 @@ stage_user_pkgs() {   # tree
     omk_data_apps_list "$OMK_DATA_APPS" | awk '{ print $2 }'
     for _p in $OMK_FULL_PKGS; do echo "$_p"; done
   } > "$_known" || return 1
-  for _d in "$1"/var/lib/pacman/local/*/desc; do [ -f "$_d" ] && echo "$_d"; done | while IFS= read -r _d; do
-    awk 'BEGIN { r = 0; s = 0 }
-      /^%[A-Z]+%$/ { k = $0; next }
-      $0 == "" { k = ""; next }
-      k == "%NAME%" { n = $0 }
-      k == "%SIZE%" { s = $0 }
-      k == "%REASON%" { r = $0 }
-      END { if (n != "" && r != 1) printf "%d %s\n", s / 1024, n }' "$_d"
-  done | awk -v f="$_known" 'BEGIN { while ((getline l < f) > 0) known[l] = 1 } !($2 in known)' | sort -rn
+  # One pass over every package record: names, sizes, reasons, what each depends on and provides.
+  for _d in "$1"/var/lib/pacman/local/*/desc; do [ -f "$_d" ] && { cat "$_d"; echo "%END%"; }; done | awk -v f="$_known" -v floor=8192 '
+    BEGIN { while ((getline l < f) > 0) known[l] = 1
+            split("base base-devel filesystem pacman pacman-mirrorlist linux-aarch64 linux-firmware systemd glibc", b, " ")
+            for (i in b) deny[b[i]] = 1 }
+    function flush() { if (n != "") { name[++np] = n; size[n] = s; reason[n] = r }; n = ""; s = 0; r = 0 }
+    $0 == "%END%" { flush(); k = ""; next }
+    /^%[A-Z]+%$/ { k = $0; next }
+    $0 == "" { k = ""; next }
+    k == "%NAME%" { n = $0 }
+    k == "%SIZE%" { s = $0 }
+    k == "%REASON%" { r = $0 }
+    k == "%DEPENDS%" { d = $0; sub(/[<>=:].*/, "", d); needed[d] = 1 }
+    k == "%PROVIDES%" { p = $0; sub(/[<>=].*/, "", p); prov[n] = prov[n] " " p }
+    END { flush()
+      for (i = 1; i <= np; i++) {
+        x = name[i]
+        if (reason[x] == 1 || (x in known) || (x in needed) || (x in deny) || x ~ /-keyring$/ || size[x] / 1024 < floor) continue
+        m = split(prov[x], pp, " "); dep = 0
+        for (j = 1; j <= m; j++) if (pp[j] in needed) dep = 1
+        if (!dep) printf "%d %s\n", size[x] / 1024, x
+      } }' | sort -rn
   rm -f "$_known"
 }
 # What a user reads when the system does not fit: the measured size, the budget, the biggest packages
 # installed by name that omarkable does not know, and the command that removes enough of them.
 stage_size_report() {   # tree stage_kb still_to_come_kb
-  _total=$(($2 + $3)); _budget=$((OMK_MAX_USED_BYTES / 1024)); _over=$((_total - _budget))
+  _total=$(($2 + $3)); _budget=$((OMK_MAX_USED_BYTES / 1024)); _over=$((_total - _budget)); too_big=1
   {
     echo "full mode's system does not fit its slot: $((_total / 1024)) MiB measured ($(($2 / 1024)) MiB in the stage + $(($3 / 1024)) MiB still to come), the budget is $((_budget / 1024)) MiB: $((_over / 1024 + 1)) MiB over."
     if ! _up=$(stage_user_pkgs "$1"); then
       echo "The biggest packages installed by name cannot be listed: omarkable's package lists are missing from the payload."
     elif _up=$(printf '%s\n' "$_up" | sed '/^$/d' | head -n 10) && [ -n "$_up" ]; then
-      echo "The biggest packages installed by name that neither omarkable nor Omarchy installs (installed size):"
+      echo "The largest packages you installed by name that no other package needs (8 MiB or more when installed, excluding omarkable, Omarchy and the base system):"
       printf '%s\n' "$_up" | awk '{ printf "    %6d MiB  %s\n", $1 / 1024, $2 }'
       _fix=$(printf '%s\n' "$_up" | awk -v o="$_over" 's < o { s += $1; printf "%s%s", c, $2; c = " " } END { print (s < o ? " (not enough alone)" : "") }')
       echo "Remove what full mode does not need from light mode, then run the install again. In light mode's terminal:"
@@ -2620,7 +2658,10 @@ case $cmd in
   prepare)
     # shellcheck disable=SC2154  # rc is assigned inside the trap string
     trap 'rc=$?; stage_umount >/dev/null 2>&1 || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
-    prepare_steps || { echo "prepare failed; nothing outside $OMK_FULL_DIR was changed" >&2; exit 6; }
+    prepare_steps || {
+      if [ "$too_big" = 1 ]; then echo "prepare stopped: full mode's system does not fit its slot; nothing outside $OMK_FULL_DIR was changed" >&2; exit 7; fi
+      echo "prepare failed; nothing outside $OMK_FULL_DIR was changed" >&2; exit 6
+    }
     echo "prepared $OMK_IMAGE for root_$OMK_TGT_SLOT; nothing on the slot changed. Next: $0 plan"
     ;;
   install)

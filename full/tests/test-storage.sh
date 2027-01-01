@@ -86,6 +86,14 @@ echo "unshare $*" >> "$FAKE/calls"
 case $(cat "$FAKE/unlock" 2>/dev/null || echo ok) in
   ok) mkdir -p "$OMK_STORAGE_ROOT/dev/mapper" && : > "$OMK_STORAGE_ROOT/dev/mapper/omarkable-rmhome" ;;
   hang) exec sleep 1000 ;;
+  ask) exit 5 ;;   # the reMarkable's homekey asked for the passcode (unlock_ns's exit 5)
+  pass:*)          # the passcode arrives on stdin (never an argument); the right one opens the partition
+    want=$(sed -n 's/^pass://p' "$FAKE/unlock"); IFS= read -r got || [ -n "$got" ] || got=
+    # the passcode never in the environment of what the unlock starts (only on this stdin)
+    env | grep -qF -- "$got" && [ -n "$got" ] && echo "ENV-LEAK" >> "$FAKE/calls"
+    echo "token login" >> "$FAKE/calls"
+    [ "$got" = "$want" ] || exit 6
+    mkdir -p "$OMK_STORAGE_ROOT/dev/mapper" && : > "$OMK_STORAGE_ROOT/dev/mapper/omarkable-rmhome" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -366,12 +374,29 @@ case $1 in
     fi
     trap 'echo "supplicant TERM" >> "$FAKE/calls"; exit 0' TERM
     while :; do /bin/sleep 0.05; done ;;
-  */homekey) echo "homekey $2" >> "$FAKE/calls" ;;
+  */homekey)
+    echo "homekey $2" >> "$FAKE/calls"
+    # The stock homekey on a token with a passcode (tested with the real 3.30 binary against a fake token,
+    # docs/storage.md): it asks systemd-ask-password --accept-cached for the key "userpin" of its session
+    # keyring and logs in with it; without that key the ask fails at once and it stops before any login.
+    if [ "$2" = load ] && [ -f "$FAKE/homekey-asks" ]; then
+      if [ -f "$FAKE/keyring-userpin" ]; then
+        if [ "$(cat "$FAKE/keyring-userpin")" = "$(cat "$FAKE/homekey-asks")" ]; then echo "homekey login user-token accepted" >> "$FAKE/calls"
+        else echo "homekey login user-token refused" >> "$FAKE/calls"; echo "failed to log in to token" >&2; exit 237; fi
+      else
+        echo "Failed to query password: No such file or directory" >&2; echo "Error retrieving PIN: Input/output error" >&2; exit 251
+      fi
+    fi ;;
 esac
 EOF
 cat > "$ub/keyctl" <<'EOF'
 #!/bin/sh
-shift 2; exec "$@"
+case $1 in
+  session) shift 2; exec "$@" ;;
+  padd) cat > "$FAKE/keyring-userpin"; echo "keyctl padd $2 $3 $4" >> "$FAKE/calls"; echo 4242 ;;
+  revoke) echo "keyctl revoke $2" >> "$FAKE/calls"; rm -f "$FAKE/keyring-userpin" ;;
+  unlink) echo "keyctl unlink $2 $3" >> "$FAKE/calls" ;;
+esac
 EOF
 cat > "$ub/sleep" <<'EOF'
 #!/bin/sh
@@ -392,6 +417,98 @@ unlock_tablet unlock-never; : > "$FAKE/supp-never-ready"
 PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
 check "unlock: a supplicant that never opens teepriv0 still gets the old 2 s, then homekey runs as before (logged)" \
   '[ $rc = 0 ] && called "homekey load" && [ "$(slept | tr -d .)" -ge 200 ] && grep -q "did not open" "$T/var/log/omarkable/storage.log"' "$FAKE/sleeps"
+
+# The reMarkable's passcode (3.30: homekey asks systemd-ask-password --accept-cached for "userpin").
+unlock_tablet unlock-329
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 > "$T/out" 2>&1; rc=$?
+check "passcode: a homekey that never asks (3.29.1.0) takes the old path: no key handed over, the partition opens" \
+  '[ $rc = 0 ] && called "homekey load" && ! called "keyctl padd" && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+unlock_tablet unlock-asks; printf '%s' 246813 > "$FAKE/homekey-asks"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "passcode: homekey asks and none was given: exit 5, no login tried (no try of the 7 spent), nothing mapped" \
+  '[ $rc = 5 ] && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "asks for the reMarkable passcode" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+unlock_tablet unlock-pass; printf '%s' 246813 > "$FAKE/homekey-asks"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: the passcode from stdin reaches homekey as the session key userpin, is revoked after, and the partition opens" \
+  '[ $rc = 0 ] && called "keyctl padd user userpin @s" && called "homekey login user-token accepted" && called "keyctl revoke 4242" && [ ! -e "$FAKE/keyring-userpin" ] && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+check "passcode: it is in no log and on no command line" \
+  '! grep -q 246813 "$FAKE/calls" "$T/var/log/omarkable/storage.log" "$T/out"'
+unlock_tablet unlock-wrong; printf '%s' 246813 > "$FAKE/homekey-asks"
+printf '%s' 111111 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: a passcode the token refuses: exit 6, one login, revoked, nothing mapped" \
+  '[ $rc = 6 ] && [ "$(grep -c "homekey login" "$FAKE/calls")" = 1 ] && called "keyctl revoke 4242" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+
+tablet boot-asks; set_data; populate_data; echo ask > "$FAKE/unlock"
+st boot > /dev/null 2>&1
+check "passcode: at boot the reMarkable asks: temporary home, the reason names omarkable-storage unlock, no failed-unlock mark (nothing was tried)" \
+  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && grep -q "asks for its passcode.*omarkable-storage unlock" "$T/run/omarkable/storage.state" && [ ! -e "$T/var/lib/omarkable/storage/unlock-failed" ]' "$T/run/omarkable/storage.state"
+check "temporary home: without a saved copy it still gets sway and foot files that include omarkable's defaults (the output line)" \
+  'grep -qx "include /usr/local/share/omarkable/config/sway/config" "$T/home/omk/.config/sway/config" && grep -qx "include=/usr/local/share/omarkable/config/foot/foot.ini" "$T/home/omk/.config/foot/foot.ini"'
+echo "pass:246813" > "$FAKE/unlock"; : > "$FAKE/calls"
+printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "passcode: unlock reads it from stdin, opens the partition and moves the desktop to the real home" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = data ] && grep -q "^$T/home/omk $T/run/omarkable/data/omarkable/full-home/omk bind" "$FAKE/mounts"' "$T/out"
+check "passcode: unlock puts it on no command line and in no log" \
+  '! grep -q 246813 "$FAKE/calls" "$T/var/log/omarkable/storage.log" "$T/out"'
+tablet unlock-wrong2; set_data; populate_data; echo "pass:246813" > "$FAKE/unlock"
+printf '111111\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "passcode: a wrong one is refused with the reason, tried once, never again by itself" \
+  '[ $rc = 6 ] && grep -q "did not accept that passcode" "$T/out" && [ "$(grep -c "^unshare" "$FAKE/calls")" = 1 ] && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$T/out"
+printf '' | st unlock > "$T/out" 2>&1; rc=$?
+check "passcode: unlock without one refuses and tries nothing" '[ $rc = 3 ] && [ "$(grep -c "^unshare" "$FAKE/calls")" = 1 ]' "$T/out"
+tablet unlock-busy; set_data; populate_data; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+echo "pass:246813" > "$FAKE/unlock"; echo "$T/home/omk" > "$FAKE/umount-busy"
+printf '246813\n' | st unlock > "$T/out" 2>&1
+check "passcode: a temporary home still busy at the switch is not bound over and the state stays fallback (never data on a temporary home)" \
+  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && grep -q "temporary home was busy" "$T/run/omarkable/storage.state" && ! grep -q "^$T/home/omk $T/run/omarkable/data/omarkable/full-home/omk bind" "$FAKE/mounts"' "$T/run/omarkable/storage.state"
+
+# The on-panel passcode pad (omarkable-lock, omarkable-firstrun-ui passcode) reads the ask and the tries
+# left from the state, and hands the passcode to `omarkable-storage unlock` on stdin through sudo. The
+# reMarkable's key store locks after 7 wrong passcodes in a row, so unlock stops after 3 wrong ones here
+# (kept as a count on disk, never the passcode) until the passcode opened it or `retry`.
+tablet pad-state; set_data; populate_data; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+check "pad: at boot the reMarkable asks: the state says so for the panel (OMK_STORAGE_ASK=passcode), 3 tries left" \
+  '[ "$(state OMK_STORAGE_ASK)" = passcode ] && [ "$(state OMK_STORAGE_PASSCODE_LEFT)" = 3 ]' "$T/run/omarkable/storage.state"
+tablet pad-329; set_data; populate_data; st boot > /dev/null 2>&1
+check "pad: a homekey that never asks (3.29.1.0) puts no ask in the state, so no pad is shown" \
+  '[ "$(state OMK_STORAGE_STATE)" = data ] && ! grep -q "OMK_STORAGE_ASK\|OMK_STORAGE_PASSCODE" "$T/run/omarkable/storage.state"' "$T/run/omarkable/storage.state"
+tablet pad-cap; set_data; populate_data; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+echo "pass:246813" > "$FAKE/unlock"; : > "$FAKE/calls"
+for i in 1 2 3; do printf '92837%s\n' "$i" | st unlock > "$T/out$i" 2>&1; echo $? > "$T/rc$i"; done
+check "pad: each wrong passcode exits 6 and says the tries left on its own line (left=2, 1, 0)" \
+  '[ "$(cat "$T/rc1" "$T/rc2" "$T/rc3" | tr -d "\n")" = 666 ] && grep -qx "left=2" "$T/out1" && grep -qx "left=1" "$T/out2" && grep -qx "left=0" "$T/out3"' "$T/out3"
+check "pad: the state follows the tries left and still asks" \
+  '[ "$(state OMK_STORAGE_PASSCODE_LEFT)" = 0 ] && [ "$(state OMK_STORAGE_ASK)" = passcode ] && [ "$(state OMK_STORAGE_STATE)" = fallback ]' "$T/run/omarkable/storage.state"
+logins=$(grep -c "^token login" "$FAKE/calls")
+printf '246813\n' | st unlock > "$T/out4" 2>&1; rc=$?
+check "pad: after 3 wrong passcodes even the right one is refused (exit 7, says retry) without a login, so the reMarkable keeps 4 of its 7" \
+  '[ $rc = 7 ] && [ "$logins" = 3 ] && [ "$(grep -c "^token login" "$FAKE/calls")" = 3 ] && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "omarkable-storage retry" "$T/out4"' "$T/out4"
+check "pad: the count on disk is a number only; no passcode in any file, log, command line or environment" \
+  '[ "$(cat "$T/var/lib/omarkable/storage/passcode-tries")" = 3 ] && ! grep -rqs -e 246813 -e 92837 "$T/var" "$T/run" "$T/home" "$FAKE/calls" && ! grep -q ENV-LEAK "$FAKE/calls"'
+echo ask > "$FAKE/unlock"; st retry > /dev/null 2>&1
+check "pad: omarkable-storage retry forgets the count: 3 tries again" \
+  '[ ! -e "$T/var/lib/omarkable/storage/passcode-tries" ] && [ "$(state OMK_STORAGE_PASSCODE_LEFT)" = 3 ] && [ ! -e "$T/run/omarkable/storage-unlock.lock" ]' "$T/run/omarkable/storage.state"
+echo "pass:246813" > "$FAKE/unlock"
+printf '928371\n' | st unlock > /dev/null 2>&1; printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "pad: the right passcode after a wrong one opens the partition, the count goes, the ask leaves the state" \
+  '[ $rc = 0 ] && [ ! -e "$T/var/lib/omarkable/storage/passcode-tries" ] && [ "$(state OMK_STORAGE_STATE)" = data ] && ! grep -q OMK_STORAGE_ASK "$T/run/omarkable/storage.state"' "$T/out"
+# One unlock at a time (the pad and a terminal): the count is read and written under a lock, so two
+# at once cannot spend more than the cap (Cerebras deep review, low); a lock left by a dead unlock is taken.
+tablet pad-one; set_data; populate_data; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+echo "pass:246813" > "$FAKE/unlock"; : > "$FAKE/calls"
+/bin/sleep 30 & live=$!
+echo "$live" > "$T/run/omarkable/storage-unlock.lock"
+printf '928371\n' | st unlock > "$T/out" 2>&1; rc=$?
+echo ask > "$FAKE/unlock"; st retry > "$T/out2" 2>&1; rc2=$?
+check "pad: while another unlock runs, unlock and retry refuse and try nothing" \
+  '[ $rc = 3 ] && grep -q "another unlock" "$T/out" && [ $rc2 = 3 ] && ! grep -q "^token login" "$FAKE/calls" && [ ! -e "$T/var/lib/omarkable/storage/passcode-tries" ]' "$T/out"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+echo "pass:246813" > "$FAKE/unlock"
+printf '928371\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "pad: a lock left by an unlock that is gone is taken, and released after" \
+  '[ $rc = 6 ] && [ ! -e "$T/run/omarkable/storage-unlock.lock" ] && [ "$(cat "$T/var/lib/omarkable/storage/passcode-tries")" = 1 ]' "$T/out"
+check "pad: the session user may run exactly omarkable-storage unlock without a password, nothing else of it" \
+  'grep -qx "omk ALL=(root) NOPASSWD: /usr/bin/omarkable-storage unlock" "$full/overlay/etc/sudoers.d/20-omarkable-full" && [ "$(grep -v "^#" "$full/overlay/etc/sudoers.d/20-omarkable-full" | grep -c omarkable-storage)" = 1 ]'
 
 # A process left in the reMarkable root after the unlock is killed, and only such a process (its root
 # read from one listing of every process's root, not one readlink per process: 1 s of every start).

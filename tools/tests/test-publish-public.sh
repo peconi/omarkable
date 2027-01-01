@@ -258,6 +258,70 @@ eq "the code change is public with the release" "$(git -C "$T/public.git" show m
 git -C "$T/c1" pull -q --ff-only
 eq "the version follows the development one again" "$(cd "$T/c1" && bash tools/version.sh --n)" "$(cd "$D" && bash tools/version.sh --n)"
 
+# 10 the base image of every release: a tree with tools/image/release.sh ships its image right after its
+# GitHub release (a fake release.sh records its calls); a failed image leaves the release unfinished until
+# `publish-public.sh image`; --no-image REASON for a small release (the notes and the ledger say why); a
+# documentation-only publish never builds one
+mkdir -p "$D/tools/image"
+cat > "$D/tools/image/release.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_IMG_DIR/img.calls"
+case $1 in
+  check) [ "${FAKE_IMG_CHECK:-0}" = 0 ] || { echo "release-image: the builder b does not answer"; exit 2; }; echo "release-image: check: ready" ;;
+  all) [ -e "$FAKE_IMG_DIR/img.fail" ] && { echo "release-image: bake: the build failed"; exit 1; }; echo "release-image: done" ;;
+esac
+EOF
+export FAKE_IMG_DIR=$T
+git -C "$D" add -A && git -C "$D" commit -q -m "the image tool"
+: > "$T/img.calls"
+rc=$(run --no-image); eq "--no-image without a reason: exit 2" "$rc" 2; has "asks for the reason" "needs its reason" "$T/out"
+rc=$(run --no-image --execute); eq "--no-image followed by an option: exit 2" "$rc" 2
+rc=$(run); eq "a release dry run with the image tool: exit 0" "$rc" 0
+has "the dry run checks the image setup" "ok    base image: check: ready" "$T/out"
+eq "the dry run builds no image" "$(cat "$T/img.calls")" "check"
+before=$(git -C "$T/public.git" rev-parse main)
+rc=$(FAKE_IMG_CHECK=2 run --execute); eq "an image setup that is not ready: exit 1" "$rc" 1
+has "names the image setup" "its setup is not ready" "$T/out"
+eq "nothing pushed without a ready image setup" "$(git -C "$T/public.git" rev-parse main)" "$before"
+touch "$T/img.fail"; : > "$T/img.calls"
+rc=$(run --execute); eq "a release whose image fails: exit 1" "$rc" 1
+new=$(git -C "$T/public.git" rev-parse main); ntag=v$(cat "$REPO/TRAIN").$(cd "$D" && bash tools/version.sh --n)
+has "says the release is not finished" "REFUSED: release $ntag is out, but its base image is not" "$T/out"
+eq "the image ran once for the pushed commit and its release" "$(grep '^all ' "$T/img.calls")" "all --execute --sha $new --tag $ntag --version $ntag-$(printf '%s' "$new" | cut -c1-7) --repo-url $T/public.git"
+eq "the release exists" "$(git -C "$T/public.git" tag -l "$ntag")" "$ntag"
+eq "the checkout records the release waiting for its image" "$(git -C "$D" config publish.public.pendingImage)" "$ntag"
+commit img-a.txt nine "a change after the release"
+before=$(git -C "$T/public.git" rev-parse main)
+rc=$(run --execute); eq "the next publish while an image is missing: exit 1" "$rc" 1
+has "names the command that finishes it" "release $ntag is waiting for its base image: finish it first with .* image" "$T/out"
+eq "nothing pushed while the image is missing" "$(git -C "$T/public.git" rev-parse main)" "$before"
+rc=$(run --docs-only); eq "a documentation publish waits for the image too: exit 1" "$rc" 1
+rm -f "$T/img.fail"; : > "$T/img.calls"
+rc=$( (cd "$D" && bash tools/publish-public.sh image) > "$T/out" 2>&1; echo $?); eq "publish-public.sh image: exit 0" "$rc" 0
+has "the release is complete" "release $ntag is complete" "$T/out"
+eq "it baked the waiting release" "$(cat "$T/img.calls")" "all --execute --sha $new --tag $ntag --version $ntag-$(printf '%s' "$new" | cut -c1-7) --repo-url $T/public.git"
+eq "nothing waits any more" "$(git -C "$D" config publish.public.pendingImage || echo none)" "none"
+: > "$T/img.calls"
+rc=$(run --docs-only); eq "--docs-only: exit 0" "$rc" 0
+eq "a documentation publish bakes nothing and checks no image setup" "$(cat "$T/img.calls")" ""
+commit img-b.txt ten "another change"
+rc=$(run --execute); eq "the next release with its image: exit 0" "$rc" 0
+has "the release with its image is complete" "base image: done; release v.* is complete" "$T/out"
+L=$D/.git/publish-public-images.ledger; t2=$(git -C "$T/public.git" describe --tags --abbrev=0 main)
+has "the ledger records the waiting release's image" " $ntag image $ntag-" "$L"
+has "the ledger records this release's image" " $t2 image $t2-" "$L"
+commit img-c.txt eleven "a one-line fix"
+: > "$T/img.calls"
+rc=$(run --no-image "a one-line fix"); eq "a small release dry run with --no-image: exit 0" "$rc" 0
+has "the dry run says no image" "base image: none for this release (--no-image: a one-line fix)" "$T/out"
+eq "--no-image still checks the setup of carrying the newest image over" "$(cat "$T/img.calls")" "check --carry"
+rc=$(run --no-image "a one-line fix" --execute); eq "a small release with --no-image: exit 0" "$rc" 0
+t3=$(git -C "$T/public.git" describe --tags --abbrev=0 main)
+eq "a small release bakes nothing and carries the newest image to its release" "$(grep -v '^check' "$T/img.calls")" "carry --execute --tag $t3"
+has "its notes say why there is no new image" "^- No new base image for this release (small change: a one-line fix)" "$T/gh.notes"
+has "the ledger says why" " $t3 no-image a one-line fix$" "$L"
+eq "nothing waits for an image" "$(git -C "$D" config publish.public.pendingImage || echo none)" "none"
+
 # 8 the push is a plain fast-forward: no force anywhere in the script
 eq "one push in the script, a plain fast-forward" "$(grep -E '^([^#]*[^a-z])?g(it)? push ' "$P" | grep -v -c -E ' -f( |$)|--force|\+')" 1
 

@@ -9,6 +9,8 @@
 #                                                 (pushes only with --execute)
 #   tools/publish-public.sh incoming [options]    public commits since the last publish (merged pull
 #                                                 requests) and the commands that bring each one back
+#   tools/publish-public.sh image [options]       finish a release whose base image failed: bake, publish,
+#                                                 attach and verify it (tools/image/release.sh all)
 # Options:
 #   --repo DIR        the development checkout (default: the repository this script is in)
 #   --ref REF         what to publish (default: main; a gated main, every test green)
@@ -36,6 +38,16 @@
 #   --docs-only       publish only the documentation (README.md and docs/) of REF on top of the public
 #                     main: every other file stays the public main's, the build number stays the same
 #                     (NBASE), no tag, no release; every check and the scan run as for a release
+#   --no-image REASON a small release (a one-line fix, notes) without a new base image; the release
+#                     notes and the image ledger record REASON. A documentation-only publish never builds one.
+#
+# The base image (docs/publishing.md): a release of a tree with tools/image/release.sh bakes, publishes,
+# attaches and verifies the image of its version right after its GitHub release, from a fresh clone of
+# the public commit ($OMK_PUBLISH_IMAGE, else tools/image/release.sh, `all --execute`); the dry run
+# checks its setup (`release.sh check`). When that step fails the release is not finished: the checkout
+# records it, every later publish refuses, and `tools/publish-public.sh image` finishes it. Every release
+# adds a line to the image ledger beside the checkout's git data (publish-REMOTE-images.ledger): the image
+# it shipped, or no-image and the reason.
 #
 # NBASE: tools/version.sh counts commits (N in vTRAIN.N), and the public history has far fewer than the
 # development one. When the tree's tools/version.sh reads NBASE, the published tree gets an NBASE that
@@ -58,9 +70,9 @@ bad() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 CMD=publish
-case ${1:-} in publish | incoming) CMD=$1; shift ;; esac
+case ${1:-} in publish | incoming | image) CMD=$1; shift ;; esac
 REPO="" REF=main REMOTE=public BRANCH=main NAME="" VERSION="" CHANGELOG="" SCANNER=${OMK_PUBLISH_SCANNER:-}
-SCAN_OPTS="" INITIAL=0 DOCS_ONLY=0 EXECUTE=0 KEEP="" TAG="" TITLE="" RELEASE="" GHREPO=${OMK_PUBLISH_GH_REPO:-} GH=${OMK_PUBLISH_GH:-gh}
+SCAN_OPTS="" INITIAL=0 DOCS_ONLY=0 NO_IMAGE="" EXECUTE=0 KEEP="" TAG="" TITLE="" RELEASE="" GHREPO=${OMK_PUBLISH_GH_REPO:-} GH=${OMK_PUBLISH_GH:-gh}
 while [ $# -gt 0 ]; do
   case $1 in
     --repo | --ref | --remote | --branch | --name | --version | --changelog | --scanner | --scan-opts | --keep | \
@@ -75,10 +87,14 @@ while [ $# -gt 0 ]; do
       shift ;;
     --initial) INITIAL=1 ;;
     --docs-only) DOCS_ONLY=1 ;;
+    --no-image)
+      [ $# -ge 2 ] && [ -n "$(printf '%s' "$2" | tr -d ' \t')" ] || die "--no-image needs its reason (a one-line fix, notes): it goes into the release notes and the image ledger"
+      case $2 in -*) die "--no-image needs its reason, not an option ($2)" ;; esac
+      NO_IMAGE=$(printf '%s' "$2" | tr '\n\r' '  '); shift ;;
     --release) RELEASE=1 ;;
     --no-release) RELEASE=0 ;;
     --execute) EXECUTE=1 ;;
-    -h | --help) sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,/^# MIT License/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
@@ -90,6 +106,37 @@ g rev-parse --git-dir > /dev/null 2>&1 || die "$REPO is not a git checkout"
 url=$(g remote get-url "$REMOTE" 2>/dev/null) || die "no remote '$REMOTE' in $REPO (git remote add $REMOTE <public URL>)"
 [ "$(g remote get-url origin 2>/dev/null)" = "$url" ] && die "remote '$REMOTE' is the same URL as origin: the public remote must be its own repository"
 [ -n "$NAME" ] || NAME=$(basename "${url%.git}")
+IMG_TOOL=${OMK_PUBLISH_IMAGE:-$REPO/tools/image/release.sh}
+# ledger TAG WHAT...: one line per release in the image ledger (never in the tree)
+ledger() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$(g rev-parse --absolute-git-dir)/publish-$REMOTE-images.ledger"; }
+
+# run_image TAG SHA VERSION: the release's base image (bake, publish, attach, verify). On failure the
+# release stays recorded as waiting for its image and every later publish refuses until `image` ran.
+run_image() {
+  local k
+  g config "publish.$REMOTE.pendingImage" "$1"; g config "publish.$REMOTE.pendingImageSha" "$2"
+  if [ -n "$3" ]; then g config "publish.$REMOTE.pendingImageVersion" "$3"; else g config --unset "publish.$REMOTE.pendingImageVersion" 2>/dev/null; fi
+  local how=(all --execute --sha "$2" --tag "$1" ${3:+--version "$3"} --repo-url "$url")
+  [ "$3" = carry ] && how=(carry --execute --tag "$1")
+  say "base image: $IMG_TOOL ${how[*]}"
+  if bash "$IMG_TOOL" "${how[@]}"; then
+    for k in pendingImage pendingImageSha pendingImageVersion; do g config --unset "publish.$REMOTE.$k" 2>/dev/null; done
+    g config "publish.$REMOTE.lastImage" "$1"
+    [ "$3" = carry ] || ledger "$1" image "${3:-of $2}"
+    say "base image: done; release $1 is complete"
+    return 0
+  fi
+  say "REFUSED: release $1 is out, but its base image is not. Fix the cause above, then: $0 image"
+  return 1
+}
+if [ "$CMD" = image ]; then
+  ptag=$(g config --get "publish.$REMOTE.pendingImage" 2>/dev/null || true)
+  [ -n "$ptag" ] || { say "no release is waiting for its base image"; exit 0; }
+  [ -n "$(g ls-remote --tags "$REMOTE" "refs/tags/$ptag" 2>/dev/null)" ] || {
+    say "the GitHub release $ptag does not exist yet: create it first (the command the failed run printed), then rerun"; exit 1; }
+  run_image "$ptag" "$(g config --get "publish.$REMOTE.pendingImageSha")" "$(g config --get "publish.$REMOTE.pendingImageVersion" 2>/dev/null || true)" || exit 1
+  exit 0
+fi
 
 # fetch the public branch into FETCH_HEAD; PUB is its commit, empty when the branch does not exist
 fetch_public() {
@@ -135,6 +182,11 @@ if [ -z "$SCANNER" ]; then
 fi
 [ -n "$SCANNER" ] && [ -x "$SCANNER" ] || die "no leak scanner (--scanner PATH or OMK_PUBLISH_SCANNER): nothing is published without the full scan"
 fetch_public
+pimg=$(g config --get "publish.$REMOTE.pendingImage" 2>/dev/null || true)
+if [ -n "$pimg" ]; then
+  say "release $pimg is waiting for its base image: finish it first with $0 image"
+  exit 1
+fi
 if [ "$INITIAL" = 1 ]; then
   [ -z "$PUB" ] || die "--initial, but the public $BRANCH already exists ($(g rev-parse --short=7 "$PUB"))"
 else
@@ -277,6 +329,13 @@ elif [ -n "$last" ] && g merge-base --is-ancestor "$last" "$SRC" 2>/dev/null; th
 else
   printf '%s\n' "- the first publish of this source (no earlier publish recorded in this checkout)" > "$T/body"
 fi
+# a release without its image says so in its notes, with the reason
+IMAGE=0
+[ "$RELEASE" = 1 ] && [ "$DOCS_ONLY" = 0 ] && [ -n "$(blob_of "$SRC" tools/image/release.sh)" ] && IMAGE=1
+if [ "$IMAGE" = 1 ] && [ -n "$NO_IMAGE" ]; then
+  IMAGE=carry
+  printf -- '- No new base image for this release (small change: %s); image installs use the latest image and update themselves.\n' "$NO_IMAGE" >> "$T/body"
+fi
 { printf '%s\n\n' "$TITLE"; cat "$T/body"; } > "$T/msg"
 if grep -q -i -E 'co-authored|generated (with|by)|claude|anthropic|openai|codex|chatgpt|copilot|cerebras|hermes' "$T/msg"; then
   bad "the commit message carries an AI attribution or a tool name: edit the changelog (--changelog FILE)"
@@ -310,6 +369,13 @@ if [ "$RELEASE" = 1 ]; then
     fi
   fi
   say "release: tag $TAG, title \"$TITLE\" (GitHub $GHREPO, marked Latest, the changelog as its notes)"
+fi
+# the base image: every release of a tree that has tools/image/release.sh ships its own, unless --no-image
+[ "$IMAGE" != carry ] || okl "base image: none for this release (--no-image: $NO_IMAGE); its GitHub release carries the newest image over"
+if [ "$IMAGE" != 0 ]; then
+  if [ ! -f "$IMG_TOOL" ]; then bad "no image tool $IMG_TOOL: a release ships its base image"
+  elif bash "$IMG_TOOL" check $([ "$IMAGE" = carry ] && echo --carry) > "$T/img.out" 2>&1; then okl "base image: $(tail -n 1 "$T/img.out" | sed 's/^release-image: //')"
+  else bad "base image: its setup is not ready, so the release could not ship its image:"; sed 's/^/        /' "$T/img.out"; fi
 fi
 
 # the commit: the publishing identity, the development commit's time (the same input gives the same id)
@@ -377,11 +443,16 @@ g config "publish.$REMOTE.lastPublic" "$NEW"
 g fetch -q --no-tags "$REMOTE" "refs/heads/$BRANCH" 2>/dev/null
 say "published: $url $BRANCH is now $(g rev-parse --short=7 "$NEW") ($TITLE)"
 [ "$RELEASE" = 1 ] || exit 0
+IMGV=""; [ "$AUTO" = 1 ] && IMGV=$VERSION-$(printf '%s' "$NEW" | cut -c1-7)
+[ "$IMAGE" = carry ] && IMGV=carry
 # The tag and the GitHub release on the commit just pushed (the tag is made on GitHub: no second push).
 if "$GH" release create "$TAG" --target "$NEW" --title "$TITLE" --notes-file "$T/body" --latest -R "$GHREPO" > "$T/gh.out" 2>&1; then
   g config "publish.$REMOTE.lastTag" "$TAG"
   clear_pending
   say "released: $TAG \"$TITLE\" $(tail -n 1 "$T/gh.out")"
+  [ -z "$NO_IMAGE" ] || [ "$DOCS_ONLY" = 1 ] || [ -z "$(blob_of "$SRC" tools/image/release.sh)" ] || ledger "$TAG" no-image "$NO_IMAGE"
+  [ "$IMAGE" != 0 ] || exit 0
+  run_image "$TAG" "$NEW" "$IMGV" || exit 1
 else
   # The notes live in this run's temp folder, which goes at exit: keep them beside the repository's
   # git data (never in the tree) for the by-hand command, until the release exists.
@@ -391,8 +462,13 @@ else
   g config "publish.$REMOTE.pendingRelease" "$TAG"; g config "publish.$REMOTE.pendingTarget" "$NEW"
   g config "publish.$REMOTE.pendingTitle" "$TITLE"
   [ -z "$notes" ] || g config "publish.$REMOTE.pendingNotes" "$notes"
+  if [ "$IMAGE" != 0 ]; then
+    g config "publish.$REMOTE.pendingImage" "$TAG"; g config "publish.$REMOTE.pendingImageSha" "$NEW"
+    [ -z "$IMGV" ] || g config "publish.$REMOTE.pendingImageVersion" "$IMGV"
+  fi
   say "the push is done, but the GitHub release failed: $(tail -n 3 "$T/gh.out" | tr '\n' ' ')"
   [ -z "$notes" ] || say "its notes are kept in $notes"
   say "create it by hand: $(retry_cmd "$TAG" "$NEW" "$TITLE" "$notes")"
+  [ "$IMAGE" = 0 ] || say "then ship its base image: $0 image"
   exit 1
 fi

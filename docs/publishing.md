@@ -48,6 +48,8 @@ refuses an address that is not a GitHub no-reply address.
    in the tree) and prints the exact `gh release create` command to run by hand, title and notes
    file included, ready to paste. Every later run refuses with that command instead of "nothing to
    publish" until the tag exists on the public repository; then the kept notes are deleted.
+   A release then ships its base image (section "The base image of every release" below); the release is
+   finished only when that step says `release v1.0.N is complete`.
 4. Rebuild and redeploy the website (omarkable.org) after the release, so its hero names the new version.
 
 The same source, changelog and public `main` always give the same commit id, so the dry run names the
@@ -70,36 +72,91 @@ since the last release. Read the dry run's file list: a page that describes a co
 released waits for that release. Tablets on the latest release see the new public `main` as an update
 with the same number (it changes no file a tablet installs), until the next release.
 
-## A release that ships a base image
+## The base image of every release
 
-Base images go to the two mirrors with `tools/image/publish.sh` (docs/images.md). A release that ships a
-new image also carries a copy on its GitHub release: the installer's last-resort source when neither mirror
-answers (`github peconi/omarkable TAG` in `host/image-mirrors.conf`). `publish-public.sh` does not do this
-step. A release without a new image leaves the `github` line as it is.
+Every significant release ships a fresh base image of its own version (owner decisions, 2027-01-01:
+images are not big, and an image install then starts from the release instead of updating itself from an
+old image; a really small change may go without one, below). The release command does it by default: when the tree has `tools/image/release.sh`, `tools/publish-public.sh --execute`
+runs, right after the push and the GitHub release,
 
-1. Before publishing, set the `github` line's tag to the release that will carry the image, and gate.
-2. Right after `tools/image/publish.sh` has put the image on the mirrors (so the mirrors' signed index
-   names it as the newest on its channel), and once the GitHub release exists, attach the image, its
-   `.sha256` and that `index.txt` and `index.txt.sig` (GitHub takes up to 2 GiB per file):
+```
+tools/image/release.sh all --execute --sha <the published commit> --tag v1.0.N --version v1.0.N-SHA7 --repo-url <the public URL>
+```
 
-   ```
-   V=v1.0.764-04ce08b TAG=v1.0.870 M=$(sed -n 's/^mirror[[:space:]]*//p' host/image-mirrors.conf | head -n 1)
-   F=omarkable-base-$V-aarch64.tar.gz
-   for f in index.txt index.txt.sig "$F.sha256" "$F"; do curl -fL -o "$f" "$M/$f" || break; done
-   gh release upload "$TAG" -R peconi/omarkable index.txt index.txt.sig "$F.sha256" "$F"
-   ```
+which, in order, stops at the first failure:
 
-3. Check the GitHub copy as a stranger would: in an empty folder, `curl -fL` the four files from
-   `https://github.com/peconi/omarkable/releases/download/$TAG/`, then, with a fresh clone of the public
-   repository, `ssh-keygen -Y verify -f <clone>/host/image-signers -I omarkable-images -n omarkable-image
-   -s index.txt.sig < index.txt` (Good signature) and `shasum -a 256 -c "$F.sha256"` (OK, and the same
-   sha256 as the index line).
-4. Add a "Base image" section to the release notes, keeping the existing text
-   (`gh release view TAG --json body -q .body > notes.md`, edit, `gh release edit TAG --notes-file notes.md`):
-   the GitHub asset and both mirror URLs, the sha256, that the installer downloads it by default, and the
-   source offer (the mirrors' `sources/VERSION/` folder and a written offer), so the GitHub copy carries its
-   own source offer. The v1.0 release's section is the model. The offer's contact is the public repository's
-   issues, as in the folder's `SOURCES.txt` (`tools/image/sources.sh offer VERSION` prints that section).
+1. bake: on the arm64 builder (`builder HOST` in the private `~/.config/omarkable/publish.conf`), a fresh
+   clone of the PUBLIC repository at the published commit (its `tools/version.sh --strict` must say the
+   release's version), then `sudo tools/image/build.sh all` with the leak scanner's private patterns
+   (`audit_patterns`, `audit_allow`: copied for the build, removed after, never in a log) and
+   `tools/image/sources.sh fetch`; the image, its records and the sources folder come back to this
+   computer (`~/.cache/omarkable/release-images/VERSION`) and are checked against the build record, the
+   audit (`AUDIT OK`) and the public commit's `full/keep.txt` (`release.sh keep-check`: every kept package
+   installed or named in the image's `image-left-out.txt`, every kept path there; the `?` packages it
+   lacks are reported, because a tablet whose light root has one refuses the image: `kept package NAME is
+   missing`). About 15 minutes natively.
+2. publish: `SOURCES.txt` (what the folder holds and the written offer, `sources.sh offer`), the image's
+   `.sha256` and `sources/VERSION/` to every mirror, verified (`rsync -rtc -n -i`), then
+   `tools/image/publish.sh --execute`: the image on every mirror, verified there, then the signed index,
+   switched last. The index line says `tested_remarkable_os` = the newest image's list (it carries over;
+   a new reMarkable release joins it with `add-tested-os` below, after its device start), or
+   `--tested-os` when given to release.sh.
+3. github: the mirrors' `index.txt` and `index.txt.sig` (their signature checked) with the image and its
+   `.sha256` as assets of the release (`gh release upload --clobber`). The installer's last resort is
+   `github peconi/omarkable latest` in `host/image-mirrors.conf`: GitHub's Latest release. Every release
+   carries an image there: its own, or with `--no-image` the newest one carried over (below), so the line
+   never changes between releases. While a release waits for its image (a failed step, below), its
+   Latest release has none and only the mirrors serve one until `image` finishes it.
+4. verify, as a user's computer: every mirror of `host/image-mirrors.conf` and the release serve the same
+   index with a good signature (`host/image-signers`), the installer's pick for the image's first tested
+   reMarkable OS is the new image, and the image downloaded from the first mirror and from GitHub has the
+   index's sha256 and size (the other mirrors: its size).
+
+The dry run checks the setup first (`release.sh check`: the config, the builder answers, the signing key,
+the targets with `url=`, the audit patterns, gh) and refuses the release when it is not ready.
+
+A release is not finished without its image. When the image step fails after the push (a build error, a
+mirror down), the script exits 1, the checkout records the release as waiting (`publish.public.pendingImage`),
+and every later publish refuses with the command that finishes it:
+
+```
+tools/publish-public.sh image        # bakes, publishes, attaches and verifies the waiting release's image
+```
+
+When the GitHub release itself failed, create it first with the printed `gh release create` command,
+then run `image`. Each step of `release.sh` also runs by itself (`bake`, `publish`, `github`, `verify`;
+`--help`), for example to verify a published image again: `tools/image/release.sh verify --version
+v1.0.N-SHA7 --tag v1.0.N`.
+
+A really small release (a one-line fix, notes) may go without a new image:
+`tools/publish-public.sh --no-image "a one-line fix" --execute`. The reason is required; the release notes
+get a line `No new base image for this release (small change: REASON)`, and the image ledger beside the
+checkout's git data (`.git/publish-public-images.ledger`, never in the tree) gets `TAG no-image REASON`,
+as it gets `TAG image VERSION` for every release that shipped one. Its GitHub release still carries the
+newest image, its `.sha256` and the mirrors' index (`tools/image/release.sh carry`: the image downloaded
+from the first mirror and checked against the signed index, a Base image section in the notes), so the
+installer's last resort always serves one. Image installs then take the newest image and update themselves. A documentation-only publish (`--docs-only`) makes no release and never
+builds an image. The kernel repository has no `tools/image/release.sh` and bakes nothing.
+
+Future option, not in use: once the project is stable, images may move to dot releases only (a new
+train or minor version); until then every significant release ships one.
+
+### A new reMarkable release: one command after its device start
+
+The build host's watcher (`tools/compat/watch-stock.sh`, docs/compat.md) reports a new reMarkable release
+that passes the compat check with the command to run once it has started on a tablet:
+
+```
+tools/image/release.sh add-tested-os 3.30.0.121             # dry run: prints the steps
+tools/image/release.sh add-tested-os 3.30.0.121 --execute   # does it
+```
+
+It adds the release to the newest stable image's `tested_remarkable_os` (`--image VERSION` names another)
+in the mirrors' index (`tools/image/index.sh tested`), signs it again and switches it on every mirror
+(`tools/image/publish.sh --add-tested-os`: the same checks and order as a publish, no image uploaded),
+replaces the index on the GitHub release that carries the image and on the Latest release, and checks that the installer now picks
+that image for the new release. Installs on that release then take the image without
+`--allow-untested-os`.
 
 ## Release numbers
 

@@ -66,6 +66,23 @@ FULL_MODE = os.path.exists("/usr/lib/omarkable/full/boot-ok")
 USB_ADDR = "10.11.99.1"
 DEFAULT_KEY_HINT = "~/.ssh/omarkable_ed25519"
 RESET_MARK = os.path.join(STATE, "pin.reset")  # written by omarkable-firstrun-root reset (mode 0644)
+# Full mode on a reMarkable OS with a passcode (3.30): omarkable-storage's state says the data partition
+# asks for it (docs/storage.md section 4a), and the passcode pad hands it to `omarkable-storage unlock`
+# on stdin through sudo (the NOPASSWD rule of /etc/sudoers.d/20-omarkable-full), never an argument.
+STORAGE_STATE = os.environ.get("OMK_STORAGE_STATE_FILE") or "/run/omarkable/storage.state"
+STORAGE_UNLOCK = ["sudo", "-n", "/usr/bin/omarkable-storage", "unlock"]
+PASSCODE_TRIES = 3      # omarkable-storage's cap (the reMarkable's key store locks after 7 in a row)
+PASSCODE_LEN = 16
+UNLOCK_WAIT_S = 90      # the right passcode: the session restarts on the real home well before this
+PASSCODE_NOTES = {   # (title, text); the copy went through Astra (2027-01-01)
+    "skipped": ("Your files stay locked",
+                "Your home folder is temporary. Anything you save there is lost when the tablet restarts. "
+                "To unlock your files later, run sudo omarkable-storage unlock."),
+    "capped": ("Too many wrong passcodes",
+               "omarkable stopped asking to keep your reMarkable from locking. Unlock reMarkable OS once with "
+               "your passcode, then run sudo omarkable-storage retry. Your home folder is temporary."),
+    "stuck": ("Restart the tablet", "Your files are unlocked, but the desktop didn't restart."),
+}
 
 
 def install_record():
@@ -253,6 +270,44 @@ def root_helper(cmd, data=""):
         return None, {}, str(e)
     kv = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
     return p.returncode, kv, p.stderr.strip()
+
+
+def storage_ask():
+    """(asks, tries left): whether omarkable-storage's state says the reMarkable asks for its passcode."""
+    kv = {}
+    try:
+        with open(STORAGE_STATE) as f:
+            for ln in f:
+                if "=" in ln:
+                    k, v = ln.rstrip("\n").split("=", 1)
+                    kv[k] = v.strip('"')
+    except OSError:
+        return False, 0
+    if kv.get("OMK_STORAGE_ASK") != "passcode":
+        return False, 0
+    try:
+        left = int(kv.get("OMK_STORAGE_PASSCODE_LEFT", ""))
+    except ValueError:
+        left = PASSCODE_TRIES
+    return True, max(0, min(left, PASSCODE_TRIES))
+
+
+def storage_unlock(code):
+    """`omarkable-storage unlock` with the passcode on its stdin (never an argument or the environment):
+    (exit, tries left or None, stderr)."""
+    import subprocess
+    argv = list(STORAGE_UNLOCK)
+    if os.geteuid() == 0 and argv[:2] == ["sudo", "-n"]:
+        argv = argv[2:]
+    try:
+        p = subprocess.run(argv, input=code + "\n", capture_output=True, text=True, timeout=150)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, None, str(e)
+    left = None
+    for ln in p.stdout.splitlines():
+        if ln.startswith("left=") and ln[5:].isdigit():
+            left = int(ln[5:])
+    return p.returncode, left, p.stderr.strip()
 
 
 def boottime():
@@ -983,6 +1038,8 @@ class App:
         self.light_at = 0.0        # when the sun last set it (the LED ramps; no read-back before SUN_RAMP_S)
         self.sun_edge = None       # the sun's first column while it shows (text in its rows stays left of it)
         self.sun_drawn = None      # the sun picture on the screen now: (row, col, w, h, fill)
+        self.left = PASSCODE_TRIES  # the passcode pad: wrong passcodes omarkable-storage still takes
+        self.unlock_at = 0.0       # when the right passcode opened the data partition
 
     # ------------------------------------------------------------------ flow
     def go(self, step):
@@ -1058,6 +1115,14 @@ class App:
                 self.finish_note("No PIN is set", "There is nothing to remove.")
             else:
                 self.go("pin")
+        elif self.mode == "passcode":
+            # the first screen of full mode when the reMarkable asks for its passcode; nothing to do otherwise
+            ask, left = storage_ask()
+            if not ask:
+                self.rc, self.finished = 0, True
+                return
+            self.kind, self.left = "code", left
+            self.go("passcode" if left > 0 else "capped")
         elif self.mode == "tour":
             self.go("tour")
         elif self.mode == "timezone":
@@ -1085,6 +1150,10 @@ class App:
         """The lock screen, every few seconds: a reset (or its undo) by root takes effect at once,
         without a session restart; the Forgot PIN? lines follow the Wi-Fi addresses."""
         now = time.monotonic()
+        if self.mode == "passcode":
+            if self.step == "unlocking" and self.unlock_at and now - self.unlock_at >= UNLOCK_WAIT_S:
+                self.go("stuck")   # the passcode opened it, but the desktop did not move to the real home
+            return
         recheck, self.recheck = self.recheck, False
         if self.mode != "lock" or (now < self.poll_at and not recheck):
             return
@@ -1125,6 +1194,12 @@ class App:
             self.wait_until = 0.0
 
     def back(self):
+        if self.mode == "passcode":
+            if self.step == "skipped":
+                self.go("passcode")
+            elif self.step == "passcode":
+                self.entry, self.msg = "", ""
+            return
         prev = {"pin": "welcome" if self.mode == "wizard" else None, "pin2": "pin", "style": "pin",
                 "mod": "style", "layout": "style" if self.ans["cmd"] == "mac" else "mod",
                 "hand": "layout", "tz": "hand", "tzsearch": "tz",
@@ -1146,6 +1221,12 @@ class App:
 
     def submit(self):
         e = self.entry
+        if self.step == "passcode":
+            if not e:
+                self.msg = "Enter your passcode."
+                return
+            self.unlock_data()
+            return
         if self.kind == "pin" and len(e) != 6:
             self.msg = "Enter all 6 digits."
             return
@@ -1220,6 +1301,30 @@ class App:
             self.finish_note("No PIN is set", "There is nothing to remove.")
         else:
             self.msg = "Not removed: " + last_line(err, "no answer from the helper")
+
+    def unlock_data(self):
+        """The passcode pad's Unlock: one try through omarkable-storage (it counts the wrong ones and stops
+        after PASSCODE_TRIES); the passcode only in memory and on the unlock's stdin."""
+        code, self.entry = self.entry, ""
+        self.go("unlocking")
+        self.render()
+        rc, left, err = storage_unlock(code)
+        code = None
+        if rc == 0:   # the switch restarts the session on the real home: this window goes with it
+            self.unlock_at = time.monotonic()
+            return
+        if rc == 6 and left is None:
+            left = max(0, self.left - 1)
+        if rc == 7 or (rc == 6 and left == 0):
+            self.left = 0
+            self.go("capped")
+            return
+        self.go("passcode")
+        if rc == 6:
+            self.left = left
+            self.msg = "Wrong passcode. 1 try left." if left == 1 else "Wrong passcode. %d tries left." % left
+        else:
+            self.msg = "Could not unlock: " + last_line(err, "no answer from omarkable-storage")
 
     def verify(self, secret):
         self.msg = "Checking..."
@@ -1344,6 +1449,9 @@ class App:
                 if len(self.entry) == 6:
                     self.render()
                     self.submit()
+            elif self.kind == "code" and self.step == "passcode" and len(self.entry) < PASSCODE_LEN:
+                self.entry += act[1]   # no submit by itself: every wrong passcode counts
+                self.msg = ""
         elif name == "del":
             self.entry = self.entry[:-1]
         elif name == "ok":
@@ -1394,6 +1502,10 @@ class App:
                     self.light, self.light_at = nxt, now
         elif name == "finish":
             self.rc, self.finished = 0, True
+        elif name == "skip":   # the passcode pad: on with the temporary home, after a note that says so
+            self.go("skipped")
+        elif name == "continue":
+            self.rc, self.finished = 0, True
 
     def key(self, ev):
         k = ev[0]
@@ -1402,6 +1514,20 @@ class App:
         if step == "welcome":
             if k in ("enter", "char"):
                 self.action(("start",))
+        elif step == "passcode":   # the Type Folio: digits, Backspace, Return
+            if ch and ch in "0123456789":
+                self.action(("digit", ch))
+            elif k == "backspace":
+                self.action(("del",))
+            elif k == "enter":
+                self.action(("ok",))
+            elif k == "esc":
+                self.back()
+        elif step in ("skipped", "capped", "stuck"):
+            if k == "enter" or ch == " ":
+                self.action(("continue",))
+            elif k == "esc":
+                self.back()
         elif step in ("pin", "pin2", "lock", "current"):
             if step == "lock" and self.hint and not (k == "tab" or (ch == "?" and self.kind == "pin")):
                 self.hint = False  # any key hides the Forgot PIN? lines (and still does its job)
@@ -1506,18 +1632,19 @@ class App:
         else:
             pw -= 3
         lock = self.step == "lock"
+        pad = self.step == "passcode"   # the reMarkable passcode pad: the lock screen's layout, Skip for Forgot PIN?
         # The sun (the lock screen and its Set a new PIN steps): the top right corner, whichever hand.
         sun = self.mode == "lock" and self.light is not None
         self.sun_edge = cols - SUN_RIGHT - SUN_COLS if sun else None
         # The lock screen: Forgot PIN? at the bottom under the logo; a tap puts its two lines in its
         # place, the whole width, and a tap on them (or any key) brings the button back.
-        low = 3 if lock else 0
+        low = 3 if lock or pad else 0
         logo_box = (2, lc + 5, rows - 6 - low, lw - 10)
         if sun and self.hand == "left":  # the logo's half has the sun's corner: the logo starts below it
             top = SUN_TOP + SUN_ROWS + 1
             logo_box = (top, lc + 5, rows - 4 - low - top, lw - 10)
-        avail = rows - (low if lock else 1)
-        if self.step in ("pin", "pin2", "lock", "current"):
+        avail = rows - (low if lock or pad else 1)
+        if self.step in ("pin", "pin2", "lock", "current", "passcode"):
             self.draw_entry(cv, pc, pw, avail)
         elif self.step in ("style", "mod", "hand"):
             self.draw_choice(cv, pc, pw, avail)
@@ -1534,6 +1661,9 @@ class App:
                 bw = 26
                 cv.button(rows - 3, lc + max(1, (lw - bw) // 2), bw,
                           "Forgot %s?" % ("PIN" if self.kind == "pin" else "passphrase"), ("hint",))
+        if pad:
+            bw = 26
+            cv.button(rows - 3, lc + max(1, (lw - bw) // 2), bw, "Skip", ("skip",))
         if sun:
             # the last target, so it wins; the picture comes from render() (a sixel, its own partial
             # update), or without the terminal's cell size the bar's glyph as text
@@ -1543,7 +1673,7 @@ class App:
                 cv.put(SUN_TOP + 1, c0 + 3, "\U000f00df" if fill == "half" else "\u25cf" if fill == "full" else "\U000f00de", BOLD)
             cv.hit(SUN_TOP, c0, SUN_ROWS, SUN_COLS, ("light",))
         # the lock screen and its Set a new PIN steps are whole redraws apart (the logo box moves)
-        return ("side", self.hand, rows, cols, lock, lock and self.hint, sun), logo_box
+        return ("side", self.hand, rows, cols, lock or pad, lock and self.hint, sun), logo_box
 
     def draw_welcome(self, cv):
         """Like a tablet's first start: the lock screen artwork, one line, one button."""
@@ -1588,20 +1718,23 @@ class App:
                         "This will remove your %s." % what if self.mode == "pin-remove" else
                         "Then choose a new one." if self.mode == "pin" else ""),
             "lock": ("Enter your %s" % what, ""),
+            "passcode": ("Enter your reMarkable passcode", "This unlocks your files on this tablet."),
         }
         return t[self.step]
 
     def draw_entry(self, cv, pc, pw, avail):
         pin = self.kind == "pin"
+        code = self.kind == "code"   # the reMarkable passcode: the PIN pad's keys, any number of digits
+        keys = pin or code
         title, sub = self.entry_texts()
         toggle = self.step == "pin"
-        nav = self.step != "lock"  # Back and Next; the lock screen has nowhere to go back to
+        nav = self.step not in ("lock", "passcode")  # Back and Next; the lock screen has nowhere to go back to
         # No PIN for now: offered at the first run and while none is set (never to remove one).
         skip = self.step == "pin" and not self.has_pin and self.old is None and self.mode in ("wizard", "reconfigure")
         sub_lines = len(textwrap.wrap(sub, max(10, pw - 4))[:3]) if sub else 0
         key_w = max(7, min(14, (pw - 6) // 3))
         for key_h, gap in ((5, 1), (5, 0), (3, 0)):
-            pad_h = (4 * key_h + 3 * gap) if pin else 0
+            pad_h = (4 * key_h + 3 * gap) if keys else 0
             need = 1 + sub_lines + 1 + 2 + 1 + 1 + pad_h + (4 if nav else 0)
             if need + 1 <= avail:  # and a row above the title
                 break
@@ -1624,6 +1757,11 @@ class App:
                     cv.put(r, sx, "╭" + "─" * (sw - 2) + "╮")
                     cv.put(r + 1, sx, "╰" + "─" * (sw - 2) + "╯")
             r += 2
+        elif code:  # masked: one dot per digit
+            bw = min(pw - 4, 40)
+            cv.center(r, pc, pw, " ".join("\u25cf" * len(self.entry)), BOLD)
+            cv.put(r + 1, pc + (pw - bw) // 2, "─" * bw)
+            r += 2
         else:
             bw = min(pw - 4, 56)
             x = pc + (pw - bw) // 2
@@ -1632,10 +1770,10 @@ class App:
             r += 2
         cv.center(r, pc, pw, self.msg, BOLD)
         r += 2
-        if pin:
+        if keys:
             padw = 3 * key_w + 4
             x0 = pc + (pw - padw) // 2
-            labels = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del")
+            labels = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "ok" if code else "", "0", "del")
             for i, lab in enumerate(labels):
                 if not lab:
                     continue
@@ -1644,6 +1782,12 @@ class App:
                 if lab == "del":  # no outline: an action, not a digit
                     cv.center(mid, kc, key_w, "Delete", BOLD)
                     cv.hit(kr, kc, key_h, key_w, ("del",))
+                    continue
+                if lab == "ok":  # the passcode's Unlock: solid, in the PIN pad's empty corner
+                    for j in range(key_h):
+                        cv.put(kr + j, kc, " " * key_w, INV)
+                    cv.center(mid, kc, key_w, "Unlock", BOLD | INV)
+                    cv.hit(kr, kc, key_h, key_w, ("ok",))
                     continue
                 cv.box(kr, kc, key_h, key_w, "round")
                 if key_h >= 5:
@@ -1699,6 +1843,14 @@ class App:
         r = max(0, avail // 2 - 6)
         if self.step == "saving":
             cv.center(r, pc, pw, "Saving...", BOLD)
+            return
+        if self.step == "unlocking":
+            cv.center(r, pc, pw, "Unlocking...", BOLD)
+            return
+        if self.step in PASSCODE_NOTES:
+            r += self.head(cv, r, pc, pw, *PASSCODE_NOTES[self.step], max_sub=6)
+            cv.nav(avail - 3, pc + 1, pw - 2, back=("back",) if self.step == "skipped" else None,
+                   fwd=("continue",), fwd_label="Continue")
             return
         if self.step == "pindone":
             r += self.head(cv, r, pc, pw, self.note[0], self.note[1], max_sub=4)
@@ -1963,6 +2115,12 @@ class App:
                 open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "omarkable-lock-drawn"), "w").close()
             except OSError:
                 pass
+        elif self.mode == "passcode" and not getattr(self, "lock_drawn", False):
+            self.lock_drawn = True   # the passcode pad is the lock's first frame when it comes first
+            try:
+                open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "omarkable-lock-drawn"), "w").close()
+            except OSError:
+                pass
         debug = os.environ.get("OMK_UI_DEBUG")
         if debug:  # tests: where every button is, to tap it with synthetic input
             import json
@@ -2012,7 +2170,7 @@ class App:
                 if self.wait_until:
                     left = self.wait_until - time.monotonic()
                     timeout = max(0.0, left) if timeout is None else min(timeout, max(0.0, left))
-                if self.mode == "lock":  # watch for a reset by root (poll)
+                if self.mode == "lock" or self.step == "unlocking":  # a reset by root; the unlock's restart (poll)
                     timeout = 2.0 if timeout is None else min(timeout, 2.0)
                 ready, _, _ = select.select([0, wake_r], [], [], timeout)
                 resized = False
@@ -2082,8 +2240,8 @@ def main():
             return 1
         print(kv["kind"])
         return 0
-    if mode not in ("wizard", "reconfigure", "pin", "pin-remove", "lock", "tour", "timezone"):
-        print("usage: omarkable-firstrun-ui wizard|reconfigure|pin|pin-remove|tour|timezone|lock|status",
+    if mode not in ("wizard", "reconfigure", "pin", "pin-remove", "lock", "tour", "timezone", "passcode"):
+        print("usage: omarkable-firstrun-ui wizard|reconfigure|pin|pin-remove|tour|timezone|lock|passcode|status",
               file=sys.stderr)
         return 2
     if not os.isatty(0):

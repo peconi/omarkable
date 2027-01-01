@@ -2,7 +2,7 @@
 
 A base image is the device-independent part of full mode's system slot, built once on a build host so a tablet does not have to build it. The host installer downloads the latest one for the tablet's reMarkable OS, and the tablet only adds its own pieces. Owner decisions of 2026-12-27; the measurements behind them are in [install-speed.md](install-speed.md).
 
-Status: DESIGN plus VERIFIED host tests (`bash tools/tests/test-image.sh`, the base-image cases of `sh full/tests/test-install-full.sh`), one real image built and audited on the build VM and published on both mirrors (section 7), and VERIFIED installed from the mirrors on the test tablet on 2026-12-28: exit 0 in 15.3 minutes with the image already downloaded (section 7). A copy of image v1.0.764-04ce08b with its signed index is on the public repository's v1.0 GitHub release, the installer's last-resort source (section 5), VERIFIED by an anonymous download on 2026-12-28.
+Status: DESIGN plus VERIFIED host tests (`bash tools/tests/test-image.sh`, the base-image cases of `sh full/tests/test-install-full.sh`), one real image built and audited on the build VM and published on both mirrors (section 7), and VERIFIED installed from the mirrors on the test tablet on 2026-12-28: exit 0 in 15.3 minutes with the image already downloaded (section 7). A copy of image v1.0.764-04ce08b with its signed index is on the public repository's v1.0 GitHub release, the installer's last-resort source (section 5), VERIFIED by an anonymous download on 2026-12-28. Since 2027-01-01 every significant release ships its own image (docs/publishing.md); the current one is v1.0.1290-7d9c90b (section 7).
 
 ## 1. What is in a base image, and what never is
 
@@ -117,6 +117,8 @@ app name=chocolate-doom version=3.1.1 app=doom license=GPL-2.0-or-later upstream
 
 ## 5. Publish (omarkable: its two mirror servers; forks: your own servers)
 
+A release does all of this in one command: `tools/publish-public.sh --execute` runs `tools/image/release.sh all` (bake on the builder from a fresh clone of the public commit, publish, attach to the GitHub release, verify as a user; docs/publishing.md, "The base image of every release"). Its steps run by themselves too (`tools/image/release.sh --help`). The pieces it uses:
+
 ```sh
 tools/image/publish.sh --tested-os 3.29.1.0 /path/to/out v1.0.605-eab0acd             # dry run: prints every step
 tools/image/publish.sh --execute --tested-os 3.29.1.0 /path/to/out v1.0.605-eab0acd   # does it
@@ -129,7 +131,12 @@ target mirror-a HOST-ALIAS:/images [method=auto|rsync|ssh] [ssh_path=/ABS/PATH] 
 target mirror-b HOST-ALIAS:/images [method=auto|rsync|ssh] [ssh_path=/ABS/PATH] [url=https://...]
 ssh_config /path/to/the/private/ssh/hosts.conf
 sign_key ~/.config/omarkable/image-signing_ed25519
+builder BUILD-HOST-ALIAS                      # release.sh: the native arm64 builder (passwordless sudo for build.sh)
+builder_work /var/tmp/omarkable-image         # build.sh --work there (WORK/doom: the pinned Chocolate Doom build)
+audit_patterns /path/to/leak-scan/patterns.tsv   # and audit_allow: copied to the builder for the audit, removed after
 ```
+
+A reMarkable release that passed the compat check and started once on a tablet joins the newest image's tested list with one command: `tools/image/release.sh add-tested-os VERSION --execute` (`tools/image/index.sh tested`, then `tools/image/publish.sh --add-tested-os VERSION`: the mirrors' index with the release added, signed again and switched exactly like a publish, no image uploaded; then the GitHub copy of the index and the installer's pick checked). The index's `tested_remarkable_os` of a new release's image carries over the newest image's list.
 
 Two transports, chosen per target: `method=rsync`, `method=ssh`, or `auto` (the default: rsync when `rsync --list-only HOST:PATH/` answers, else ssh when `ssh HOST true` does; rsync is preferred on purpose: resumable uploads and checksums compared on the server); `--rsync` or `--ssh` forces one for every target. omarkable uses rsync; ssh works wherever a plain ssh login does. `ssh_path` names the folder for the plain commands when it differs from PATH (an rrsync account roots rsync at its folder while plain commands take absolute paths: omarkable's mirrors are `HOST:/images` for rsync and `/var/www/html/omarkable/images` for ssh); `url` is the folder's public URL, which the ssh method uses to read the index and to check uploads where a server runs no `cat` or `sha256sum`.
 
@@ -138,7 +145,7 @@ Two transports, chosen per target: `method=rsync`, `method=ssh`, or `auto` (the 
 
 Hosting rules (owner, 2026-12-27): the mirrors hold only omarkable's own files (images, index, signature), never a mirror of Omarchy or Arch Linux ARM packages; every upload goes to both mirror servers; their account names, credentials and keys stay in the private config. The installer reads `https://mirror.az21.cloudpropeller.com/omarkable/images/` and `https://mirror.az31.cloudpropeller.com/omarkable/images/` (`host/image-mirrors.conf`).
 
-GitHub as the last resort: the image, its `.sha256` and the mirrors' signed `index.txt` and `index.txt.sig` also go on the public repository's GitHub release that ships the image (GitHub takes up to 2 GiB per file). `github peconi/omarkable TAG` in `host/image-mirrors.conf` adds `https://github.com/peconi/omarkable/releases/download/TAG` after every mirror line, whatever the line order; the installer reads the index and the image there exactly as from a mirror, with the same signature and sha256 checks, and curl follows GitHub's redirect to the file (`-L`). `OMK_IMAGE_MIRRORS` replaces the whole list, GitHub included. The steps are in docs/publishing.md. VERIFIED 2026-12-28: the v1.0 release carries v1.0.764-04ce08b; an anonymous `curl -L` of its four files gave a good signature with the pinned `host/image-signers` of a fresh public clone and sha256 `a2e82eb637265db232397f2230d3bdefc278f43b2b6af2ad80e383d4f92fc8ba`, the same bytes as the mirrors' index and image. Host tests: a fake github.com that redirects (`bash tools/tests/test-image.sh`, section 4b).
+GitHub as the last resort: the image, its `.sha256` and the mirrors' signed `index.txt` and `index.txt.sig` also go on the public repository's GitHub release that ships the image (GitHub takes up to 2 GiB per file). `github peconi/omarkable TAG` in `host/image-mirrors.conf` adds `https://github.com/peconi/omarkable/releases/download/TAG` after every mirror line, whatever the line order; the tag `latest` (omarkable's line since 2027-01-01, as every significant release carries its own image) reads `https://github.com/peconi/omarkable/releases/latest/download`, GitHub's Latest release, redirected to its assets; the installer reads the index and the image there exactly as from a mirror, with the same signature and sha256 checks, and curl follows GitHub's redirect to the file (`-L`). `OMK_IMAGE_MIRRORS` replaces the whole list, GitHub included. The steps are in docs/publishing.md. VERIFIED 2026-12-28: the v1.0 release carries v1.0.764-04ce08b; an anonymous `curl -L` of its four files gave a good signature with the pinned `host/image-signers` of a fresh public clone and sha256 `a2e82eb637265db232397f2230d3bdefc278f43b2b6af2ad80e383d4f92fc8ba`, the same bytes as the mirrors' index and image. Host tests: a fake github.com that redirects (`bash tools/tests/test-image.sh`, section 4b).
 
 ### For forks
 
@@ -184,6 +191,16 @@ VERIFIED 2026-12-28 on the native arm64 board (section 3), from `wip/image2` (or
 - Times, native (s): download and extract 25 (the tarball cached; its download took about 60 s over the board's Wi-Fi), setup-chroot 133, apps 290, base-image 52, archive 188, audit 38, sources and owners 63: 792 s, 13.2 minutes in all. An earlier run of the same day measured 129 s for setup-chroot and 581 s for the apps (more package downloads in flight).
 - The first image's build under qemu-user on the x86_64 VM (8 cores; from its log files' times and the root's record, same tarball): extract about 20 s, setup-chroot 580 s, apps 1,276 s (the default set alone 917 s), base-image about 595 s; its archive and audit ran in a separate later pass, so they cannot be compared. Root, apps and base-image: about 41 minutes there against 8 minutes natively, 5 times faster; setup-chroot 4.4 times, the apps 2.2 to 4.4 times (their downloads take the same time on both).
 - The first run on the board stopped at base-image: `full/keep.txt` required claude-code, which the image now leaves out; the keep list now skips what `image-left-out.txt` names (full/tests/test-install-full.sh case 31b).
+
+### The v1.0.1290 image: the first of every release
+
+VERIFIED 2027-01-01, the owner's decision that every significant release ships a fresh image. Built natively on the arm64 board from a fresh clone of the public commit 7d9c90b (release v1.0.1290; `tools/version.sh --strict` gives v1.0.1290-7d9c90b), `sudo tools/image/build.sh all --jobs 8` with the leak scanner's 48 private patterns (removed from the board after): 771 s (download and extract 26, setup-chroot 119, apps 284, base-image 31, archive 205, audit 39, sources and owners 64), then `sources.sh fetch` 729 s.
+
+- `omarkable-base-v1.0.1290-7d9c90b-aarch64.tar.gz`: 1,413,661,514 bytes, sha256 `bfe5589b131274125fd8edf737fd35a67d88560babaa2ab538f00a2197e84544`, 85,877 entries; `AUDIT OK`; `OWNERS OK` (83,591 packaged paths of 682 packages, /home/omk's 116 entries omk's); `apps_failed=` none; left out: claude-code, 1password, 1password-cli and 1Password's Brave extension.
+- The keep list (`release.sh keep-check` with the commit's `full/keep.txt`): every kept package installed or left out on purpose (1password, 1password-cli, claude-code), every kept path there; `?omarchy-shell` and `?koreader` are not packages of this set (KOReader is omarkable's own build under `/usr/local/lib/omarkable/koreader`, present). A tablet whose light root has 1password refused the v1.0.764 image at `prepare` ("kept package 1password is missing"); that check's tolerance for left-out packages is a separate fix.
+- Sources: 634 package bases, all present after two were added by hand (`core/pacman-mirrorlist-20261124-2`, Arch Linux ARM's PKGBUILD tree from the same snapshot, as for v1.0.764; `local/folio-0.8.7-1.1`, omarkable's pinned folio rebuild: the upstream v0.8.7 source, Omarchy's PKGBUILD and a pointer to `omarkable-folio-patch`), in `sources/v1.0.1290-7d9c90b/` on both mirrors with `SOURCES.txt` and the written offer.
+- Published with `tools/image/release.sh publish` (149 s: the sources and the `.sha256` to both mirrors, verified, then `publish.sh`: the image on both, verified, then the signed index, which lists v1.0.764-04ce08b and v1.0.1290-7d9c90b, both `tested_remarkable_os=3.29.1.0`) and `github` (138 s: the four files on the v1.0.1290 release, a Base image section in its notes).
+- `release.sh verify` with the signers file of a fresh public clone: the same index with a good signature from az21, az31 and the v1.0.1290 release, the installer's pick for 3.29.1.0 is v1.0.1290-7d9c90b, the image downloaded from az21 and from GitHub has the index's sha256 (az31: its size); a changed index is refused. The public clone's installer functions (`omk_image_probe`, tablet OS 3.29.1.0) pick v1.0.1290-7d9c90b from az21, and from az31 alone.
 
 ## 8. Open
 

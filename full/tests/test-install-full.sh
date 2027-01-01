@@ -287,6 +287,26 @@ if [ $rc = 3 ] && grep -q 'restore takes only a backup' "$work/o13"; then ok "re
 fixture a; rm -rf "${H:?}/root"; runit "$work/o14" prepare; rc=$?
 if [ $rc = 3 ] && grep -q 'install and test light mode first' "$work/o14"; then ok "prepare refuses without a light-mode root"; else bad "no light root (rc=$rc)" "$work/o14"; fi
 
+# 14b. light_root_note (fresh install test 2026-12-29): the light install's own background picture
+# prebuild holding the light root is not the user's doing and gets no note; programs the user started
+# get one that says what to do, never "before the final prepare" (this prepare is the one the
+# installer runs).
+fixture a
+mkdir -p "$H/payload/device/lib"; cp "$full/../device/omk-chroot.sh" "$H/payload/device/"; cp "$full/../device/lib/omk-common.sh" "$H/payload/device/lib/"
+echo "300 22 0:5 / $H/root/proc rw,relatime - proc proc rw" >> "$R/proc/self/mountinfo"
+mkdir -p "$R/proc/4100"; ln -s "$H/root" "$R/proc/4100/root"
+printf '%s\0' /usr/bin/python3 /usr/local/share/omarkable/bin/omarkable-theme backgrounds prebuild > "$R/proc/4100/cmdline"
+echo "4100 (python3) S 1 4100 4100 0 -1 0" > "$R/proc/4100/stat"
+runit "$work/o14b" prepare --kernel stock; rc=$?
+if [ $rc = 0 ] && ! grep -q 'light_root_note' "$work/o14b"; then ok "our own background prebuild in the light root gets no note"; else bad "prebuild note (rc=$rc)" "$work/o14b"; fi
+mkdir -p "$R/proc/4200"; ln -s "$H/root" "$R/proc/4200/root"
+printf '%s\0' /usr/bin/bash -l > "$R/proc/4200/cmdline"
+echo "4200 (bash) S 1 4200 4200 0 -1 0" > "$R/proc/4200/stat"
+runit "$work/o14c" prepare --kernel stock; rc=$?
+if [ $rc = 0 ] && grep -q 'light_root_note=Programs you started are using the light-mode root' "$work/o14c" && ! grep -q 'final prepare' "$work/o14c"; then
+  ok "programs the user started in the light root get a plain note"
+else bad "user note (rc=$rc)" "$work/o14c"; fi
+
 # 15. install before prepare: refused, and says how to prepare
 fixture a; runit "$work/o15" plan; rc=$?
 if [ $rc = 3 ] && grep -q 'no prepared image' "$work/o15" && grep -q 'prepare --execute' "$work/o15"; then ok "install refused without a prepared image"; else bad "install without image (rc=$rc)" "$work/o15"; fi
@@ -1420,6 +1440,22 @@ echo x > "$cb/etc/pacman.d/gnupg/pubring.gpg"; r3=0; bc "$cb" || r3=1; rm -f "$c
 mkdir -p "$cb/var/lib/iwd"; echo x > "$cb/var/lib/iwd/net.psk"; r4=0; bc "$cb" || r4=1; rm -rf "$cb/var/lib/iwd"
 mkdir -p "$cb/usr/share/remarkable"; echo x > "$cb/usr/share/remarkable/a.eink"; r5=0; bc "$cb" || r5=1; rm -rf "$cb/usr/share/remarkable"
 mkdir -p "$cb/root/.ssh"; echo x > "$cb/root/.ssh/authorized_keys"; r6=0; bc "$cb" || r6=1; rm -rf "$cb/root"
+# the keep list against a base image's tree when light mode is installed beside it (the default
+# image install on a tablet that tried light mode first, 2027-01-01): a "?" package the light root
+# has and the image names in image-left-out.txt (1password: installed after the first start) is not
+# missing; one the image neither has nor names still is
+kt() { ( OMK_KEEP=$work/kt-keep.txt OMK_LIGHT_ROOT=$work/kt-light
+  eval "$(sed -n -e '/^keep_entries()/p' -e '/^pkg_in()/,/^}/p' -e '/^left_out()/,/^}/p' -e '/^keep_check_tree()/,/^}/p' "$full/install-full.sh")"
+  keep_check_tree "$1" ) >"$work/kt.out" 2>&1; }
+printf '?1password\n?xournalpp\n' > "$work/kt-keep.txt"; rm -rf "$work/kt-light" "$work/kt-tree"
+mkdir -p "$work/kt-light/var/lib/pacman/local/1password-8.12.50-1" "$work/kt-light/var/lib/pacman/local/xournalpp-1.2-1" \
+  "$work/kt-tree/var/lib/pacman/local/xournalpp-1.2-1" "$work/kt-tree/var/lib/omarkable"
+printf '# left out\npackage 1password defaults LicenseRef-1Password-Proprietary\n' > "$work/kt-tree/var/lib/omarkable/image-left-out.txt"
+k0=0; kt "$work/kt-tree" || k0=1; cp "$work/kt.out" "$work/kt0.out"
+rm -rf "$work/kt-tree/var/lib/pacman/local/xournalpp-1.2-1"; k1=0; kt "$work/kt-tree" || k1=1
+if [ "$k0$k1" = 01 ] && grep -q 'kept package xournalpp is missing' "$work/kt.out"; then
+  ok "keep list on a base image beside light mode: a ?package the image left out (image-left-out.txt) passes, one it lacks and does not name fails"
+else bad "keep_check_tree with light mode and image-left-out.txt gave $k0$k1 (want 01)" "$work/kt0.out"; fi
 if [ "$r0$r1$r2$r3$r4$r5$r6" = 0111111 ]; then ok "base_clean_check: a clean base passes; a machine-id, host key, keyring, Wi-Fi, reMarkable file or authorized_keys fails it"
 else bad "base_clean_check gave $r0$r1$r2$r3$r4$r5$r6 (want 0111111)"; fi
 # do_restore_caps: the reMarkable's kernel cannot store file capabilities on its /home (setcap:

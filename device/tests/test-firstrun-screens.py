@@ -1209,4 +1209,192 @@ else:
        "checked-hash .pyc --compile wrote (setup-chroot.sh, share/lib/__pycache__) only while it matches the source; "
        "a changed script, a timestamp or unchecked .pyc, a group-writable, linked, bad or truncated cache: the "
        "source, as before; a run writes no cache; the real UI runs from its bytecode")
+# ---- the reMarkable passcode pad: full mode's first screen when the data partition asks for the
+# reMarkable's passcode (reMarkable OS 3.30 with a passcode; omarkable-storage's state says so)
+pc_bad = []
+pc_tmp = tempfile.mkdtemp(prefix="omk-pc.")
+atexit.register(shutil.rmtree, pc_tmp, True)
+pc_state, pc_log = os.path.join(pc_tmp, "storage.state"), os.path.join(pc_tmp, "calls")
+pc_right = os.path.join(pc_tmp, "right")   # the token's passcode, for the fake only
+with open(pc_right, "w") as f:
+    f.write("246813\n")
+pc_tool = os.path.join(pc_tmp, "omarkable-storage")
+# a fake `omarkable-storage unlock`: the token's answer for the passcode on stdin, the real cap of 3
+# wrong ones (exit 6 with left=N, then 7 without reading), and what it got besides stdin recorded
+with open(pc_tool, "w") as f:
+    f.write('#!/bin/sh\necho "argv $*" >> "%(l)s"\nenv >> "%(l)s"\n'
+            'n=$(cat "%(t)s/tries" 2>/dev/null || echo 0)\n'
+            '[ "$n" -ge 3 ] && { echo "refused: 3 wrong passcodes here: sudo omarkable-storage retry" >&2; echo left=0; exit 7; }\n'
+            'IFS= read -r code; echo "stdin read" >> "%(l)s"\n'
+            '[ "$code" = "$(cat "%(r)s")" ] && { echo "the data partition is open"; exit 0; }\n'
+            'n=$((n + 1)); echo $n > "%(t)s/tries"\n'
+            'echo "not opened: the reMarkable did not accept that passcode" >&2; echo "left=$((3 - n))"; exit 6\n'
+            % {"l": pc_log, "t": pc_tmp, "r": pc_right})
+os.chmod(pc_tool, 0o755)
+ASKS = ('OMK_STORAGE_STATE=fallback\nOMK_STORAGE_REASON="the reMarkable asks for its passcode"\n'
+        'OMK_STORAGE_ASK=passcode\nOMK_STORAGE_PASSCODE_LEFT=%d\n')
+
+
+def pc_app(storage=ASKS % 3, tries=0):
+    if storage is None:
+        os.path.exists(pc_state) and os.remove(pc_state)
+    else:
+        with open(pc_state, "w") as f:
+            f.write(storage)
+    t = os.path.join(pc_tmp, "tries")
+    if tries:
+        with open(t, "w") as f:
+            f.write("%d\n" % tries)
+    elif os.path.exists(t):
+        os.remove(t)
+    open(pc_log, "w").close()
+    fui.STORAGE_STATE, fui.STORAGE_UNLOCK = pc_state, [pc_tool, "unlock"]
+    a = fui.App("passcode")
+    a.render = lambda *_a, **_k: None
+    a.start()
+    return a
+
+
+def pc_calls():
+    with open(pc_log) as f:
+        return [ln for ln in f.read().splitlines() if ln.startswith("argv ")]
+
+
+def pc_tap(a, act, size=(34, 102)):
+    cv = render(a, *size)
+    h = next((h for h in cv.hits if h[4] == act), None)
+    if h is None:
+        pc_bad.append("%s: no target %s" % (a.step, act))
+        return cv
+    a.hits = cv.hits
+    a.click(h[0] + 1, h[1] + 1)
+    return cv
+
+
+try:
+    # no ask (reMarkable OS 3.29.1.0, the home open) or no state file (light mode): no pad at all
+    for st in ('OMK_STORAGE_STATE=data\nOMK_STORAGE_REASON="the home is on the data partition"\n', None):
+        a = pc_app(st)
+        if not (a.finished and a.rc == 0) or pc_calls():
+            pc_bad.append("no ask (%r): the pad showed (%s) or tried an unlock" % (st, a.step))
+    a = pc_app()
+    if a.finished or a.step != "passcode":
+        pc_bad.append("asks: first screen %s, not the pad" % a.step)
+    for size in ((34, 102), (28, 90)):
+        for hand in ("right", "left"):
+            a.hand = hand
+            cv = render(a, *size)
+            t = text(cv)
+            if overlaps(cv):
+                pc_bad.append("pad %s %s: overlapping targets" % (hand, size))
+            for want in ("Enter your reMarkable passcode", "Unlock", "Skip", "Delete"):
+                if want not in t:
+                    pc_bad.append("pad %s %s: no %r" % (hand, size, want))
+            if "PIN" in t or "Forgot" in t:
+                pc_bad.append("pad %s %s: PIN words on the passcode pad" % (hand, size))
+            # the same keys as the PIN lock's pad: every digit and Delete at the same place and size
+            lk, _f = pin_app("lock", "pin")
+            lk.hand, lk.light = hand, a.light
+            keys = lambda c: sorted((h[4], h[:4]) for h in c.hits if h[4][0] in ("digit", "del"))
+            kl, kp = keys(render(lk, *size)), keys(cv)
+            # the same keys, columns and sizes; the whole pad may sit a row lower (the line under the title)
+            shift = {(b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]) for (_x, a), (_y, b) in zip(kl, kp)}
+            if [x for x, _ in kl] != [x for x, _ in kp] or len(kp) != 11 or len(shift) != 1 or \
+                    next(iter(shift)) not in ((0, 0, 0, 0), (1, 0, 1, 0)):
+                pc_bad.append("pad %s %s: the keys differ from the PIN pad's: %s" % (hand, size, sorted(shift)[:3]))
+    a.hand = "right"
+    # masked: three digits are three dots and nothing else changes on the screen
+    cells = lambda c: [ch for row in c.cells for ch, _ in row]
+    empty = cells(render(a))
+    for d in "246":
+        pc_tap(a, ("digit", d))
+    typed = cells(render(a))
+    diff = [(x, y) for x, y in zip(empty, typed) if x != y]
+    if a.entry != "246" or typed.count("\u25cf") != 3 or any(y not in "\u25cf " for _x, y in diff):
+        pc_bad.append("masked dots: entry %r, %d dots, changes %r" % (a.entry, typed.count("\u25cf"), diff[:6]))
+    pc_tap(a, ("del",))
+    if a.entry != "24":
+        pc_bad.append("Delete: entry %r" % a.entry)
+    # the keyboard (the Type Folio): digits, Backspace, Return; no auto-submit (every try counts)
+    a = pc_app()
+    for ev in [("char", c) for c in "92837x1"] + [("backspace", "")] + [("char", "1")] * 12:
+        a.key(ev)
+    if pc_calls() or not a.entry.startswith("928371") or set(a.entry) - set("0123456789"):
+        pc_bad.append("keyboard: entry %r, calls %s (digits only, nothing sent before Unlock)" % (a.entry, pc_calls()))
+    a.entry = ""
+    a.key(("enter", ""))
+    if pc_calls() or a.msg != "Enter your passcode.":
+        pc_bad.append("empty Unlock: %r, calls %s" % (a.msg, pc_calls()))
+    # wrong passcodes: a short error, the tries left, the entry cleared; the third ends on the capped screen
+    msgs = []
+    for code in ("928371", "928372", "928373"):
+        for c in code:
+            a.key(("char", c))
+        a.key(("enter", ""))
+        msgs.append((a.step, a.msg, a.entry))
+    want = [("passcode", "Wrong passcode. 2 tries left.", ""), ("passcode", "Wrong passcode. 1 try left.", ""),
+            ("capped", "", "")]
+    if msgs != want:
+        pc_bad.append("wrong passcodes: %s (want %s)" % (msgs, want))
+    t = " ".join(text(render(a)).split())
+    acts = [h[4][0] for h in render(a).hits]
+    if "Too many wrong passcodes" not in t or "omarkable-storage retry" not in t or "digit" in acts or "continue" not in acts:
+        pc_bad.append("capped screen: %r %s" % (t[:200], acts))
+    if len(pc_calls()) != 3:
+        pc_bad.append("capped: %d unlock calls, want 3 (no fourth try)" % len(pc_calls()))
+    pc_tap(a, ("continue",))
+    if not (a.finished and a.rc == 0):
+        pc_bad.append("capped: Continue does not go on to the desktop")
+    # capped at start (3 wrong ones before this start): straight to the capped screen, nothing tried
+    a = pc_app(ASKS % 0, tries=3)
+    if a.step != "capped" or pc_calls():
+        pc_bad.append("capped at start: %s, calls %s" % (a.step, pc_calls()))
+    # Skip: a clear note about the temporary home, then on; nothing tried; Back returns to the pad
+    a = pc_app()
+    pc_tap(a, ("skip",))
+    t = text(render(a))
+    if a.step != "skipped" or "Your files stay locked" not in t or "temporary" not in t or pc_calls():
+        pc_bad.append("skip: %s %r" % (a.step, t[:200]))
+    pc_tap(a, ("back",))
+    if a.step != "passcode":
+        pc_bad.append("skip, Back: %s" % a.step)
+    pc_tap(a, ("skip",))
+    pc_tap(a, ("continue",))
+    if not (a.finished and a.rc == 0) or pc_calls():
+        pc_bad.append("skip, Continue: finished %s, calls %s" % (a.finished, pc_calls()))
+    # the right passcode: Unlocking... until the session restarts on the real home; if it never comes,
+    # a note and Continue
+    a = pc_app()
+    for c in "246813":
+        pc_tap(a, ("digit", c))
+    pc_tap(a, ("ok",))
+    if a.step != "unlocking" or "Unlocking..." not in text(render(a)) or a.finished or a.entry:
+        pc_bad.append("right passcode: %s %r finished=%s" % (a.step, a.msg, a.finished))
+    a.unlock_at -= 200
+    a.poll()
+    if a.step != "stuck" or "Restart the tablet" not in text(render(a)):
+        pc_bad.append("no restart after the unlock: %s" % a.step)
+    # the passcode never on a command line, in the environment or in a file
+    with open(pc_log) as f:
+        log = f.read()
+    leaks = [c for c in ("246813", "92837") if c in log]
+    for root, _d, files in os.walk(pc_tmp):
+        for n in files:
+            path = os.path.join(root, n)
+            if path in (pc_right, pc_tool):
+                continue
+            with open(path, errors="replace") as f:
+                if any(c in f.read() for c in ("246813", "92837")):
+                    leaks.append(path)
+    if leaks or set(pc_calls()) != {"argv unlock"}:
+        pc_bad.append("the passcode leaked: %s, argv %s" % (leaks, sorted(set(pc_calls()))))
+finally:
+    fui.STORAGE_STATE = fui.STORAGE_UNLOCK = None
+if pc_bad:
+    bad("the passcode pad: " + "; ".join(pc_bad))
+else:
+    ok("the passcode pad: only while omarkable-storage says the reMarkable asks (never on 3.29.1.0 or in light "
+       "mode); the PIN pad's keys at the same places and sizes, masked dots, Delete, the Folio's digits, no "
+       "auto-submit; a wrong passcode says the tries left, the third ends on the capped screen (no fourth try); "
+       "Skip explains the temporary home; Unlocking... until the restart; the passcode only on stdin")
 sys.exit(failed)

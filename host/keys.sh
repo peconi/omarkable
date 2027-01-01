@@ -53,7 +53,9 @@ omk_record_key_on_tablet_now() {
   local hint fp amode
   hint=$(omk_key_hint | tr -cd 'A-Za-z0-9._~/@+-')
   fp=$(omk_key_fingerprint "$OMK_KEY.pub" | tr -cd 'A-Za-z0-9:+/=')
-  amode=$(omk_ssh_alias_mode)
+  # A full install records the alias it will point at full mode once full mode runs (the record goes
+  # into the image); light mode's Forgot PIN? help then names the key file, which still works.
+  amode=${OMK_SSH_ALIAS_PENDING:-$(omk_ssh_alias_mode)}
   if [ -n "$amode" ]; then
     omk_record_now install "OMK_SSH_KEY_HINT=$hint" "OMK_SSH_KEY_FINGERPRINT=$fp" "OMK_SSH_ALIAS=$OMK_SSH_ALIAS" "OMK_SSH_ALIAS_MODE=$amode"
   else
@@ -80,10 +82,13 @@ omk_pubkey_ok() {
 }
 
 # omk_own_keys_find: the candidate public keys, one "SOURCE<TAB>LINE" per line in $OMK_TMP/own-keys,
-# deduplicated by key, without the installer's own key and RSA keys under 3072 bits.
+# deduplicated by key, without the installer's own key and RSA keys under 3072 bits. Those RSA keys go
+# to $OMK_TMP/own-keys.small: they are named with the reason and the --add-key command, never skipped
+# silently (omk_own_keys_small_note).
 omk_own_keys_find() {
   local f line blob bits seen="" mine="" out=$OMK_TMP/own-keys n=0
   : >"$out"
+  : >"$OMK_TMP/own-keys.small"
   [ -f "$OMK_KEY.pub" ] && mine=$(awk 'NR == 1 { print $2 }' "$OMK_KEY.pub")
   {
     for f in id_ed25519 id_ecdsa id_ed25519_sk id_ecdsa_sk id_mldsa44_ed25519 id_rsa; do
@@ -107,7 +112,7 @@ omk_own_keys_find() {
       bits=$(ssh-keygen -lf "$OMK_TMP/own-key.pub" 2>/dev/null </dev/null | awk 'NR == 1 { print $1 }')
       case $bits in '' | *[!0-9]*) bits=0 ;; esac
       if [ "$bits" -lt 3072 ]; then
-        omk_verbose "skipping $f: RSA with $bits bits (3072 or more needed)"
+        printf '%s\t%s\n' "$f" "$line" >>"$OMK_TMP/own-keys.small"
         continue
       fi
     fi
@@ -116,6 +121,32 @@ omk_own_keys_find() {
   done <"$OMK_TMP/own-keys.all"
   rm -f "$OMK_TMP/own-keys.all" "$OMK_TMP/own-key.pub"
   [ "$n" -gt 0 ]
+}
+
+# omk_own_keys_small_note: one line per RSA key under 3072 bits that omk_own_keys_find left out: why,
+# and the command that adds it anyway (--add-key takes a key the owner names, whatever its size).
+omk_own_keys_small_note() {
+  local f line how
+  [ -s "$OMK_TMP/own-keys.small" ] || return 0
+  while IFS="$(printf '\t')" read -r f line; do
+    case $f in
+      ssh-agent) how="save it to a .pub file and run ./install-omarchy.sh --add-key FILE.pub" ;;
+      *) how="run ./install-omarchy.sh --add-key $f" ;;
+    esac
+    omk_info "The installer does not offer $f ($(omk_describe_key "$line")) because RSA keys under 3072 bits are weaker. To add it anyway, $how"
+  done <"$OMK_TMP/own-keys.small"
+}
+
+# omk_rsa_small_note LINE: the note for an RSA key under 3072 bits the owner named (--add-key FILE).
+omk_rsa_small_note() {
+  local bits
+  [ "${1%% *}" = ssh-rsa ] || return 0
+  printf '%s\n' "$1" >"$OMK_TMP/small.pub"
+  bits=$(ssh-keygen -lf "$OMK_TMP/small.pub" 2>/dev/null </dev/null | awk 'NR == 1 { print $1 }')
+  rm -f "$OMK_TMP/small.pub"
+  case $bits in '' | *[!0-9]*) return 0 ;; esac
+  [ "$bits" -lt 3072 ] || return 0
+  omk_info "This RSA key has $bits bits. An ed25519 key or an RSA key with at least 3072 bits is safer. The installer adds this key because you named it."
 }
 
 # omk_describe_key LINE: "TYPE BITS-bit COMMENT (SHA256:...)" for the question.
@@ -156,12 +187,17 @@ omk_add_pubkey() {
 # omk_offer_own_keys: list the owner's own public keys and add each one only on a y.
 omk_offer_own_keys() {
   local f line what added=0
-  omk_own_keys_find || { omk_verbose "no own public keys found in ~/.ssh or ssh-agent"; return 0; }
+  if ! omk_own_keys_find; then
+    omk_own_keys_small_note
+    omk_verbose "no own public keys to offer in ~/.ssh or ssh-agent"
+    return 0
+  fi
   omk_say ""
   omk_say "Your own SSH keys can log in as root on the tablet too (besides $(omk_key_hint)):"
   while IFS="$(printf '\t')" read -r f line; do
     omk_say "  $f: $(omk_describe_key "$line")"
   done <"$OMK_TMP/own-keys"
+  omk_own_keys_small_note
   if [ "$OMK_YES" = 1 ]; then
     omk_info "--yes never adds your own keys; add them later with ./install-omarchy.sh --add-key"
     return 0
@@ -188,7 +224,7 @@ omk_offer_own_keys() {
 # record on the tablet (which says whether the alias is there), then the own keys.
 omk_keys_step() {
   [ "$OMK_KEY_READY" = 1 ] || return 0
-  if [ "$OMK_MODE" = full ]; then omk_ssh_alias_offer full; else omk_ssh_alias_offer light; fi
+  if [ "$OMK_MODE" = full ]; then omk_ssh_alias_offer full later; else omk_ssh_alias_offer light; fi
   omk_record_key_on_tablet
   omk_offer_own_keys
 }
@@ -273,10 +309,15 @@ omk_main_addkey() {
     IFS= read -r line <"$OMK_ADD_KEY_FILE" || [ -n "$line" ] || omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE is empty"
     omk_pubkey_ok "$line" || omk_die "$OMK_E_USAGE" "$OMK_ADD_KEY_FILE is not an ed25519, ecdsa, FIDO, mldsa44-ed25519 or RSA public key"
     omk_add_pubkey "$line" || omk_die "$OMK_E_AUTH" "adding the key failed."
+    omk_rsa_small_note "$line"
     omk_offer_owner_record "$OMK_ADD_KEY_FILE"
   else
     omk_record_key_on_tablet
-    omk_own_keys_find || { omk_say "No public keys found in ~/.ssh or ssh-agent. Give one: ./install-omarchy.sh --add-key FILE.pub"; return 0; }
+    if ! omk_own_keys_find; then
+      if [ -s "$OMK_TMP/own-keys.small" ]; then omk_own_keys_small_note
+      else omk_say "No public keys found in ~/.ssh or ssh-agent. Give one: ./install-omarchy.sh --add-key FILE.pub"; fi
+      return 0
+    fi
     omk_offer_own_keys
   fi
   omk_print_key_note

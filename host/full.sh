@@ -296,9 +296,9 @@ omk_full_auto_update() {
 OMK_METHOD=${OMK_METHOD:-}
 omk_full_methods() {
   local t2 img=0 want=$OMK_METHOD
-  # Measured on the test tablet on 2026-12-28 (docs/install-speed.md section 8): 29 minutes from a plain
-  # reMarkable tablet (light mode 16 of them), 13 once light mode is installed.
-  if [ "$OMK_DEV_INSTALLED" = 1 ]; then t2="about 13 minutes (light mode is already installed)"; else t2="about 29 minutes (about 13 with light mode already installed)"; fi
+  # Measured on the test tablet (docs/install-speed.md section 8; again on 2026-12-29 with 1.0.1290):
+  # light mode 15.9 minutes, then the whole full install 13.5 (its image build on the tablet 7.1).
+  if [ "$OMK_DEV_INSTALLED" = 1 ]; then t2="about 14 minutes (light mode is already installed)"; else t2="about 29 minutes (about 14 with light mode already installed)"; fi
   if [ "$want" != tablet ] && omk_image_probe; then img=1; fi
   omk_say ""
   omk_say "Install methods (estimated times for this tablet over the USB-C cable):"
@@ -588,7 +588,7 @@ omk_main_full() {
     prep=(prepare --from-image "$OMK_IMAGE_REMOTE" --kernel "$OMK_KERNEL")
     omk_step "Adding this tablet's own pieces to the base image (about 6 minutes; writes only under $OMK_DEV_HOME/full)"
   else
-    omk_step "Building full mode's system image on the tablet (about 20 minutes; writes only under $OMK_DEV_HOME/full)"
+    omk_step "Building full mode's system image on the tablet (about 7 minutes, allow up to 30; writes only under $OMK_DEV_HOME/full)"
   fi
   if [ "$OMK_DRY_RUN" = 1 ]; then
     if [ "$OMK_PAYLOAD_CURRENT" = 1 ]; then omk_full_run "${prep[@]}" || true; else omk_info "[dry-run] would run: sh $OMK_FULL_SCRIPT ${prep[*]} --execute"; fi
@@ -601,7 +601,14 @@ omk_main_full() {
   # The key record and your own keys go in first: the image takes root's logins and state/ along.
   omk_keys_step
   omk_keep_awake on
-  if ! omk_full_run "${prep[@]}" --execute; then
+  local prc=0
+  omk_full_run "${prep[@]}" --execute || prc=$?
+  if [ "$prc" = 7 ]; then
+    # install-full.sh prepare's own code for a size refusal: the packages to remove are named above.
+    omk_die "$OMK_E_TOOBIG" "The full-mode system is too large for its slot. Remove the packages listed above and run the install again." \
+      "Nothing outside $OMK_DEV_HOME/full was changed; the tablet still runs the reMarkable OS."
+  fi
+  if [ "$prc" != 0 ]; then
     omk_die "$OMK_E_DEVICE" "building full mode's image failed on the tablet (its message is above)." \
       "Nothing outside $OMK_DEV_HOME/full was changed; the tablet still runs the reMarkable OS. Fix it and rerun."
   fi
@@ -672,6 +679,7 @@ omk_main_full() {
 
   omk_step "Waiting for full mode over USB"
   omk_full_wait_boot
+  omk_ssh_alias_apply_pending
   omk_kernel_report
   [ "$OMK_METHOD" = image ] && omk_full_post_update
   omk_write_host_state

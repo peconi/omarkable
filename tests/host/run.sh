@@ -491,8 +491,8 @@ t_refusals() {
   printf '\177ELF\000%s\000%s\000' "_ZN13EPFramebuffer8instanceEv" "_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
   inst "" --light --yes --wait 0
   expect_rc 0
-  has "reMarkable OS 3.30.0.121: not yet tested"
-  has "swapBuffers ABI 3"
+  has "Your tablet runs reMarkable OS 3.30.0.121. omarkable was tested only on 3.29.1.0."
+  has "Continue? [Y/n] yes (--yes)"
   finish_case
 
   new_case refuse-untested-os-engine
@@ -506,15 +506,40 @@ t_refusals() {
   absent "$C/dev/home/root/omarkable"
   finish_case
 
-  new_case refuse-untested-os
+  # Any reMarkable OS release installs (owner 2027-01-01): an untested one whose display engine could
+  # not be read gets one plain warning and Continue? [Y/n]: Enter or --yes goes on, n stops (exit 7)
+  # before anything is written; only a missing capability refuses (above).
+  new_case untested-os-unread
   preseed_key
   sed 's/3.29.1.0/3.31.0.9/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
-  inst "" --light --yes --wait 0
+  inst "n
+" --light --wait 0
   expect_rc 7
-  has "reMarkable OS 3.31.0.9 has not been tested"
+  has "Your tablet runs reMarkable OS 3.31.0.9. omarkable was tested only on 3.29.1.0."
+  has "Continue? [Y/n]"
   absent "$C/dev/home/root/omarkable"
-  inst "" --light --yes --allow-untested-os --wait 0
+  inst "" --light --yes --wait 0
   expect_rc 0
+  has "Continue? [Y/n] yes (--yes)"
+  lacks "refusing an untested"
+  inst "" --light --dry-run --allow-untested-os --wait 0
+  expect_rc 0
+  has "Continue? [Y/n] yes (--allow-untested-os)"
+  exists "$C/dev/home/root/omarkable/root"
+  finish_case
+
+  # The on-tablet build of full mode on an untested release: the same one question, then the build
+  new_case untested-os-full
+  preseed_key
+  with_full
+  light_installed
+  sed 's/3.29.1.0/3.31.0.9/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  inst "off
+FULL
+" --full --method tablet --yes --wait 0
+  expect_rc 0
+  has "Your tablet runs reMarkable OS 3.31.0.9."
+  file_has "$LOG/device-scripts.log" "install-full install execute=1"
   finish_case
 
   new_case refuse-no-internet
@@ -682,7 +707,11 @@ t_full_a() {
 FULL
 " --full --yes --wait 0
   expect_rc 0
-  has "Install on the tablet: about 13 minutes (light mode is already installed)"
+  # The times agree with each other and with install.md (measured 2026-12-29, 1.0.1290: light mode
+  # 15.9 minutes, the whole full install 13.5, its on-tablet build 7.1)
+  has "Install on the tablet: about 14 minutes (light mode is already installed)"
+  has "Building full mode's system image on the tablet (about 7 minutes, allow up to 30;"
+  lacks "about 20 minutes"
   has "Download the base image"
   file_has "$LOG/device-scripts.log" "install-full install execute=1 plan-id=fake-install confirm=ERASE root_b"
   file_lacks "$LOG/device-scripts.log" "backup=skip"
@@ -958,12 +987,48 @@ t_full_b() {
   preseed_key
   with_full
   light_installed
+  # `ssh omarkable` follows full mode only once full mode runs: a refused build leaves the light
+  # block as it was (fresh install test 2026-12-29: the alias pointed at full mode at step 8 and
+  # failed with a host key warning after the refusal)
+  mkdir -p "$C/home/.ssh"
+  (HOME=$C/home OMK_KEY=$C/home/.ssh/omarkable_ed25519 && . "$C/repo/host/common.sh" && . "$C/repo/host/ssh.sh" &&
+    omk_ssh_alias_block light) >"$C/home/.ssh/config"
   EXTRA_ENV="FAKE_PREPARE_FAIL=1" inst "off
 FULL
-" --full --yes --wait 0
+" --full --yes --ssh-alias --wait 0
   expect_rc 12
   has "building full mode's image failed"
   file_lacks "$LOG/device-scripts.log" "install execute=1"
+  lacks "reaches the tablet's full mode"
+  file_has "$C/home/.ssh/config" "# >>> omarkable ssh alias (light mode)"
+  file_lacks "$C/home/.ssh/config" "(full mode)"
+  inst "off
+FULL
+" --full --yes --ssh-alias --wait 0
+  expect_rc 0
+  file_has "$C/home/.ssh/config" "# >>> omarkable ssh alias (full mode)"
+  file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_ALIAS_MODE=full"
+  local al rs
+  al=$(grep -n "reaches the tablet's full mode" "$OUT" | head -n 1 | cut -d: -f1)
+  rs=$(grep -n "the tablet restarts into omarkable full mode" "$OUT" | head -n 1 | cut -d: -f1)
+  [ -n "$al" ] && [ -n "$rs" ] && [ "$al" -gt "$rs" ] || bad "ssh omarkable was pointed at full mode before full mode ran (line $al, restart line $rs)"
+  finish_case
+
+  # A size refusal (install-full.sh prepare exit 7) gets its own line and exit code 20, not "failed
+  # on the tablet ... Fix it and rerun" (fresh install test 2026-12-29)
+  new_case full-prepare-toobig
+  preseed_key
+  with_full
+  light_installed
+  EXTRA_ENV="FAKE_PREPARE_TOOBIG=1" inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 20
+  has "The full-mode system is too large for its slot. Remove the packages listed above and run the install again."
+  lacks "Fix it and rerun"
+  file_lacks "$LOG/device-scripts.log" "install execute=1"
+  inst "" --help
+  has "20  full mode is too large for its slot (remove packages)"
   finish_case
 
   new_case full-dry-run
@@ -1326,11 +1391,68 @@ t_device_uninstall_light() {
   rm -rf "$h/full"
   dun
   [ "$rc" = 0 ] && [ ! -e "$h" ] || bad "without full state everything goes (rc=$rc, $out)"
+  # A full-mode-only uninstall (light mode never installed: no root) removes the payload the run
+  # copied; it must say so, not "light mode removed" (fresh install test 2026-12-29).
+  mkhome
+  rm -rf "$h/root" "$h/full" "$h/state"
+  dun OMK_UNINSTALL_ALL=1
+  [ "$rc" = 0 ] && [ ! -e "$h" ] || bad "the leftover payload was not removed (rc=$rc, $out)"
+  grep -q "Removed the files left in $h. Light mode was not installed." "$out" || bad "the leftover removal does not say what it removed ($out)"
+  if grep -q "light mode removed" "$out"; then bad "says light mode was removed although it was never installed ($out)"; fi
   # Found on the tablet (2026-12-25): an overlayfs work dir left by a pen test held a character
   # device (work/work/#68c) that "-type f -o -type l -o -type s -o -type p" never matched, so the
   # uninstall stopped half done. Creating a device node needs root, so check the expression: every
   # entry that is not a directory is removed.
   grep -q -- "-depth ! -type d -exec rm -f" "$REPO/device/uninstall-light.sh" || bad "uninstall-light.sh does not remove every non-directory entry (device nodes)"
+  finish_case
+}
+
+# ---------------------------------------------------------------- omk-chroot.sh umount: who holds the chroot
+# Found in the fresh install test (2026-12-29): a light install ended with "chroot in use by 6
+# processes; left mounted" and "warning: chroot still in use", all of them omarkable's own background
+# picture prebuild (the pacman hook kicks it during the install). Our own prebuild (its session: the
+# converters it runs) is stopped and the chroot unmounted; only programs the user started are named,
+# and then our prebuild is left alone. A fake /proc (OMK_CHROOT_PROC) and kill (OMK_CHROOT_TEST_KILL).
+t_device_chroot_holders() {
+  local d=$WORK/chroot-holders h stub out rc
+  CASE=device-chroot-holders FLAVOR=dev BASHV=sh RUN=0
+  rm -rf "$d"; mkdir -p "$d/stub" "$d/proc"
+  stub=$d/stub; h=$d/home/root/omarkable
+  mkdir -p "$h/root"
+  printf '#!/bin/sh\necho 0\n' >"$stub/id"
+  printf '#!/bin/sh\necho "umount $*" >>"%s/umount.log"\n' "$d" >"$stub/umount"
+  printf '#!/bin/sh\necho "kill $*" >>"%s/kill.log"\nfor a in "$@"; do case $a in -*) ;; *) rm -rf "%s/proc/$a" ;; esac; done\n' "$d" "$d" >"$d/kill"
+  chmod 755 "$stub"/* "$d/kill"
+  fproc() { # PID SID ROOT ARGV...
+    local pid=$1 sid=$2 root=$3; shift 3
+    mkdir -p "$d/proc/$pid"; ln -s "$root" "$d/proc/$pid/root"
+    printf '%s\0' "$@" >"$d/proc/$pid/cmdline"
+    echo "$pid (${1##*/}) S 1 $sid $sid 0 -1 4194560" >"$d/proc/$pid/stat"
+  }
+  cu() { RUN=$((RUN + 1)); out=$d/out.$RUN; : >"$d/kill.log"
+    env PATH="$stub:$PATH" OMK_HOME="$h" OMK_CHROOT_PROC="$d/proc" OMK_CHROOT_TEST_KILL="$d/kill" sh "$REPO/device/omk-chroot.sh" "$@" >"$out" 2>&1
+    rc=$?; }
+  fproc 4100 4100 "$h/root" /usr/bin/python3 /usr/local/share/omarkable/bin/omarkable-theme backgrounds prebuild
+  fproc 4101 4100 "$h/root" /usr/lib/glycin-loaders/2+/glycin-image-rs --dbus-fd 14
+  fproc 4102 4100 "$h/root" rsvg-convert -w 2160 -h 1620 -b white bg.svg -o out.png
+  fproc 900 900 / /usr/bin/xochitl
+  cu umount
+  [ "$rc" = 0 ] || bad "only our prebuild holds the chroot: umount must succeed (rc=$rc, $out)"
+  grep -q "Stopped omarkable's background picture conversion" "$out" || bad "does not say it stopped our prebuild ($out)"
+  if grep -q "in use\|programs you started" "$out"; then bad "blames the user for our own prebuild ($out)"; fi
+  grep -q "4100" "$d/kill.log" && grep -q "4102" "$d/kill.log" || bad "our prebuild was not stopped ($d/kill.log)"
+  if grep -q " 900" "$d/kill.log"; then bad "stopped a process outside the chroot ($d/kill.log)"; fi
+  # a shell the user opened in the chroot: named; our prebuild is left running
+  fproc 4100 4100 "$h/root" /usr/bin/python3 /usr/local/share/omarkable/bin/omarkable-theme backgrounds prebuild
+  fproc 4200 4200 "$h/root" /usr/bin/bash -l
+  cu umount
+  [ "$rc" = 1 ] || bad "a user's shell holds the chroot: umount must refuse (rc=$rc, $out)"
+  grep -q "programs you started are using the chroot (1: a light-mode session or a shell in the chroot)" "$out" || bad "does not name the user's programs ($out)"
+  grep -q "4200 /usr/bin/bash" "$out" || bad "does not list the user's shell ($out)"
+  if grep -q "prebuild" "$out"; then bad "lists our own prebuild as the user's ($out)"; fi
+  [ ! -s "$d/kill.log" ] || bad "stopped something while the user's shell holds the chroot ($d/kill.log)"
+  cu holders
+  grep -qx "own 4100" "$out" && grep -qx "user 4200" "$out" || bad "holders ($out)"
   finish_case
 }
 
@@ -1552,8 +1674,12 @@ t_keys() {
   has "Your tablet key: ~/.ssh/omarkable_ed25519 (keep it; it is how you get root on the tablet, e.g. to reset a forgotten PIN)"
   has "omarkable pin reset"
   has "--yes never adds your own keys"
+  has "ssh -i ~/.ssh/omarkable_ed25519 root@10.11.99.1 /home/root/omarkable/bin/omarkable start"
   has "ED25519 256-bit own@laptop"
-  lacks "old@rsa"
+  # an RSA key under 3072 bits is not offered, but never skipped silently: the reason and the command
+  lacks "  ~/.ssh/id_rsa.pub: RSA"
+  has "The installer does not offer ~/.ssh/id_rsa.pub (RSA 2048-bit old@rsa"
+  has "To add it anyway, run ./install-omarchy.sh --add-key ~/.ssh/id_rsa.pub"
   file_lacks "$C/dev/home/root/.ssh/authorized_keys" "OWNKEYED"
   file_lacks "$C/dev/home/root/.ssh/authorized_keys" "OWNECDSA"
   file_has "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_KEY_HINT=~/.ssh/omarkable_ed25519"
@@ -1620,6 +1746,17 @@ y
   count "$C/dev/home/root/omarkable/state/install.env" "OMK_SSH_OWNER_KEY_HINT=" 1
   inst "" --add-key --light
   expect_rc 2
+  # --add-key FILE takes the owner's 2048-bit RSA key (the tablet's sshd accepts it) with a note
+  inst "" --add-key "$C/home/.ssh/id_rsa.pub" --yes --wait 0
+  expect_rc 0
+  count "$C/dev/home/root/.ssh/authorized_keys" "ssh-rsa AAAAB3NzaSMALLRSA old@rsa" 1
+  has "This RSA key has 2048 bits. An ed25519 key or an RSA key with at least 3072 bits is safer."
+  # only that small RSA key left to offer: it is named with its command, not "No public keys found"
+  rm -f "$C/home/.ssh/id_ed25519.pub" "$C/home/.ssh/id_ecdsa.pub"
+  inst "" --add-key --wait 0
+  expect_rc 0
+  has "To add it anyway, run ./install-omarchy.sh --add-key ~/.ssh/id_rsa.pub"
+  lacks "No public keys found"
   finish_case
 }
 
@@ -1659,6 +1796,10 @@ t_ssh_alias() {
   expect_rc 0
   has "Add it to ~/.ssh/config (a marked Host block; the uninstaller removes it)? [Y/n]"
   has "\"ssh omarkable\" reaches the tablet's light mode over the cable (~/.ssh/config)"
+  # the closing hint uses the alias it just added (a stale ~/.ssh/known_hosts entry for 10.11.99.1
+  # stops a plain ssh root@10.11.99.1; fresh install test 2026-12-29)
+  has "  ssh omarkable /home/root/omarkable/bin/omarkable start"
+  lacks "root@10.11.99.1 /home/root/omarkable/bin/omarkable start"
   has "Forgot the PIN: ssh omarkable omarkable pin reset"
   head -n 1 "$cfg" | grep -q '^# >>> omarkable ssh alias (light mode)' || bad "the block is not the first line of ~/.ssh/config"
   for l in "Host omarkable" "  HostName 10.11.99.1" "  User root" "  IdentityFile ~/.ssh/omarkable_ed25519" "  IdentitiesOnly yes" \
@@ -1751,6 +1892,7 @@ done
 echo
 echo "== tablet-side scripts"
 want t_device_uninstall_light && t_device_uninstall_light
+want t_device_chroot_holders && t_device_chroot_holders
 want t_omk_sync && t_omk_sync
 want t_omk_sync_route && t_omk_sync_route
 

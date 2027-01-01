@@ -45,7 +45,10 @@ for app in $(printf '%s\n' "$rows" | awk '{ print $3 }' | awk '!seen[$0]++'); do
   inst=$APPS/$app/install.sh
   [ -f "$inst" ] || { log "no installer for $app ($inst)"; failed="$failed $app"; continue; }
   log "running the $app installer"
-  if ! env -u OMK_LEAVE_OUT OMK_USER="${OMK_USER:-omk}" bash "$inst"; then failed="$failed $app"; fi
+  # After the first start Omarchy is installed, and its pacman hook refuses a direct system upgrade
+  # ("Woah partner...", failed to run transaction hooks): the installers' one pacman -Syu transaction
+  # is omarkable's own, so it is let through (the same variable omarkable's docs give for pacman).
+  if ! env -u OMK_LEAVE_OUT OMARCHY_ALLOW_DIRECT_PACMAN=1 OMK_USER="${OMK_USER:-omk}" bash "$inst"; then failed="$failed $app"; fi
 done
 if [ -n "$failed" ]; then log "not finished:$failed (run omarkable-left-out again when online)"; exit 1; fi
 mv -f "$LIST" "${LIST%.txt}.done"

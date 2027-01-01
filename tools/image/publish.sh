@@ -3,6 +3,11 @@
 # (docs/images.md). Dry run by default: prints each step; --execute does it.
 #
 #   tools/image/publish.sh [--execute] [--rsync | --ssh] [--config FILE] --tested-os V[,V...] [--min-os V] [--sources URL] OUTDIR VERSION
+#   tools/image/publish.sh [--execute] [--rsync | --ssh] [--config FILE] --add-tested-os OS [--image VERSION]
+#        no upload of an image: the mirrors' current index with reMarkable OS OS added to an image's
+#        tested list (tools/image/index.sh tested; default the newest stable image), signed again and
+#        switched on every target exactly as step 3 below (the compat watcher's release after its
+#        device start; tools/image/release.sh add-tested-os also refreshes the GitHub copy)
 #
 # OUTDIR holds what tools/image/build.sh made: omarkable-base-VERSION-aarch64.tar.gz, build-VERSION.env
 # and audit-VERSION.txt (which must end in AUDIT OK). The config is private and never in the
@@ -52,7 +57,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd -P)
 die() { printf 'publish: %s\n' "$*" >&2; exit "${2:-1}"; }
 say() { printf 'publish: %s\n' "$*"; }
 
-FORCE='' EXECUTE=0 CONF=${OMK_PUBLISH_CONF:-$HOME/.config/omarkable/publish.conf} TESTED='' MIN='' SRC=''
+FORCE='' EXECUTE=0 CONF=${OMK_PUBLISH_CONF:-$HOME/.config/omarkable/publish.conf} TESTED='' MIN='' SRC='' ADDOS='' IMGV=''
 args=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -63,19 +68,27 @@ while [ $# -gt 0 ]; do
     --tested-os) TESTED=${2:-}; shift ;;
     --min-os) MIN=${2:-}; shift ;;
     --sources) SRC=${2:-}; shift ;;
+    --add-tested-os) ADDOS=${2:-}; [ -n "$ADDOS" ] || die "--add-tested-os needs a reMarkable OS version" 2; shift ;;
+    --image) IMGV=${2:-}; shift ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     -*) die "unknown option $1" 2 ;;
     *) args+=("$1") ;;
   esac
   shift
 done
+if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
+lsha() { "${SHA[@]}" "$1" | cut -d' ' -f1; }
+if [ -n "$ADDOS" ]; then
+  [ ${#args[@]} = 0 ] || die "--add-tested-os takes no OUTDIR or VERSION (--image VERSION names the image)" 2
+  [ -z "$TESTED$MIN$SRC" ] || die "--add-tested-os does not go with --tested-os, --min-os or --sources" 2
+  [ -f "$CONF" ] || die "no publish config at $CONF (private; see docs/images.md)" 2
+else
+[ -z "$IMGV" ] || die "--image goes with --add-tested-os only" 2
 [ ${#args[@]} = 2 ] || die "give OUTDIR and VERSION (--help)" 2
 OUTDIR=${args[0]} VERSION=${args[1]}
 [ -n "$TESTED" ] || die "--tested-os is required (the reMarkable OS versions this image was tested on)" 2
 [ -f "$CONF" ] || die "no publish config at $CONF (private; see docs/images.md)" 2
 
-if command -v sha256sum >/dev/null 2>&1; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
-lsha() { "${SHA[@]}" "$1" | cut -d' ' -f1; }
 name=omarkable-base-$VERSION-aarch64.tar.gz
 img=$OUTDIR/$name env=$OUTDIR/build-$VERSION.env audit=$OUTDIR/audit-$VERSION.txt
 [ -f "$img" ] && [ -f "$env" ] || die "no $name with build-$VERSION.env in $OUTDIR"
@@ -83,6 +96,7 @@ grep -q '^AUDIT OK' "$audit" 2>/dev/null || die "$audit does not end in AUDIT OK
 sha=$(sed -n 's/^sha256=//p' "$env" | head -n 1)
 got=$(lsha "$img")
 [ "$got" = "$sha" ] || die "$img has sha256 $got, the build record says $sha"
+fi
 
 cval() { sed -n "s/^$1[[:space:]]\{1,\}//p" "$CONF" | head -n 1; }
 key=$(cval sign_key); key=${key/#\~/$HOME}
@@ -271,12 +285,14 @@ probe_verbs() {   # i: fv[i]=1 when the server runs cat > PATH, sha256sum PATH, 
 }
 
 # 1. every target answers and holds the same index (or none)
-say "image $name ($sha) to ${#names[@]} target(s): $(for i in "${!names[@]}"; do printf '%s (%s) ' "${names[$i]}" "${meths[$i]}"; done)"
+if [ -n "$ADDOS" ]; then say "index: add reMarkable OS $ADDOS to ${IMGV:-the newest stable image}'s tested list on ${#names[@]} target(s): $(for i in "${!names[@]}"; do printf '%s (%s) ' "${names[$i]}" "${meths[$i]}"; done)"
+else say "image $name ($sha) to ${#names[@]} target(s): $(for i in "${!names[@]}"; do printf '%s (%s) ' "${names[$i]}" "${meths[$i]}"; done)"; fi
 ref='unset'
 for i in "${!names[@]}"; do
   s=$(read_index "$i") || die "${s#error: }"
   if [ "$ref" = unset ]; then ref=$s; elif [ "$s" != "$ref" ]; then die "the targets hold different indexes; fix that first (nothing was changed)"; fi
 done
+[ -z "$ADDOS" ] || [ "$ref" != none ] || die "no target holds an index yet: nothing to add $ADDOS to"
 if [ "$ref" = none ]; then say "every target answers; no index yet"; else say "every target answers and holds the same index ($(grep -c '^image ' "$W/cur.0/index.txt") image(s))"; fi
 if [ "$EXECUTE" = 1 ]; then
   printf 'omarkable publish probe\n' >"$W/probe"
@@ -288,8 +304,9 @@ if [ "$EXECUTE" = 1 ]; then
   done
 fi
 
-# 2. the image on every target, then verified there
-for i in "${!names[@]}"; do
+# 2. the image on every target, then verified there (none with --add-tested-os)
+
+for i in $([ -n "$ADDOS" ] || echo "${!names[@]}"); do
   if same_on "$i" "$img" "$name" >/dev/null 2>&1; then say "${names[$i]}: already holds $name"; continue; fi
   st=$(staged "$i" "$name")
   run "${names[$i]}: upload $name ($(how "$i"))" upload "$i" "$img" || die "${names[$i]}: upload failed; no index was changed"
@@ -305,7 +322,7 @@ for i in "${!names[@]}"; do
     say "would: ${names[$i]}: verify $name there (rsync -c -n or sha256sum on the mirror; ssh without them: over url=, or SKIPPED)"
   fi
 done
-if [ "$EXECUTE" = 1 ]; then   # once more where the check runs on the server (rsync, sha256sum): every target holds it
+if [ "$EXECUTE" = 1 ] && [ -z "$ADDOS" ]; then   # once more where the check runs on the server (rsync, sha256sum): every target holds it
   for i in "${!names[@]}"; do
     [ "${meths[$i]}" = rsync ] || [ "${fv[$i]}" = 1 ] || continue
     same_on "$i" "$img" "$name" || die "${names[$i]} does not hold $name with the right bytes; no index was changed"
@@ -317,7 +334,12 @@ fi
 idxargs=(--tested-os "$TESTED")
 [ -n "$MIN" ] && idxargs+=(--min-os "$MIN")
 [ -n "$SRC" ] && idxargs+=(--sources "$SRC")
+if [ -n "$ADDOS" ]; then
+  bash "$REPO/tools/image/index.sh" tested "$W/new/index.txt" "$ADDOS" ${IMGV:+--image "$IMGV"} >"$W/tested.out" 2>&1 || die "$(cat "$W/tested.out")"
+  say "$(sed 's/; sign it before publishing//' "$W/tested.out")"
+else
 bash "$REPO/tools/image/index.sh" add "$W/new/index.txt" "$env" "${idxargs[@]}" >/dev/null || die "could not make the new index"
+fi
 bash "$REPO/tools/image/index.sh" sign "$W/new/index.txt" "$key" >/dev/null || die "could not sign the new index"
 for i in "${!names[@]}"; do
   run "${names[$i]}: index.txt and index.txt.sig ($(ihow "$i"))" upload_index "$i" || die "${names[$i]}: index upload failed"
@@ -328,7 +350,8 @@ for i in "${!names[@]}"; do
   fi
 done
 if [ "$EXECUTE" = 1 ]; then
-  say "published $name to ${names[*]}; the index lists $(grep -c '^image ' "$W/new/index.txt") image(s)"
+  if [ -n "$ADDOS" ]; then say "published the index with $ADDOS tested to ${names[*]}"; else
+  say "published $name to ${names[*]}; the index lists $(grep -c '^image ' "$W/new/index.txt") image(s)"; fi
 else
   say "dry run: nothing was changed. Rerun with --execute to publish."
 fi

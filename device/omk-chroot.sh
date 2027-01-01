@@ -5,6 +5,8 @@
 #                               any more (each process inside counts as one reference; --force
 #                               unmounts what is not busy even while processes remain)
 #   omk-chroot status           list the mounts under the root
+#   omk-chroot holders          the processes holding the root: "own PID" (omarkable's background
+#                               picture prebuild, which umount stops) or "user PID"
 #   omk-chroot enter [CMD...]   root shell (or CMD) inside the chroot; mounts first if needed
 #   omk-chroot user [CMD...]    the same as the session user (omk)
 # Mounts are fresh instances (proc, sysfs, devtmpfs, devpts, tmpfs), not binds of the host's,
@@ -72,18 +74,64 @@ do_mount() {
   omk_write_if_changed "$R/etc/resolv.conf" < /etc/resolv.conf >/dev/null || true
 }
 
+# Where the holders are read from: /proc (a test points OMK_CHROOT_PROC at a fake tree).
+P=${OMK_CHROOT_PROC:-/proc}
+
 # Processes whose root directory is the chroot: the references that keep its mounts in use.
 chroot_users() {
-  for _p in /proc/[0-9]*; do
-    [ "$(readlink "$_p/root" 2>/dev/null || true)" = "$R" ] && echo "${_p#/proc/}"
+  for _p in "$P"/[0-9]*; do
+    [ "$(readlink "$_p/root" 2>/dev/null || true)" = "$R" ] && echo "${_p##*/}"
   done
   return 0
 }
 
-list_users() {
+sid_of() { sed 's/.*) //' "$P/$1/stat" 2>/dev/null | awk '{ print $4 }'; }
+
+# holders: one "own PID" or "user PID" line per process holding the chroot. Own = omarkable's own
+# background work: the theme's background picture prebuild (the pacman hook starts it detached, in
+# its own session, during an install or an update) and every program it runs (the same session id).
+# It makes any missing picture again at the next session start, so stopping it loses nothing. Every
+# other holder was started by the user (a light-mode session, a shell in the chroot).
+holders() {
+  _sids=" "
   for _p in $(chroot_users); do
-    printf '  %s %s\n' "$_p" "$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | cut -c1-80)" >&2
+    case "$(tr '\0' ' ' < "$P/$_p/cmdline" 2>/dev/null)" in
+      *"omarkable-theme backgrounds prebuild"*) _sids="$_sids$(sid_of "$_p") " ;;
+    esac
   done
+  for _p in $(chroot_users); do
+    _s=$(sid_of "$_p")
+    case "$_sids" in *" ${_s:-none} "*) echo "own $_p" ;; *) echo "user $_p" ;; esac
+  done
+}
+
+list_pids() {
+  for _p in "$@"; do
+    printf '  %s %s\n' "$_p" "$(tr '\0' ' ' < "$P/$_p/cmdline" 2>/dev/null | cut -c1-80)" >&2
+  done
+}
+
+# shellcheck disable=SC2046
+list_users() { list_pids $(chroot_users); }
+
+_kill() { if [ -n "${OMK_CHROOT_TEST_KILL:-}" ]; then "$OMK_CHROOT_TEST_KILL" "$@"; else kill "$@" 2>/dev/null; fi; }
+
+# stop_own PID...: our own prebuild: SIGINT first (Python cleans its work folder up), SIGTERM after
+# 5 s, SIGKILL after 8; waits until each has gone (at most 10 s).
+stop_own() {
+  _kill -INT "$@" || true
+  _i=0
+  while [ "$_i" -lt 10 ]; do
+    _left=
+    for _p in "$@"; do [ -d "$P/$_p" ] && _left="$_left $_p"; done
+    [ -n "$_left" ] || return 0
+    # shellcheck disable=SC2086
+    [ "$_i" = 5 ] && { _kill -TERM $_left || true; }
+    # shellcheck disable=SC2086
+    [ "$_i" = 8 ] && { _kill -KILL $_left || true; }
+    sleep 1; _i=$((_i + 1))
+  done
+  return 0
 }
 
 # Reference counted: every process inside the chroot holds a reference, and the mounts go only when
@@ -92,11 +140,20 @@ list_users() {
 do_umount() {
   [ "$(id -u)" = 0 ] || omk_die "must run as root"
   _force=0; [ "${1:-}" = --force ] && _force=1
-  _n=$(chroot_users | wc -l)
-  if [ "$_n" -gt 0 ] && [ "$_force" = 0 ]; then
-    omk_log "chroot in use by $_n processes; left mounted (they hold it):"
-    list_users
+  _h=$(holders)
+  _own=$(printf '%s\n' "$_h" | awk '$1 == "own" { print $2 }')
+  _user=$(printf '%s\n' "$_h" | awk '$1 == "user" { print $2 }')
+  if [ -n "$_user" ] && [ "$_force" = 0 ]; then
+    # shellcheck disable=SC2086
+    omk_log "programs you started are using the chroot ($(echo $_user | wc -w | tr -d ' '): a light-mode session or a shell in the chroot). The chroot was left mounted:"
+    # shellcheck disable=SC2086
+    list_pids $_user
     return 1
+  fi
+  if [ -n "$_own" ] && [ -z "$_user" ]; then
+    # shellcheck disable=SC2086
+    stop_own $_own
+    omk_log "Stopped omarkable's background picture conversion because it kept the chroot mounted. It starts again with your next session."
   fi
   _rc=0
   for _m in $(omk_mounts_under "$R"); do
@@ -140,6 +197,7 @@ case "$cmd" in
   mount) do_mount ;;
   umount|unmount) do_umount "$@" ;;
   status) omk_mounts_under "$R" | sort ;;
+  holders) holders ;;
   enter|run)
     do_mount
     [ $# -gt 0 ] || set -- /usr/bin/bash -l

@@ -42,6 +42,7 @@ case $cmd in
     [ -d "$H/root" ] || { echo "BLOCKED: no light-mode Arch Linux ARM root at $H/root"; echo "REFUSED: fix every BLOCKED line above first."; exit 3; }
     if [ "$execute" = 0 ]; then echo "would write: build the image"; echo "To build exactly this: install-full.sh prepare --execute"; exit 0; fi
     [ -n "${FAKE_PREPARE_FAIL:-}" ] && { echo "prepare failed; nothing outside $F was changed" >&2; exit 6; }
+    [ -n "${FAKE_PREPARE_TOOBIG:-}" ] && { echo "full mode's system does not fit its slot: 3184 MiB measured, the budget is 3051 MiB: 133 MiB over." >&2; echo "    sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Rns inkscape" >&2; exit 7; }
     mkdir -p "$F/stage"
     if [ "$kernel" = omarkable ]; then
       # like the real one: the pinned kernel files must be in full/kernel/<tag>, matching the pin

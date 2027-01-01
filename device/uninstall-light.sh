@@ -85,8 +85,14 @@ if [ -n "$(omk_mounts_under "$OMK_HOME" 2>/dev/null)" ]; then
   exit 1
 fi
 
+# Without a root, light mode was never installed: what is here is the payload a full-mode install
+# or uninstall copied. Say that, not "light mode removed".
+light=1
+[ -d "$OMK_HOME/root" ] || light=0
 if [ "$keep_full" = 1 ]; then
   omk_log "removing $OMK_HOME (keeping full/backup and full/state)"
+elif [ "$light" = 0 ]; then
+  omk_log "Removing the files left in $OMK_HOME. Light mode was not installed."
 else
   omk_log "removing $OMK_HOME"
 fi
@@ -110,5 +116,9 @@ else
     find "$OMK_HOME" -xdev | head -n 20 >&2
     exit 1
   fi
-  omk_log "light mode removed; the stock reMarkable OS was not changed"
+  if [ "$light" = 0 ]; then
+    omk_log "Removed the files left in $OMK_HOME. Light mode was not installed. The reMarkable OS is unchanged."
+  else
+    omk_log "light mode removed; the stock reMarkable OS was not changed"
+  fi
 fi

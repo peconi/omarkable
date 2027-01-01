@@ -21,6 +21,11 @@
 #   the right PIN when it was up before (osk_off below); a passphrase lock keeps it.
 # - Never a way to lose the tablet: the lock lives inside the omarkable session only, and restarting
 #   the tablet always returns to the stock reMarkable OS (the screen says so in small print).
+# - Full mode on a reMarkable OS with a passcode (3.30): while omarkable-storage's state says the data
+#   partition asks for it (OMK_STORAGE_ASK=passcode), the first window is the passcode pad
+#   (omarkable-firstrun-ui passcode, under the same guard and sway mode), once per start; then the PIN
+#   lock as usual. `omarkable-lock --passcode` (omarkable-firstrun, before the wizard): nothing unless
+#   the pad is needed; before the first run the pad alone.
 set -u
 case ${1:-} in -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
 self=$(readlink -f "$0")
@@ -48,12 +53,27 @@ rmf() { for f; do { [ -e "$f" ] || [ -L "$f" ]; } && rm -f "$f"; done; return 0;
 # screen. The lock works from the user's home, whoever starts it.
 cd "${HOME:-/}" 2>/dev/null || cd /
 
-[ -e "$state/firstrun.done" ] || exit 0
+# The reMarkable's passcode: read by the shell itself (no fork), skipped once the pad was answered in this
+# start (a mark in the runtime dir, which is memory); docs/storage.md section 4a.
+pad=0 pad_only=0
+[ "${1:-}" = --passcode ] && pad_only=1
+padmark=$run/omarkable-passcode.done
+padup=$run/omarkable-passcode.up
+storage_state=${OMK_STORAGE_STATE_FILE:-/run/omarkable/storage.state}
+if [ ! -e "$padmark" ] && [ -r "$storage_state" ]; then
+  while IFS= read -r l; do [ "$l" = OMK_STORAGE_ASK=passcode ] && pad=1; done < "$storage_state"
+fi
+[ "$pad_only" = 1 ] && [ "$pad" = 0 ] && exit 0
+[ -e "$state/firstrun.done" ] || [ "$pad" = 1 ] || exit 0
+# the pad alone only before the first run (no PIN yet): after it, --passcode never skips the PIN
+nopin=0
+[ -e "$state/firstrun.done" ] || nopin=1
 # The PIN's kind from the root helper itself, as `omarkable-firstrun-ui status` prints it, without
 # starting the UI's Python for it: that cost about 1.5 s of the lock screen at every start (the UI's
 # status took 3.5 s while the session's programs start, tablet 2026-12-29). No answer: locked.
 helper=$bin/omarkable-firstrun-root
-if [ "$uid" = 0 ]; then st=$("$helper" status 2>/dev/null)
+if [ "$nopin" = 1 ]; then st=kind=none   # the pad alone: no PIN lock after it
+elif [ "$uid" = 0 ]; then st=$("$helper" status 2>/dev/null)
 else
   st=$(sudo -n ${OMK_STATE_DIR:+"OMK_STATE_DIR=$OMK_STATE_DIR"} \
     ${OMK_FIRSTRUN_SYSTEM:+"OMK_FIRSTRUN_SYSTEM=$OMK_FIRSTRUN_SYSTEM"} "$helper" status 2>/dev/null)
@@ -71,7 +91,7 @@ done <<EOF
 $st
 EOF
 [ -n "$kind" ] || kind=error
-[ "$kind" = none ] && exit 0
+[ "$kind" = none ] && [ "$pad" = 0 ] && exit 0
 # The first window takes this answer (OMK_LOCK_STATUS) instead of asking the helper again before its first
 # frame: about a second of the lock screen at the session's start (tablet 2026-12-29). It asks once right
 # after that frame (a reset by root, the exact wait). Only a PIN or passphrase answer with a wait and a time.
@@ -106,7 +126,8 @@ cover_off() {
 oskstate=$run/omarkable-osk.state
 oskmark=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/lock-osk
 osk_off() {
-  [ "$kind" = passphrase ] && return 0
+  # the passcode pad is digits only (the pad or the Folio): no keyboard over it, whatever the PIN's kind
+  [ "$kind" = passphrase ] && [ ! -e "$padup" ] && return 0
   s=""
   { read -r s < "$oskstate"; } 2>/dev/null
   [ "$s" = shown ] || return 0
@@ -150,6 +171,8 @@ trap 'gone' INT TERM HUP
 
 rmf "$run/omarkable-lock-drawn"   # this lock's first frame is still to come (omarkable-bar waits for it)
 echo "$$" > "$guard"
+# a mark a crashed pad left is not this lock's (a passphrase lock then keeps its keyboard)
+if [ "$pad" = 1 ]; then : > "$padup"; else rmf "$padup"; fi
 osk_off keep
 # Touch for the PIN whatever palm rejection says (omarkable-display keeps it on while the guard names a
 # live lock; this covers a lock that comes up before the daemon).
@@ -212,6 +235,34 @@ swaymsg -q mode omarkable-locked 2>/dev/null ||
   echo "omarkable-lock: sway has no mode omarkable-locked (include config/firstrun/sway.conf)" >&2
 result=$run/omarkable-lock.result.$$
 tries=0
+# The passcode pad first: any answer (Skip, or the unlock whose restart onto the real home did not come)
+# goes on; a window closed without one is shown again. The passcode stays inside the UI (it goes to
+# omarkable-storage unlock on stdin); nothing of it passes through here.
+if [ "$pad" = 1 ]; then
+  while :; do
+    rmf "$result"
+    cover_off
+    OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
+      -T "omarkable locked" -- ${pyrun:+"$pyrun"} "$ui" passcode 9>&-
+    [ -s "$result" ] && break
+    [ "$termed" = 1 ] && ! swaymsg -t get_version >/dev/null 2>&1 && exit 0
+    tries=$((tries + 1))
+    if [ "$tries" -gt 5 ]; then sleep 5; else sleep 1; fi
+  done
+  : > "$padmark"
+  rm -f "$result" "$padup"
+  tries=0
+  if [ "$kind" = none ]; then   # no PIN (or the pad alone): the desktop
+    pin_ok=1
+    swaymsg -q mode default 2>/dev/null || true
+    exit 0
+  fi
+  # a passphrase is typed: the owner's on-screen keyboard again, as before the pad
+  if [ "$kind" = passphrase ] && [ -e "$oskmark" ]; then
+    rm -f "$oskmark"
+    omarkable-osk show >/dev/null 2>&1 9>&-
+  fi
+fi
 while :; do
   rmf "$result"
   cover_off

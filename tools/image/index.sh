@@ -4,6 +4,9 @@
 #   tools/image/index.sh add INDEX BUILD_ENV --tested-os V[,V...] [--min-os V] [--sources URL]
 #        add (or replace, same version and channel) the image of a build record (build-VERSION.env)
 #   tools/image/index.sh sign INDEX KEY       stamp signed_utc, then INDEX.sig with ssh-keygen -Y sign
+#   tools/image/index.sh tested INDEX OS [--image VERSION] [--channel C]
+#        add reMarkable OS OS to an image's tested_remarkable_os (default: the highest version on the
+#        channel, stable by default); the signature is removed: sign again before publishing
 #   tools/image/index.sh verify INDEX [SIGNERS]   check INDEX.sig (default signers: host/image-signers)
 #   tools/image/index.sh pick INDEX CHANNEL OS [--allow-untested]   the line an installer would take
 # Runs on macOS and Linux (bash 3.2 or newer, ssh-keygen); writes only INDEX and INDEX.sig.
@@ -51,6 +54,51 @@ case $cmd in
     } >"$tmp" && mv -f "$tmp" "$idx" || die "could not write $idx"
     rm -f "$idx.sig"
     echo "index: $idx now lists $(grep -c '^image ' "$idx") image(s); sign it before publishing"
+    ;;
+  tested)
+    # add one reMarkable OS to an image's tested list (the compat watcher's release, after its device
+    # start); the signature is removed (sign again). Default image: the highest version on the channel.
+    [ $# -ge 2 ] || die "tested INDEX OS [--image VERSION] [--channel C]" 2
+    idx=$1 os=$2; shift 2
+    want='' ch=stable
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --image) want=${2:-}; shift ;;
+        --channel) ch=${2:-}; shift ;;
+        *) die "unknown option $1" 2 ;;
+      esac
+      shift
+    done
+    case $os in [0-9]*.[0-9]*.[0-9]*.[0-9]*) case $os in *[!0-9.]* | *..* | *.) die "tested: '$os' is not a reMarkable OS version such as 3.30.0.121" 2 ;; esac ;;
+      *) die "tested: '$os' is not a reMarkable OS version such as 3.30.0.121" 2 ;; esac
+    [ -f "$idx" ] || die "no index $idx"
+    if [ -z "$want" ]; then
+      best='' bk=''
+      while IFS= read -r l; do
+        case $l in 'image '*) ;; *) continue ;; esac
+        [ "$(omk_idx_field "$l" channel)" = "$ch" ] || continue
+        v=$(omk_idx_field "$l" version); k=$(omk_idx_vnum "$v")
+        if [ -z "$bk" ] || [ "$k" -gt "$bk" ]; then best=$v bk=$k; fi
+      done <"$idx"
+      [ -n "$best" ] || die "tested: $idx has no $ch image"
+      want=$best
+    fi
+    n=0 tmp=$idx.new.$$
+    while IFS= read -r l; do
+      case $l in
+        'image '*)
+          if [ "$(omk_idx_field "$l" version)" = "$want" ] && [ "$(omk_idx_field "$l" channel)" = "$ch" ]; then
+            n=$((n + 1)); cur=$(omk_idx_field "$l" tested_remarkable_os)
+            case ",$cur," in *",$os,"*) ;; *) l=$(printf '%s\n' "$l" | sed "s/ tested_remarkable_os=[^ ]*/ tested_remarkable_os=${cur:+$cur,}$os/") ;; esac
+          fi ;;
+        signed_utc=*) l=signed_utc=unsigned ;;
+      esac
+      printf '%s\n' "$l"
+    done <"$idx" >"$tmp" || die "could not write $idx"
+    [ "$n" = 1 ] || { rm -f "$tmp"; die "tested: $idx has no $ch image $want"; }
+    mv -f "$tmp" "$idx" || die "could not write $idx"
+    rm -f "$idx.sig"
+    echo "index: $want now lists tested_remarkable_os=$(omk_idx_field "$(grep "^image version=$want channel=$ch " "$idx")" tested_remarkable_os); sign it before publishing"
     ;;
   sign)
     [ $# = 2 ] || die "sign INDEX KEY" 2

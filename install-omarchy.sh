@@ -77,7 +77,7 @@ Options:
                        it is how you get root on the tablet, e.g. to reset a forgotten PIN
   --wait SECONDS       how long to wait for the tablet to appear (default 180; 0 = check once), and
                        in full mode for the restart (default 420)
-  --allow-untested-os  continue on a reMarkable OS version omarkable was not tested on
+  --allow-untested-os  answer yes to the untested reMarkable OS question (Enter or --yes do too)
   -v, --verbose        print more detail
   -h, --help           show this help
 
@@ -93,10 +93,11 @@ Exit codes:
   4  tablet not reachable          13  you said no (or a confirmation had no answer)
   5  SSH login or key problem      14  this copy has no full mode
   6  not a reMarkable Paper Pro    15  uninstall failed or was partial
-  7  untested reMarkable OS        16  the tablet has no internet connection
+  7  unsupported reMarkable OS     16  the tablet has no internet connection
   8  not enough free space         17  full mode did not start (see docs/recovery.md)
                                    18  the tablet runs the other system for this command
                                    19  the SSH key file is not on this computer
+                                   20  full mode is too large for its slot (remove packages)
                                   130  interrupted (Ctrl-C)
 EOF
 }
@@ -361,7 +362,13 @@ omk_main_light() {
   omk_say ""
   omk_say "omarkable light mode is installed."
   omk_say "Start it on the tablet with:"
-  omk_say "  ssh -i $(omk_tilde "$OMK_KEY") root@$OMK_HOST $OMK_DEV_HOME/bin/omarkable start"
+  # With the `ssh omarkable` alias for light mode just added, the hint uses it: it checks the pinned
+  # identity, which a stale ~/.ssh/known_hosts entry for the address cannot stop.
+  if [ "$(omk_ssh_alias_mode)" = light ]; then
+    omk_say "  ssh $OMK_SSH_ALIAS $OMK_DEV_HOME/bin/omarkable start"
+  else
+    omk_say "  ssh -i $(omk_tilde "$OMK_KEY") root@$OMK_HOST $OMK_DEV_HOME/bin/omarkable start"
+  fi
   omk_say "A reboot, or '$OMK_DEV_HOME/bin/omarkable stop', returns to the stock reMarkable OS."
   omk_print_key_note
 }

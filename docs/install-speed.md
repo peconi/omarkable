@@ -216,3 +216,16 @@ What the image method still spends, and the next savings: the copy to the tablet
 The image download now reports itself: its ok line carries the size, the time and the rate (`ok: downloaded and checked omarkable-base-...tar.gz (1409 MB in 36 s, 39.1 MB/s; sha256 and size from the signed index)`), timed around the curl alone (the sha256 check after it is not counted; a resumed download counts only the bytes it fetched). A download of 100 MB or more that ran under 10 MB/s (`OMK_IMAGE_SLOW_MBPS`) adds one line: `warning: the download ran at 2.6 MB/s, much slower than usual; check your network`. The download itself is unchanged: one connection, the same sha256 and size checks against the signed index, the same mirror fallback.
 
 Why: a timed reinstall on 2026-12-28 (22:42 to 22:51 EST, a MacBook on 10 Gbit/s Ethernet, IPv4) took 538 s for the 1409 MB image (2.6 MB/s), and the old ok line gave no hint of it. The same file from the same mirror an hour later took 36.4 s on one connection (38.7 MB/s, sha256 matching the signed index), and 100 MB ranges ran at 44 to 47 MB/s from either mirror and GitHub. The slow run was a passing network problem on the computer's side, not the mirror or the installer: with the speed in the output, the next one is visible at once instead of hiding inside the method's total.
+
+## 10. The first minutes after the first start (2026-12-29)
+
+Measured on the test tablet after a fresh install of 1.0.1290 (reMarkable OS 3.29.1.0, the on-tablet method, full mode with the stock kernel setting defaults): the install itself is done, but the tablet keeps working for several minutes after its first start, and it feels slower meanwhile.
+
+| When | Load average (1 min) | Memory available | What runs |
+| --- | --- | --- | --- |
+| first minute after the first start | about 17 | 242 MiB | LazyVim compiles its Tree-sitter parsers (`cc1`, one per language), and the theme makes the background pictures of every theme (`omarkable-theme backgrounds prebuild`: `rsvg-convert` and the image loaders) |
+| 7 minutes later | settled | 774 MiB | both finished |
+
+What a user sees meanwhile: apps open slower, and Settings > General's Style row still showed its `Reading...` placeholder 8 seconds after Settings opened. Nothing needs to be done; it is one-time work that later starts do not repeat. The light install's own picture prebuild is stopped before the install ends (it held light mode's chroot; `omk-chroot.sh umount`), so it runs again at the first session start.
+
+Follow-ups (not done here): let the first start say that it is finishing its setup while this runs, and measure whether the Tree-sitter compiles can move into the image build (the on-tablet build or the base image) so the first start skips them.

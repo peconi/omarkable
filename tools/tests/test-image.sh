@@ -461,10 +461,21 @@ root, portfile, logfile = sys.argv[1:4]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+    def do_HEAD(self):
+        self.do_GET()
     def do_GET(self):
         with open(logfile, 'a') as f:
-            f.write('GET %s\n' % self.path)
+            f.write('%s %s\n' % (self.command, self.path))
         p = self.path.split('?')[0].strip('/').split('/')
+        if len(p) == 6 and p[2:5] == ['releases', 'latest', 'download'] and '..' not in p:
+            lt = os.path.join(root, 'latest-tag')
+            tag = open(lt).read().strip() if os.path.isfile(lt) else ''
+            self.send_response(302 if tag else 404)
+            if tag:
+                self.send_header('Location', '/%s/%s/releases/download/%s/%s' % (p[0], p[1], tag, p[5]))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if len(p) == 6 and p[2:4] == ['releases', 'download'] and '..' not in p:
             self.send_response(302)
             self.send_header('Location', '/assets/%s/%s/%s/%s' % (p[0], p[1], p[4], p[5]))
@@ -482,7 +493,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(206 if start else 200)
         self.send_header('Content-Length', str(len(data) - start))
         self.end_headers()
-        self.wfile.write(data[start:])
+        if self.command == 'GET':
+            self.wfile.write(data[start:])
 s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
 with open(portfile + '.tmp', 'w') as f:
     f.write(str(s.server_address[1]))
@@ -528,10 +540,15 @@ if grep -q '^why=no image mirrors are configured' "$W/g5"; then ok "installer: O
 else bad "installer, OMK_IMAGE_MIRRORS empty with a github line" "$W/g5"; fi
 rl=$(hostrun 'unset OMK_IMAGE_MIRRORS OMK_IMAGE_CONF OMK_IMAGE_GITHUB_URL; omk_image_config; echo "$OMK_IMAGE_MIRRORS"' 2>&1); set -f; set -- $rl; set +f
 rlast=; for w in "$@"; do rlast=$w; done
-if [ $# -ge 3 ] && [ "$rlast" = "https://github.com/peconi/omarkable/releases/download/$(sed -n 's/^github peconi\/omarkable //p' "$REPO/host/image-mirrors.conf")" ] \
-   && case $rlast in https://github.com/peconi/omarkable/releases/download/v[0-9]*) true ;; *) false ;; esac; then
-  ok "host/image-mirrors.conf: the public repository's release (https://github.com/peconi/omarkable/releases/download/TAG) is the last source, after the mirrors"
+if [ $# -ge 3 ] && [ "$rlast" = "https://github.com/peconi/omarkable/releases/latest/download" ]; then
+  ok "host/image-mirrors.conf: the public repository's Latest release (https://github.com/peconi/omarkable/releases/latest/download, every release carries its image) is the last source, after the mirrors"
 else bad "host/image-mirrors.conf GitHub source: '$rl'"; fi
+echo v1.0 >"$G/latest-tag"; : >"$W/gh.log"
+ghrun "github testowner/omarkable latest" "mirror file://$H/m1" -- 'omk_image_config; echo "list=$OMK_IMAGE_MIRRORS"; omk_image_probe && echo "base=$OMK_IMAGE_BASE" && omk_image_download && echo "file=$OMK_IMAGE_FILE"' >"$W/g6" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "^base=$GHURL/testowner/omarkable/releases/latest/download$" "$W/g6" && grep -q "^file=$cf$" "$W/g6" && cmp -s "$cf" "$GA/v1.0/$gf" \
+   && grep -q "^GET /testowner/omarkable/releases/latest/download/index.txt.sig$" "$W/gh.log" && grep -q "^GET /testowner/omarkable/releases/download/v1.0/$gf$" "$W/gh.log"; then
+  ok "installer: github OWNER/REPO latest reads GitHub's Latest release (releases/latest/download, redirected to its assets), with the same checks"
+else bad "installer, github latest (rc=$rc)" "$W/g6"; fi
 if grep -q '^omarkable-images namespaces="omarkable-image" ssh-ed25519 AAAA' "$REPO/host/image-signers" && ! grep -q 'PRIVATE' "$REPO/host/image-signers"; then
   ok "host/image-signers pins one public key for the omarkable-image namespace (no private key)"
 else bad "host/image-signers"; fi
@@ -622,7 +639,7 @@ else bad "owners.py (rc=$rc1/$rc2)" "$W/ow2"; fi
 # omarkable-left-out: the apps' own installers again, without the leave-out list
 L=$W/leftout; mkdir -p "$L/var/lib/omarkable" "$L/usr/local/share/omarkable/apps/defaults" "$L/usr/local/share/omarkable/apps/doom"
 printf '# left out\npackage claude-code defaults LicenseRef-claude-code\npackage 1password defaults LicenseRef-1Password-Proprietary\nfile doom1.wad doom id-shareware\n' > "$L/var/lib/omarkable/image-left-out.txt"
-for a in defaults doom; do printf '#!/bin/bash\necho "%s leave=${OMK_LEAVE_OUT-unset}" >> "%s/ran"\nexit ${FAIL_%s:-0}\n' "$a" "$L" "$a" > "$L/usr/local/share/omarkable/apps/$a/install.sh"; done
+for a in defaults doom; do printf '#!/bin/bash\necho "%s leave=${OMK_LEAVE_OUT-unset}" >> "%s/ran"\necho "%s direct=${OMARCHY_ALLOW_DIRECT_PACMAN-unset}" >> "%s/ran-direct"\nexit ${FAIL_%s:-0}\n' "$a" "$L" "$a" "$L" "$a" > "$L/usr/local/share/omarkable/apps/$a/install.sh"; done
 OMK_ROOT=$L bash "$REPO/rootfs/bin/omarkable-left-out" --check >"$W/lo1" 2>&1; rc1=$?
 OMK_ROOT=$L FAIL_doom=1 OMK_LEAVE_OUT=x bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo2" 2>&1; rc2=$?
 kept=0; [ -f "$L/var/lib/omarkable/image-left-out.txt" ] && kept=1
@@ -633,6 +650,12 @@ if [ $rc1 = 1 ] && grep -q 'claude-code .*license LicenseRef-claude-code' "$W/lo
   && [ -f "$L/var/lib/omarkable/image-left-out.done" ] && [ $rc4 = 0 ] && grep -q 'nothing left out' "$W/lo4"; then
   ok "omarkable-left-out: lists what the image left out, runs each app's installer once without OMK_LEAVE_OUT, keeps the list until all succeed"
 else bad "omarkable-left-out (rc=$rc1/$rc2/$rc3/$rc4)" "$W/lo2"; fi
+# the installers run after the first start, when Omarchy (and its pacman hook that refuses a direct
+# system upgrade, "Woah partner...") is already installed: their pacman transaction must be let through
+# (an image install on 1.0.1290 left 1Password, its CLI and Claude Code out, 2027-01-01)
+if [ "$(grep -c '^defaults direct=1$' "$L/ran-direct")" = 2 ] && ! grep -q 'direct=unset' "$L/ran-direct"; then
+  ok "omarkable-left-out: the apps' installers run with OMARCHY_ALLOW_DIRECT_PACMAN=1 (Omarchy's hook refused their pacman -Su)"
+else bad "omarkable-left-out: installers without OMARCHY_ALLOW_DIRECT_PACMAN=1" "$L/ran-direct"; fi
 # build.sh: the native builder, the leave-out default and its list, the manifest and owner steps
 pr=$REPO/packages/proprietary.txt
 okpr=1
@@ -704,6 +727,169 @@ e1=$(est 1409076790) e2=$(est 1809017553)
 if [ "$e1" = 15 ] && [ "$e2" = 17 ]; then
   ok "omk_image_minutes: 15 minutes for the 1409 MB image, 17 for 1809 MB (download, copy, 11 minutes on the tablet)"
 else bad "omk_image_minutes: $e1 and $e2 minutes (want 15 and 17)"; fi
+
+# ---- 5. a reMarkable release joins an image's tested list (index.sh tested, publish.sh --add-tested-os),
+# and the base image of a release in one command (tools/image/release.sh: bake on a fake builder from a
+# fresh clone of a fake public repository, publish to the fake rsync mirrors, attach to a fake GitHub
+# release, verify as a user; add-tested-os)
+I5=$W/index5.txt; cp "$I" "$I5"; cp "$I.sig" "$I5.sig"
+bash "$IDX" tested "$I5" 3.31.0.5 >"$W/t1" 2>&1; rc=$?
+l612=$(grep 'version=v1.0.612-bbbbbbb' "$I5"); l600=$(grep 'version=v1.0.600-aaaaaaa' "$I5")
+if [ $rc = 0 ] && case $l612 in *' tested_remarkable_os=3.29.1.0,3.30.0.0,3.31.0.5 '*) true ;; *) false ;; esac && case $l600 in *' tested_remarkable_os=3.29.1.0 '*) true ;; *) false ;; esac \
+   && grep -q '^signed_utc=unsigned$' "$I5" && [ ! -e "$I5.sig" ] && [ "$(grep -c '^image ' "$I5")" = 2 ]; then
+  ok "index tested: the OS joins the newest stable image's tested list, the other image unchanged, the signature removed"
+else bad "index tested (rc=$rc)" "$W/t1"; fi
+cp "$I5" "$W/i5a"; bash "$IDX" tested "$I5" 3.31.0.5 >/dev/null 2>&1; bash "$IDX" tested "$I5" 3.31.0.5 --image v1.0.600-aaaaaaa >/dev/null 2>&1
+if cmp -s <(grep v1.0.612 "$W/i5a") <(grep v1.0.612 "$I5") && grep -q 'version=v1.0.600-aaaaaaa .* tested_remarkable_os=3.29.1.0,3.31.0.5 ' "$I5"; then
+  ok "index tested: listed once (a second run changes nothing); --image names another image"
+else bad "index tested twice or --image" "$I5"; fi
+bash "$IDX" tested "$I5" 3.31 >/dev/null 2>&1; r1=$?; bash "$IDX" tested "$I5" '3.31.0.5;x' >/dev/null 2>&1; r2=$?; bash "$IDX" tested "$I5" 3.31.0.6 --image v9.9.9-zzzzzzz >/dev/null 2>&1; r3=$?
+printf 'format=1\nsigned_utc=unsigned\nimage version=v1.0.5-ccccccc channel=stable file=f sha256=%064d size=1 tested_remarkable_os= sources=x\n' 0 >"$W/i5e"
+bash "$IDX" tested "$W/i5e" 3.31.0.5 >/dev/null 2>&1
+if grep -q ' tested_remarkable_os=3.31.0.5 ' "$W/i5e"; then ok "index tested: an empty tested list gets the OS alone (no leading comma)"; else bad "index tested, empty list" "$W/i5e"; fi
+if [ "$r1$r2$r3" = 221 ]; then ok "index tested: refuses a malformed OS version (exit 2) and an image the index does not hold (exit 1)"; else bad "index tested refusals: $r1 $r2 $r3"; fi
+# publish.sh --add-tested-os against the fake rsync mirrors (they hold the index of section 2)
+cp "$A/index.txt" "$W/a-before"; : >"$FAKE_RSYNC_LOG"
+OMK_PUBLISH_RSYNC=$W/fakebin/rsync bash "$PUB" --config "$W/publish.conf" --add-tested-os 3.31.0.5 >"$W/t2" 2>&1; rc=$?
+if [ $rc = 0 ] && cmp -s "$W/a-before" "$A/index.txt" && grep -q 'dry run: nothing was changed' "$W/t2"; then ok "publish --add-tested-os: a dry run changes no index"; else bad "publish --add-tested-os dry run (rc=$rc)" "$W/t2"; fi
+FAKE_RSYNC_DOWN=mirror-b.example OMK_PUBLISH_RSYNC=$W/fakebin/rsync bash "$PUB" --execute --config "$W/publish.conf" --add-tested-os 3.31.0.5 >"$W/t3" 2>&1; rc=$?
+if [ $rc != 0 ] && cmp -s "$W/a-before" "$A/index.txt"; then ok "publish --add-tested-os: a mirror down changes no index"; else bad "publish --add-tested-os with a mirror down (rc=$rc)" "$W/t3"; fi
+OMK_PUBLISH_RSYNC=$W/fakebin/rsync bash "$PUB" --execute --config "$W/publish.conf" --add-tested-os 3.31.0.5 >"$W/t4" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q 'version=v1.0.612-bbbbbbb .* tested_remarkable_os=3.29.1.0,3.31.0.5 ' "$A/index.txt" && cmp -s "$A/index.txt" "$B/index.txt" \
+   && bash "$IDX" verify "$A/index.txt" "$W/signers" >/dev/null 2>&1 && [ "$(grep -c '^image ' "$A/index.txt")" = 2 ] \
+   && grep -q -- '--delay-updates .*index.txt .*index.txt.sig mirror-b.example:/images/' "$FAKE_RSYNC_LOG" && ! grep -q 'omarkable-base-.*--partial-dir\|--partial-dir.*omarkable-base-' "$FAKE_RSYNC_LOG"; then
+  ok "publish --add-tested-os: the same signed index with the OS added goes to both mirrors in one --delay-updates rsync each; no image is uploaded"
+else bad "publish --add-tested-os (rc=$rc)" "$W/t4"; fi
+
+# release.sh: a fake builder (ssh runs the command here), a fake public repository with a fake build.sh
+RB=$W/rb; mkdir -p "$RB/bin" "$RB/work/doom" "$RB/dir" "$RB/cache"
+printf '#!/bin/bash\nwhile [ $# -gt 0 ]; do case $1 in -o | -F) shift 2 ;; -*) shift ;; *) break ;; esac; done\nh=$1; shift\necho "ssh $h $*" >> "%s/ssh.log"\n[ "$h" = "${FAKE_BUILDER_DOWN:-}" ] && exit 255\nexec bash -c "$*"\n' "$RB" >"$RB/bin/ssh"
+printf '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n' >"$RB/bin/sudo"
+cat >"$RB/bin/gh" <<GHF
+#!/bin/bash
+echo "gh \$*" >> "$RB/gh.log"
+tag=\$3
+case "\$1 \$2" in
+  "release view") [ "\$tag" = -R ] && { cat "$G/latest-tag"; exit 0; }; cat "$GA/\$tag.notes" 2>/dev/null || echo "- the changelog" ;;
+  "release edit") cp "\$7" "$GA/\$tag.notes" ;;
+  "release upload") shift 3; [ "\$1" = -R ] && shift 2; [ "\$1" = --clobber ] && shift
+    mkdir -p "$GA/\$tag" && cp "\$@" "$GA/\$tag/" ;;
+  *) exit 1 ;;
+esac
+GHF
+chmod +x "$RB/bin/ssh" "$RB/bin/sudo" "$RB/bin/gh"
+PR=$RB/pubsrc; mkdir -p "$PR/tools/image"
+printf '#!/bin/bash\necho "v1.0.900-$(git rev-parse --short=7 HEAD)"\n' >"$PR/tools/version.sh"
+printf '#!/bin/bash\nexit 0\n' >"$PR/tools/image/doom.sh"
+mkdir -p "$PR/full"; printf '# the keep list\nsway\nseatd\npath /usr/local/bin\npath /usr/local\n?quickshell\nclaude-code\npath? /usr/local/lib/omarkable/koreader\n' >"$PR/full/keep.txt"
+cat >"$PR/tools/image/build.sh" <<'FB'
+#!/bin/bash
+# fake build.sh: the outputs of a clean build (FAKE_BUILD_FAIL=1: a failed build); records its environment
+while [ $# -gt 0 ]; do case $1 in --work) w=$2; shift ;; --version) v=$2; shift ;; esac; shift; done
+[ "${FAKE_BUILD_FAIL:-0}" = 1 ] && { echo "build: apps failed"; exit 1; }
+o=$w/out f=omarkable-base-$v-aarch64.tar.gz; mkdir -p "$o"
+echo "patterns=${OMK_AUDIT_PATTERNS:-none} allow=${OMK_AUDIT_ALLOW:-none} sde=$SOURCE_DATE_EPOCH pat_there=$([ -s "${OMK_AUDIT_PATTERNS:-/nonexistent}" ] && echo yes)" >"$w/build-env.txt"
+# a tiny base tree: sway installed (FAKE_BUILD_NOSWAY=1: not), claude-code left out, /usr/local/bin there
+t=$w/tree; rm -rf "$t"; mkdir -p "$t/var/lib/pacman/local/seatd-0.9-1" "$t/usr/local/bin" "$t/var/lib/omarkable"
+echo x >"$t/var/lib/pacman/local/seatd-0.9-1/desc"
+[ "${FAKE_BUILD_NOSWAY:-0}" = 1 ] || { mkdir -p "$t/var/lib/pacman/local/sway-1.11-2"; echo x >"$t/var/lib/pacman/local/sway-1.11-2/desc"; }
+printf '# left out\npackage claude-code defaults LicenseRef-claude-code\n' >"$t/var/lib/omarkable/image-left-out.txt"
+printf 'fake base image %s\n' "$v" >"$t/usr/local/bin/omarkable-version"
+tar -C "$t" -czf "$o/$f" .
+s=$( (sha256sum "$o/$f" 2>/dev/null || shasum -a 256 "$o/$f") | cut -d' ' -f1); n=$(wc -c <"$o/$f" | tr -d ' ')
+printf '%s  %s\n' "$s" "$f" >"$o/$f.sha256"
+printf 'version=%s\nchannel=stable\nfile=%s\nsha256=%s\nsize=%s\ntree_kib=2400000\nbuilt_utc=2027-01-01T08:00:00Z\n' "$v" "$f" "$s" "$n" >"$o/build-$v.env"
+echo 'AUDIT OK: no per-device or personal data found' >"$o/audit-$v.txt"
+echo 'package name=bash version=5.3-1' >"$o/sources-$v.txt"; echo 'OWNERS OK' >"$o/owners-$v.txt"
+echo "build: phase apps: 1 s"
+FB
+printf '#!/bin/bash\n[ "$1" = fetch ] || exit 2\nmkdir -p "$3/core/bash-5.3-1" "$3/.cache/tree" && echo cache >"$3/.cache/tree/x" && echo src >"$3/core/bash-5.3-1/packaging.tar.gz" && echo "x  core/bash-5.3-1/packaging.tar.gz" >"$3/SHA256SUMS"\n' >"$PR/tools/image/sources.sh"
+chmod +x "$PR/tools/version.sh" "$PR/tools/image/"*.sh
+git -C "$PR" init -q && git -C "$PR" add -A && git -C "$PR" -c user.name=t -c user.email=t@t commit -q -m public
+PSHA=$(git -C "$PR" rev-parse HEAD) PV=v1.0.900-$(git -C "$PR" rev-parse --short=7 HEAD)
+printf 'secret-pattern\tx\n' >"$RB/patterns.tsv"
+sed "s#^target mirror-a .*#target mirror-a mirror-a.example:/images method=rsync url=file://$A#; s#^target mirror-b .*#target mirror-b mirror-b.example:/images method=rsync url=file://$B#" "$W/publish.conf" >"$RB/publish.conf"
+printf 'builder fakebuilder\nbuilder_work %s\nbuilder_dir %s\naudit_patterns %s\ngithub_repo testowner/omarkable\n' "$RB/work" "$RB/dir" "$RB/patterns.tsv" >>"$RB/publish.conf"
+REL=$REPO/tools/image/release.sh
+relrun() {
+  env PATH="$RB/bin:$PATH" OMK_PUBLISH_CONF=$RB/publish.conf OMK_RELEASE_SSH=$RB/bin/ssh OMK_PUBLISH_GH=$RB/bin/gh OMK_PUBLISH_RSYNC=$W/fakebin/rsync \
+    OMK_RELEASE_POLL=0 OMK_RELEASE_TIMEOUT=60 XDG_CACHE_HOME=$RB/cache OMK_IMAGE_MIRRORS="file://$A file://$B" OMK_IMAGE_GITHUB_URL=$GHURL \
+    OMK_IMAGE_SIGNERS=$W/signers bash "$REL" "$@"
+}
+cp "$A/index.txt" "$W/a-before"
+relrun all --sha "$PSHA" --tag v1.0.900 --version "$PV" --repo-url "$PR" >"$W/r0" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q 'plan: bake' "$W/r0" && cmp -s "$W/a-before" "$A/index.txt" && [ ! -e "$RB/dir/build.log" ]; then ok "release.sh all: without --execute only the plan (setup checked, nothing built or changed)"
+else bad "release.sh all dry run (rc=$rc)" "$W/r0"; fi
+relrun all --execute --sha "$PSHA" --tag v1.0.900 --version v1.0.900-0000000 --repo-url "$PR" >"$W/r1" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "the public clone says $PV, the release is v1.0.900-0000000" "$W/r1" && [ ! -e "$RB/dir/build.log" ] && cmp -s "$W/a-before" "$A/index.txt" && [ ! -e "$RB/dir/private" ]; then
+  ok "release.sh: a public clone whose version is not the release's is refused before any build; the private patterns are removed"
+else bad "release.sh version mismatch (rc=$rc)" "$W/r1"; fi
+FAKE_BUILD_FAIL=1 relrun all --execute --sha "$PSHA" --tag v1.0.900 --version "$PV" --tested-os 3.29.1.0 --repo-url "$PR" >"$W/r2" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q 'bake: the build failed' "$W/r2" && cmp -s "$W/a-before" "$A/index.txt" && [ ! -e "$RB/dir/private" ]; then
+  ok "release.sh: a failed build stops the release before any upload; no index changes; the private patterns are removed"
+else bad "release.sh failed build (rc=$rc)" "$W/r2"; fi
+: >"$FAKE_RSYNC_LOG"
+FAKE_BUILD_NOSWAY=1 relrun all --execute --sha "$PSHA" --tag v1.0.900 --version "$PV" --tested-os 3.29.1.0 --repo-url "$PR" >"$W/r2b" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q 'keep-check: kept package sway is not in the image (nor in its image-left-out.txt)' "$W/r2b" && grep -q 'bake: the image lacks what full mode' "$W/r2b" \
+   && cmp -s "$W/a-before" "$A/index.txt" && ! grep -q -- '--partial-dir' "$FAKE_RSYNC_LOG"; then
+  ok "release.sh: an image without a package full mode's keep list requires is refused before any upload (a tablet would refuse it: 'kept package ... is missing')"
+else bad "release.sh keep-check in bake (rc=$rc)" "$W/r2b"; fi
+: >"$FAKE_RSYNC_LOG"; rm -rf "$GA/v1.0.900"
+relrun all --execute --sha "$PSHA" --tag v1.0.900 --version "$PV" --tested-os 3.29.1.0 --repo-url "$PR" >"$W/r3" 2>&1; rc=$?
+PF=omarkable-base-$PV-aarch64.tar.gz
+if [ $rc = 0 ] && grep -q "done: $PV is on every mirror and on v1.0.900, verified" "$W/r3" && cmp -s "$A/$PF" "$RB/cache/omarkable/release-images/$PV/$PF" && cmp -s "$B/$PF" "$A/$PF" \
+   && grep -q "^image version=$PV channel=stable .* tested_remarkable_os=3.29.1.0 sources=file://$A/sources/$PV/" "$A/index.txt" && cmp -s "$A/index.txt" "$B/index.txt" \
+   && [ -s "$A/sources/$PV/SOURCES.txt" ] && grep -q 'written offer' "$B/sources/$PV/SOURCES.txt" && [ -s "$B/sources/$PV/core/bash-5.3-1/packaging.tar.gz" ] && [ -s "$A/$PF.sha256" ] \
+   && cmp -s "$GA/v1.0.900/index.txt" "$A/index.txt" && cmp -s "$GA/v1.0.900/index.txt.sig" "$A/index.txt.sig" && cmp -s "$GA/v1.0.900/$PF" "$A/$PF" && [ -s "$GA/v1.0.900/$PF.sha256" ]; then
+  ok "release.sh all --execute: baked from the public clone, the image and its sources on both mirrors, the signed index switched, the same four files on the GitHub release, verified"
+else bad "release.sh all --execute (rc=$rc)" "$W/r3"; fi
+if grep -q 'keep-check: every kept package is in the image or left out on purpose (1 left out: claude-code), every kept path is there' "$W/r3" && grep -q 'keep-check: optional (?) packages not in this image: quickshell' "$W/r3"; then
+  ok "release.sh keep-check: kept packages installed or left out on purpose (claude-code), paths there, a missing ? package reported"
+else bad "release.sh keep-check report" "$W/r3"; fi
+if grep -q '^- the changelog$' "$GA/v1.0.900.notes" && grep -q "^## Base image$" "$GA/v1.0.900.notes" && grep -q "^- file://$B/$PF$" "$GA/v1.0.900.notes" \
+   && grep -q "sources/$PV/" "$GA/v1.0.900.notes" && grep -q 'github.com/peconi/omarkable/issues' "$GA/v1.0.900.notes" && grep -q "release edit v1.0.900 -R testowner/omarkable --notes-file" "$RB/gh.log"; then
+  ok "release.sh github: the release notes keep the changelog and gain a Base image section (the mirrors, the sha256, the sources and the written offer)"
+else bad "release.sh github: the release notes" "$GA/v1.0.900.notes"; fi
+if grep -q "pat_there=yes" "$RB/work/build-env.txt" && grep -q "patterns=$RB/dir/private/patterns.tsv" "$RB/work/build-env.txt" && [ ! -e "$RB/dir/private" ] \
+   && ! grep -q secret-pattern "$W/r3" "$RB/dir/build.log" && grep -q "sudo -n env SOURCE_DATE_EPOCH=" "$RB/dir/launch.sh"; then
+  ok "release.sh bake: build.sh ran under sudo with the private audit patterns, which were removed after; they never reach a log"
+else bad "release.sh bake: the audit patterns" "$RB/work/build-env.txt"; fi
+src=$(grep -n -- "--partial-dir=.rsync-partial --exclude=.cache --delete --delete-excluded .*sources/$PV/ mirror-b.example:/images/sources/$PV/" "$FAKE_RSYNC_LOG" | head -n 1 | cut -d: -f1)
+idx=$(grep -n -- "--delay-updates .*index.txt .*index.txt.sig mirror-a.example:/images/" "$FAKE_RSYNC_LOG" | head -n 1 | cut -d: -f1)
+if [ -n "$src" ] && [ -n "$idx" ] && [ "$src" -lt "$idx" ] && grep -q -- "-rtc -n -i --exclude=.cache .*sources/$PV/ mirror-a.example:/images/sources/$PV/" "$FAKE_RSYNC_LOG" \
+   && [ ! -e "$A/sources/$PV/.cache" ] && [ -s "$A/sources/$PV/core/bash-5.3-1/packaging.tar.gz" ]; then
+  ok "release.sh: the sources (without sources.sh's .cache) and the .sha256 are on every mirror, verified, before the index switches"
+else bad "release.sh order (sources $src, index $idx)" "$FAKE_RSYNC_LOG"; fi
+echo corrupt >"$GA/v1.0.900/$PF"
+relrun verify --version "$PV" --tag v1.0.900 >"$W/r4" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "releases/download/v1.0.900: the image does not match the index" "$W/r4"; then ok "release.sh verify: a GitHub asset that does not match the signed index fails the check"
+else bad "release.sh verify, corrupt GitHub asset (rc=$rc)" "$W/r4"; fi
+cp "$A/$PF" "$GA/v1.0.900/$PF"
+relrun verify --version "$PV" --tag v1.0.900 --os 3.31.0.9 >"$W/r5" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "the installer's pick for reMarkable OS 3.31.0.9 is '', not $PV" "$W/r5"; then ok "release.sh verify: an image the installer would not pick for the OS fails the check"
+else bad "release.sh verify, OS not tested (rc=$rc)" "$W/r5"; fi
+relrun carry --execute --tag v1.0.901 >"$W/r5b" 2>&1; rc=$?
+if [ $rc = 0 ] && cmp -s "$GA/v1.0.901/$PF" "$A/$PF" && cmp -s "$GA/v1.0.901/index.txt" "$A/index.txt" && cmp -s "$GA/v1.0.901/index.txt.sig" "$A/index.txt.sig" \
+   && [ "$(cut -d' ' -f1 "$GA/v1.0.901/$PF.sha256")" = "$(sha "$A/$PF")" ] && grep -q "No new base image for this release: the assets carry $PF" "$GA/v1.0.901.notes"; then
+  ok "release.sh carry: a release without a new image carries the newest image, its .sha256 and the mirrors' index on GitHub (the Latest release always serves an image)"
+else bad "release.sh carry (rc=$rc)" "$W/r5b"; fi
+mv "$RB/cache/omarkable/release-images/$PV" "$RB/cache.away"
+relrun carry --execute --tag v1.0.902 >"$W/r5c" 2>&1; rc=$?
+if [ $rc = 0 ] && cmp -s "$GA/v1.0.902/$PF" "$A/$PF" && cmp -s "$GA/v1.0.902/index.txt" "$A/index.txt"; then ok "release.sh carry: without a local copy the image is downloaded from the first mirror and checked"
+else bad "release.sh carry, download (rc=$rc)" "$W/r5c"; fi
+mv "$RB/cache.away" "$RB/cache/omarkable/release-images/$PV"
+echo v1.0.901 >"$G/latest-tag"
+cp "$A/index.txt" "$W/a-before"
+relrun add-tested-os 3.31.0.9 >"$W/r6" 2>&1; rc=$?
+if [ $rc = 0 ] && cmp -s "$W/a-before" "$A/index.txt"; then ok "release.sh add-tested-os: without --execute nothing changes"; else bad "release.sh add-tested-os dry run (rc=$rc)" "$W/r6"; fi
+relrun add-tested-os 3.31.0.9 --execute >"$W/r7" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "^image version=$PV .* tested_remarkable_os=3.29.1.0,3.31.0.9 " "$A/index.txt" && cmp -s "$A/index.txt" "$B/index.txt" && cmp -s "$GA/v1.0.900/index.txt" "$A/index.txt" \
+   && cmp -s "$GA/v1.0.900/index.txt.sig" "$A/index.txt.sig" && cmp -s "$GA/v1.0.901/index.txt" "$A/index.txt" && cmp -s "$GA/v1.0.901/index.txt.sig" "$A/index.txt.sig" && bash "$IDX" verify "$A/index.txt" "$W/signers" >/dev/null 2>&1 && grep -q "the pick for reMarkable OS 3.31.0.9 is $PV" "$W/r7" \
+   && grep -q 'version=v1.0.612-bbbbbbb .* tested_remarkable_os=3.29.1.0,3.31.0.5 ' "$A/index.txt"; then
+  ok "release.sh add-tested-os OS --execute: the newest image lists OS on both mirrors, on its GitHub release and on the Latest release, signed again, and the installer picks it for OS"
+else bad "release.sh add-tested-os (rc=$rc)" "$W/r7"; fi
+FAKE_BUILDER_DOWN=fakebuilder relrun check >"$W/r8" 2>&1; rc=$?
+if [ $rc = 2 ] && grep -q 'the builder fakebuilder does not answer' "$W/r8"; then ok "release.sh check: a builder that does not answer is a setup error"; else bad "release.sh check, builder down (rc=$rc)" "$W/r8"; fi
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

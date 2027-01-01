@@ -518,11 +518,16 @@ omk_ssh_alias_remove_now() {
   if [ -s "$new" ]; then chmod 600 "$new" && mv -f "$new" "$f"; else rm -f "$new" "$f"; fi
 }
 
-# omk_ssh_alias_offer light|full: add or update the block. An existing block follows the mode just
-# installed without a question (the owner said yes once); a new one is asked (Enter = yes, no answer
-# = no), and --yes adds it only with --ssh-alias. Only for the cable's address.
+# omk_ssh_alias_offer light|full [later]: add or update the block. An existing block follows the mode
+# just installed without a question (the owner said yes once); a new one is asked (Enter = yes, no
+# answer = no), and --yes adds it only with --ssh-alias. Only for the cable's address. With `later`
+# (the full install, before its build) only the decision is made: OMK_SSH_ALIAS_PENDING holds the mode
+# and omk_ssh_alias_apply_pending writes the block once full mode answers. Until then the block stays
+# as it was, so a refused or failed install leaves `ssh omarkable` reaching what it reached before
+# (pointed at full mode early, it failed with a host key warning while the reMarkable OS ran).
+OMK_SSH_ALIAS_PENDING=
 omk_ssh_alias_offer() {
-  local mode=$1 cur f rc
+  local mode=$1 cur f
   f=$(omk_tilde "$(omk_ssh_config_file)")
   [ "$OMK_HOST" = "$OMK_USB_HOST" ] || { omk_verbose "no ssh alias: the tablet is not at $OMK_USB_HOST"; return 0; }
   if omk_ssh_alias_foreign; then
@@ -548,7 +553,24 @@ omk_ssh_alias_offer() {
       *) omk_info "not added; ./install-omarchy.sh --ssh-alias adds it later"; return 0 ;;
     esac
   fi
-  rc=0
+  if [ "${2:-}" = later ]; then
+    OMK_SSH_ALIAS_PENDING=$mode
+    omk_verbose "\"ssh $OMK_SSH_ALIAS\" follows $mode mode once it runs"
+    return 0
+  fi
+  omk_ssh_alias_write "$mode"
+}
+
+# omk_ssh_alias_apply_pending: write the block omk_ssh_alias_offer MODE later decided on.
+omk_ssh_alias_apply_pending() {
+  [ -n "$OMK_SSH_ALIAS_PENDING" ] || return 0
+  omk_ssh_alias_write "$OMK_SSH_ALIAS_PENDING"
+  OMK_SSH_ALIAS_PENDING=
+}
+
+omk_ssh_alias_write() {
+  local mode=$1 f rc=0
+  f=$(omk_tilde "$(omk_ssh_config_file)")
   omk_do "add the Host $OMK_SSH_ALIAS block ($mode mode) to $f" omk_ssh_alias_write_now "$mode" || rc=$?
   case $rc in
     0) [ "$OMK_DRY_RUN" = 1 ] || omk_ok "\"ssh $OMK_SSH_ALIAS\" reaches the tablet's $mode mode over the cable ($f)" ;;

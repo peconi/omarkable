@@ -16,7 +16,7 @@ omarkable depends on a handful of facts on the reMarkable side, not on a version
 
 A release listed in `full/stock-bases.txt` was reviewed and started on a tablet (`stock_base=reviewed`). Any other release that has every capability is installed with `stock_base=unreviewed ...` in the plan, which says it was not yet started on a tablet; a full-mode start that fails returns to the reMarkable by itself (the armed start counter, [full-mode.md](full-mode.md) section 2). The base image's `tested_remarkable_os` list is reported, not enforced: the image carries nothing of the reMarkable release (its `min_remarkable_os` still holds).
 
-Tests: `full/tests/test-install-full.sh` (cases 9 to 9g), `tests/host/run.sh t_refusals` (`untested-os-capable`, `refuse-untested-os-engine`) and `t_full` (`full-newer-release-kernel`), `tools/compat/tests/test_stock_compat.py` (`OneListOfEntryPoints`: the installer, the probe and the bridge name the same symbols).
+Tests: `full/tests/test-install-full.sh` (cases 9 to 9g), `tests/host/run.sh t_refusals` (`untested-os-capable`, `untested-os-unread`, `untested-os-full`, `refuse-untested-os-engine`) and `t_full` (`full-newer-release-kernel`), `tools/compat/tests/test_stock_compat.py` (`OneListOfEntryPoints`: the installer, the probe and the bridge name the same symbols).
 
 ## Checking a new release off the tablet (`tools/compat/`)
 
@@ -35,8 +35,10 @@ python3 tools/compat/stock-compat.py --old ~/stock/3.29.1.0 --new ~/stock/3.30.0
 
 ```text
 NEW reMarkable 3.30.0.121 (beta): GAPS 6: kernel=work, device-tree=device, ...; kernel source not published yet (~/stock/watch/report-3.30.0.121.txt)
-NEW reMarkable 3.30.1.5 (production): PASS against 3.29.1.0, supported with no change; add its stock-bases row after one device start (...)
+NEW reMarkable 3.30.1.5 (production): PASS against 3.29.1.0, supported with no change; after one device start: add its stock-bases row and run tools/image/release.sh add-tested-os 3.30.1.5 --execute (...)
 ```
+
+A passing release is tested on a tablet as soon as the watcher reports it (owner, 2027-01-01: test, fix and release the image and the on-tablet install as soon as reMarkable ships). After its first device start, two steps make it supported: its `full/stock-bases.txt` row (`stock-compat.py --bases-row`), and one command that adds it to the base image's tested list, so the installer takes the image on it without `--allow-untested-os`: `tools/image/release.sh add-tested-os VERSION --execute` (the mirrors' signed index changed and signed again, its GitHub copy replaced, the installer's pick checked; docs/publishing.md, "A new reMarkable release").
 
 It prints nothing when nothing is new, says a failure once (`FAIL: ...`, repeated only when it changes), keeps `~/stock/watch/status.env` (`result=OK|FAIL`, `time=`, `detail=`) and always exits 0. Tests: `bash tools/compat/tests/test-watch-stock.sh`.
 

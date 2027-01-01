@@ -48,11 +48,12 @@
                                   always shown) and the front light (off by default)
   omarkable-display autosleep 5|15|30|45|60|off   (off = never)
                                   sleep after that many idle minutes (full mode)
-  omarkable-display wake-net on|off
+  omarkable-display wake-net on|off [--json]
                                   Wake from the network: Wake-on-WLAN armed for each sleep, so a
                                   magic packet wakes the tablet (full mode; off by default, and on by
-                                  itself while an agent's stay-awake hold is set)
-  omarkable-display wake-net-filter magic|any
+                                  itself while an agent's stay-awake hold is set); says one line,
+                                  --json prints the status instead
+  omarkable-display wake-net-filter magic|any [--json]
                                   what wakes it: magic = only a Wake-on-LAN magic packet (the
                                   default), any = also any network connection to it (an SSH attempt,
                                   an app's server); kernels before omk7 always wake on any
@@ -1569,10 +1570,25 @@ def client_timeout(argv):
     return LONG_WAIT
 
 
+# Setting commands that confirm in one plain line instead of the daemon's status JSON (--json prints
+# the status). Fresh install test 2026-12-29: `wake-net on` answered with the whole status.
+CONFIRM = {
+    ("wake-net", "on"): "Wake on LAN is on. A magic packet sent over Wi-Fi wakes the sleeping tablet.",
+    ("wake-net", "off"): "Wake on LAN is off.",
+    ("wake-net-filter", "magic"): "Wake on LAN now wakes the tablet only when it receives a magic packet over Wi-Fi.",
+    ("wake-net-filter", "any"): "Wake on LAN now also wakes the tablet on any network connection, including an SSH "
+                                "attempt or a connection from an app's server.",
+}
+
+
 def client(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if argv else 2
+    as_json = argv[0] in ("wake-net", "wake-net-filter") and "--json" in argv[1:]
+    if as_json:
+        argv = [a for a in argv if a != "--json"]
+    confirm = None if as_json else CONFIRM.get(tuple(argv))
     if argv[0] == "color-apps" and argv[1:] in ([], ["edit"]):
         if sys.stdin.isatty() and sys.stdout.isatty():
             return apps_tui(read_conf())
@@ -1604,6 +1620,8 @@ def client(argv):
         # No daemon (no session): save a plain choice so the next session starts with it.
         if len(argv) == 2 and argv[0] in SAVE_KEYS and argv[1] not in ("next", "toggle"):
             p = subprocess.run(ROOT_HELPER + ["set", SAVE_KEYS[argv[0]], argv[1]])
+            if p.returncode == 0 and confirm:
+                print(confirm)
             return p.returncode
         if argv[0] == "feature":   # checked above: on|off and a known switch
             return subprocess.run(ROOT_HELPER + ["set", feature_key(argv[2]), argv[1]]).returncode
@@ -1620,7 +1638,7 @@ def client(argv):
     if not r.get("ok"):
         print("omarkable-display: %s" % r.get("error", "failed"), file=sys.stderr)
         return 1
-    print(json.dumps(r.get("state", {})))
+    print(confirm if confirm else json.dumps(r.get("state", {})))
     return 0
 
 

@@ -57,6 +57,9 @@ run_ui() { # $1 = wizard | reconfigure | pin | pin-remove | tour | timezone
 case "${1:---if-needed}" in
   --startup)
     if [ -e "$state/firstrun.done" ]; then exec "$bin/omarkable-lock"; fi
+    # full mode on a reMarkable OS with a passcode: the passcode pad before the wizard, so the answers
+    # land in the real home (omarkable-lock returns at once when nothing asks)
+    "$bin/omarkable-lock" --passcode
     run_ui wizard ;;
   --if-needed)
     if [ -e "$state/firstrun.done" ]; then exit 0; fi

@@ -4125,7 +4125,8 @@ class LockScreenOnTop(unittest.TestCase):
         self.fake("pgrep", '#!/bin/sh\necho "pgrep $*" >> "%s"\nexit %d\n' % (L, 0 if shell_up else 1))
 
     def run_lock(self, dnd="off", stale_mark=False, focus_after=None, tree=None, kind="pin", shell_up=True,
-                 foot=None, background=False, uptime=None, status=None, focus=0):
+                 foot=None, background=False, uptime=None, status=None, focus=0, storage=None, firstrun=True,
+                 args=()):
         lbin = os.path.join(self.tmp, "lockbin")
         os.makedirs(lbin, exist_ok=True)
         import shutil
@@ -4134,7 +4135,10 @@ class LockScreenOnTop(unittest.TestCase):
         self.fake_status(lbin, kind, shell_up, status)
         state = os.path.join(self.tmp, "state")
         os.makedirs(state, exist_ok=True)
-        open(os.path.join(state, "firstrun.done"), "w").close()
+        if firstrun:
+            open(os.path.join(state, "firstrun.done"), "w").close()
+        elif os.path.exists(os.path.join(state, "firstrun.done")):
+            os.remove(os.path.join(state, "firstrun.done"))
         L = self.log
         self.fake("flock", "#!/bin/sh\nexit 0\n")
         self.fake("pkill", '#!/bin/sh\necho "pkill $*" >> "%s"\nexit 1\n' % L)
@@ -4173,16 +4177,22 @@ class LockScreenOnTop(unittest.TestCase):
             os.makedirs(os.path.dirname(mark), exist_ok=True)
             open(mark, "w").close()
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": self.home, "XDG_RUNTIME_DIR": self.run_dir,
-               "OMK_STATE_DIR": state, "OMK_SHARE": self.tmp, "OMK_LOCK_WATCH_SECS": "0.2"}
+               "OMK_STATE_DIR": state, "OMK_SHARE": self.tmp, "OMK_LOCK_WATCH_SECS": "0.2",
+               "OMK_STORAGE_STATE_FILE": os.path.join(self.tmp, "storage.state")}
+        if storage is not None:   # omarkable-storage's state file (/run/omarkable/storage.state), as given
+            with open(env["OMK_STORAGE_STATE_FILE"], "w") as f:
+                f.write(storage)
+        elif os.path.exists(env["OMK_STORAGE_STATE_FILE"]):
+            os.remove(env["OMK_STORAGE_STATE_FILE"])
         if uptime is not None:   # the clock the lock stamps its status with (/proc/uptime on the tablet)
             env["OMK_UPTIME"] = os.path.join(self.tmp, "uptime")
             with open(env["OMK_UPTIME"], "w") as f:
                 f.write(uptime)
         if background:
-            return subprocess.Popen(["sh", os.path.join(lbin, "omarkable-lock")], env=env, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, start_new_session=True), guard, mark
-        r = subprocess.run(["sh", os.path.join(lbin, "omarkable-lock")], env=env, capture_output=True, text=True,
-                           timeout=60)
+            return subprocess.Popen(["sh", os.path.join(lbin, "omarkable-lock")] + list(args), env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True), guard, mark
+        r = subprocess.run(["sh", os.path.join(lbin, "omarkable-lock")] + list(args), env=env, capture_output=True,
+                           text=True, timeout=60)
         return r, guard, mark
 
     def write_tree(self, tree):
@@ -4231,9 +4241,83 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertNotIn("ui status", calls)
         self.assertTrue(any(c.startswith("foot ") for c in calls), calls)
 
+    # --- the reMarkable passcode pad (reMarkable OS 3.30 with a passcode: omarkable-storage's state asks)
+    ASKS = ("OMK_STORAGE_STATE=fallback\nOMK_STORAGE_REASON=\"the reMarkable asks for its passcode\"\n"
+            "OMK_STORAGE_ASK=passcode\nOMK_STORAGE_PASSCODE_LEFT=3\n")
+    OPEN = "OMK_STORAGE_STATE=data\nOMK_STORAGE_REASON=\"the home is on the data partition\"\n"
+
+    def windows(self):
+        """What each lock window was opened for: the UI mode at the end of foot's command line."""
+        return [c.rsplit(" ", 1)[1] for c in self.calls() if c.startswith("foot ")]
+
+    def test_passcode_pad_is_the_first_screen_then_the_pin_lock(self):
+        # the pad comes first, under the lock's own guard (nothing opens over it) and its sway mode; any
+        # answer (skip, or an unlock whose session restart did not come) goes on to the PIN lock as before
+        r, guard, mark = self.run_lock(storage=self.ASKS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["passcode", "lock"], self.calls())
+        calls = self.calls()
+        pad = next(c for c in calls if c.startswith("foot ") and c.endswith(" passcode"))
+        self.assertRegex(pad, r"^foot guard=\d+ .*-a omarkable-lock -T omarkable locked ")
+        self.assertLess(calls.index("swaymsg -q mode omarkable-locked"), calls.index(pad))
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "omarkable-passcode.done")))
+
+    def test_no_pad_when_the_data_partition_never_asks(self):
+        # reMarkable OS 3.29.1.0 (homekey never asks), the home already open, light mode (no state file)
+        for storage in (self.OPEN, None):
+            if os.path.exists(self.log):
+                os.remove(self.log)
+            r, guard, mark = self.run_lock(storage=storage)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.windows(), ["lock"], (storage, self.calls()))
+
+    def test_pad_once_per_start_a_wake_after_it_asks_no_more(self):
+        open(os.path.join(self.run_dir, "omarkable-passcode.done"), "w").close()
+        r, guard, mark = self.run_lock(storage=self.ASKS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["lock"], self.calls())
+
+    def test_pad_without_a_pin_or_before_the_first_run(self):
+        # no PIN set: the pad alone, then the desktop; --passcode (omarkable-firstrun before the wizard):
+        # the pad alone, never the PIN lock; both leave sway's locked mode
+        r, guard, mark = self.run_lock(storage=self.ASKS, kind="none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["passcode"], self.calls())
+        self.assertIn("swaymsg -q mode default", self.calls())
+        self.assertFalse(os.path.exists(guard))
+        os.remove(self.log)
+        os.remove(os.path.join(self.run_dir, "omarkable-passcode.done"))
+        r, guard, mark = self.run_lock(storage=self.ASKS, firstrun=False, args=("--passcode",))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["passcode"], self.calls())
+        self.assertIn("swaymsg -q mode default", self.calls())
+        os.remove(self.log)
+        r, guard, mark = self.run_lock(storage=self.OPEN, firstrun=False, args=("--passcode",))
+        self.assertEqual((r.returncode, self.windows()), (0, []), self.calls())
+        with open(os.path.join(REPO, "rootfs", "bin", "omarkable-firstrun")) as f:
+            fr = f.read()
+        self.assertIn('"$bin/omarkable-lock" --passcode', fr[fr.index("  --startup)"):fr.index("  --if-needed)")])
+
+    def test_passcode_flag_after_the_first_run_still_asks_the_pin(self):
+        # --passcode means the pad alone only before the first run (no PIN yet); after it, never a way past
+        # the PIN (Cerebras deep review, low)
+        r, guard, mark = self.run_lock(storage=self.ASKS, args=("--passcode",))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["passcode", "lock"], self.calls())
+
+    def test_pad_closed_without_an_answer_comes_back(self):
+        # the pad's window dies without an answer (a crash): it is shown again, never the desktop
+        n = os.path.join(self.tmp, "foot.n")
+        foot = ('#!/bin/sh\necho "foot $*" >> "%s"\n'
+                'case "$*" in *passcode) [ -e "%s" ] || { : > "%s"; exit 1; } ;; esac\n'
+                'echo ok > "$OMK_UI_RESULT_FILE"\n' % (self.log, n, n))
+        r, guard, mark = self.run_lock(storage=self.ASKS, foot=foot)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.windows(), ["passcode", "passcode", "lock"], self.calls())
+
     # --- the on-screen keyboard over the PIN lock (battery study, 2026-12-30: wvkbd, which the owner had
     # shown, stayed drawn over the lock screen and covered the PIN pad's lower rows)
-    def run_lock_osk(self, before, kind="pin", show_during=False):
+    def run_lock_osk(self, before, kind="pin", show_during=False, storage=None):
         """A lock with the keyboard `before` (shown or hidden); its window records the keyboard's state,
         with show_during something shows it while the lock is up. Returns (state seen by the window, the
         state after unlock, omarkable-osk calls, the mark left behind)."""
@@ -4247,7 +4331,7 @@ class LockScreenOnTop(unittest.TestCase):
                   'echo "footosk2 $(cat "%s")" >> "%s"\n' % (st, st, st, self.log)) if show_during else ""
         foot = ('#!/bin/sh\necho "footosk $(cat "%s")" >> "%s"\n%ssleep 0.5\necho ok > "$OMK_UI_RESULT_FILE"\n'
                 % (st, self.log, during))
-        r, guard, mark = self.run_lock(kind=kind, foot=foot)
+        r, guard, mark = self.run_lock(kind=kind, foot=foot, storage=storage)
         self.assertEqual(r.returncode, 0, r.stderr)
         time.sleep(0.3)   # the keyboard's restore runs detached
         calls = self.calls()
@@ -4272,6 +4356,27 @@ class LockScreenOnTop(unittest.TestCase):
         # a passphrase is typed: without the Type Folio the on-screen keyboard is how
         seen, after, osk, marked, _calls = self.run_lock_osk("shown", kind="passphrase")
         self.assertEqual((seen, after, osk, marked), (["shown"], "shown", [], False))
+
+    def test_passcode_pad_puts_the_keyboard_away_even_before_a_passphrase_lock(self):
+        # digits only, on the pad or the Folio: no on-screen keyboard over the pad, whatever the PIN's kind;
+        # the passphrase lock after it gets the owner's keyboard back, the PIN lock after the right PIN
+        seen, after, osk, marked, _calls = self.run_lock_osk("shown", kind="passphrase", storage=self.ASKS)
+        self.assertEqual(seen, ["hidden", "shown"], _calls)
+        self.assertEqual((after, marked), ("shown", False))
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        os.remove(os.path.join(self.run_dir, "omarkable-passcode.done"))
+        seen, after, osk, marked, _calls = self.run_lock_osk("shown", storage=self.ASKS)
+        self.assertEqual(seen, ["hidden", "hidden"], _calls)
+        self.assertEqual((after, marked), ("shown", False))
+
+    def test_a_stale_pad_mark_does_not_take_a_passphrase_lock_keyboard(self):
+        # a pad that crashed left its mark; the lock started again after the partition opened (no ask now)
+        # keeps the passphrase's keyboard (Cerebras deep review, low)
+        open(os.path.join(self.run_dir, "omarkable-passcode.up"), "w").close()
+        seen, after, osk, marked, _calls = self.run_lock_osk("shown", kind="passphrase", storage=self.OPEN)
+        self.assertEqual((seen, after, osk, marked), (["shown"], "shown", [], False), _calls)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "omarkable-passcode.up")))
 
     def test_keyboard_shown_during_a_pin_lock_goes_away_and_stays_away(self):
         # something shows it while the PIN is asked (a tap through, a script): the watcher hides it, and
@@ -5874,6 +5979,41 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
         with mock.patch.object(D, "ask_daemon", ask), mock.patch("sys.stdout", io.StringIO()):
             self.assertEqual(D.client(["sleep", "3600"]), 0)
         self.assertEqual(seen, [("sleep 3600", D.client_timeout(["sleep", "3600"]))])
+
+
+class WakeNetSaysOneLine(unittest.TestCase):
+    """Fresh install test 2026-12-29: `omarkable-display wake-net on` answered with the daemon's whole status
+    JSON. Wake on LAN's two commands confirm in one plain line; --json prints the status as before."""
+
+    def run_client(self, argv):
+        from unittest import mock
+        out, self.asked = io.StringIO(), []
+
+        def ask(line, timeout=8):
+            self.asked.append(line)
+            return {"ok": True, "state": {"wake_net": "on"}}
+        with mock.patch.object(D, "ask_daemon", ask), mock.patch("sys.stdout", out):
+            rc = D.client(argv)
+        return rc, out.getvalue()
+
+    def test_one_line(self):
+        for argv, line in (
+                (["wake-net", "on"], "Wake on LAN is on. A magic packet sent over Wi-Fi wakes the sleeping tablet.\n"),
+                (["wake-net", "off"], "Wake on LAN is off.\n"),
+                (["wake-net-filter", "magic"], "Wake on LAN now wakes the tablet only when it receives a magic packet over Wi-Fi.\n")):
+            rc, out = self.run_client(argv)
+            self.assertEqual((rc, out), (0, line), argv)
+            self.assertEqual(self.asked, [" ".join(argv)])
+        rc, out = self.run_client(["wake-net-filter", "any"])
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn("any network connection", out)
+
+    def test_json_on_request(self):
+        rc, out = self.run_client(["wake-net", "on", "--json"])
+        self.assertEqual((rc, json.loads(out)), (0, {"wake_net": "on"}))
+        self.assertEqual(self.asked, ["wake-net on"])
+        rc, out = self.run_client(["status"])   # other commands answer as before
+        self.assertEqual(json.loads(out), {"wake_net": "on"})
 
 
 class ThePowerKeyAlwaysWakes(unittest.TestCase):
@@ -9170,7 +9310,7 @@ GROUPS = {
     "lock": ["LockScreenOnTop", "TouchOnLockAndFirstRun", "PenNeverVanishes", "PalmRejection",
              "SettingsPalmRefresh", "RemarkableChord", "MouseCursor", "CursorCheckMethod"],
     # about 45 s: Wake on LAN (daemon, root helper, filter, the Mac's wake-tablet.sh)
-    "net": ["WakeNetDaemon", "WakeNetHelper", "WakeNetMmcHost", "WakeNetFilter", "WakeNetFilterSetting",
+    "net": ["WakeNetDaemon", "WakeNetHelper", "WakeNetMmcHost", "WakeNetFilter", "WakeNetFilterSetting", "WakeNetSaysOneLine",
             "WakeTabletTool"],
     # about 20 s: the status bar, its panels, clock, percent, double tap and touch
     "bar": ["BarPanels", "BarDoubleTap", "BarPercent", "BarClock", "TouchBar", "GridScrolling",
