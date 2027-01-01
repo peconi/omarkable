@@ -376,16 +376,56 @@ case $1 in
     while :; do /bin/sleep 0.05; done ;;
   */homekey)
     echo "homekey $2" >> "$FAKE/calls"
-    # The stock homekey on a token with a passcode (tested with the real 3.30 binary against a fake token,
-    # docs/storage.md): it asks systemd-ask-password --accept-cached for the key "userpin" of its session
-    # keyring and logs in with it; without that key the ask fails at once and it stops before any login.
+    # Stock 3.30 homekey + systemd-ask-password 259.5 (disassembled and emulated under qemu-aarch64,
+    # docs/storage.md section 4a): ask_password_agent opens /run/systemd/ask-password/ BEFORE checking
+    # the kernel keyring, so without that directory it fails immediately with ENOENT and stops before
+    # any token login. When the directory exists it checks @s/@u for a cached userpin key first (so a
+    # stale key in @u would hijack the login), then writes an ask.* INI file with a SOCK_DGRAM Socket=
+    # path and waits for an agent datagram "+<passcode>".
     if [ "$2" = load ] && [ -f "$FAKE/homekey-asks" ]; then
-      if [ -f "$FAKE/keyring-userpin" ]; then
-        if [ "$(cat "$FAKE/keyring-userpin")" = "$(cat "$FAKE/homekey-asks")" ]; then echo "homekey login user-token accepted" >> "$FAKE/calls"
-        else echo "homekey login user-token refused" >> "$FAKE/calls"; echo "failed to log in to token" >&2; exit 237; fi
-      else
-        echo "Failed to query password: No such file or directory" >&2; echo "Error retrieving PIN: Input/output error" >&2; exit 251
+      if [ ! -d "$root/run/systemd/ask-password" ]; then
+        echo "Failed to open directory '/run/systemd/ask-password/': No such file or directory" >&2
+        echo "Failed to query password: No such file or directory" >&2
+        echo "Error retrieving PIN: Input/output error" >&2
+        exit 251
       fi
+      got=
+      if [ -f "$FAKE/keyring-userpin-s" ]; then
+        got=$(cat "$FAKE/keyring-userpin-s"); echo "homekey got pin from keyring @s" >> "$FAKE/calls"
+      elif [ -f "$FAKE/keyring-userpin-u" ]; then
+        got=$(cat "$FAKE/keyring-userpin-u"); echo "homekey got pin from keyring @u" >> "$FAKE/calls"
+      else
+        got=$(python3 - "$root/run/systemd/ask-password" <<'PY'
+import os, socket, sys
+d = sys.argv[1]
+os.chdir(d)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(3.0)
+sock_name = "sck.test1234"
+ask_name = "ask.test1234"
+try:
+    if os.path.exists(sock_name): os.unlink(sock_name)
+    s.bind(sock_name)
+    with open(ask_name, "w") as f:
+        f.write("[Ask]\nPID=1234\nSocket=/run/systemd/ask-password//" + sock_name + "\nAcceptCached=1\nId=homekey\n")
+    data, _ = s.recvfrom(4096)
+    if data.startswith(b"+"):
+        sys.stdout.buffer.write(data[1:].split(b"\x00", 1)[0])
+        sys.exit(0)
+    sys.exit(1)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+    for p in (ask_name, sock_name):
+        try: os.unlink(p)
+        except OSError: pass
+PY
+        ) || { echo "Error retrieving PIN: Input/output error" >&2; exit 251; }
+        echo "homekey got pin from ask-password agent" >> "$FAKE/calls"
+      fi
+      if [ "$got" = "$(cat "$FAKE/homekey-asks")" ]; then echo "homekey login user-token accepted" >> "$FAKE/calls"
+      else echo "homekey login user-token refused" >> "$FAKE/calls"; echo "failed to log in to token" >&2; exit 237; fi
     fi ;;
 esac
 EOF
@@ -393,8 +433,21 @@ cat > "$ub/keyctl" <<'EOF'
 #!/bin/sh
 case $1 in
   session) shift 2; exec "$@" ;;
-  padd) cat > "$FAKE/keyring-userpin"; echo "keyctl padd $2 $3 $4" >> "$FAKE/calls"; echo 4242 ;;
-  revoke) echo "keyctl revoke $2" >> "$FAKE/calls"; rm -f "$FAKE/keyring-userpin" ;;
+  search)
+    ring=$2; type=$3; desc=$4
+    if [ "$type" = user ] && [ "$desc" = userpin ]; then
+      if [ "$ring" = "@s" ] && [ -f "$FAKE/keyring-userpin-s" ]; then echo 4242; exit 0; fi
+      if [ "$ring" = "@u" ] && [ -f "$FAKE/keyring-userpin-u" ]; then echo 4243; exit 0; fi
+    fi
+    exit 1 ;;
+  padd)
+    ring=$4
+    if [ "$ring" = "@u" ]; then cat > "$FAKE/keyring-userpin-u"; kid=4243; else cat > "$FAKE/keyring-userpin-s"; kid=4242; fi
+    echo "keyctl padd $2 $3 $4" >> "$FAKE/calls"; echo "$kid" ;;
+  revoke)
+    echo "keyctl revoke $2" >> "$FAKE/calls"
+    [ "$2" = 4242 ] && rm -f "$FAKE/keyring-userpin-s"
+    [ "$2" = 4243 ] && rm -f "$FAKE/keyring-userpin-u" ;;
   unlink) echo "keyctl unlink $2 $3" >> "$FAKE/calls" ;;
 esac
 EOF
@@ -418,7 +471,7 @@ PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 > "$T/out" 2>&1; rc=$?
 check "unlock: a supplicant that never opens teepriv0 still gets the old 2 s, then homekey runs as before (logged)" \
   '[ $rc = 0 ] && called "homekey load" && [ "$(slept | tr -d .)" -ge 200 ] && grep -q "did not open" "$T/var/log/omarkable/storage.log"' "$FAKE/sleeps"
 
-# The reMarkable's passcode (3.30: homekey asks systemd-ask-password --accept-cached for "userpin").
+# The reMarkable's passcode (3.30: homekey asks systemd-ask-password 259.5, answered by our ask-password agent).
 unlock_tablet unlock-329
 PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 > "$T/out" 2>&1; rc=$?
 check "passcode: a homekey that never asks (3.29.1.0) takes the old path: no key handed over, the partition opens" \
@@ -429,14 +482,18 @@ check "passcode: homekey asks and none was given: exit 5, no login tried (no try
   '[ $rc = 5 ] && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "asks for the reMarkable passcode" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
 unlock_tablet unlock-pass; printf '%s' 246813 > "$FAKE/homekey-asks"
 printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
-check "passcode: the passcode from stdin reaches homekey as the session key userpin, is revoked after, and the partition opens" \
-  '[ $rc = 0 ] && called "keyctl padd user userpin @s" && called "homekey login user-token accepted" && called "keyctl revoke 4242" && [ ! -e "$FAKE/keyring-userpin" ] && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+check "passcode: the passcode from stdin reaches homekey via the ask-password agent (not keyring padd), cleans up, and opens the partition" \
+  '[ $rc = 0 ] && ! called "keyctl padd" && called "homekey got pin from ask-password agent" && called "homekey login user-token accepted" && [ ! -e "$T/run/omarkable/storage-stock/run/systemd/ask-password" ] && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
 check "passcode: it is in no log and on no command line" \
   '! grep -q 246813 "$FAKE/calls" "$T/var/log/omarkable/storage.log" "$T/out"'
+unlock_tablet unlock-stale-u; printf '%s' 246813 > "$FAKE/homekey-asks"; printf '%s' stale99 > "$FAKE/keyring-userpin-u"
+printf '%s' 246813 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
+check "passcode: a stale userpin key in @u is revoked before homekey runs so it cannot hijack the login" \
+  '[ $rc = 0 ] && called "keyctl revoke 4243" && called "homekey got pin from ask-password agent" && called "homekey login user-token accepted" && [ ! -e "$FAKE/keyring-userpin-u" ] && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
 unlock_tablet unlock-wrong; printf '%s' 246813 > "$FAKE/homekey-asks"
 printf '%s' 111111 | PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 1 > "$T/out" 2>&1; rc=$?
-check "passcode: a passcode the token refuses: exit 6, one login, revoked, nothing mapped" \
-  '[ $rc = 6 ] && [ "$(grep -c "homekey login" "$FAKE/calls")" = 1 ] && called "keyctl revoke 4242" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+check "passcode: a passcode the token refuses: exit 6, one login, cleaned up, nothing mapped" \
+  '[ $rc = 6 ] && [ "$(grep -c "homekey login" "$FAKE/calls")" = 1 ] && [ ! -e "$T/run/omarkable/storage-stock/run/systemd/ask-password" ] && [ ! -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
 
 tablet boot-asks; set_data; populate_data; echo ask > "$FAKE/unlock"
 st boot > /dev/null 2>&1

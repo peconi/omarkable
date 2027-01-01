@@ -162,6 +162,66 @@ supplicant_ready() {   # stock root
   log "unlock: tee-supplicant did not open $1/dev/teepriv0 within 2 s; going on as before"
   return 0
 }
+# One-shot systemd-ask-password agent for `unlock_ns` (docs/storage.md section 4a): reads the raw
+# passcode bytes from stdin (never argv, env, a file or a log), watches `$1/run/systemd/ask-password`
+# for `ask.*` files with `Id=homekey`, and answers its `Socket=` AF_UNIX SOCK_DGRAM socket with
+# `+<passcode>` once, then exits. Uses chdir to the socket directory so sun_path stays short.
+do_askpass_agent() {   # stock_root
+  exec python3 -c '
+import os, socket, sys, time
+
+root = os.path.realpath(sys.argv[1])
+ask_dir = os.path.join(root, "run", "systemd", "ask-password")
+pin = sys.stdin.buffer.read().rstrip(b"\r\n")
+deadline = time.monotonic() + 25.0
+seen = set()
+while time.monotonic() < deadline:
+    try:
+        names = sorted(os.listdir(ask_dir))
+    except OSError:
+        time.sleep(0.02)
+        continue
+    for name in names:
+        if not name.startswith("ask.") or name in seen:
+            continue
+        path = os.path.join(ask_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        ask_id = ""
+        sock_rel = ""
+        for line in lines:
+            if line.startswith("Id="):
+                ask_id = line.split("=", 1)[1].strip()
+            elif line.startswith("Socket="):
+                sock_rel = line.split("=", 1)[1].strip()
+        if not sock_rel:
+            continue
+        if ask_id and ask_id != "homekey":
+            seen.add(name)
+            continue
+        norm = os.path.normpath("/" + sock_rel.lstrip("/"))
+        if not norm.startswith("/run/systemd/ask-password/"):
+            seen.add(name)
+            continue
+        sock_path = os.path.join(root, norm.lstrip("/"))
+        payload = (b"+" + pin) if pin else b"-"
+        try:
+            os.chdir(os.path.dirname(sock_path))
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                s.sendto(payload, os.path.basename(sock_path))
+            finally:
+                s.close()
+            sys.exit(0)
+        except OSError:
+            continue
+    time.sleep(0.02)
+' "$1"
+}
+
 unlock_ns() {   # stock_dev
   local m=$STOCK_MNT
   trap 'cleanup_ns; exit 1' TERM INT HUP
@@ -180,20 +240,42 @@ unlock_ns() {   # stock_dev
   kill -0 "$UNLOCK_SUPP" 2>/dev/null || { log "unlock: tee-supplicant did not stay up"; UNLOCK_SUPP=; return 1; }
   local size; size=$(cat "$R/sys/class/block/mmcblk0p5/size")
   # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
-  # The reMarkable's passcode (docs/storage.md, "A reMarkable passcode"): once the reMarkable OS has set
-  # its key store's user token to the user's passcode (3.30 does), the stock homekey asks for it with
-  # `systemd-ask-password --accept-cached --keyname=userpin --id=homekey` before it logs in. --accept-cached
-  # takes a "user" key "userpin" from this session keyring without asking anyone, so a passcode handed to
-  # `omarkable-storage unlock` (on this script's stdin when $2 is 1, never on a command line) goes there
-  # for the seconds homekey runs and is revoked right after. Without one the ask fails at once (no agent
-  # in this namespace's /run), homekey stops before it logs in (no try of the key store's 7 is spent) and
-  # says "Error retrieving PIN": exit 5. A passcode the token refused: exit 6. A release whose homekey
-  # never asks (3.29.1.0 here) takes exactly the path it took before.
+  # The reMarkable's passcode (docs/storage.md section 4a): once the reMarkable OS has set its key
+  # store's user-token PIN to the user's passcode (3.30 does; raw ASCII digits, verified in xochitl,
+  # pincode-rs and homekey), stock homekey asks `systemd-ask-password --accept-cached --keyname=userpin
+  # --id=homekey --timeout=0`. In systemd 259.5, ask_password_agent opens `/run/systemd/ask-password/`
+  # BEFORE checking the kernel keyring, so without that directory it fails at once (`Error retrieving
+  # PIN`, exit 5) before any token login (0 of 7 tries spent). When `omarkable-storage unlock` hands a
+  # passcode on stdin ($2 = 1, never on a command line, in env, or in a file), we purge any stale
+  # `userpin` key from @s and @u (homekey links @u into @s, so a stale @u key would hijack the login),
+  # create `$m/run/systemd/ask-password`, and answer homekey's ask.* socket once via `_askpass-agent`.
+  # A passcode the token refused: exit 6. A release whose homekey never asks (3.29.1.0) opens as before.
   timeout -k 5 40 keyctl session omk-storage bash -c '
-    m=$1; name=$2; size=$3; pass=$4; kid=
-    if [ "$pass" = 1 ]; then kid=$(keyctl padd user userpin @s) || { echo "unlock: could not hand the passcode to homekey"; exit 3; }; fi
+    self=$1; m=$2; name=$3; size=$4; pass=$5; ap=
+    purge_pin() {
+      local ring k
+      for ring in @s @u; do
+        k=$(keyctl search "$ring" user userpin 2>/dev/null) || continue
+        keyctl revoke "$k" >/dev/null 2>&1 || true
+        keyctl unlink "$k" "$ring" >/dev/null 2>&1 || true
+      done
+    }
+    cleanup_agent() {
+      if [ -n "${ap:-}" ]; then kill "$ap" 2>/dev/null || true; wait "$ap" 2>/dev/null || true; ap=; fi
+      rm -rf "$m/run/systemd/ask-password" 2>/dev/null || true
+    }
+    trap cleanup_agent EXIT
+    purge_pin
+    if [ "$pass" = 1 ]; then
+      mkdir -p "$m/run/systemd/ask-password" || { echo "unlock: could not prepare ask-password directory"; exit 3; }
+      exec 3<&0
+      "$self" _askpass-agent "$m" <&3 3<&- &
+      ap=$!
+      exec 3<&-
+    fi
     out=$(timeout -k 2 25 chroot "$m" /usr/sbin/homekey load </dev/null 2>&1); hk=$?
-    if [ -n "$kid" ]; then keyctl revoke "$kid" >/dev/null 2>&1; keyctl unlink "$kid" @s >/dev/null 2>&1; fi
+    cleanup_agent
+    purge_pin
     [ -z "$out" ] || printf "%s\n" "$out"
     if [ "$hk" != 0 ]; then
       case $out in
@@ -204,7 +286,7 @@ unlock_ns() {   # stock_dev
     fi
     dmsetup create "$name" --table "0 $size crypt capi:xts(aes)-plain64 :32:trusted:homekey 0 /dev/mmcblk0p5 0 0"; rc=$?
     timeout -k 2 10 chroot "$m" /usr/sbin/homekey unload </dev/null || true
-    exit $rc' _ "$m" "$MAPPER_NAME" "$size" "${2:-0}" >> "$LOG" 2>&1
+    exit $rc' _ "$0" "$m" "$MAPPER_NAME" "$size" "${2:-0}" >> "$LOG" 2>&1
 }
 
 # Kill anything still running from the reMarkable root of an unlock (a stuck supplicant would keep
@@ -875,7 +957,7 @@ while [ $# -gt 0 ]; do
     --plan-id) plan_id_given=${2:-}; shift ;;
     --confirm) confirm_given=${2:-}; shift ;;
     --json) json=--json ;;
-    *) if [ "$cmd" = _unlock-ns ]; then break; fi; echo "unknown argument: $1" >&2; exit 2 ;;
+    *) if [ "$cmd" = _unlock-ns ] || [ "$cmd" = _askpass-agent ]; then break; fi; echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
@@ -889,6 +971,7 @@ case $cmd in
   apps-post) do_apps_post; exit 0 ;;
   status) do_status "$json"; exit 0 ;;
   _unlock-ns) unlock_ns "$1" "${2:-0}"; exit $? ;;
+  _askpass-agent) do_askpass_agent "$1"; exit $? ;;
   unlock) do_unlock; exit $? ;;
   _switch-home) do_switch_home; exit 0 ;;
   retry)
