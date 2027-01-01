@@ -28,17 +28,18 @@ Preselected answers: what session.conf already says, else the reMarkable's own k
 light-mode launcher reads xochitl.conf, the full-mode installer copies the values), else defaults.
 The time zone starts at the system's (/etc/localtime, OMK_TIMEZONE), America/New_York without one.
 """
-import ctypes
+# ctypes, shutil and subprocess are imported where they are used: the lock screen's first frame needs
+# none of them (ctypes only to decode a logo that is not in its cache yet, the first lock after new
+# artwork), and at a session start each import cost the lock screen time (about 0.08 s together on the
+# tablet). device/tests/test-firstrun-screens.py checks that a first lock frame imports none of them.
 import fcntl
 import hashlib
 import math
 import os
 import re
 import select
-import shutil
 import signal
 import struct
-import subprocess
 import sys
 import termios
 import textwrap
@@ -105,6 +106,7 @@ def ssh_alias(rec=None, full=None):
 def wifi_addresses():
     """The addresses an SSH client on the network can use: the mDNS name while avahi-daemon runs,
     then every global IPv4 address that is not the USB cable's."""
+    import subprocess
     out = []
     try:
         if subprocess.run(["pidof", "avahi-daemon"], capture_output=True, timeout=2).returncode == 0:
@@ -131,6 +133,7 @@ def wifi_addresses():
 
 def usb_up():
     """Whether the USB cable's address (10.11.99.1) is up now."""
+    import subprocess
     try:
         p = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True, timeout=2)
     except (OSError, subprocess.SubprocessError):
@@ -238,6 +241,7 @@ HALF = {("1", "1"): "\u2588", ("1", "0"): "\u2580", ("0", "1"): "\u2584", ("0", 
 
 def root_helper(cmd, data=""):
     """Run omarkable-firstrun-root (through sudo unless already root): (exit, {key: value}, stderr)."""
+    import subprocess
     argv = [ROOT_HELPER, cmd]
     if os.geteuid() != 0:
         env = ["%s=%s" % (k, os.environ[k]) for k in ("OMK_STATE_DIR", "OMK_FIRSTRUN_SYSTEM")
@@ -419,16 +423,23 @@ def last_line(text, default):
 
 # ------------------------------------------------------------------------------------------- logo
 
-class PngImage(ctypes.Structure):  # libpng 1.6 simplified API
-    _fields_ = [("opaque", ctypes.c_void_p), ("version", ctypes.c_uint32), ("width", ctypes.c_uint32),
-                ("height", ctypes.c_uint32), ("format", ctypes.c_uint32), ("flags", ctypes.c_uint32),
-                ("colormap_entries", ctypes.c_uint32), ("warning_or_error", ctypes.c_uint32),
-                ("message", ctypes.c_char * 64)]
+def png_image_type():
+    """libpng 1.6's simplified API struct (png_image), made at the first decode: the logo comes from its
+    cache at nearly every lock, and then no ctypes at all."""
+    import ctypes
+
+    class PngImage(ctypes.Structure):
+        _fields_ = [("opaque", ctypes.c_void_p), ("version", ctypes.c_uint32), ("width", ctypes.c_uint32),
+                    ("height", ctypes.c_uint32), ("format", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                    ("colormap_entries", ctypes.c_uint32), ("warning_or_error", ctypes.c_uint32),
+                    ("message", ctypes.c_char * 64)]
+    return PngImage
 
 
 def load_gray(path):
+    import ctypes
     lib = ctypes.CDLL("libpng16.so.16")
-    img = PngImage()
+    img = png_image_type()()
     img.version = 1
     if not lib.png_image_begin_read_from_file(ctypes.byref(img), path.encode()):
         raise OSError(img.message.decode(errors="replace"))
@@ -557,6 +568,7 @@ def light_fill(pct):
 
 
 def light_set(pct):
+    import subprocess
     try:
         return subprocess.run(["omarkable-status", "light-set", str(pct)], stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=5).returncode == 0
@@ -1283,6 +1295,8 @@ class App:
             self.go("tz")
             self.msg = "Not saved: " + last_line(err, "no answer from the helper")
             return
+        import shutil
+        import subprocess
         if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("OMK_STATE_DIR") and shutil.which("omarkable-bar"):
             try:  # the bar's clock reads the zone when it starts
                 subprocess.run(["omarkable-bar", "restart"], capture_output=True, timeout=15)
@@ -1306,6 +1320,8 @@ class App:
             todo = [["omarkable-keyboard", "apply"]]
             if self.ans["tz"] != self.zone_before:
                 todo.append(["omarkable-bar", "restart"])
+            import shutil
+            import subprocess
             for argv in todo if live else []:
                 if shutil.which(argv[0]):
                     try:

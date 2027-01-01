@@ -30,8 +30,23 @@ Options   awake: max=S (measure at least MEASURE, stop once the 95 % interval of
           and powered on for a Wake-on-LAN sleep, so its core can sleep, blocked again at the wake),
           wakenet=product|off (/run/omarkable/dev-wakenet-sleep: off = Wake on LAN not armed for that sleep, the
           setting stays On), kblight=product|0 (/run/omarkable/dev-kblight-sleep: the folio's key light 0).
+          Any phase: btclosed=0|1 (plans/btclosed.plan, lane btclosed): omarkable kernel omk9's btnxpuart
+          parameter omk_sleep_closed for the phase (N or Y), then one Bluetooth power cycle while Bluetooth is
+          blocked, so the closed core follows it (1 asleep, 0 awake as before omk9); the value found is put back
+          after the phase and by the restore. A plan with it is refused on a kernel without the parameter.
 Lines starting with # are comments. A sleep wakes at the PIN lock, so nothing but idle phases and
 sleeps may follow the first sleep.
+Plan lines starting with @ hold for the whole run (plans/overnight.plan, lane overnightplan):
+  @min_battery PCT        the runner refuses to start, and stops and puts everything back, with the battery
+                          under PCT % (1 to 90)
+  @max_hours H            the run ends by H hours after its start: a phase that would end later is not
+                          started (the run stops there and puts everything back), so the tablet is his again
+                          by then
+  @dark on                the owner's night stand: every phase at light 0, the runner writes 0 again after any
+                          wake that came back lit, ends with the light 0 (his saved level put back as found, for
+                          his own next wake) and never switches the workspace
+  @pair LABEL A,.. B,..   the analysis reports B - A of each pair of phases (the Nth A with the Nth B), the mean
+                          and its 95 % interval (Student's t over the pairs), as an A/B run does
 
 A/B runs (run.sh --ab SWITCH): ab_plan() builds the plan in memory, A B A B ... with a 30 s settle after each
 toggle, and ab_size() says how many cycles a given precision needs. SWITCH is a developer switch (NAME or
@@ -55,6 +70,8 @@ SLEEP_PACK_V = 8.0                # pack voltage used to turn an expected sleep 
 MIN_STEPS = 10
 # The sleep gap hooks (option: the words it takes, product first = no file, the product's own sleep)
 SLEEP_HOOKS = {"bt": ("product", "up"), "wakenet": ("product", "off"), "kblight": ("product", "0")}
+# btclosed= (any phase): omk9's btnxpuart omk_sleep_closed for the phase, 0 (N, as before omk9) or 1 (Y)
+BT_CLOSED = ("0", "1")
 # Overheads the estimate adds (measured by the battery2 lane: an app window up, the sleep path, a profile)
 OPEN_S, CLOSE_S, PROFILE_S, SLEEP_EXTRA_S, PROBE_S = 45, 10, 5, 90, 35
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
@@ -124,8 +141,8 @@ def parse_line(line, lineno=0):
         if "=" not in w:
             raise PlanError("line %d: option %r is not key=value" % (lineno, w))
         k, v = w.split("=", 1)
-        if k not in ("pen", "expect_mw", "min_steps", "max", "target_mw", "nfc", "wifi_ps", "period", "lock") + tuple(
-                SLEEP_HOOKS):
+        if k not in ("pen", "expect_mw", "min_steps", "max", "target_mw", "nfc", "wifi_ps", "period", "lock",
+                     "btclosed") + tuple(SLEEP_HOOKS):
             raise PlanError("line %d: unknown option %r" % (lineno, k))
         opts[k] = v
     if not NAME_RE.match(name):
@@ -142,6 +159,10 @@ def parse_line(line, lineno=0):
         raise PlanError("line %d: settle %r: 0 to 600 seconds" % (lineno, settle))
     ph = {"name": name, "profile": profile, "light": light_v, "workload": work, "settle": int(settle),
           "line": lineno}
+    if "btclosed" in opts:
+        if opts["btclosed"] not in BT_CLOSED:
+            raise PlanError("line %d: btclosed %r: 0 or 1" % (lineno, opts["btclosed"]))
+        ph["btclosed"] = opts["btclosed"]
     min_steps = opts.get("min_steps", str(MIN_STEPS))
     if not min_steps.isdigit() or int(min_steps) < 1:
         raise PlanError("line %d: min_steps %r" % (lineno, min_steps))
@@ -223,11 +244,50 @@ def parse_period(value, workload):
     return int(v)
 
 
+PAIR_LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def parse_directive(line, lineno, run):
+    """An @ line: the run's battery floor, dark, or a pair of arms for the analysis (into RUN)."""
+    words = line[1:].split()
+    key = words[0] if words else ""
+    if key == "min_battery":
+        if len(words) != 2 or not words[1].isdigit() or not 1 <= int(words[1]) <= 90:
+            raise PlanError("line %d: @min_battery PCT (1 to 90)" % lineno)
+        run["min_battery"] = int(words[1])
+    elif key == "max_hours":
+        try:
+            h = float(words[1]) if len(words) == 2 else 0.0
+        except ValueError:
+            h = 0.0
+        if not 0 < h <= 14:
+            raise PlanError("line %d: @max_hours H (above 0, 14 at most)" % lineno)
+        run["max_hours"] = h
+    elif key == "dark":
+        if words[1:] != ["on"]:
+            raise PlanError("line %d: @dark on" % lineno)
+        run["dark"] = True
+    elif key == "pair":
+        if len(words) != 4 or not PAIR_LABEL.match(words[1]):
+            raise PlanError("line %d: @pair LABEL A1,A2,.. B1,B2,.. (a label of a-z, 0-9 and -)" % lineno)
+        a, b = words[2].split(","), words[3].split(",")
+        if len(a) != len(b) or set(a) & set(b) or "" in a + b:
+            raise PlanError("line %d: @pair %s: as many A phases as B phases, none in both" % (lineno, words[1]))
+        if words[1] in [x["label"] for x in run.setdefault("pairs", [])]:
+            raise PlanError("line %d: @pair %s twice" % (lineno, words[1]))
+        run["pairs"].append({"label": words[1], "a": a, "b": b, "line": lineno})
+    else:
+        raise PlanError("line %d: @%s: @min_battery, @max_hours, @dark or @pair" % (lineno, key))
+
+
 def parse(text, name="plan"):
-    phases, seen, slept = [], set(), None
+    phases, seen, slept, run = [], set(), None, {}
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
+            continue
+        if line.startswith("@"):
+            parse_directive(line, n, run)
             continue
         ph = parse_line(line, n)
         if ph["name"] in seen:
@@ -241,7 +301,16 @@ def parse(text, name="plan"):
         phases.append(ph)
     if not phases:
         raise PlanError("%s: no phases" % name)
-    return {"name": name, "phases": phases}
+    for pr in run.get("pairs", []):
+        unknown = [x for x in pr["a"] + pr["b"] if x not in seen]
+        if unknown:
+            raise PlanError("line %d: @pair %s: no phase %s" % (pr.pop("line"), pr["label"], ", ".join(unknown)))
+        pr.pop("line")
+    if run.get("dark"):
+        lit = [p["name"] for p in phases if p["light"] != 0]
+        if lit:
+            raise PlanError("@dark on: every phase at light 0 (%s)" % ", ".join(lit))
+    return dict(run, name=name, phases=phases)
 
 
 def parse_switch(spec):
@@ -400,10 +469,21 @@ def describe(plan):
                     extra += " %s=%s" % (k, ph[k])
             if ph.get("expect_mw"):
                 extra += " %.1f steps at %d mW" % (expected_steps(ph["expect_mw"], ph["measure"]), ph["expect_mw"])
+        if ph.get("btclosed"):
+            extra = (extra + " btclosed=%s" % ph["btclosed"]).strip()
         rows.append((ph["name"], ph["profile"], "%d" % ph["light"], ph["workload"], "%d" % ph["settle"],
                      "%d" % ph["measure"], extra))
     w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     out = ["  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip() for r in rows]
+    for pr in plan.get("pairs", []):
+        out.append("pair %s: B %s - A %s" % (pr["label"], ",".join(pr["b"]), ",".join(pr["a"])))
+    if plan.get("min_battery"):
+        out.append("battery floor %d %%: refused under it at the start, stopped and put back under it later"
+                   % plan["min_battery"])
+    if plan.get("max_hours"):
+        out.append("time limit %g h: no phase starts that would end later" % plan["max_hours"])
+    if plan.get("dark"):
+        out.append("dark: the light 0 at every wake and at the end, no workspace switch")
     c = changes(plan)
     s = estimate(plan)
     out.append("%s: %d phases, about %d min (%.1f h); %d profile, %d light and %d app changes" % (

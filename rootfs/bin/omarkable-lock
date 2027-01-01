@@ -30,6 +30,12 @@ bin=${self%/*}
 share=${OMK_SHARE:-${bin%/*}}
 state=${OMK_STATE_DIR:-/var/lib/omarkable/state}
 ui=$bin/omarkable-firstrun-ui
+# The UI runs from the bytecode setup-chroot.sh compiled at install (share/lib/omarkable_pyrun.py, beside
+# this share/bin): Python compiles a script it runs at every start, 0.16 s of the lock screen's start for
+# the UI's 2086 lines on the tablet. The runner takes that bytecode only while it matches the UI's source
+# byte for byte and compiles the source otherwise; without the runner, the UI itself as before.
+pyrun=${bin%/*}/lib/omarkable_pyrun.py
+[ -x "$pyrun" ] || pyrun=
 run=${XDG_RUNTIME_DIR:-/tmp}
 guard=$run/omarkable-locked
 dndmark=${XDG_STATE_HOME:-$HOME/.local/state}/omarkable/lock-dnd
@@ -210,7 +216,7 @@ while :; do
   rmf "$result"
   cover_off
   OMK_LOCK_STATUS=$st OMK_UI_RESULT_FILE=$result foot -c "$share/config/firstrun/foot.ini" -a omarkable-lock \
-    -T "omarkable locked" -- "$ui" lock 9>&-
+    -T "omarkable locked" -- ${pyrun:+"$pyrun"} "$ui" lock 9>&-
   st=""   # a window shown again asks the helper itself: a try since may have changed the wait
   [ -s "$result" ] && { pin_ok=1; break; }
   [ "$termed" = 1 ] && ! swaymsg -t get_version >/dev/null 2>&1 && exit 0

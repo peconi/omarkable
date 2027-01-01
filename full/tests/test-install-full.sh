@@ -199,9 +199,58 @@ if [ $rc = 3 ] && grep -q 'switch is already pending' "$work/o7"; then ok "refus
 fixture a; prepared_image b; echo 1 > "$R/sys/devices/platform/lpgpr/swu_status"; runit "$work/o8" plan; rc=$?
 if [ $rc = 3 ] && grep -q 'swu_status is 1' "$work/o8"; then ok "refuses with a pending stock update"; else bad "pending update (rc=$rc)" "$work/o8"; fi
 
-# 9. a stock release that is not pinned
+# 9. a stock release that is not in stock-bases.txt and lacks what full mode needs: refused, each
+# missing capability named (the fixture's engine and fitImage are plain text without them)
 fixture a; prepared_image b; echo "other kernel" > "$R/boot/fitImage"; runit "$work/o9" plan; rc=$?
-if [ $rc = 3 ] && grep -q 'not a supported base' "$work/o9"; then ok "refuses an unpinned stock release"; else bad "unpinned stock (rc=$rc)" "$work/o9"; fi
+if [ $rc = 3 ] && grep -q "display engine lacks EPFramebuffer::instance or a swapBuffers the bridge knows" "$work/o9" \
+   && grep -q 'no conf-freescale_ferrari-rev-\* configuration' "$work/o9" && grep -q 'stable,copy1 and stable,copy2' "$work/o9" \
+   && ! grep -q '^stock_base=' "$work/o9"; then ok "refuses an unreviewed stock release without full mode's capabilities, naming each"
+else bad "unreviewed stock without capabilities (rc=$rc)" "$work/o9"; fi
+
+# 9a-9e. a newer release (3.30.0.121: kernel 6.18.37, a rebuilt engine with the same entry points), not
+# in stock-bases.txt: accepted on its capabilities, refused on the one that is missing
+SYM_I=_ZN13EPFramebuffer8instanceEv
+SYM_S3=_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE
+SYM_S4=_ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE
+newrel() {   # engine symbols (words), fit config (yes/no), swupdate args (yes/no)
+  fixture a; prepared_image b
+  K=6.18.37+git-imx8mm-ferrari-geeacdf30f024
+  printf 'NAME="Codex Linux"\nIMG_VERSION="3.30.0.121"\n' > "$R/etc/os-release"
+  echo "$K" > "$R/proc/sys/kernel/osrelease"; mkdir -p "$R/lib/modules/$K"
+  { printf 'kernel-1\000\001'; [ "$2" = yes ] && printf 'conf-freescale_ferrari-rev-c.dtb\000\001conf-freescale_ferrari-rev-d.dtb\000'; printf 'fdt-freescale_ferrari-rev-c.dtb\000'; } > "$R/boot/fitImage"
+  { printf '\177ELF\002\001\001'; for w in $1; do printf '\000%s\000' "$w"; done; printf '\000_ZN13EPFramebuffer5otherEv\000'; } > "$R/usr/lib/plugins/scenegraph/libqsgepaper.so"
+  mkdir -p "$R/usr/lib/swupdate/conf.d"
+  if [ "$3" = yes ]; then printf 'if x; then\n    selection="-e stable,copy2"\nelse\n    selection="-e stable,copy1"\nfi\n' > "$R/usr/lib/swupdate/conf.d/09-swupdate-args"
+  else printf 'selection="-e stable,rootfs"\n' > "$R/usr/lib/swupdate/conf.d/09-swupdate-args"; fi
+  FIT=$(sha256sum "$R/boot/fitImage" | cut -d' ' -f1)
+  sed -i.bak -e 's/^stock_os=.*/stock_os=3.30.0.121/' -e "s/^fitimage_sha256=.*/fitimage_sha256=$FIT/" "$H/full/stage/image.env" && rm -f "$H/full/stage/image.env.bak"
+}
+newrel "$SYM_I $SYM_S3" yes yes; runit "$work/o9a" plan; rc=$?
+if [ $rc = 0 ] && grep -q '^stock_engine_abi=3$' "$work/o9a" && grep -q '^stock_base=unreviewed 3.30.0.121: every stock capability' "$work/o9a" \
+   && grep -q 'returns to the reMarkable by itself' "$work/o9a" && ! grep -q BLOCKED "$work/o9a"; then
+  ok "accepts an unreviewed newer release with every capability (engine ABI 3, its own kernel and modules, FIT configs, A/B updater)"
+else bad "unreviewed capable release (rc=$rc)" "$work/o9a"; fi
+no_writes "unreviewed capable release plan"
+newrel "$SYM_I $SYM_S4" yes yes; runit "$work/o9b" plan; rc=$?
+if [ $rc = 0 ] && grep -q '^stock_engine_abi=4$' "$work/o9b"; then ok "an engine with the older swapBuffers overload (with EPContentType) reads as ABI 4"
+else bad "engine ABI 4 (rc=$rc)" "$work/o9b"; fi
+newrel "$SYM_I" yes yes; runit "$work/o9c" plan; rc=$?
+if [ $rc = 3 ] && grep -q '^stock_engine_abi=0$' "$work/o9c" && grep -q "3.30.0.121's display engine lacks" "$work/o9c" && ! grep -q '^stock_base=' "$work/o9c"; then
+  ok "refuses a release whose engine has no swapBuffers the bridge knows"
+else bad "engine without swapBuffers (rc=$rc)" "$work/o9c"; fi
+newrel "$SYM_S3" yes yes; runit "$work/o9d" plan; rc=$?
+if [ $rc = 3 ] && grep -q '^stock_engine_abi=0$' "$work/o9d"; then ok "refuses a release whose engine has no EPFramebuffer::instance"
+else bad "engine without instance (rc=$rc)" "$work/o9d"; fi
+newrel "$SYM_I $SYM_S3" no yes; runit "$work/o9e" plan; rc=$?
+if [ $rc = 3 ] && grep -q 'no conf-freescale_ferrari-rev-\* configuration' "$work/o9e" && ! grep -q 'display engine lacks' "$work/o9e"; then
+  ok "refuses a release whose fitImage has no configuration the U-Boot starts"
+else bad "fitImage without configs (rc=$rc)" "$work/o9e"; fi
+newrel "$SYM_I $SYM_S3" yes no; runit "$work/o9f" plan; rc=$?
+if [ $rc = 3 ] && grep -q 'slot selection is not the A/B one' "$work/o9f"; then ok "refuses a release whose updater no longer selects copy1/copy2"
+else bad "updater selection changed (rc=$rc)" "$work/o9f"; fi
+newrel "$SYM_I $SYM_S3" yes yes; rm -rf "$R/lib/modules/$K"; runit "$work/o9g" plan; rc=$?
+if [ $rc = 3 ] && grep -q "module tree /lib/modules/$K is missing" "$work/o9g"; then ok "refuses a release whose running kernel has no module tree"
+else bad "no module tree (rc=$rc)" "$work/o9g"; fi
 
 # 10. switch before install: refused
 fixture a; runit "$work/o10" switch; rc=$?
@@ -1347,7 +1396,9 @@ else bad "prepare --from-image plan (rc=$rc)" "$work/fi2"; fi
 no_writes "prepare --from-image plan"
 sed -i.bak 's/^tested_remarkable_os=.*/tested_remarkable_os=3.28.0.0/' "$img.env" && rm -f "$img.env.bak"
 runit "$work/fi3" prepare --from-image "$img" --kernel stock; rc=$?
-if [ $rc = 3 ] && grep -q 'was not tested on reMarkable OS 3.29.1.0' "$work/fi3"; then ok "prepare --from-image refuses an image not tested on this reMarkable OS"; else bad "from-image untested OS (rc=$rc)" "$work/fi3"; fi
+# The image carries nothing of the stock release: its test list is reported, the stock checks decide.
+if [ $rc = 0 ] && grep -q '^base_tested_on=not 3.29.1.0 (tested: 3.28.0.0; the stock checks above decide)' "$work/fi3" && ! grep -q BLOCKED "$work/fi3"; then
+  ok "prepare --from-image: an image not tested on this reMarkable OS is reported, not refused"; else bad "from-image untested OS (rc=$rc)" "$work/fi3"; fi
 sed -i.bak 's/^allow_untested=0/allow_untested=1/' "$img.env" && rm -f "$img.env.bak"
 runit "$work/fi4" prepare --from-image "$img" --kernel stock; rc=$?
 if [ $rc = 0 ] && grep -q 'base_tested_on=not 3.29.1.0 (allowed' "$work/fi4"; then ok "prepare --from-image: --allow-untested-os passes it on"; else bad "from-image allowed untested (rc=$rc)" "$work/fi4"; fi

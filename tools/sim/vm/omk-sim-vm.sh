@@ -192,8 +192,9 @@ cmd_configure() {
   local OMK_MASK_IN_FULL="" OMK_MASK_GENERATORS="" g
   eval "$(grep -E '^OMK_(MASK_IN_FULL|MASK_GENERATORS)="' "$SRC/full/install-full.sh")"
   [ -n "$OMK_MASK_IN_FULL" ] && [ -n "$OMK_MASK_GENERATORS" ] || die "no unit lists in full/install-full.sh"
-  # shellcheck disable=SC2086
-  systemctl --root="$R" mask $OMK_MASK_IN_FULL >/dev/null 2>&1 || die "could not mask $OMK_MASK_IN_FULL"
+  # the installer's own omk_mask_units: Arch's autovt@.service link is replaced, a failure says why
+  # shellcheck disable=SC1091,SC2086
+  ( . "$SRC/full/lib/omk-slot.sh" && omk_mask_units "$R" $OMK_MASK_IN_FULL ) || die "could not mask $OMK_MASK_IN_FULL"
   mkdir -p "$R/etc/systemd/system-generators" "$R/var/log/journal" "$R/var/log/omarkable"
   for g in $OMK_MASK_GENERATORS; do ln -sfn /dev/null "$R/etc/systemd/system-generators/$g"; done
   [ -f "$R/etc/vconsole.conf" ] || echo "KEYMAP=us" > "$R/etc/vconsole.conf"

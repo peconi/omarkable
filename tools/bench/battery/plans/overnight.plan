@@ -1,0 +1,41 @@
+# overnight: the sleep questions of lanes btclosed and sleepgap2 in one unplugged night on the owner's night
+# stand (lane overnightplan, 2026-12-31). Thirteen 30 min sleeps of the product's own sleep, Saver, light 0, the
+# Marker's charger held off (pen=off), Wake on LAN as he has it (On), Bluetooth blocked as he has it, the Type
+# Folio attached. The most valuable comparison first, each interleaved so temperature and gauge drift cancel:
+#   1. btclosed: omk9's omk_sleep_closed 1 then 0, twice (the closed Bluetooth core asleep against awake). It
+#      runs 1 0 1 0, not 0 1 0 1: a core put to sleep stays asleep until its next power on, and the btclosed=0
+#      arm's power cycle wakes it, so every sleep after the block has the core as found (awake while closed).
+#   2. wakenet: Wake on LAN armed (as found) against not armed for the sleep (wakenet=off), twice.
+#   3. kblight: the folio's key light 0 for the sleep against as found, twice (its last as-found arm is the
+#      end baseline).
+#   4. baseline: as found at the start and at the end (the night's drift).
+# Needs omarkable kernel omk9 (btclosed=; refused on a kernel without omk_sleep_closed). Dark: the light stays
+# 0 at every wake (the runner checks it after each wake and writes 0 if not) and at the end (his saved level is
+# put back as found for his own next wake); no workspace switch. The run stops and puts everything back when a
+# charger comes online or the battery is under 20 %, and it starts no sleep that would end more than 7.5 h
+# after its start (@max_hours: the tablet is his again by then, 06:30 for a start at 23:00). Each sleep is 30 min: the coulomb counter measures a
+# sleep of 20 min or more to the gauge's offset floor (docs/battery-tests.md, Precision). About 6 h 50 min.
+# docs/battery-tests.md, "Overnight (plan overnight)", is the runbook.
+# NAME PROFILE LIGHT WORKLOAD SETTLE MEASURE [options]; tools/bench/battery/plan.py says what each column means.
+
+@min_battery 20
+@max_hours 7.5
+@dark on
+@pair btclosed sleep-btclosed0-1,sleep-btclosed0-2 sleep-btclosed1-1,sleep-btclosed1-2
+@pair wakenet sleep-wakenet-on-1,sleep-wakenet-on-2 sleep-wakenet-off-1,sleep-wakenet-off-2
+@pair kblight sleep-kblight-asfound-1,sleep-asfound-end sleep-kblight0-1,sleep-kblight0-2
+@pair baseline sleep-asfound-start sleep-asfound-end
+
+sleep-asfound-start       saver  off  sleep   0  1800 pen=off                  expect_mw=90
+sleep-btclosed1-1         saver  off  sleep   0  1800 pen=off btclosed=1       expect_mw=60
+sleep-btclosed0-1         saver  off  sleep   0  1800 pen=off btclosed=0       expect_mw=90
+sleep-btclosed1-2         saver  off  sleep   0  1800 pen=off btclosed=1       expect_mw=60
+sleep-btclosed0-2         saver  off  sleep   0  1800 pen=off btclosed=0       expect_mw=90
+sleep-wakenet-on-1        saver  off  sleep   0  1800 pen=off                  expect_mw=90
+sleep-wakenet-off-1       saver  off  sleep   0  1800 pen=off wakenet=off      expect_mw=30
+sleep-wakenet-on-2        saver  off  sleep   0  1800 pen=off                  expect_mw=90
+sleep-wakenet-off-2       saver  off  sleep   0  1800 pen=off wakenet=off      expect_mw=30
+sleep-kblight0-1          saver  off  sleep   0  1800 pen=off kblight=0        expect_mw=88
+sleep-kblight-asfound-1   saver  off  sleep   0  1800 pen=off                  expect_mw=90
+sleep-kblight0-2          saver  off  sleep   0  1800 pen=off kblight=0        expect_mw=88
+sleep-asfound-end         saver  off  sleep   0  1800 pen=off                  expect_mw=90

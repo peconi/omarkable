@@ -13,7 +13,7 @@ Every stop prints a message and an exit code. The common ones:
 | 4 | The tablet does not answer on the cable | Use a cable that carries data, wake the tablet, and check Developer Mode is on. Then rerun. |
 | 5 | The password was wrong three times, or the tablet's identity changed | The password is under Settings > General > Help > About > Copyrights and licenses. After a factory reset or a reMarkable update, run `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts` and rerun. |
 | 6 | Not a reMarkable Paper Pro | Only the Paper Pro is supported. |
-| 7 | Untested reMarkable OS version | Wait for a tested release, or rerun with `--allow-untested-os` at your own risk. |
+| 7 | reMarkable OS version refused (its display engine lacks what omarkable needs, or it could not be read) | The message names what is missing; see [Installing omarkable](../install.md), "A reMarkable OS omarkable does not support yet". |
 | 8 | Not enough free space on the tablet | Free the amount the message names. |
 | 9 | Battery below 30% and not charging | Charge the tablet, or plug it in. |
 | 10 | The download failed | Check your computer's internet and rerun. The download resumes. |

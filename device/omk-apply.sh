@@ -462,9 +462,13 @@ fi
       # shellcheck disable=SC1091
       . "$SRC/full/units.env"
       systemctl daemon-reload
-      for u in $OMK_MASK_IN_FULL; do
-        [ "$(readlink "/etc/systemd/system/$u" 2>/dev/null)" = /dev/null ] || { systemctl mask "$u" >/dev/null 2>&1 && log "masked $u"; }
-      done
+      # The slot library's omk_mask_units (the installer's own): a unit that is already a link or a file in
+      # /etc/systemd/system (Arch's autovt@.service -> getty@.service) is replaced by the mask, where a plain
+      # systemctl mask refuses it; a failure stops the update with systemctl's own error.
+      # shellcheck disable=SC1091,SC2086
+      mask_out=$(. "$SRC/full/lib/omk-slot.sh" && omk_mask_units / $OMK_MASK_IN_FULL 2>&1) \
+        || die "could not mask full mode's units: $mask_out"
+      [ -z "$mask_out" ] || printf '%s\n' "$mask_out" | while IFS= read -r l; do log "$l"; done
       for g in $OMK_MASK_GENERATORS; do ln -sfn /dev/null "/etc/systemd/system-generators/$g"; done
       # A text-console getty started before its mask (getty@tty1) keeps running until it is stopped.
       stop_vt_gettys

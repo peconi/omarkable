@@ -130,7 +130,7 @@ Seen, not ours: twice during the run an SSH session from the computer left the r
 ## 10. Not done
 
 - No inner encryption: the home is protected by the reMarkable's hardware-bound key (the data partition) and the PIN screen lock, as `docs/encryption.md` 4.2 describes for "PIN only". The password-protected LUKS2 image of `docs/encryption.md` 4.1 would live in `omarkable/` on the same partition.
-- The OP-TEE in the older bootloader copy of slot b (`mmcblk0boot1`) served the unlock above with the 3.29.1.0 `homekey`; after a reMarkable update both bootloader copies change and the unlock has to be checked again (the installer refuses unreviewed releases anyway).
+- The OP-TEE in the older bootloader copy of slot b (`mmcblk0boot1`) served the unlock above with the 3.29.1.0 `homekey`; a reMarkable update rewrites the bootloader copy of the slot it installs into (`update-bootloader.sh` writes `mmcblk0boot<other slot>` only), so after an update the two copies differ and the unlock has to be checked again on a new release (compat.md: an unreviewed release is installed on its capabilities; this unlock is one of its device tests).
 
 ## 11. The large apps on the data partition
 

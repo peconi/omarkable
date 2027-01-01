@@ -39,7 +39,7 @@ export OMK_IMAGE_MIRRORS=
 
 # Real tools the installer, the fakes and the device scripts may use. Anything else is absent, which
 # also proves the installer's dependency list (ssh, curl, tar, coreutils).
-TOOLS="sh env awk sed grep find sort cut tr wc head tail cat cp mv rm mkdir chmod date dirname basename mktemp sleep tar ls od expr uname touch cmp readlink cksum tee"
+TOOLS="sh env awk sed grep find sort cut tr wc head tail cat cp mv rm mkdir chmod date dirname basename mktemp sleep tar ls od expr uname touch cmp readlink cksum tee strings"
 
 # Pick the bash versions to run under.
 BASHES=""
@@ -196,6 +196,8 @@ with_kernel_pin() {
     echo "OMK_KERNEL_REPO=peconi/omarkable-kernel"
     echo "OMK_KERNEL_TAG=vtest-omk1"
     echo "OMK_KERNEL_RELEASE=6.12.49-omarkable-3.29.1.0"
+    echo "OMK_KERNEL_STOCK_RELEASE=6.12.49+git-imx8mm-ferrari-geadc2c7b4701"
+    echo "OMK_KERNEL_STOCK_OS=3.29.1.0"
     echo "OMK_KERNEL_FITIMAGE=fitImage"
     echo "OMK_KERNEL_FITIMAGE_SHA256=$(sha_real <"$k/fitImage")"
     echo "OMK_KERNEL_FITIMAGE_BYTES=$(wc -c <"$k/fitImage" | tr -d ' ')"
@@ -479,6 +481,31 @@ t_refusals() {
   absent "$C/dev/home/root/omarkable"
   finish_case
 
+  # An untested release (3.30.0.121, reMarkable's kernel 6.18.37) whose display engine has every entry
+  # point the bridge uses: light mode goes on without --allow-untested-os; an engine without them is
+  # refused by name, with or without that flag (docs/compat.md).
+  new_case untested-os-capable
+  preseed_key
+  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  mkdir -p "$C/dev/usr/lib/plugins/scenegraph"
+  printf '\177ELF\000%s\000%s\000' "_ZN13EPFramebuffer8instanceEv" "_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
+  inst "" --light --yes --wait 0
+  expect_rc 0
+  has "reMarkable OS 3.30.0.121: not yet tested"
+  has "swapBuffers ABI 3"
+  finish_case
+
+  new_case refuse-untested-os-engine
+  preseed_key
+  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  mkdir -p "$C/dev/usr/lib/plugins/scenegraph"
+  printf '\177ELF\000%s\000' "_ZN13EPFramebuffer8instanceEv" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
+  inst "" --light --yes --allow-untested-os --wait 0
+  expect_rc 7
+  has "its display engine lacks an entry point omarkable's display bridge needs"
+  absent "$C/dev/home/root/omarkable"
+  finish_case
+
   new_case refuse-untested-os
   preseed_key
   sed 's/3.29.1.0/3.31.0.9/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
@@ -708,6 +735,32 @@ FULL
   inst "" --light --yes --wait 0
   expect_rc 18
   has "the tablet runs omarkable full mode"
+  finish_case
+
+  # Full mode on a newer release than omarkable's kernel was built for (3.30.0.121 runs reMarkable's
+  # kernel 6.18.37): the install goes on with reMarkable's own kernel, said in the output; asking for
+  # omarkable's kernel by name is refused with the reason, nothing sent to the tablet.
+  new_case full-newer-release-kernel
+  preseed_key
+  with_full
+  with_kernel_pin
+  light_installed
+  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  mkdir -p "$C/dev/proc/sys/kernel" "$C/dev/usr/lib/plugins/scenegraph"
+  echo 6.18.37+git-imx8mm-ferrari-geeacdf30f024 >"$C/dev/proc/sys/kernel/osrelease"
+  printf '\177ELF\000%s\000%s\000' "_ZN13EPFramebuffer8instanceEv" "_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
+  EXTRA_ENV="OMK_KERNEL_DIR=$C/kart" inst "" --full --yes --kernel omarkable --wait 0
+  expect_rc 14
+  has "is built from reMarkable's source for OS 3.29.1.0"
+  file_lacks "$LOG/device-scripts.log" "execute=1"
+  EXTRA_ENV="OMK_KERNEL_DIR=$C/kart" inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  has "this tablet runs kernel 6.18.37+git-imx8mm-ferrari-geeacdf30f024, so full mode gets reMarkable's own kernel"
+  file_has "$LOG/device-scripts.log" "install-full prepare execute=1"
+  grep -q '^install-full prepare execute=1 .*kernel=stock' "$LOG/device-scripts.log" || bad "prepare did not get --kernel stock on a newer release"
+  file_lacks "$LOG/device-scripts.log" "kernel=omarkable"
   finish_case
 
   # A fresh user's first full install, as the README says: ./install-omarchy-full.sh with no key and

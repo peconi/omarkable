@@ -323,6 +323,12 @@ for f in "$S"/bin/*; do ln -sfn "$f" "/usr/local/bin/$(basename "$f")"; done
 # compiled again at every import (0.25 s for the grid's on an A55 core, more on battery).
 if [ -d "$S/lib" ] && command -v python3 >/dev/null 2>&1; then
   python3 -m compileall -q "$S/lib" >/dev/null || log "warning: python3 -m compileall $S/lib failed (the grid compiles at each start)"
+  # The lock screen's UI is a script, which Python never caches: share/lib's runner keeps its bytecode
+  # (a checked-hash .pyc, used only while it matches the script's source) for omarkable-lock.
+  if [ -f "$S/lib/omarkable_pyrun.py" ]; then
+    python3 -I "$S/lib/omarkable_pyrun.py" --compile "$S/bin/omarkable-firstrun-ui" >/dev/null ||
+      log "warning: compiling omarkable-firstrun-ui failed (the lock screen compiles it at each start)"
+  fi
 fi
 # Shims for upstream commands that need a stand-in in this session (hyprctl on sway, systemd-cat
 # without journald); each runs the real command where that one works.

@@ -507,6 +507,23 @@ omk_full_already_running() {
   omk_say "on the tablet (docs/full-mode.md section 14)."
 }
 
+# omk_kernel_match_tablet: after the probe (which read the tablet's stock kernel). omarkable's kernel is
+# built from reMarkable's source of one stock kernel (the pin's OMK_KERNEL_STOCK_RELEASE), and
+# install-full.sh refuses it beside any other. On a release with another stock kernel, full mode gets
+# reMarkable's own, unless the user asked for omarkable's by name: then it stops with the reason.
+omk_kernel_match_tablet() {
+  [ "$OMK_KERNEL" = omarkable ] || return 0
+  local pin_krel; pin_krel=$(omk_kernel_pin OMK_KERNEL_STOCK_RELEASE)
+  [ -n "${OMK_DEV_KREL:-}" ] && [ -n "$pin_krel" ] && [ "$OMK_DEV_KREL" != "$pin_krel" ] || return 0
+  if [ "${OMK_KERNEL_GIVEN:-0}" = 1 ]; then
+    omk_die "$OMK_E_FULL_NOT_READY" "omarkable's kernel $(omk_kernel_pin OMK_KERNEL_TAG) is built from reMarkable's source for OS $(omk_kernel_pin OMK_KERNEL_STOCK_OS) (kernel $pin_krel); this tablet runs kernel $OMK_DEV_KREL (reMarkable OS ${OMK_DEV_OS:-unknown})." \
+      "Install with reMarkable's own kernel (--kernel stock) until an omarkable kernel built from this release's source is out. Nothing was changed."
+  fi
+  omk_warn "omarkable's kernel $(omk_kernel_pin OMK_KERNEL_TAG) is built for reMarkable OS $(omk_kernel_pin OMK_KERNEL_STOCK_OS) (kernel $pin_krel); this tablet runs kernel $OMK_DEV_KREL, so full mode gets reMarkable's own kernel."
+  OMK_KERNEL=stock
+  omk_ok "kernel: reMarkable's own (this release's)"
+}
+
 omk_main_full() {
   OMK_STEP_TOTAL=14
   omk_step "Checking this computer"
@@ -518,6 +535,7 @@ omk_main_full() {
     omk_full_already_running
     return 0
   fi
+  omk_kernel_match_tablet
   if [ "$OMK_KEY_READY" != 1 ]; then
     omk_say ""
     omk_say "Dry run finished (without key login the rest needs the tablet)."

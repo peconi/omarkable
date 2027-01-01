@@ -18,8 +18,10 @@ windows closed, its wake lock and scratch files gone. It refuses to start on a c
 plugged in, and stops cleanly when the PIN lock comes up during a workload (keys into the lock would be PIN
 attempts). A lock=off phase (the slumber arm of --ab slumber) runs without the wake lock, because slumber's
 guard counts any agent hold as a blocker: its end is an alarm timer too, so the tablet wakes to end it, and
-the coulomb counter read at its start and end brackets the suspends in between. The method:
-docs/battery-tests.md.
+the coulomb counter read at its start and end brackets the suspends in between. A plan's @min_battery PCT
+stops the run (and puts everything back) under PCT %; @dark on keeps the front light 0 at every wake and at
+the end (his saved level as found) and leaves the workspace alone. Bluetooth's switches are put back after
+each phase as they were before it. The method: docs/battery-tests.md.
 MIT License, part of omarkable (https://github.com/peconi/omarkable).
 """
 import ctypes
@@ -244,6 +246,26 @@ def plugged(t):
     return False
 
 
+def battery_pct(t):
+    """The gauge's whole percent, None when it cannot be read."""
+    v = t.rd(BAT + "/capacity", "")
+    return int(v) if v.strip().isdigit() else None
+
+
+def wifi_linked(t):
+    rc, out, err = t.root("iw", "dev", "wlan0", "link", timeout=15)
+    return out.startswith("Connected")
+
+
+def light_dark(t):
+    """A dark run (plan @dark on): the front light 0 by its raw file only (omarkable-status light-set would save
+    0 as his level); his saved level stays for his own next wake. Returns the level it found."""
+    v = t.rd(FL + "/brightness", "0")
+    if v.strip() not in ("", "0", "NA"):
+        t.wr(FL + "/brightness", 0)
+    return v
+
+
 def status(t):
     rc, out, err = t.user("omarkable-display", "status", timeout=30)
     try:
@@ -355,7 +377,7 @@ def capture(t):
             "workspace": workspace(t), "focus": focus, "windows": [w["id"] for w in wins],
             "wake_net": st.get("wake_net"), "autosleep": st.get("autosleep"), "level": st.get("level"),
             "locked": locked(t), "wake_lock": t.rd("power/wake_lock", "").split(),
-            "marker_active": marker_active(t)}
+            "marker_active": marker_active(t), "bt_closed": bt_closed_now(t), "bt_switches": bt_switches(t)}
 
 
 def snapshot(t):
@@ -460,6 +482,111 @@ def dev_sleep_hooks(ph):
     return done
 
 
+# btclosed=0|1 (plan.BT_CLOSED; lane btclosed, plans/btclosed.plan): omarkable kernel omk9's btnxpuart parameter
+# omk_sleep_closed (kernel patch 0012; the product's switch is bt-sleep-closed) written by the runner (root) for
+# the phase. Then one Bluetooth power cycle while every Bluetooth switch is soft-blocked (as the owner has it):
+# unblock, btmgmt power on, block again, so the closed core follows the value: 1 = put to sleep at the close, 0 =
+# the power on wakes a core left asleep and the close leaves it awake (every kernel before omk9). Bluetooth he has
+# on is left alone (an open controller runs the driver's own power save). The value found is written back after
+# the phase and by restore(), without a cycle: a core asleep then stays asleep until its next power on wakes it.
+BT_CLOSED_PARAM = "module/btnxpuart/parameters/omk_sleep_closed"
+
+
+def bt_closed_now(t):
+    """The kernel's omk_sleep_closed (Y or N), None on a kernel without it (omk8) or without btnxpuart."""
+    v = t.rd(BT_CLOSED_PARAM, None)
+    if v is None:
+        return None
+    return "Y" if v.strip() in ("Y", "y", "1") else "N"
+
+
+def bt_closed_put(t, value):
+    """Write Y or N (the value found) back when it differs; None (no parameter) does nothing."""
+    if value in ("Y", "N") and bt_closed_now(t) != value:
+        t.wr(BT_CLOSED_PARAM, value)
+
+
+def bt_switches(t):
+    """Every Bluetooth rfkill switch's soft state ({name: "0"|"1"}), as found (btclosed= unblocks them for its
+    cycle; restore() puts them back)."""
+    base = t.path("class/rfkill")
+    names = sorted(os.listdir(base)) if os.path.isdir(base) else []
+    return {n: t.rd("class/rfkill/%s/soft" % n) for n in names if t.rd("class/rfkill/%s/type" % n) == "bluetooth"}
+
+
+def bt_switches_put(t, found):
+    for n, v in sorted((found or {}).items()):
+        if v in ("0", "1") and t.rd("class/rfkill/%s/soft" % n, None) not in (None, v):
+            t.wr("class/rfkill/%s/soft" % n, v)
+
+
+def bt_hci_index(t):
+    base = t.path("class/bluetooth")
+    names = sorted(n for n in os.listdir(base) if re.fullmatch(r"hci\d+", n)) if os.path.isdir(base) else []
+    return names[0][3:] if names else "0"
+
+
+def bt_closed_set(t, want):
+    """btclosed=WANT for a phase: the parameter, then the power cycle of a blocked controller (see above).
+    Returns what it did: want, now (the parameter after the write), cycle, back (the switches after), ps (the
+    driver's ps_state lines during the cycle)."""
+    t.wr(BT_CLOSED_PARAM, "Y" if want == "1" else "N")
+    rec = {"want": want, "now": bt_closed_now(t)}
+    base = t.path("class/rfkill")
+    rf = [n for n in sorted(os.listdir(base)) if t.rd("class/rfkill/%s/type" % n) == "bluetooth"] \
+        if os.path.isdir(base) else []
+    if not rf:
+        rec["cycle"] = "skipped: no bluetooth switch"
+        return rec
+    if any(t.rd("class/rfkill/%s/soft" % n) != "1" for n in rf):
+        rec["cycle"] = "skipped: bluetooth not blocked (an open controller keeps the driver's own power save)"
+        return rec
+    t0 = time.time()
+    try:
+        for n in rf:
+            t.wr("class/rfkill/%s/soft" % n, "0")
+        ok = False
+        for _ in range(3):   # the controller's index may take a moment to come back after the unblock
+            rc, out, err = t.root("btmgmt", "--index", bt_hci_index(t), "power", "on", timeout=30)
+            tail = out.rsplit("settings:", 1)
+            if rc == 0 and len(tail) == 2 and "powered" in tail[1].split():
+                ok = True
+                break
+            time.sleep(1)
+        rec["cycle"] = "powered on" if ok else "unblocked, power on failed"
+    finally:
+        for n in rf:   # each switch on its own, once more after a failed write; restore() puts them back too
+            for i in range(2):
+                try:
+                    t.wr("class/rfkill/%s/soft" % n, "1")
+                    break
+                except OSError:
+                    if i == 0:
+                        time.sleep(1)
+        rec["back"] = ",".join(t.rd("class/rfkill/%s/soft" % n) for n in rf)
+    time.sleep(2)            # the close's ps_state line
+    rc, out, err = t.root("journalctl", "-k", "-o", "short-unix", "--no-pager", "--since", "@%d" % int(t0 - 1),
+                          timeout=60)
+    rec["ps"] = [ln.split(": ", 2)[-1].strip()[:120] for ln in out.splitlines()
+                 if "ps_state" in ln or "sleeping while closed" in ln][:10]
+    return rec
+
+
+def wake_page(out):
+    """The page a test sleep's wake left up, from the display daemon's answer (its state, the last line of
+    `omarkable-display sleep SECS`): "sleeping" when the daemon kept the Sleeping page (the test alarm's dark
+    wake, benchsleeppage), "lock" when the wake drew the lock screen (an older daemon, or the owner's wake),
+    None when the answer says nothing (no answer, no sleep record)."""
+    try:
+        st = json.loads((out or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    ls = st.get("last_sleep") if isinstance(st, dict) else None
+    if not isinstance(ls, dict) or not ls:
+        return None
+    return "sleeping" if ls.get("page") == "sleeping" else "lock"
+
+
 def take_lock(t, secs):
     t.wr("power/wake_lock", "%s %d" % (LOCK, int(secs * 1e9)))
 
@@ -530,7 +657,10 @@ def restore(t, found, ctx):
         step("switch %s %s" % (sw["key"], sw["found"]), lambda: put_switch_back(t, sw))
     if found.get("profile") and status(t).get("profile") != found["profile"]:
         step("profile " + found["profile"], lambda: set_profile(t, found["profile"]) or None)
-    step("light %s" % found.get("light"), lambda: set_light(t, found["light"]))
+    if ctx.get("dark"):
+        step("light 0 (dark run; his saved level as found)", lambda: light_dark(t) and None)
+    else:
+        step("light %s" % found.get("light"), lambda: set_light(t, found["light"]))
 
     def put_user_level():
         p = light_user_path(t)
@@ -542,9 +672,9 @@ def restore(t, found, ctx):
                 f.write(found["light_user"])
             os.replace(p + ".new", p)
     step("saved light level", put_user_level)
-    if found.get("workspace"):
+    if found.get("workspace") and ctx.get("ws_moved", True):
         step("workspace", lambda: t.user("swaymsg", "workspace %s" % found["workspace"], timeout=30))
-    if found.get("focus"):
+    if found.get("focus") and ctx.get("ws_moved", True):
         step("focus", lambda: t.user("swaymsg", "[con_id=%s] focus" % found["focus"], timeout=30))
     if found.get("pen_switch") in ("0", "1"):
         def put_pen_switch():
@@ -558,6 +688,10 @@ def restore(t, found, ctx):
         step(MARKER_UNIT, lambda: nfc_release(t, found))
     step("wifi power save developer file", lambda: dev_wifi_ps(None))
     step("sleep gap developer files", lambda: dev_sleep_hooks(None) and None)
+    if found.get("bt_closed") in ("Y", "N"):
+        step("btnxpuart omk_sleep_closed %s" % found["bt_closed"], lambda: bt_closed_put(t, found["bt_closed"]))
+    if found.get("bt_switches"):
+        step("bluetooth switch", lambda: bt_switches_put(t, found["bt_switches"]))
     if LOCK not in found.get("wake_lock", []):
         step("wake lock", lambda: drop_lock(t))
     for p in ctx.get("scratch", []):
@@ -565,6 +699,30 @@ def restore(t, found, ctx):
     for mod in ctx.get("modules", []):
         step("module %s unloaded" % mod, lambda mod=mod: t.root("modprobe", "-r", mod, timeout=30))
     return done
+
+
+WIFI_WAIT_S = 90     # the longest wait for the Wi-Fi link before a Wake-on-LAN sleep
+PHASE_OVERHEAD_S = 240   # @max_hours: a phase's time beyond its settle and measure (the Wi-Fi wait, the sleep path)
+
+
+def end_check(t):
+    """What the run leaves (the morning's check): the light, the hook files, the kernel's and the radio's
+    Bluetooth switches, Wake on LAN, the product switch bt-sleep-closed, agent wake locks, the lock screen."""
+    return {"light": t.rd(FL + "/brightness"), "light_user": (read_text(light_user_path(t)) or "").strip() or None,
+            "hooks": sorted(k for k, p in DEV_SLEEP_HOOKS.items() if os.path.exists(p))
+            + (["wifi_ps"] if os.path.exists(DEV_WIFI_PS) else []),
+            "bt_closed": bt_closed_now(t), "bt_switches": bt_switches(t),
+            "wake_net": status(t).get("wake_net"), "bt_sleep_closed": features(t).get("OMK_FEAT_BT_SLEEP_CLOSED"),
+            "agent_locks": [x for x in t.rd("power/wake_lock", "").split() if x.startswith("omk-agent")],
+            "locked": locked(t)}
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 def close_window(t, wid):
@@ -599,7 +757,9 @@ class Run:
         if not self.books.get("epub") and os.path.exists(STARTER_EPUB):
             self.books["epub"] = STARTER_EPUB
         self.osk_shown = osk_shown
-        self.ctx = {"windows": [], "scratch": [os.path.join(out, "scratch")]}
+        self.ctx = {"windows": [], "scratch": [os.path.join(out, "scratch")], "dark": bool(plan.get("dark"))}
+        self.floor = plan.get("min_battery")     # @min_battery: stop and put everything back under it
+        self.deadline = None                     # @max_hours: set at the start
         self.found = {}
         self.app = None
         self.profile = None
@@ -611,6 +771,7 @@ class Run:
         self.switch = ab if ab.get("kind") in ("feature", "display") else None
         self.switch_now = None
         self.lock_secs = 6 * 3600
+        self.bt_rec = None          # btclosed=: what bt_closed_set did for the phase running now
 
     def f(self, name):
         return os.path.join(self.out, name)
@@ -620,6 +781,8 @@ class Run:
             fh.write("%.3f %s\n" % (time.time(), " ".join(str(w) for w in words)))
 
     def record(self, rec):
+        if self.bt_rec is not None:    # btclosed= of the phase being recorded
+            rec = dict(rec, btclosed=self.bt_rec["want"], bt_closed=self.bt_rec)
         with open(self.f("phases.jsonl"), "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
 
@@ -665,6 +828,12 @@ class Run:
             raise Abort("the PIN lock came up during a workload")
         if plugged(self.t):
             raise Abort("plugged in")
+        self.check_floor()
+
+    def check_floor(self):
+        pct = battery_pct(self.t) if self.floor else None
+        if pct is not None and pct < self.floor:
+            raise Abort("battery %d %% is under the plan's floor of %d %%" % (pct, self.floor))
 
     def ensure_profile(self, name):
         if self.profile != name:
@@ -682,7 +851,10 @@ class Run:
             self.switch_now = ph["ab"]["value"]
             self.evt("switch", self.switch["key"], self.switch_now)
         self.ensure_profile(ph["profile"])
-        set_light(t, ph["light"])
+        if self.ctx["dark"]:
+            light_dark(t)          # @dark: every phase at 0 (the parser checks), never through light-set
+        else:
+            set_light(t, ph["light"])
         self.ensure_app(work)
         busy = work != "none"
         stop, st = threading.Event(), {"n": 0, "lat": [], "period": ph.get("period", PAGE_PERIOD_S)}
@@ -927,6 +1099,21 @@ class Run:
         if ph["pen"] == "off" and rf and t.rd("class/rfkill/%s/soft" % rf) == "0":
             t.wr("class/rfkill/%s/soft" % rf, "1")      # back to 0 after the wake (and by restore())
             forced_off = True
+        link = None
+        if ph.get("wakenet", "product") != "off" and self.found.get("wifi_connected"):
+            # Wake on LAN arms only while the radio is associated: after a wakenet=off sleep (both drivers out
+            # and back) it may still be re-associating; a sleep without the link would measure no Wake on LAN
+            link = {"tries": 0, "connected": False}
+            t_l = time.time()
+            while True:
+                link["tries"] += 1
+                if wifi_linked(t):
+                    link["connected"] = True
+                    break
+                if time.time() - t_l > WIFI_WAIT_S:
+                    break
+                time.sleep(3)
+            link["waited_s"] = round(time.time() - t_l, 1)
         drop_lock(t)    # an agent's hold would arm Wake on LAN by itself; the sleep follows his setting
         wps = ph.get("wifi_ps", "product")
         if wps in ("on", "off"):
@@ -942,7 +1129,14 @@ class Run:
             w.start()
         try:
             rc, out, err = t.user("omarkable-display", "sleep", str(secs), timeout=secs + 900)
+            lit = t.rd(FL + "/brightness", "NA")    # right at the answer: the wake's light
+            page = wake_page(out)    # the test alarm's wake is dark: the Sleeping page stays, no lock drawn
+            if self.ctx["dark"] and lit.strip() not in ("0", "NA", ""):
+                light_dark(t)
+                self.evt("light", "came back at %s after the wake: 0 again (dark run)" % lit)
             while True:
+                if plugged(t):
+                    raise Abort("plugged in")
                 now = time.time()
                 if now >= t_s + secs and t.rd("power/suspend_stats/success", "0") != c0:
                     break
@@ -979,7 +1173,8 @@ class Run:
                      "kblight": hooks["kblight"], "bt_ps": bt_ps[:20], "secs": secs, "t_start": t_s, "t_end": time.time(),
                      "suspends": susp,
                      "wakes": wakes, "pen_switch_rewrites": len(rewrites), "min_steps": ph.get("min_steps", 10),
-                     "expect_mw": ph.get("expect_mw")})
+                     "expect_mw": ph.get("expect_mw"), "light_at_wake": lit, "page_at_wake": page,
+                     **({"wifi_link": link} if link is not None else {})})
 
     def osk(self, sig):
         rc, out, err = self.t.root("pkill", "-%s" % sig, "-x", OSK, timeout=15)
@@ -992,6 +1187,14 @@ class Run:
         if plugged(t):
             self.state("refused: plugged in (the measure is the battery's own current)")
             return 3
+        pct = battery_pct(t)
+        if self.floor and pct is not None and pct < self.floor:
+            self.state("refused: battery %d %% is under the plan's floor of %d %%" % (pct, self.floor))
+            return 3
+        if any(p.get("btclosed") for p in self.plan["phases"]) and bt_closed_now(t) is None:
+            self.state("refused: btclosed= needs btnxpuart's omk_sleep_closed (omarkable kernel omk9); this kernel "
+                       "has none")
+            return 3
         found = capture(t)
         self.found = found
         meta = {"id": os.path.basename(self.out.rstrip("/")), "plan_name": self.plan["name"], "plan": self.plan,
@@ -1001,6 +1204,7 @@ class Run:
         meta["features"] = features(t)
         meta["features_bridge"] = bridge_features(t)
         meta["battery"] = meta["start"]["battery"]
+        found["wifi_connected"] = bool(meta["start"]["wifi"].get("connected"))
         if t.counter() is None and t.sysfs == "/sys" and not os.path.exists(I2C_DEV):
             rc, out, err = t.root("modprobe", "i2c-dev", timeout=30)    # unloaded again by restore()
             if rc == 0:
@@ -1012,6 +1216,9 @@ class Run:
                 meta["ab"]["found"] = found.get("profile")
             elif self.plan["ab"]["kind"] == "light":
                 meta["ab"]["found"] = found.get("light")
+        if self.plan.get("max_hours"):
+            self.deadline = time.time() + self.plan["max_hours"] * 3600
+            meta["deadline"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self.deadline))
         write_json(self.f("meta.json"), meta)
         lg = threading.Thread(target=self.logger, daemon=True)
         lg.start()
@@ -1038,15 +1245,37 @@ class Run:
                 self.kbd = Kbd()
             if self.osk_shown:
                 self.osk("USR1")         # hidden, so the apps get the whole screen
-            t.user("swaymsg", "workspace 9", timeout=30)   # idle on an empty desktop, apps open here too
+            if self.ctx["dark"]:
+                self.ctx["ws_moved"] = False     # his night stand: nothing redrawn but the sleeps' own pages
+            else:
+                t.user("swaymsg", "workspace 9", timeout=30)   # idle on an empty desktop, apps open here too
             for ph in self.plan["phases"]:
                 self.state("running %s" % ph["name"])
                 if plugged(t):
                     raise Abort("plugged in")
-                if ph["workload"] == "sleep":
-                    self.sleep(ph)
-                else:
-                    self.phase(ph)
+                self.check_floor()
+                if self.deadline and time.time() + ph["settle"] + ph.get("max", ph["measure"]) + PHASE_OVERHEAD_S \
+                        > self.deadline:
+                    raise Abort("%s would end after the plan's %g h (@max_hours): stopped before it" % (
+                        ph["name"], self.plan["max_hours"]))
+                # the phase's profile first (a profile may set Bluetooth), then Bluetooth as it is now: put back
+                # after the phase, so each segment starts with Bluetooth as found
+                self.ensure_profile(ph["profile"])
+                bt_ref = bt_switches(t)
+                if ph.get("btclosed"):
+                    self.bt_rec = bt_closed_set(t, ph["btclosed"])
+                    self.evt("btclosed", ph["btclosed"], self.bt_rec.get("cycle"))
+                try:
+                    if ph["workload"] == "sleep":
+                        self.sleep(ph)
+                    else:
+                        self.phase(ph)
+                finally:
+                    if self.bt_rec is not None:
+                        bt_closed_put(t, found.get("bt_closed"))
+                        self.bt_rec = None
+                    if bt_ref:     # Bluetooth as found between the segments
+                        bt_switches_put(t, bt_ref)
             result = "done"
         except Abort as e:
             result = "aborted: %s" % e
@@ -1067,6 +1296,7 @@ class Run:
             time.sleep(4)
             self.stop_log.set()
             meta["end"] = snapshot(t)
+            meta["end_check"] = end_check(t)
             meta["restored"] = back
             meta["status"] = result
             meta["left_locked"] = locked(t)

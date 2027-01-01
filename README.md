@@ -50,7 +50,7 @@ Both modes give you the same desktop, apps, look and PIN lock. The full comparis
 ## Requirements
 
 - A reMarkable Paper Pro (the 11.8 inch color model with the Type Folio keyboard). The Paper Pro Move, Paper Pure, reMarkable 1 and reMarkable 2 are not supported.
-- reMarkable OS 3.29.1.0. The installer refuses versions it has not been tested on.
+- reMarkable OS 3.29.1.0 (tested). On a newer release the installer checks what omarkable needs from it and goes on when everything is there, or names what is missing ([docs/compat.md](docs/compat.md)).
 - Developer Mode on the tablet: Settings > General > Paper tablet > Software > Advanced > Developer mode. Turning it on erases the tablet once, so sync your notebooks to the reMarkable cloud first.
 - A Mac or a Linux computer with `git`, `ssh`, `curl` and `tar`. macOS has them (it offers to install `git` with Apple's command line tools the first time you run it).
 - A USB-C cable that carries data. A charge-only cable will not work, and neither will Apple's USB-C to Lightning cable.

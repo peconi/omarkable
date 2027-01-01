@@ -125,7 +125,7 @@ and the measurements still to do: [Slumber](../slumber.md).
 
 To wake a sleeping tablet from another computer over Wi-Fi, turn on Settings > Network > **Wake on LAN** (full mode, off by default). How it works, what it costs and how to send the wake: [Network](network.md#wake-on-lan).
 
-A wake from the network keeps the front light off and shows no lock screen: the screen keeps saying **Sleeping** and only shows two small icons in its top right corner: the Wake on LAN square (a power symbol in a square) while it is awake, and left of it a computer with a person while an SSH session is open. They go when the tablet sleeps again (30 seconds after the wake, or after the last SSH session, unless something keeps it awake). `omarkable sleep` puts it to sleep from SSH.
+A wake from the network keeps the front light off and shows no lock screen: the screen keeps saying **Sleeping** and only shows two small icons in its top right corner: the Wake on LAN square (a power symbol in a square) while it is awake, and left of it a computer with a person while an SSH session is open. They go when the tablet sleeps again (30 seconds after the wake, or after the last SSH session, unless something keeps it awake). `omarkable sleep` puts it to sleep from SSH. An agent's test alarm (the clock, for example the battery bench's timed wakes) is a dark wake too: the screen keeps saying **Sleeping** (no Wake on LAN square, the computer icon only while an SSH session is open), the light stays off and no lock screen is drawn. Only your own wake (the power button, opening the cover) shows the lock screen.
 
 ## Graphics acceleration (full mode)
 
@@ -195,6 +195,7 @@ Optional experiments, off by default:
 | `color-ink-final` | Pen strokes in color are drawn in their color at once instead of black first. |
 | `launch-boost` | On battery, apps, the app grid, menus and Settings open faster: the memory runs at full speed for 1.5 to 3 seconds while they open. Off until it is measured on battery. |
 | `kblight-sleep-off` | The Type Folio's key light switches off for each sleep and comes back when you wake the tablet. Off until it is measured on battery. |
+| `bt-sleep-closed` | While Bluetooth is off, its chip sleeps too, also while the tablet sleeps. Needs omarkable's kernel omk9 or newer (on an older kernel the command says so and changes nothing). Off until it is measured on battery. |
 
 A change works at once (a keyboard change restarts the keyboard); without a running session it is saved for
 the next one. What you change stays as you set it, through updates too; the others follow omarkable's defaults.

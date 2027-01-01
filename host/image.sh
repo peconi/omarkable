@@ -108,7 +108,7 @@ omk_image_config() {
 OMK_IMAGE_LINE='' OMK_IMAGE_BASE='' OMK_IMAGE_WHY=''
 # shellcheck disable=SC2034
 omk_image_probe() {
-  local m d=$OMK_TMP/image-index
+  local m d=$OMK_TMP/image-index allow
   omk_image_config
   OMK_IMAGE_LINE='' OMK_IMAGE_BASE='' OMK_IMAGE_WHY=''
   if [ -z "${OMK_IMAGE_MIRRORS// /}" ]; then OMK_IMAGE_WHY="no image mirrors are configured (host/image-mirrors.conf)"; return 1; fi
@@ -124,7 +124,10 @@ omk_image_probe() {
     if ! omk_idx_verify "$d/index.txt" "$d/index.txt.sig" "$OMK_IMAGE_SIGNERS"; then
       OMK_IMAGE_WHY="$m: the index signature does not verify"; omk_warn "image mirror $m: the index signature does not verify; not used"; continue
     fi
-    if OMK_IMAGE_LINE=$(omk_idx_pick "$d/index.txt" "$OMK_IMAGE_CHANNEL" "${OMK_DEV_OS:-}" "${OMK_ALLOW_UNTESTED_OS:-0}"); then
+    # an untested release with every capability (omk_check_os) takes an image not tested on it,
+    # as --allow-untested-os does; min_remarkable_os still holds
+    allow=${OMK_ALLOW_UNTESTED_OS:-0}; [ "${OMK_OS_CAPABLE:-0}" = 1 ] && allow=1
+    if OMK_IMAGE_LINE=$(omk_idx_pick "$d/index.txt" "$OMK_IMAGE_CHANNEL" "${OMK_DEV_OS:-}" "$allow"); then
       OMK_IMAGE_BASE=$m
       cp "$d/index.txt" "$OMK_TMP/image-index.txt"
       return 0

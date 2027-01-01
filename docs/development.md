@@ -31,7 +31,7 @@ A feature that changes what the panel or the pen does is built behind its own sw
 | --- | --- |
 | `draw-once`, `flash-on-view`, `direct-ink` | on |
 | `osk-dark`, `osk-compact`, `osk-layout`, `osk-shortcuts`, `osk-longpress`, `osk-overlay` | on |
-| `color-ink-final`, `slumber`, `launch-boost`, `kblight-sleep-off` | off |
+| `color-ink-final`, `slumber`, `launch-boost`, `kblight-sleep-off`, `bt-sleep-closed` | off |
 
 What each one changes (`OMK_FEAT_<NAME>`):
 
@@ -45,6 +45,7 @@ What each one changes (`OMK_FEAT_<NAME>`):
 | `OMK_FEAT_SLUMBER` | Suspend on a still reading page (docs/slumber.md), read by its own root service `omarkable-slumber.service`. |
 | `OMK_FEAT_LAUNCH_BOOST` | The memory bus held at full speed for 1.5 to 3 s while the app grid, Settings, a menu or an app opens ("Launch boost" below), read by its own root service `omarkable-launchboost.service` at every request. |
 | `OMK_FEAT_KBLIGHT_SLEEP_OFF` | The Type Folio's key light 0 for each sleep and its level back at the wake ("Key light off for a sleep" below), read by the display daemon at each sleep. |
+| `OMK_FEAT_BT_SLEEP_CLOSED` | The Bluetooth core put to sleep while Bluetooth is off or blocked ("Bluetooth core asleep while closed" below): the kernel's own switch, written by the root helper; only omarkable kernel omk9 and later have it. |
 
 Without a running session, `feature on` and `feature off` only save the choice; the next session starts with it.
 
@@ -116,6 +117,20 @@ The bench hooks: root-owned files on the `/run` tmpfs, read by the sleep path on
 | `/run/omarkable/dev-kblight-sleep` | `product`, `0` | `0`: the key light 0 for that sleep, as `kblight-sleep-off` does for every sleep |
 
 The measurement: `tools/bench/battery/plans/sleepgap.plan` (docs/battery-tests.md, "Sleep gap"). Tested by `device/tests/test-power-quickwins.py` (RadiosAroundTheSleep, the Bluetooth hook), `device/tests/test-display.py` SleepGapHooks and `tools/bench/battery/tests/test_battbench.py`.
+
+### Bluetooth core asleep while closed (`bt-sleep-closed`, off until measured)
+
+Why: with Bluetooth blocked (Saver, or Bluetooth off) the IW612's Bluetooth core stayed awake through every Wake-on-LAN sleep: btnxpuart sends a last command when it closes the controller, which wakes the core, and its power save then returns early for a closed controller, so the device-wakeup GPIO never asks the core to sleep again (SLEEPGAP.md, lanes sleepgap2 and btsleep; 20 to 35 mW by the data sheet). omarkable kernel v6.12.49-omk9 (kernel patch 0012) adds the btnxpuart parameter `omk_sleep_closed`: with `Y` a closed controller is put to sleep at the close (kernel log `Entering ps_state = 0x01 (closed)`), and one closed while it was `N` at the next system sleep; the next power on wakes it first (`0x00 (open)`). The kernel's default is `N`, today's behavior.
+
+`omarkable-display feature on|off bt-sleep-closed` asks the root helper (`omarkable-settings-root bt-sleep-closed on|off|status`), which:
+
+- writes `Y` or `N` to `/sys/module/btnxpuart/parameters/omk_sleep_closed` when the loaded module has it (a core closed already goes to sleep at the next sleep);
+- writes or removes `/etc/modprobe.d/omarkable-bt-sleep-closed.conf` (`options btnxpuart omk_sleep_closed=1`), so every load of the module takes it: the boot, and the reload after a sleep without Wake on LAN (that sleep unloads the driver);
+- saves `OMK_FEAT_BT_SLEEP_CLOSED` in `session.conf` (no line = off) and prints one status line.
+
+On a kernel without the parameter (omk8 and older: the module's parameter file is missing and `modinfo -F parm btnxpuart` does not name it) nothing changes and the status line says `not in this kernel`; `off` still removes a boot line an omk9 boot left. `feature list` shows the running kernel's value in front of the description: `[kernel: omk_sleep_closed=Y]`, `[not in this kernel]` or `[btnxpuart not loaded]`. Bluetooth he has on is not affected: an open controller keeps the driver's own power save.
+
+The measurement: `tools/bench/battery/plans/btclosed.plan` (the runner's `btclosed=0|1`, docs/battery-tests.md, "Bluetooth core asleep while closed"). It may become a default when the pair shows the drop and three Bluetooth on/off cycles with the switch on all power on. Tested by `device/tests/test-display.py` BtSleepClosedSwitch and `tools/bench/battery/tests/test_battbench.py`.
 
 ## Keep your pairings between test installs
 

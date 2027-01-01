@@ -12,6 +12,7 @@ OMK_NEED_KB_UPDATE=1048576 # light install over an existing root/ (about 1 GB)
 OMK_NEED_KB_FULL=2097152   # full mode keeps the tarball and staging under /home (about 2 GB)
 OMK_MIN_BATTERY=30
 OMK_ALLOW_UNTESTED_OS=${OMK_ALLOW_UNTESTED_OS:-0}
+OMK_OS_CAPABLE=0   # 1: an untested release whose display engine has every entry point the bridge uses
 
 omk_run_probe() {
   if ! omk_remote_script <"$OMK_REPO/host/remote/probe.sh" >"$OMK_TMP/probe.out" 2>"$OMK_TMP/probe.err" ||
@@ -22,12 +23,15 @@ omk_run_probe() {
   OMK_DEV_MODEL='' OMK_DEV_SECBOOT='' OMK_DEV_OS='' OMK_DEV_OS_NAME='' OMK_DEV_AVAIL_KB='' OMK_DEV_DIR=0
   OMK_DEV_ROOT=0 OMK_DEV_UNINSTALL=0 OMK_DEV_BATT='' OMK_DEV_BATT_STATUS='' OMK_DEV_CHG_STATUS='' OMK_DEV_CHG_ONLINE=''
   OMK_DEV_OS_ID='' OMK_DEV_INSTALLED=0 OMK_DEV_SESSION=0 OMK_DEV_FULL_DIR=0 OMK_DEV_FULL_INSTALLED='' OMK_DEV_AUTO_UPDATE=''
+  OMK_DEV_KREL='' OMK_DEV_ENGINE_ABI=''
   local line
   while IFS= read -r line; do
     case $line in
       model=*) OMK_DEV_MODEL=${line#*=} ;;
       secboot=*) OMK_DEV_SECBOOT=${line#*=} ;;
       os_version=*) OMK_DEV_OS=${line#*=} ;;
+      stock_kernel=*) OMK_DEV_KREL=${line#*=} ;;
+      engine_abi=*) OMK_DEV_ENGINE_ABI=${line#*=} ;;
       os_name=*) OMK_DEV_OS_NAME=${line#*=} ;;
       home_avail_kb=*) OMK_DEV_AVAIL_KB=${line#*=} ;;
       omk_dir=*) OMK_DEV_DIR=${line#*=} ;;
@@ -88,6 +92,21 @@ omk_check_os() {
     omk_ok "reMarkable OS $OMK_DEV_OS (tested)"
     return 0
   fi
+  # Not on the tested list: decide on what the release has, not on its number (docs/compat.md). The
+  # probe read the display engine's entry points on the tablet (host/remote/probe.sh engine_abi).
+  case ${OMK_DEV_ENGINE_ABI:-} in
+    3 | 4)
+      OMK_OS_CAPABLE=1
+      omk_ok "reMarkable OS $shown: not yet tested (tested: $OMK_SUPPORTED_OS_VERSIONS), and its display engine has every entry point the bridge uses (swapBuffers ABI $OMK_DEV_ENGINE_ABI)"
+      omk_info "Light mode never changes the stock system, so a reboot always brings it back; full mode's first start returns to the reMarkable by itself if it fails."
+      return 0
+      ;;
+    0)
+      omk_die "$OMK_E_OSVERSION" "reMarkable OS $shown: its display engine lacks an entry point omarkable's display bridge needs" \
+        "(EPFramebuffer::instance, or a swapBuffers overload it knows), so the desktop cannot show on this release yet." \
+        "Nothing was changed. See docs/install.md, \"A reMarkable OS omarkable does not support yet\"."
+      ;;
+  esac
   omk_warn "reMarkable OS $shown has not been tested with omarkable (tested: $OMK_SUPPORTED_OS_VERSIONS)."
   omk_info "The display bridge uses reMarkable's own display library, which an OS update can change; the desktop"
   omk_info "may not show up. Light mode never changes the stock system, so a reboot always brings it back."

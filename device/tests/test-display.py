@@ -4369,6 +4369,30 @@ class LockScreenOnTop(unittest.TestCase):
         self.assertGreaterEqual(sum(c.startswith("swaymsg -t get_seats") for c in calls), 3, calls)
         self.assertFalse(any("isDnd" in c or "setDnd" in c for c in calls), calls)
 
+    def test_lock_runs_its_ui_through_the_compile_cache_runner(self):
+        # share/lib/omarkable_pyrun.py beside share/bin, executable: the window runs the UI through it (the
+        # UI's bytecode from the install, device/tests/test-firstrun-screens.py checks the runner itself);
+        # no runner, or one that is not executable: the UI itself, as before. The rest unchanged: the PIN.
+        lib = os.path.join(self.tmp, "lib")
+        os.makedirs(lib, exist_ok=True)
+        pyrun = os.path.join(lib, "omarkable_pyrun.py")
+        ui = os.path.join(os.path.realpath(self.tmp), "lockbin", "omarkable-firstrun-ui")   # readlink -f's
+        real = os.path.join(os.path.realpath(self.tmp), "lib", "omarkable_pyrun.py")
+        for mode, want in ((0o755, real + " " + ui + " lock"), (0o644, ui + " lock"), (None, ui + " lock")):
+            if mode is None:
+                os.unlink(pyrun)
+            else:
+                with open(pyrun, "w") as f:
+                    f.write("#!/bin/sh\nexit 1\n")
+                os.chmod(pyrun, mode)
+            open(self.log, "w").close()
+            r, guard, _ = self.run_lock()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            foot = [ln for ln in self.calls() if ln.startswith("foot ")]
+            self.assertEqual(len(foot), 1, (mode, foot))
+            self.assertTrue(foot[0].endswith(" -- " + want), (mode, foot[0]))
+            self.assertFalse(os.path.exists(guard))
+
     def test_lock_forks_little_between_its_answer_and_its_window(self):
         # While the session's programs start each fork took about 0.1 s of the lock screen (tablet
         # 2026-12-29). From the helper's answer to the first window the lock ran `id -u` twice more, closed
@@ -5775,15 +5799,25 @@ class SleepLocksAndDimsTheLight(unittest.TestCase):
     def test_a_test_alarm_wake_keeps_the_light_off(self):
         # nightbugs 2026-12-30 (night1's 27 s at 2047): an agent's `sleep SECS` ends by the RTC alarm; that is
         # not the owner's wake, so the light stays off and his level stays saved for his next wake.
+        # benchsleeppage 2026-12-31: that wake is dark too, the Sleeping page stays and no lock is drawn
+        # (TestAlarmWakeStaysDark); the power key during it is his wake, with his level.
         open(os.path.join(self.d, "rtc"), "w").close()
         dm = self.daemon()
+        seen = []
+
+        def dark_wait(**kw):
+            seen.append((self.light(), D.light_user(), self.calls(), kw))
+            return "owner"
+        dm.dark_wait = dark_wait
         self.assertIsNone(dm.command("sleep 5"))
-        calls = self.calls(wait_for="grid wake")
-        self.assertIn("suspend light=0", calls)
-        self.assertIn("grid wake light=0", calls)
-        self.assertEqual(self.light(), 0)
-        self.assertEqual(D.light_user(), 1234)
+        self.assertEqual(len(seen), 1, seen)
+        light, user, calls, kw = seen[0]
+        self.assertEqual((light, user), (0, 1234))
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0"], calls)
+        self.assertEqual(kw, {"net": False, "answer": True})
         self.assertTrue(dm.last_sleep.get("rtc_wake"))
+        self.assertEqual(self.light(), 1234)
+        self.assertIn("grid wake light=1234", self.calls())
         # the power key during such a test sleep is his wake: his level
         os.unlink(os.path.join(self.d, "rtc"))
         dm2 = self.daemon()
@@ -6992,7 +7026,8 @@ class DarkWake(SleepLocksAndDimsTheLight):
         # chargeproof, 2026-12-31: `omarkable-display sleep 900` sent during a dark wake printed the status at
         # once and no RTC test sleep followed. Now it ends the dark wake; the next suspend has the alarm and is
         # the agent's own, like a test sleep started awake (--owner: no app's lock stops it); the answer comes
-        # after that sleep's wake (a bench reads the journal then); the RTC's wake leaves the light off.
+        # after that sleep's wake (a bench reads the journal then); the RTC's wake leaves the light off and the
+        # page Sleeping (benchsleeppage: a dark wake, answered at once; the power key after it is his wake).
         import socket
         import threading
         self.net_wakes(1)
@@ -7017,9 +7052,12 @@ class DarkWake(SleepLocksAndDimsTheLight):
             c.settimeout(10)
             reply = c.recv(65536)
             at_reply = [x for x in self.calls() if x.startswith("suspend")]
+            drawn = [x for x in self.calls() if x.startswith("grid wake")]
+            lit = self.light()
             c.close()
             self.assertIn(b'"ok": true', reply)
             self.assertEqual(len(at_reply), 2, "answered before the test sleep: %s" % at_reply)
+            self.assertEqual((drawn, lit), ([], 0))
         finally:
             dm.dark_owner = True
             t.join(10)
@@ -7027,7 +7065,7 @@ class DarkWake(SleepLocksAndDimsTheLight):
         self.assertEqual(argv, [["suspend", "--abortable"],
                                 ["suspend", "--abortable", "--owner", "--wake-after", "900"]], argv)
         self.assertTrue(dm.last_sleep.get("rtc_wake"), dm.last_sleep)
-        self.assertEqual(self.light(), 0)
+        self.assertEqual(self.light(), 1234)
         self.assertFalse(dm.dark)
         self.assertIsNone(getattr(dm, "dark_alarm", None))
 
@@ -7590,6 +7628,137 @@ class LowBatteryWake(DarkWake):
         for out in ('{"slept_s": 1, "low_power_wake": false}', '{"slept_s": 1}', "", "x", None, "[1]",
                     '{"low_power_wake": "yes"}'):
             self.assertFalse(D.low_battery_wake(out), out)
+
+
+class TestAlarmWakeStaysDark(DarkWake):
+    """Every wake that is not the owner's keeps the Sleeping page (the owner's standing rule, 2026-12-31: the page
+    says Sleeping with its small top right icons while the tablet is asleep or dark-awake, never the lock screen).
+    An agent's test alarm (`omarkable-display sleep SECS`: the RTC, the battery bench's timed wakes) was the one
+    wake that is not the owner's and still drew the lock screen (grid wake, the light at 0): it is a dark wake
+    now, like the network's and the charger's. Nothing is drawn (the bridge stays held; no Wake on LAN square,
+    the network did not wake it; the user icon while an SSH session is open), the light stays off, no lock is
+    drawn, and the test sleep's client is answered at once. An agent's hold or SSH keeps it awake, a new test
+    sleep sleeps again with its alarm (answered at that wake), else it sleeps again after the quiet time without
+    an alarm. The power key, the folio or `wake` during it is the owner's normal wake: his light and the lock."""
+
+    def alarm_daemon(self):
+        dm = self.dark_daemon()
+        dm.argv, run = [], dm.run_suspend
+
+        def suspend(a):
+            dm.argv.append(list(a[len(D.ROOT_HELPER):]))
+            p = run(a)
+            if "--wake-after" in a:   # the helper's answer when the RTC alarm ended the sleep
+                p = subprocess.CompletedProcess(a, p.returncode, '{"slept_s": 1, "rtc_wake": true}\n', p.stderr)
+            return p
+        dm.run_suspend = suspend
+        return dm
+
+    def ask(self, line):
+        import socket
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(os.path.join(self.d, "display.sock"))
+        c.sendall(line + b"\n")
+        c.settimeout(10)
+        try:
+            return json.loads(c.recv(65536).decode())
+        finally:
+            c.close()
+
+    def test_the_test_alarm_keeps_the_sleeping_page_and_answers_at_once(self):
+        import threading
+        D.DARK_WAKE_S = 20
+        dm = self.alarm_daemon()
+        t = threading.Thread(target=lambda: dm.on_client(self.srv.accept()[0]), daemon=True)
+        t.start()
+        try:
+            reply = self.ask(b"sleep 5")
+            at_reply = self.calls()
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(at_reply, ["lock", "grid sleep light=1234", "suspend light=0"], at_reply)
+            self.assertEqual(reply["state"]["last_sleep"].get("page"), "sleeping", reply["state"]["last_sleep"])
+            self.assertTrue(reply["state"]["last_sleep"].get("rtc_wake"))
+            self.assertEqual(self.light(), 0)
+            self.assertTrue(dm.dark)
+            # the bench's next timed sleep during that wake: asleep again with its alarm, answered at its wake,
+            # and the page still says Sleeping
+            reply = self.ask(b"sleep 7")
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(self.calls(), ["lock", "grid sleep light=1234", "suspend light=0", "suspend light=0"])
+            self.assertEqual(self.light(), 0)
+            self.assertTrue(dm.dark)
+            # the owner's power key: his wake, his light and the lock
+            self.assertTrue(self.ask(b"power-key")["ok"])
+        finally:
+            dm.dark_owner = True
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        calls = [c for c in self.calls() if not c.startswith("swayidle")]
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0", "suspend light=0",
+                                 "grid wake light=1234"], calls)
+        self.assertEqual(self.light(), 1234)
+        self.assertEqual(dm.argv, [["suspend", "--abortable", "--owner", "--wake-after", "5"],
+                                   ["suspend", "--abortable", "--owner", "--wake-after", "7"]], dm.argv)
+        # nothing reached the panel between the Sleeping screen and the owner's wake
+        self.assertEqual([x.split(" (")[0] for x in dm.sent], ["full", "hold 900", "release"], dm.sent)
+        self.assertEqual(dm.last_sleep.get("alarm_wakes"), 2, dm.last_sleep)
+        self.assertEqual(dm.last_sleep.get("page"), "lock", dm.last_sleep)   # review: his wake drew the lock
+
+    def test_left_quiet_after_the_test_alarm_it_sleeps_again_without_drawing(self):
+        D.DARK_WAKE_S = 0.4
+        dm = self.alarm_daemon()
+        self.assertIsNone(dm.command("sleep 5"))
+        # the second suspend's plain answer is the owner's wake (the power key): his light and the lock
+        calls = [c for c in self.calls(wait_for="swayidle") if not c.startswith("swayidle")]
+        self.assertEqual(calls, ["lock", "grid sleep light=1234", "suspend light=0", "suspend light=0",
+                                 "grid wake light=1234"], calls)
+        self.assertEqual(dm.argv, [["suspend", "--abortable", "--owner", "--wake-after", "5"],
+                                   ["suspend", "--abortable", "--owner"]], dm.argv)
+        self.assertEqual([x.split(" (")[0] for x in dm.sent], ["full", "hold 900", "release"], dm.sent)
+
+    def test_ssh_during_the_test_alarms_wake_shows_the_user_icon_only(self):
+        import shutil
+        import threading
+        D.DARK_WAKE_S = 2.0
+        dm = self.alarm_daemon()
+        t = threading.Thread(target=dm.command, args=("sleep 5",), daemon=True)
+        t.start()
+        self.calls(wait_for="suspend")
+        self.ssh_login("21")
+        self.calls(wait_for="grid sleep ssh")
+        shutil.rmtree(os.path.join(D.PROC, "21"))
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        grid = [c.rsplit(" light=", 1)[0] for c in self.calls() if c.startswith("grid")]
+        self.assertEqual(grid, ["grid sleep", "grid sleep ssh", "grid sleep", "grid wake"], grid)
+        sent = [x.split(" (")[0] for x in dm.sent]
+        self.assertEqual(sent, ["full", "hold 900", "release", "clean", "clean", "hold 900", "release"], sent)
+
+    def test_a_test_sleep_that_raises_leaves_no_kept_client(self):
+        # review (quick, low): an exception out of the sleep must not leave the client kept for a wake that
+        # never comes (a later answer_wake_clients would write to a closed socket)
+        import socket
+        dm = self.alarm_daemon()
+
+        def boom(*a, **kw):
+            raise RuntimeError("boom")
+        dm.do_sleep = boom
+        a, b = socket.socketpair()
+        b.sendall(b"sleep 5\n")
+        with self.assertRaises(RuntimeError):
+            dm.on_client(a)
+        b.close()
+        self.assertIsNone(getattr(dm, "kept", None))
+        self.assertEqual(getattr(dm, "wake_clients", []), [])
+        self.assertIsNone(getattr(dm, "client", None))
+
+    def test_only_the_owners_wake_or_a_failed_sleep_draws_the_lock(self):
+        # The wake reasons of do_sleep: the network, the charger and the test alarm keep the page; the owner's
+        # wake (anything else) draws the lock. An alarm answer without a test alarm asked is not the agent's.
+        self.assertTrue(D.rtc_wake('{"rtc_wake": true}'))
+        self.assertEqual(D.dark_icons(0, net=False), ())
+        self.assertEqual(D.dark_icons(2, net=False), ("ssh",))
+        self.assertEqual(D.dark_icons(0), ("wol",))
 
 
 class DaemonRestartDuringASleep(DarkWake):
@@ -8359,7 +8528,8 @@ class MarkerStockRule(unittest.TestCase):
 for _cls, _base in ((WakeNetMmcHost, WakeNetHelper), (DarkWake, SleepLocksAndDimsTheLight),
                     (ChargeWake, DarkWake), (ChargeWake, SleepLocksAndDimsTheLight),
                     (LowBatteryWake, DarkWake), (LowBatteryWake, SleepLocksAndDimsTheLight),
-                    (DaemonRestartDuringASleep, DarkWake), (DaemonRestartDuringASleep, SleepLocksAndDimsTheLight)):
+                    (DaemonRestartDuringASleep, DarkWake), (DaemonRestartDuringASleep, SleepLocksAndDimsTheLight),
+                    (TestAlarmWakeStaysDark, DarkWake), (TestAlarmWakeStaysDark, SleepLocksAndDimsTheLight)):
     for _name in [n for n in vars(_base) if n.startswith("test_")]:
         if _name not in vars(_cls):
             setattr(_cls, _name, None)
@@ -8509,6 +8679,184 @@ class DeveloperSwitches(unittest.TestCase):
             self.assertIsNotNone(dm.command(bad), bad)
             self.assertEqual(dm.saved, {}, bad)
 
+class BtSleepClosedSwitch(unittest.TestCase):
+    """bt-sleep-closed (lane btclosed, off until measured): omarkable-kernel omk9's btnxpuart parameter
+    omk_sleep_closed (kernel patch 0012) puts a closed Bluetooth core (blocked or off) to sleep. The switch goes
+    through the root helper: the parameter now when the module has it, a modprobe.d line for every load of the
+    module, the saved choice; a kernel without the parameter (omk8) changes nothing and says so."""
+
+    def helper(self, d, what, param="N", loaded=True, modinfo="omk_sleep_closed:Put a closed controller to sleep"):
+        """Run omarkable-settings-root's cmd_bt_sleep_closed(WHAT) against files in D (a fake module folder,
+        modprobe.d and state) with a fake modinfo; returns (rc, stdout, stderr, paths)."""
+        mod = os.path.join(d, "sys", "module", "btnxpuart", "parameters")
+        if loaded:
+            os.makedirs(mod, exist_ok=True)
+        pfile = os.path.join(mod, "omk_sleep_closed")
+        if param is not None and loaded and not os.path.exists(pfile):
+            with open(pfile, "w") as f:
+                f.write(param + "\n")
+        bindir = os.path.join(d, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        with open(os.path.join(d, "modinfo.out"), "w") as f:
+            f.write(modinfo + "\n" if modinfo else "")
+        with open(os.path.join(bindir, "modinfo"), "w") as f:
+            f.write("#!/bin/sh\n[ \"$1 $2 $3\" = \"-F parm btnxpuart\" ] || exit 1\ncat '%s'\n"
+                    % os.path.join(d, "modinfo.out"))
+        os.chmod(os.path.join(bindir, "modinfo"), 0o755)
+        state = os.path.join(d, "state")
+        os.makedirs(state, exist_ok=True)
+        paths = {"param": pfile, "modprobe": os.path.join(d, "modprobe.d", "omarkable-bt-sleep-closed.conf"),
+                 "conf": os.path.join(state, "session.conf")}
+        os.makedirs(os.path.dirname(paths["modprobe"]), exist_ok=True)
+        env = {"PATH": bindir + ":/usr/bin:/bin", "OMK_STATE_DIR": state, "OMK_BT_PARAM": pfile,
+               "OMK_BT_MODPROBE": paths["modprobe"]}
+        code = ("import importlib.machinery as m, importlib.util as u, sys; sys.dont_write_bytecode = True; "
+                "l = m.SourceFileLoader('sr', sys.argv[1]); s = u.module_from_spec(u.spec_from_loader('sr', l)); "
+                "l.exec_module(s); s.cmd_bt_sleep_closed(sys.argv[2])")
+        src = os.path.join(REPO, "rootfs", "bin", "omarkable-settings-root")
+        r = subprocess.run([sys.executable, "-c", code, src, what], capture_output=True, text=True, env=env,
+                           timeout=30)
+        return r.returncode, r.stdout, r.stderr, paths
+
+    @staticmethod
+    def text(path):
+        try:
+            with open(path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def test_in_the_registry_and_off_by_default(self):
+        key = D.feature_key("bt-sleep-closed")
+        self.assertEqual(key, "OMK_FEAT_BT_SLEEP_CLOSED")
+        self.assertEqual(D.BT_SLEEP_CLOSED_KEY, key)
+        self.assertFalse(D.feature_on({}, key))
+        self.assertIn("bt-sleep-closed", NewInstallSwitches.OFF)
+
+    def test_on_writes_the_parameter_the_boot_line_and_the_choice(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out, err, p = self.helper(d, "on")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.text(p["param"]).strip(), "Y")
+            self.assertEqual(self.text(p["modprobe"]), "options btnxpuart omk_sleep_closed=1\n")
+            self.assertEqual(os.stat(p["modprobe"]).st_mode & 0o777, 0o644)
+            self.assertEqual(self.text(p["conf"]), "OMK_FEAT_BT_SLEEP_CLOSED=on\n")
+            self.assertIn("bt-sleep-closed on", out)
+            self.assertIn("omk_sleep_closed Y now", out)
+            rc, out, err, p = self.helper(d, "off")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.text(p["param"]).strip(), "N")
+            self.assertIsNone(self.text(p["modprobe"]))
+            self.assertEqual(self.text(p["conf"]), "OMK_FEAT_BT_SLEEP_CLOSED=off\n")
+            self.assertIn("bt-sleep-closed off", out)
+            self.assertIn("omk_sleep_closed N now", out)
+
+    def test_a_kernel_without_the_parameter_changes_nothing(self):
+        # omk8: the module is loaded without omk_sleep_closed and its file does not name it
+        for what in ("on", "off"):
+            with tempfile.TemporaryDirectory() as d:
+                rc, out, err, p = self.helper(d, what, param=None, modinfo="ps_timeout:power save timeout")
+                self.assertEqual(rc, 0, err)
+                self.assertIn("not in this kernel", out)
+                self.assertIn("nothing changed", out)
+                self.assertFalse(os.path.exists(p["param"]))
+                self.assertIsNone(self.text(p["modprobe"]))
+                self.assertIsNone(self.text(p["conf"]), what)
+        # a boot line left from an omk9 boot goes with off (the old kernel would log an unknown parameter)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "modprobe.d"))
+            with open(os.path.join(d, "modprobe.d", "omarkable-bt-sleep-closed.conf"), "w") as f:
+                f.write("options btnxpuart omk_sleep_closed=1\n")
+            rc, out, err, p = self.helper(d, "off", param=None, modinfo="")
+            self.assertEqual(rc, 0, err)
+            self.assertIsNone(self.text(p["modprobe"]))
+            self.assertIn("boot line removed", out)
+            self.assertIsNone(self.text(p["conf"]))
+
+    def test_module_not_loaded_but_its_file_has_it(self):
+        # the module on disk names the parameter (modinfo) but is not loaded now: the boot line and the choice
+        with tempfile.TemporaryDirectory() as d:
+            rc, out, err, p = self.helper(d, "on", loaded=False)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.text(p["modprobe"]), "options btnxpuart omk_sleep_closed=1\n")
+            self.assertEqual(self.text(p["conf"]), "OMK_FEAT_BT_SLEEP_CLOSED=on\n")
+            self.assertIn("next load", out)
+
+    def test_the_client_asks_the_root_helper_not_the_daemon(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "calls")
+            fake = os.path.join(d, "helper")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho \"$@\" >> %s\necho \"bt-sleep-closed $2: fake\"\n" % log)
+            os.chmod(fake, 0o755)
+            saved = (D.ROOT_HELPER, D.ask_daemon)
+            asked = []
+            D.ROOT_HELPER = [fake]
+            D.ask_daemon = lambda *a, **k: asked.append(a) or {"ok": True}
+            try:
+                buf = io.StringIO()
+                old, old_argv = sys.stdout, sys.argv
+                sys.stdout = buf
+                try:
+                    sys.argv = ["omarkable-display", "feature", "on", "bt-sleep-closed"]
+                    rc = D.main()
+                    sys.argv = ["omarkable-display", "feature", "off", "OMK_FEAT_BT_SLEEP_CLOSED"]
+                    rc2 = D.main()
+                finally:
+                    sys.stdout, sys.argv = old, old_argv
+            finally:
+                D.ROOT_HELPER, D.ask_daemon = saved
+            self.assertEqual((rc, rc2), (0, 0))
+            self.assertEqual(asked, [])
+            self.assertEqual(self.text(log), "bt-sleep-closed on\nbt-sleep-closed off\n")
+            self.assertIn("bt-sleep-closed on: fake", buf.getvalue())
+        # the daemon's own feature command (a client of an older build) takes the same path
+        dm = D.Daemon.__new__(D.Daemon)
+        dm.conf, dm.saved = {}, {}
+        dm.save = lambda **kv: dm.saved.update(kv)
+        dm.reload_conf = lambda: None
+        dm.write_state = lambda: None
+        dm.apply_ink = lambda *a, **k: None
+        dm.ctl = lambda *lines: True
+        calls = []
+        saved = D.bt_sleep_closed_switch
+        D.bt_sleep_closed_switch = lambda arg, quiet=False: calls.append(arg) or (0, "bt-sleep-closed %s" % arg)
+        try:
+            self.assertIsNone(dm.command("feature on bt-sleep-closed"))
+        finally:
+            D.bt_sleep_closed_switch = saved
+        self.assertEqual((calls, dm.saved), (["on"], {}))
+
+    def test_the_list_says_what_the_kernel_has(self):
+        with tempfile.TemporaryDirectory() as d:
+            par = os.path.join(d, "module", "btnxpuart", "parameters")
+            os.makedirs(par)
+            pf = os.path.join(par, "omk_sleep_closed")
+            old = D.BT_PARAM
+            D.BT_PARAM = pf
+            try:
+                rows = lambda conf: {l.split()[0]: l for l in D.feature_lines(conf)}["bt-sleep-closed"]
+                self.assertIn("[not in this kernel]", rows({}))
+                with open(pf, "w") as f:
+                    f.write("Y\n")
+                row = rows(conf_from("OMK_FEAT_BT_SLEEP_CLOSED=on\n"))
+                self.assertEqual(row.split()[:2], ["bt-sleep-closed", "on"])
+                self.assertIn("[kernel: omk_sleep_closed=Y]", row)
+                self.assertTrue(row.endswith(D.FEATURES["bt-sleep-closed"][1]))
+                shutil.rmtree(os.path.join(d, "module"))
+                self.assertIn("[btnxpuart not loaded]", rows({}))
+            finally:
+                D.BT_PARAM = old
+
+    def test_documented(self):
+        with open(os.path.join(REPO, "docs", "development.md"), encoding="utf-8") as f:
+            dev = f.read()
+        self.assertIn("omk_sleep_closed", dev)
+        self.assertIn("/etc/modprobe.d/omarkable-bt-sleep-closed.conf", dev)
+        with open(os.path.join(REPO, "docs", "guide", "display-and-power.md"), encoding="utf-8") as f:
+            self.assertIn("| `bt-sleep-closed` |", f.read())
+
+
 class NewInstallSwitches(unittest.TestCase):
     """The owner's ruling of 2026-12-31: new installs start with the developer switches that were each
     measured alone on his tablet turned on (draw-once: reading 2.53 W -> 1.29 W; flash-on-view; direct-ink:
@@ -8519,8 +8867,8 @@ class NewInstallSwitches(unittest.TestCase):
     the default is decided in one place. Only an explicit off line keeps one off."""
     ON = ("draw-once", "flash-on-view", "direct-ink", "osk-dark", "osk-compact", "osk-layout", "osk-shortcuts",
           "osk-longpress", "osk-overlay")
-    # launch-boost, kblight-sleep-off: off until measured on battery
-    OFF = ("slumber", "color-ink-final", "launch-boost", "kblight-sleep-off")
+    # launch-boost, kblight-sleep-off, bt-sleep-closed: off until measured on battery
+    OFF = ("slumber", "color-ink-final", "launch-boost", "kblight-sleep-off", "bt-sleep-closed")
 
     def light_template(self):
         with open(os.path.join(REPO, "device", "install-light.sh"), encoding="utf-8") as f:
@@ -8631,8 +8979,8 @@ class NewInstallSwitches(unittest.TestCase):
             dev = f.read()
         for n in self.ON:
             self.assertTrue("`%s`" % n in dev, "docs/development.md names %s" % n)
-        self.assertTrue("| `color-ink-final`, `slumber`, `launch-boost`, `kblight-sleep-off` | off |" in dev,
-                        "docs/development.md: the four that stay off")
+        self.assertTrue("| `color-ink-final`, `slumber`, `launch-boost`, `kblight-sleep-off`, `bt-sleep-closed` | off |"
+                        in dev, "docs/development.md: the five that stay off")
         self.assertTrue("no line = on" in dev, "docs/development.md: a missing line is on for the nine")
         # the guide: how omarkable works, nothing to turn on
         self.assertIn("Nothing to turn on", guide)
@@ -8811,7 +9159,7 @@ class DirectInkSwitch(unittest.TestCase):
 GROUPS = {
     # about 110 s: the sleep path with its light, lock and wake-reason fixtures
     "sleep": ["SleepLocksAndDimsTheLight", "DarkWake", "ChargeWake", "LowBatteryWake",
-              "DaemonRestartDuringASleep", "DaemonStartPutsTheUsbGadgetBack"],
+              "DaemonRestartDuringASleep", "TestAlarmWakeStaysDark", "DaemonStartPutsTheUsbGadgetBack"],
     # about 75 s: wake locks, the power key, power off, the sleep screen, auto-sleep and suspend
     "power": ["TheOwnersSleepWinsOverAnAppsWakeLock", "TheHelperLetsTheOwnerSleep", "ThePowerKeyAlwaysWakes",
               "PowerOffClearsThePanel", "SleepScreen", "PenChargerAsleep", "PenSmartAsleep", "MarkerStockRule",
@@ -8831,7 +9179,8 @@ GROUPS = {
     "rest": ["ColorApps", "ColorTicks", "Zones", "Orientation", "Levels", "InterfaceSize", "KeepTheUsersSize",
              "MediumByDefault", "CalmByDefault", "FolioRotatesByDefault", "HelpTexts", "SettingsTabs",
              "UpdateTab", "UsbDriveSize", "SettingsUsbRefresh", "SettingsLibraryRowTests", "SimFoundBugs",
-             "ClassGroups", "DirectInkSwitch", "DeveloperSwitches", "NewInstallSwitches"],
+             "ClassGroups", "DirectInkSwitch", "DeveloperSwitches", "NewInstallSwitches",
+             "BtSleepClosedSwitch"],
 }
 
 

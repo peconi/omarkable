@@ -95,7 +95,7 @@ ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHosts
 | `--key FILE` | Another SSH key (created if missing). |
 | `--add-key [FILE]` | Adds your own SSH public key `FILE` to root's logins on the system the tablet runs (the reMarkable side, or full mode's `/root/.ssh`). Without `FILE` it lists the keys found (below) and asks about each, default no. A private key is refused. With `FILE` it then asks whether the lock screen's Forgot PIN? lines should name that key (`Name ~/.ssh/NAME in the lock screen's Forgot PIN? help as your key? [Y/n]`; Enter or `--yes` records it in `state/install.env`, later installs keep it). |
 | `--wait SECONDS` | How long to wait for the tablet (default 180; 0 checks once) and, in full mode and the uninstaller, for a restart (default 420). |
-| `--allow-untested-os` | Continue on a reMarkable OS version that is not on the tested list. |
+| `--allow-untested-os` | Continue on a reMarkable OS version that is not on the tested list when the tablet's display engine could not be read. A release whose engine has every entry point the bridge uses needs no flag (the installer says it is untested and goes on); one whose engine lacks them is refused with or without it ([compat.md](compat.md)). |
 | `-v`, `--verbose` | More detail. Normal output hides the tablet's Wi-Fi network name (`Wi-Fi: connected (name and address hidden ...)`) and the addresses on your own network (`WIFI-ADDRESS`, `WIFI-GATEWAY`, `HOST` for a `--host` address), so a log can be pasted into an issue; `--verbose` shows them. The USB address `10.11.99.1` is always shown. |
 | `-h`, `--help` | Usage and exit codes. |
 
@@ -110,7 +110,7 @@ ssh -i ~/.ssh/omarkable_ed25519 -o HostKeyAlias=omarkable-full -o UserKnownHosts
 | 4 | The tablet does not answer, or answers but refuses SSH (Developer Mode off). | Cable, wake the tablet, Developer Mode. |
 | 5 | SSH login or key problem: wrong password three times, or the tablet's identity changed. | After a reset or OS update: `ssh-keygen -R 10.11.99.1 -f ~/.ssh/omarkable_known_hosts`, then rerun. |
 | 6 | Not a reMarkable Paper Pro. | omarkable supports only the Paper Pro. |
-| 7 | Untested reMarkable OS version (refused, or you said no). | Wait for a tested release, or `--allow-untested-os`. |
+| 7 | reMarkable OS version refused: its display engine lacks an entry point the bridge needs, or it could not be read and the version is untested (refused, or you said no). | See "A reMarkable OS omarkable does not support yet" below. |
 | 8 | Not enough free space on the tablet. | Free the amount the message names. |
 | 9 | Battery below 30% and not charging. | Charge, or connect power. |
 | 10 | Download or checksum failed (the root tarball, or omarkable's kernel files against `full/kernel-pin.env`). | Check this computer's internet; rerun to resume. |
@@ -173,6 +173,23 @@ What each mode does, what stays, and every failure state: [recovery.md](recovery
 - Leaving light mode without removing it: restart the tablet.
 - Your key on the tablet: delete its line (ending in `omarkable`) from `/home/root/.ssh/authorized_keys`.
 - This computer: delete `~/.ssh/omarkable_ed25519*`, `~/.ssh/omarkable_known_hosts`, `~/.cache/omarkable/` and `~/.config/omarkable/`.
+
+## Developer Mode, reMarkable updates and new releases
+
+Turning on Developer Mode erases the tablet (a factory reset, reMarkable's [developer mode article](https://support.remarkable.com/s/article/Developer-mode)). A reset tablet has automatic updates on (the factory default), so once it is on Wi-Fi it downloads the newest release of its channel and installs it at the next restart. reMarkable's article does not say the setup forces an update; what decides the version is that default and the channel: on 2026-12-31 the newest Paper Pro release was 3.29.1.0, and 3.30 (3.30.0.121, reMarkable kernel 6.18) went only to tablets in reMarkable's beta program (Settings > General > Software > Beta, tied to the reMarkable account).
+
+What omarkable does on a release it has not been tested on ([compat.md](compat.md)):
+
+- Light mode: goes on when the release's display engine has every entry point the bridge uses (the installer says so: "not yet tested ..., swapBuffers ABI 3"). 3.30.0.121 has them.
+- Full mode: goes on when every stock capability full mode needs is there; the plan says `stock_base=unreviewed` and that the release was not yet started on a tablet. When the release runs another reMarkable kernel than the one omarkable's own kernel was built beside (3.30 runs 6.18.37, omk8 is 6.12.49 from 3.29.1.0's source), the installer uses reMarkable's own kernel and says so; `--kernel omarkable` is refused there. A first start that fails goes back to the reMarkable by itself.
+
+### A reMarkable OS omarkable does not support yet
+
+When the installer refuses a release (exit 7, a `BLOCKED:` line in full mode), the message names the missing piece. What you can do:
+
+1. Use light mode if it is accepted (it never changes the reMarkable system), and wait for an omarkable update that supports the release (each new reMarkable release is checked off the tablet, [compat.md](compat.md)).
+2. To stay on a release omarkable supports, switch automatic updates off (Settings > General > Software > Version) and leave the beta program before you turn on Developer Mode or right after the reset, before the tablet downloads an update.
+3. Going back to 3.29.1.0 from a newer release: reMarkable's own update channel does not offer a downgrade, and its USB recovery (`rm_recover`) installs the newest release. The community tool [codexctl](https://github.com/Jayy001/codexctl) installs a chosen release through the tablet's own updater (`codexctl download 3.29.1.0 --hardware rmpp`, then `codexctl install <file>`), which writes the inactive slot and its bootloader the way a reMarkable update does. It is not supported by reMarkable and omarkable has not tested a downgrade with it; a tablet with full mode installed must first leave it (`./uninstall-omarchy.sh --full`), because the inactive slot is omarkable's.
 
 ## Updating
 

@@ -230,6 +230,39 @@ def paired(a, b):
             "verdict": verdict, "diffs_mW": [round(x, 1) for x in d]}
 
 
+def plan_pairs(sleeps, phases, pairs):
+    """A plan's @pair lines (plans/overnight.plan): per LABEL, B - A of the Nth A phase with the Nth B phase
+    (sleeps or awake phases, by name), the mean, its 95 % interval (Student's t over the pairs, as paired()) and
+    the arms' means. A pair whose phase has no figure (an aborted run) is left out and named in missing."""
+    mw = {r["phase"]: r["mW"] for r in list(phases) + list(sleeps) if r.get("mW") is not None}
+    out = []
+    for pr in pairs:
+        both = [(x, y) for x, y in zip(pr["a"], pr["b"]) if x in mw and y in mw]
+        missing = [n for n in pr["a"] + pr["b"] if n not in mw]
+        a, b = [mw[x] for x, y in both], [mw[y] for x, y in both]
+        res = paired(a, b)
+        res.update(label=pr["label"], a=pr["a"], b=pr["b"], a_mW=round(st.mean(a), 1) if a else None,
+                   b_mW=round(st.mean(b), 1) if b else None)
+        if missing:
+            res["missing"] = missing
+        out.append(res)
+    return out
+
+
+def show_pairs(pairs):
+    out = []
+    for r in pairs:
+        if r.get("ci95_mW") is None:
+            out.append("%s: B - A = %s mW (%d pair%s, no interval)%s" % (
+                r["label"], "%+.1f" % r["mean_mW"] if r.get("mean_mW") is not None else "?", r["pairs"],
+                "" if r["pairs"] == 1 else "s", "; missing %s" % ",".join(r["missing"]) if r.get("missing") else ""))
+        else:
+            out.append("%s: B - A = %+.1f mW +- %.1f (95 %%, %d pairs: %s), A %s mW, B %s mW: %s%s" % (
+                r["label"], r["mean_mW"], r["ci95_mW"], r["pairs"], ", ".join("%+.1f" % d for d in r["diffs_mW"]),
+                r["a_mW"], r["b_mW"], r["verdict"], "; missing %s" % ",".join(r["missing"]) if r.get("missing") else ""))
+    return "\n".join(out)
+
+
 def ab_summary(phases, ab):
     """The A/B run: arms by cycle, the paired statistics, the run's own K and the cycles a next run needs."""
     by = {}
@@ -564,6 +597,12 @@ def analyze(rows, entries, sleep_recs=(), meta=None, pack_wh=None):
             res.update(phase=sr["name"], pen=sr.get("pen"), wakes=len(sr.get("wakes", [])))
             if sr.get("pen") == "on" and not sr.get("pen_switch_rewrites"):
                 res["flags"].append("pen-switch-never-blocked")
+            if (sr.get("wifi_link") or {}).get("connected") is False:
+                res["flags"].append("no-wifi-link")     # a Wake-on-LAN arm that slept without the link
+            if sr.get("light_at_wake") not in (None, "0"):
+                res["flags"].append("lit-at-wake")
+            if sr.get("page_at_wake") == "lock":
+                res["flags"].append("lock-at-wake")     # the wake drew the lock screen, not the Sleeping page
             sleeps.append(res)
         else:
             sleeps.append({"phase": sr["name"], "pen": sr.get("pen"), "flags": ["no-suspend-found"]})
@@ -571,6 +610,8 @@ def analyze(rows, entries, sleep_recs=(), meta=None, pack_wh=None):
            "phases": out, "sleeps": sleeps, "drift": drift}
     if meta.get("ab"):
         res["ab"] = ab_summary(out, meta["ab"])
+    if (meta.get("plan") or {}).get("pairs"):
+        res["pairs"] = plan_pairs(sleeps, out, meta["plan"]["pairs"])
     ks = [r["k_mW2s"] for r in out if r.get("k_mW2s") and r["workload"] == "none"]
     if ks:
         res["k_mW2s_idle"] = round(st.median(ks))
@@ -606,7 +647,7 @@ def counter_stats(rows, ph, s, block_s=BLOCK_S):
 
 
 PUBLIC_KEYS = ("id", "label", "plan_name", "date", "build", "kernel", "git", "host_git", "found", "start",
-               "end", "books", "status", "notes", "features", "features_bridge", "ab", "counter")
+               "end", "books", "status", "notes", "features", "features_bridge", "ab", "counter", "end_check")
 
 
 def public_meta(meta):
@@ -715,6 +756,8 @@ def show_summary(s):
             s["drift"]["phase"], s["drift"]["delta_mW"]))
     if s.get("ab"):
         out.append(show_ab(s["ab"]))
+    if s.get("pairs"):
+        out.append(show_pairs(s["pairs"]))
     out.append("by: qhql = the coulomb counter's delta, samples = the 2 s current_now mean; lat ms: the first "
                "panel frame / the update done after a key or page turn, medians; flags: docs/battery-tests.md")
     return "\n".join(out)

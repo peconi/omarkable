@@ -48,6 +48,12 @@ installed by setup-chroot.sh), so it accepts only fixed keys and values:
                                                limits, Wi-Fi power save, Bluetooth off when unused and
                                                nothing is connected (--start: a session start or a
                                                re-apply, the radio stays as left; JSON report on stdout)
+  omarkable-settings-root bt-sleep-closed on|off|status
+                                               the switch bt-sleep-closed (omarkable-display feature):
+                                               btnxpuart's omk_sleep_closed (omarkable kernel omk9) now
+                                               when the module has it, a modprobe.d line for every load,
+                                               the saved choice; one status line (status: JSON). A
+                                               kernel without the parameter: nothing changed, it says so
   omarkable-settings-root sensor read|watch    the motion sensor's orientation: one reading, or one
                                                line per change from its orientation (4D) events
   omarkable-settings-root suspend [--abortable] [--no-charger-wake] [--owner | --allow-lock NAME...] [--wake-after SECS]
@@ -2940,6 +2946,85 @@ def suspend_guarded(wake_after, guard):
             counts, after)
 
 
+# bt-sleep-closed (lane btclosed; omarkable-display feature on|off bt-sleep-closed, off until measured):
+# omarkable-kernel v6.12.49-omk9's btnxpuart parameter omk_sleep_closed (kernel patch 0012). With Y a controller
+# that is closed (Bluetooth blocked or powered off) is put to sleep by its device-wakeup GPIO at the close, and at
+# a system sleep when it was closed before; with N (the kernel's default) a closed core stays awake, as on every
+# kernel before omk9 (about 20 to 35 mW through each Wake-on-LAN sleep, SLEEPGAP.md). Written now when the loaded
+# module has it, and as a modprobe.d line for every load of the module (the boot, and the reload after a sleep
+# without Wake on LAN, which unloads the driver). A kernel without the parameter (omk8 and older): nothing changes
+# and the answer says so; off still removes a boot line an omk9 boot left (that kernel would log it as unknown).
+BT_PARAM = os.environ.get("OMK_BT_PARAM", "/sys/module/btnxpuart/parameters/omk_sleep_closed")
+BT_MODPROBE = os.environ.get("OMK_BT_MODPROBE", "/etc/modprobe.d/omarkable-bt-sleep-closed.conf")
+BT_MODPROBE_LINE = "options btnxpuart omk_sleep_closed=1\n"
+BT_SLEEP_CLOSED_KEY = "OMK_FEAT_BT_SLEEP_CLOSED"
+
+
+def bt_closed_in_kernel():
+    """Where this kernel has btnxpuart's omk_sleep_closed: "loaded" (the loaded module's parameter file),
+    "module" (the module file names it, modinfo: not loaded now), or None (a kernel before omk9)."""
+    if os.path.exists(BT_PARAM):
+        return "loaded"
+    try:
+        p = subprocess.run(["modinfo", "-F", "parm", BT_MODULE], capture_output=True, text=True, timeout=15,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = [ln.split(":", 1)[0].strip() for ln in p.stdout.splitlines()] if p.returncode == 0 else []
+    return "module" if "omk_sleep_closed" in names else None
+
+
+def bt_closed_saved():
+    for ln in read(CONF).splitlines():
+        if ln.startswith(BT_SLEEP_CLOSED_KEY + "="):
+            return ln.split("=", 1)[1].strip()
+    return None
+
+
+def cmd_bt_sleep_closed(what):
+    if what not in ("on", "off", "status"):
+        die("usage: bt-sleep-closed on|off|status", 2)
+    where = bt_closed_in_kernel()
+    if what == "status":
+        print(json.dumps({"kernel": os.uname().release, "parameter": where,
+                          "now": read(BT_PARAM) or None if where == "loaded" else None,
+                          "boot_line": os.path.exists(BT_MODPROBE), "saved": bt_closed_saved()}))
+        return
+    if where is None:
+        gone = ""
+        if what == "off" and os.path.exists(BT_MODPROBE):
+            os.remove(BT_MODPROBE)
+            gone = " (an old boot line removed)"
+        print("bt-sleep-closed: not in this kernel (%s: btnxpuart has no omk_sleep_closed; omarkable's kernel "
+              "v6.12.49-omk9 has it): nothing changed%s" % (os.uname().release, gone))
+        return
+    on = what == "on"
+    if on:   # the boot line first: every later load of the module (a boot, a reload after a sleep) takes it
+        os.makedirs(os.path.dirname(BT_MODPROBE), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".omarkable-bt-sleep-closed.", dir=os.path.dirname(BT_MODPROBE))
+        with os.fdopen(fd, "w") as f:
+            f.write(BT_MODPROBE_LINE)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, BT_MODPROBE)
+    elif os.path.exists(BT_MODPROBE):
+        os.remove(BT_MODPROBE)
+    now = None
+    if where == "loaded" and write(BT_PARAM, "Y" if on else "N"):
+        now = read(BT_PARAM)
+    cmd_set([(BT_SLEEP_CLOSED_KEY, what)])
+    if now is None:
+        when = "omk_sleep_closed %s from the next load of btnxpuart (%s now)" % (
+            "Y" if on else "N", "not loaded" if where == "module" else "not writable")
+    else:
+        when = "omk_sleep_closed %s now and at every load of btnxpuart" % now
+    if on:
+        print("bt-sleep-closed on: %s (%s): a Bluetooth core that is off or blocked sleeps (one closed already: "
+              "from the next sleep)" % (when, BT_MODPROBE))
+    else:
+        print("bt-sleep-closed off: %s (boot line removed): a closed Bluetooth core stays awake, as before (one "
+              "asleep now wakes at its next power on)" % when)
+
+
 def cmd_wakenet(what):
     """wakenet arm|disarm|status: omarkable-wakenet from this script's own directory (the session's
     bin folder, which /usr/local/bin links into), never a path from the caller."""
@@ -2991,6 +3076,8 @@ def main():
         cmd_gpu(a[1:])
     elif len(a) == 2 and a[0] == "wakenet":
         cmd_wakenet(a[1])
+    elif len(a) == 2 and a[0] == "bt-sleep-closed":
+        cmd_bt_sleep_closed(a[1])
     elif a and a[0] == "wifi":
         try:
             wifi(a[1:])

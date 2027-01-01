@@ -1,0 +1,59 @@
+# Compatibility with reMarkable OS releases
+
+Owner: which reMarkable OS releases omarkable runs on, and how a new release is checked (`full/install-full.sh` stock checks, `host/device.sh` `omk_check_os`, `host/full.sh` `omk_kernel_match_tablet`, `tools/compat/`). Labels: VERIFIED (run on a tablet), CHECKED (read from reMarkable's update files on the build host), DESIGN (built and tested off the tablet, not yet run on one).
+
+## The rule: capabilities, not version numbers
+
+omarkable depends on a handful of facts on the reMarkable side, not on a version number. The installers read those facts on the tablet and refuse only when one is missing, naming it:
+
+| Dependency | Who needs it | Checked where | Refused when |
+| --- | --- | --- | --- |
+| The display engine `/usr/lib/plugins/scenegraph/libqsgepaper.so`: `EPFramebuffer::instance` and a `swapBuffers` overload the bridge knows (ABI 3: `QRect, EPScreenMode, flags`, OS 3.29; ABI 4: with `EPContentType`, OS 3.27) | light and full mode (the panel bridge) | on the tablet: `host/remote/probe.sh` (`engine_abi=`), `install-full.sh` (`stock_engine_abi=`); the bridge itself detects the overload at run time | the engine lacks one of them |
+| The running kernel with its module tree `/lib/modules/<release>` | full mode with reMarkable's kernel (copied as one set with the firmware) | `install-full.sh` | the module tree is missing |
+| FIT configurations named `conf-freescale_ferrari-rev-<rev>.dtb` in `/boot/fitImage` | full mode (the slot's U-Boot starts that name) | `install-full.sh` | none is there |
+| The updater's A/B target selection (`stable,copy1` / `stable,copy2` in `/usr/lib/swupdate/conf.d/09-swupdate-args`) | full mode (switch, auto-update handling) | `install-full.sh` | it changed |
+| omarkable's own kernel: built from reMarkable's source of one stock kernel (`full/kernel-pin.env` `OMK_KERNEL_STOCK_RELEASE`) | full mode with `--kernel omarkable` (the default) | `host/full.sh`, `install-full.sh` | the tablet runs another stock kernel: the host installer then uses reMarkable's own kernel, or stops when `--kernel omarkable` was asked for by name |
+
+A release listed in `full/stock-bases.txt` was reviewed and started on a tablet (`stock_base=reviewed`). Any other release that has every capability is installed with `stock_base=unreviewed ...` in the plan, which says it was not yet started on a tablet; a full-mode start that fails returns to the reMarkable by itself (the armed start counter, [full-mode.md](full-mode.md) section 2). The base image's `tested_remarkable_os` list is reported, not enforced: the image carries nothing of the reMarkable release (its `min_remarkable_os` still holds).
+
+Tests: `full/tests/test-install-full.sh` (cases 9 to 9g), `tests/host/run.sh t_refusals` (`untested-os-capable`, `refuse-untested-os-engine`) and `t_full` (`full-newer-release-kernel`), `tools/compat/tests/test_stock_compat.py` (`OneListOfEntryPoints`: the installer, the probe and the bridge name the same symbols).
+
+## Checking a new release off the tablet (`tools/compat/`)
+
+On the arm64 build host (the FireFly, `ssh omk-build-arm`), where reMarkable's files stay:
+
+```sh
+tools/compat/fetch-stock.sh 3.30.0.121 beta          # download, reMarkable's signature, extract to ~/stock/3.30.0.121
+python3 tools/compat/stock-compat.py --old ~/stock/3.29.1.0 --new ~/stock/3.30.0.121 --bases-row
+```
+
+`stock-compat.py` diffs every stock dependency and gives each a verdict: `same`, `compatible` (changed, and a named rule says omarkable keeps working), `device` (only a tablet can settle it), `work` (omarkable work first), `unknown` (a tool or file could not be read; never a pass). It exits 0 only when everything is `same` or `compatible` (`COMPAT_RESULT=PASS`). The checks: os-release, the kernel (release, fitImage, Linux version), the device trees inside the fitImage (the model `reMarkable Ferrari`), modules, firmware, the display engine (the bridge's symbols read from `bridge/src/engine.c`, the swapBuffers ABI, EPFramebuffer symbols added or gone, NEEDED libraries, Qt), the stock units light and full mode touch and their drop-ins, the A/B update flow (the swupdate arguments, the SWU's update scripts, `sw-description`'s targets, the lpgpr attributes named), the bootloader (U-Boot in `imx-boot`), the keystore (homekey, OP-TEE images and TAs), the installer's stock tools, the root's ext4 features against `OMK_EXT4_FEATURE_LINE`, waveforms, xochitl's `AutoUpdate` key and the SRK table. `--bases-row` prints the `full/stock-bases.txt` row for the new release, added once it has started on a tablet.
+
+## The watcher (installed on the build host, 2027-01-01)
+
+`tools/compat/watch-stock.sh` runs once a day on the build host. It lists reMarkable's public update bucket (the source codexctl downloads from; codexctl's own list lagged by weeks in December 2026), takes the newest ferrari release of each channel (production, beta) that is newer than the newest release in `full/stock-bases.txt`, and for each one not reported before: fetches it (`fetch-stock.sh`), runs `stock-compat.py` against the supported release, looks for reMarkable's kernel source for it (branch `rmpp_<kernel>_v<major.minor>.x` of github.com/reMarkable/linux-imx-rm; with `OMK_WATCH_KERNEL_HOOK` set, runs that hook to build a candidate kernel), writes `~/stock/watch/report-<version>.txt` and prints one line:
+
+```text
+NEW reMarkable 3.30.0.121 (beta): GAPS 6: kernel=work, device-tree=device, ...; kernel source not published yet (~/stock/watch/report-3.30.0.121.txt)
+NEW reMarkable 3.30.1.5 (production): PASS against 3.29.1.0, supported with no change; add its stock-bases row after one device start (...)
+```
+
+It prints nothing when nothing is new, says a failure once (`FAIL: ...`, repeated only when it changes), keeps `~/stock/watch/status.env` (`result=OK|FAIL`, `time=`, `detail=`) and always exits 0. Tests: `bash tools/compat/tests/test-watch-stock.sh`.
+
+Schedule (INSTALLED 2027-01-01; the build host talks to nobody, the Mac reads it; the install details live in the project notes, `tools/compatwatch/README.md` of the omarkable project repo):
+
+1. On the FireFly (Arch Linux ARM, cronie), user build's crontab:
+   `17 6 * * * nice -n 10 ionice -c 3 $HOME/stock/tools/watch-run.sh >> $HOME/stock/watch/cron.out 2>&1`
+   `watch-run.sh` lives outside the checkout, because each run resets the checkout before it starts the watcher from it. It takes a run lock (flock on `~/stock/watch/run.lock`: an overlapping run logs `skip` and exits), rotates its logs past 1 MB, brings `~/stock/tools/omk-repo` (a clone of the private repository through a read-only deploy key) to `origin/main` (fetch with 3 tries, then `reset --hard`; on failure the check still runs on the copy it has, and `~/stock/watch/update.env` says FAIL with the reason and the failed runs in a row), then runs `tools/compat/watch-stock.sh`. Its `NEW` and `FAIL` lines are appended to `~/stock/watch/new.log` with a UTC stamp; everything else goes to `run.log`.
+2. On the Mac, a Hermes no-agent cron job in the omarkable project thread, daily at 09:35 (after the FireFly's run and after quiet hours on every day, weekends included). One `ssh omk-build-arm` reads `status.env`, `update.env` and `new.log`; it posts only a `NEW` or `FAIL` line it has not posted before, a watcher that has not run for 26 hours, a checkout that failed to update 2 runs in a row, or a build host unreachable 2 runs in a row, each once with one recovery line, and wakes the project thread (`wake-thread`) so the parent acts on it (peconi-unattended-jobs: a project job reports to its thread, servers never message anyone).
+
+## Release 3.30.0.121 (CHECKED 2026-12-31, the newest ferrari release; a beta)
+
+From `stock-compat.py` against 3.29.1.0, run on the build host:
+
+- Display engine: compatible. Every symbol the bridge resolves is there, swapBuffers ABI 3 as on 3.29.1.0, Qt 6.10.3 unchanged, no EPFramebuffer symbol added or gone. The library was rebuilt, so the refresh-mode values need one look at the panel.
+- Kernel: reMarkable's kernel moves from 6.12.49 to 6.18.37; reMarkable has not published its source yet. omarkable's own kernel (omk8, 6.12.49) does not apply; full mode uses reMarkable's kernel on this release. The FIT configuration names are unchanged (the image node names changed, which U-Boot reaches through the configurations).
+- Update flow: unchanged (the same swupdate arguments and update scripts, root_a and root_b, the same lpgpr attributes).
+- Units: xochitl's drop-in gains `CoredumpFilter=0x11`, nothing light mode relies on.
+- Bootloader: a new U-Boot build (2025.04-ge5f45eb01208); full mode keeps the slot's previous bootloader, which has to start the 6.18 kernel (device test).
+- Keystore: homekey unchanged; the OP-TEE images in `/lib/firmware` changed (device test of full mode's home unlock).

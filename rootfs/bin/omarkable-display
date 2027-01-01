@@ -71,14 +71,16 @@
                                   shows an Omarchy notification "Palm rejection: Auto" or "... On"
   omarkable-display sleep [SECS]  sleep now (full mode): the PIN lock, the sleep screen (the mark with
                                   "Sleeping" under it), the front light off, then suspend to RAM; wakes on
-                                  the power key and on opening the folio (SECS: also on the RTC alarm after
-                                  that many seconds, for tests) with the front light back at its level and
-                                  the lock screen up; left alone at the lock for 30 s it sleeps again.
-                                  The command answers after the wake (it waits up to SECS + 300 s,
-                                  at least 900 s). SECS during a dark wake: that wake ends and the
-                                  tablet sleeps again with the alarm (the answer comes after that wake;
-                                  the power key or the folio first: an error); while a sleep is on its
-                                  way: an error
+                                  the power key and on opening the folio with the front light back at
+                                  its level and the lock screen up; left alone at the lock for 30 s it
+                                  sleeps again. SECS (tests): also the RTC alarm after that many
+                                  seconds, a dark wake: the page stays Sleeping, the light off, no lock
+                                  drawn; the command answers then (it waits up to SECS + 300 s, at
+                                  least 900 s), the tablet stays awake while an SSH session or an
+                                  agent's hold keeps it, then sleeps again. SECS during a dark wake:
+                                  that wake ends and the tablet sleeps again with the alarm (the answer
+                                  comes at that wake; the power key or the folio first: an error);
+                                  while a sleep is on its way: an error
   omarkable-display power-key     the power key: lock and sleep at once in full mode (a held tablet
                                   too), else the lock screen; nothing while the system goes down (a
                                   long press powers off)
@@ -88,9 +90,10 @@
                                   agent's stay-awake hold keeps it awake)
   omarkable-display idle-resume   input after an idle sleep waited for an app's wake lock: the normal
                                   idle timer again (swayidle runs it)
-  omarkable-display wake          during a dark wake (the network woke it: the page still says Sleeping,
-                                  with the Wake on LAN square in its top right corner and a user icon
-                                  left of it while an SSH session is open; the light stays off, no lock):
+  omarkable-display wake          during a dark wake (the network, a charger or a test alarm woke it: the
+                                  page still says Sleeping, with the Wake on LAN square in its top right
+                                  corner for the network and a user icon while an SSH session is open;
+                                  the light stays off, no lock):
                                   the normal wake, light back and the lock (the folio opening does it, and
                                   the power key); a dark wake with no SSH session or agent hold for 30 s
                                   clears the icons and sleeps again
@@ -830,6 +833,14 @@ FEATURES = {
     "kblight-sleep-off": ("OMK_FEAT_KBLIGHT_SLEEP_OFF",
                           "the Type Folio's key light off for each sleep and back at the wake (the kernel leaves "
                           "it lit through a sleep)"),
+    # not read from session.conf by anything: the root helper (omarkable-settings-root bt-sleep-closed) writes the
+    # kernel's own switch and a modprobe.d line, and saves the choice; a kernel without it (omk8) changes nothing.
+    # Off until the closed-core bench measures it (tools/bench/battery/plans/btclosed.plan, docs/development.md,
+    # "Bluetooth core asleep while closed")
+    "bt-sleep-closed": ("OMK_FEAT_BT_SLEEP_CLOSED",
+                        "the Bluetooth core put to sleep while Bluetooth is off or blocked, through every sleep too "
+                        "(omarkable kernel omk9's btnxpuart omk_sleep_closed; before it the closed core stays "
+                        "awake)"),
     # read by omarkable-osk at each keyboard start; a change restarts the keyboard (Daemon.osk_restart).
     # docs/development.md, Developer switches.
     "osk-dark": ("OMK_FEAT_OSK_DARK",
@@ -894,14 +905,50 @@ def feature_on(conf, key):
 
 def feature_lines(conf):
     """`feature list`: each switch, on or off now, its key, its default and whether that was changed (a line
-    equal to the default is no change), and what it does (owner 2026-12-31: users may change them too)."""
+    equal to the default is no change), and what it does (owner 2026-12-31: users may change them too).
+    bt-sleep-closed also says what the running kernel has (bt_closed_kernel_note)."""
     out = []
     for short, (key, desc) in FEATURES.items():
         now = "on" if feature_on(conf, key) else "off"
         dflt = "on" if key in DEFAULT_ON else "off"
-        out.append("%-15s %-3s  %-24s  %-22s  %s" % (short, now, key, "(default %s%s)" % (
-            dflt, ", changed" if now != dflt else ""), desc))
+        note = bt_closed_kernel_note() + " " if key == BT_SLEEP_CLOSED_KEY else ""
+        out.append("%-15s %-3s  %-24s  %-22s  %s%s" % (short, now, key, "(default %s%s)" % (
+            dflt, ", changed" if now != dflt else ""), note, desc))
     return out
+
+
+# bt-sleep-closed: the switch is the kernel's own (btnxpuart's omk_sleep_closed, omarkable kernel omk9, patch
+# 0012), so the root helper writes it, its boot line and the saved choice; this client only asks it and prints
+# its one status line (no daemon needed). `feature list` adds what the running kernel has.
+BT_SLEEP_CLOSED_KEY = "OMK_FEAT_BT_SLEEP_CLOSED"
+BT_PARAM = os.environ.get("OMK_BT_PARAM", "/sys/module/btnxpuart/parameters/omk_sleep_closed")
+
+
+def bt_closed_kernel_note():
+    """[kernel: omk_sleep_closed=Y|N], [not in this kernel] (btnxpuart loaded without it), [btnxpuart not
+    loaded]."""
+    try:
+        with open(BT_PARAM, encoding="utf-8") as f:
+            return "[kernel: omk_sleep_closed=%s]" % (f.read().strip() or "?")
+    except OSError:
+        pass
+    return "[not in this kernel]" if os.path.isdir(os.path.dirname(os.path.dirname(BT_PARAM))) else \
+        "[btnxpuart not loaded]"
+
+
+def bt_sleep_closed_switch(arg, quiet=False):
+    """feature on|off bt-sleep-closed through the root helper: (its exit code, its status line). Printed
+    unless quiet (the daemon logs it instead)."""
+    try:
+        p = subprocess.run(ROOT_HELPER + ["bt-sleep-closed", arg], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        p = subprocess.CompletedProcess([], 1, "", "bt-sleep-closed: %s\n" % e)
+    if not quiet:
+        sys.stdout.write(p.stdout)
+        sys.stderr.write(p.stderr)
+    text = (p.stdout.strip() or p.stderr.strip()).splitlines()
+    return p.returncode, text[-1] if text else ""
 
 
 # Direct ink (OMK_FEAT_DIRECT_INK): the bridge draws the pen's own reports as provisional ink only inside
@@ -1544,6 +1591,8 @@ def client(argv):
         print("omarkable-display: feature list | feature on NAME | feature off NAME (%s)" % ", ".join(FEATURES),
               file=sys.stderr)
         return 2
+    if argv[0] == "feature" and feature_key(argv[2]) == BT_SLEEP_CLOSED_KEY:
+        return bt_sleep_closed_switch(argv[1])[0]
     if argv == ["power-key"] and system_stopping():
         # The system is going down (the long press's power off): no sleep, and exit 0 so sway's
         # `|| omarkable-lock` does not start a lock either.
@@ -2263,7 +2312,7 @@ class Daemon:
                 if kb:
                     log("sleep: " + kb)
                 self.sleep_page_full_refresh(mark)
-            dark = charges = 0
+            dark = charges = alarms = 0
             low = owner_wake = False
             if resume:
                 # The earlier daemon's sleep or dark wake goes on as a dark wake: the corner icons, the
@@ -2294,7 +2343,8 @@ class Daemon:
                         woke = self.wake_net_disarm()
                 self.last_sleep = {"rc": p.returncode, "at": int(t0), "out": p.stdout.strip()[-200:],
                                    "err": p.stderr.strip()[-200:], "wake_net": wake_net, "lock": locked,
-                                   "light": light, "dark_wakes": dark, "charge_wakes": charges}
+                                   "light": light, "dark_wakes": dark, "charge_wakes": charges,
+                                   "alarm_wakes": alarms}
                 log("sleep: rc %d %s %s" % (p.returncode, p.stdout.strip(), p.stderr.strip()))
                 if getattr(self, "sleep_abort", None) or p.returncode != 0:
                     break
@@ -2315,6 +2365,32 @@ class Daemon:
                         log("charge wake %d: the owner woke it: the normal wake" % charges)
                         break
                     log("charge wake %d: %s: sleeping again" % (charges, why))
+                    wake_after = self.dark_test_sleep()
+                    owner = owner or wake_after is not None   # a test sleep is the agent's: no app's lock stops it
+                    continue
+                if wake_after and rtc_wake(p.stdout) and not network_wake(woke):
+                    # An agent's test alarm (`sleep SECS`: the RTC, the battery bench's timed wakes) is not the
+                    # owner's wake: a dark wake too (the owner, 2026-12-31: the page says Sleeping while the tablet
+                    # is asleep or dark-awake, never the lock screen). Nothing is drawn (the bridge stays held on
+                    # the Sleeping page; the user icon only while an SSH session is open, no Wake on LAN square),
+                    # the light stays off, no lock; the test sleep's client is answered now. An agent's hold or
+                    # SSH keeps it awake, another `sleep SECS` sleeps again with its alarm, else the quiet time.
+                    alarms += 1
+                    sleep_mark("dark")
+                    self.last_sleep.update(rtc_wake=True, page="sleeping", alarm_wakes=alarms)
+                    log("test alarm wake %d: the RTC, not the owner: dark, the Sleeping page stays" % alarms)
+                    self.dark_shown, self.dark_held = (), True
+                    try:
+                        why = self.dark_wait(net=False, answer=True)
+                    finally:
+                        self.dark_held = False
+                    if why == "owner":
+                        owner_wake = True   # his wake: his light and the lock (never the test alarm's light 0)
+                        log("test alarm wake %d: the owner woke it: the normal wake" % alarms)
+                        break
+                    log("test alarm wake %d: %s: sleeping again" % (alarms, why))
+                    if getattr(self, "dark_shown", ()):
+                        self.dark_page(())   # the user icon is up: the plain page again, held for the suspend
                     wake_after = self.dark_test_sleep()
                     owner = owner or wake_after is not None   # a test sleep is the agent's: no app's lock stops it
                     continue
@@ -2353,6 +2429,8 @@ class Daemon:
             if back:
                 light_write(back)
             light = None
+            # what the wake leaves up once the Sleeping page goes: the lock from before the sleep, or the desktop
+            self.last_sleep["page"] = "desktop" if locked == "none" else "lock"
             self.panel_hold("restore")   # the engine's 30 s hold again before the wake draws anything
             subprocess.run(["omarkable-grid", "wake"], timeout=10, capture_output=True)
             self.ctl("release")
@@ -2507,12 +2585,17 @@ class Daemon:
         alarm = getattr(self, "dark_alarm", None)
         return "asked to sleep (%s)" % ("a test sleep of %d s" % alarm if alarm is not None else "omarkable sleep")
 
-    def dark_wait(self):
+    def dark_wait(self, net=True, answer=False):
         """A dark wake's grace: stay awake DARK_WAKE_S after the wake, and for as long as an SSH session
         is open or an agent's hold is set (an agent sent the magic packet to work on the tablet), then
         "quiet". Clients keep being served meanwhile; the power key (or `omarkable-display wake`) makes
-        it "owner", the normal wake. Nothing here touches the panel or the front light."""
+        it "owner", the normal wake. Nothing here touches the front light; the panel only for the corner
+        icons (dark_icons: net False, a test alarm's wake, has no Wake on LAN square; a bridge the wake
+        left held, dark_held, is released before the first icon). answer: the test sleep's clients
+        (wake_clients) are answered once the wake counts as dark, so a power key right after is his wake."""
         self.dark, self.dark_owner, self.dark_sleep, self.dark_alarm = True, False, False, None
+        if answer:
+            self.answer_wake_clients(None)
         busy_until = time.monotonic() + DARK_WAKE_S
         while True:
             if self.dark_owner:
@@ -2521,8 +2604,11 @@ class Daemon:
                 return self.asked_to_sleep()
             now = time.monotonic()
             ssh = ssh_sessions()
-            icons = dark_icons(ssh)
+            icons = dark_icons(ssh, net)
             if icons != getattr(self, "dark_shown", None):
+                if getattr(self, "dark_held", False):
+                    self.ctl("release")   # a held bridge skips updates: the icon needs it released
+                    self.dark_held = False
                 self.dark_page(icons)   # the user icon comes and goes with the SSH sessions
                 now = time.monotonic()
             keep = ssh or stay_awake_hold()
@@ -2779,6 +2865,12 @@ class Daemon:
             key = feature_key(a[2]) if len(a) > 2 else None
             if arg not in ("on", "off") or not key:
                 return "feature: on|off NAME (%s)" % ", ".join(FEATURES)
+            if key == BT_SLEEP_CLOSED_KEY:   # the kernel's switch: the root helper writes and saves it
+                rc, line = bt_sleep_closed_switch(arg, quiet=True)
+                log("developer switch %s %s: %s" % (key, arg, line))
+                self.reload_conf()
+                self.write_state()
+                return None if rc == 0 else (line or "bt-sleep-closed failed")
             self.save(**{key: arg})
             log("developer switch %s %s" % (key, arg))
             self.write_state()
@@ -2810,6 +2902,12 @@ class Daemon:
                     return None
                 if getattr(self, "sleeping", False):
                     return "a sleep is already on its way: no test sleep now (ask again after the wake)"
+                # Its client is answered at the wake (answer_wake_clients): the test alarm's wake is dark and
+                # stays awake for the agent, so the answer cannot wait for the end of the sleep.
+                c = getattr(self, "client", None)
+                if c is not None:
+                    self.kept = c
+                    self.wake_clients = getattr(self, "wake_clients", []) + [c]
                 return self.do_sleep(int(arg), owner=True)   # tests: the RTC wakes it after ARG seconds
             hold = stay_awake_hold()
             if hold:
@@ -2901,8 +2999,24 @@ class Daemon:
         try:
             data = c.recv(4096).decode(errors="replace").strip()
             self.answer_at_wake = False
-            err = self.command(data.splitlines()[0] if data else "")
+            self.client = c   # a test sleep started awake keeps it for its wake (command)
+            answered = False
+            try:
+                err = self.command(data.splitlines()[0] if data else "")
+            finally:
+                self.client = None
+                if getattr(self, "kept", None) is c:
+                    # do_sleep answers (and closes) it at the wake or at its end; still waiting: the sleep
+                    # never started (an error before it, answered below) or raised (closed below)
+                    self.kept = None
+                    waiting = getattr(self, "wake_clients", [])
+                    answered = c not in waiting
+                    if not answered:
+                        waiting.remove(c)
             self.write_state()
+            if answered:
+                keep = True
+                return
             if err is None and self.answer_at_wake:
                 # The test sleep a dark wake took: answered after that sleep's wake (answer_wake_clients).
                 self.answer_at_wake, keep = False, True
@@ -3249,11 +3363,11 @@ def network_wake(disarm):
     return isinstance(disarm, dict) and disarm.get("woke_by_wifi") is True
 
 
-def dark_icons(ssh):
+def dark_icons(ssh, net=True):
     """The corner icons of a dark wake's Sleeping page (omarkable-grid sleep ICONS): the Wake on LAN square
-    for as long as the network has the tablet awake, and left of it the user icon while SSH sessions (SSH)
-    are open. No words: anyone else sees a sleeping tablet."""
-    return ("wol", "ssh") if ssh else ("wol",)
+    for as long as the network has the tablet awake (net; a test alarm's wake has none), and left of it the
+    user icon while SSH sessions (SSH) are open. No words: anyone else sees a sleeping tablet."""
+    return ((("wol",) if net else ()) + (("ssh",) if ssh else ()))
 
 
 def ssh_sessions(proc=None):

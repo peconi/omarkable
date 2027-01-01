@@ -185,7 +185,8 @@ omk_write() {
   _what=$1; shift
   if [ "$OMK_EXECUTE" = 1 ]; then
     omk_say "write: $_what"
-    "$@"
+    # A failing step names itself, so a stop is never silent (its command's own error is above).
+    "$@" || { _wrc=$?; omk_say "FAILED (exit $_wrc): $_what"; return "$_wrc"; }
   else
     printf 'would write: %s\n    command: %s\n' "$_what" "$*"
   fi
@@ -199,6 +200,54 @@ omk_check() {
   else
     printf 'will check: %s\n' "$_what"
   fi
+}
+
+# Run a command with its output held back; on a failure print what failed, its exit code and its
+# own output (stderr and stdout), so no step of a stage stops without saying why.
+omk_loud() {   # "what" cmd args...
+  _lw=$1; shift
+  if _lo=$("$@" 2>&1); then return 0; else _lr=$?; fi
+  omk_say "$_lw failed (exit $_lr):"
+  [ -z "$_lo" ] || printf '%s\n' "$_lo" | sed 's/^/    /' >&2
+  return "$_lr"
+}
+
+# Mask system units in ROOT's /etc/systemd/system (ROOT / means the running system). systemctl mask
+# refuses a unit that is already a link or a file there ("already exists and is a symlink to"): Arch's
+# systemd install scriptlet runs `systemctl enable getty@.service`, which leaves
+# /etc/systemd/system/autovt@.service -> /usr/lib/systemd/system/getty@.service in every root. A link
+# to /dev/null (a mask) is kept; any other link is removed and a file moved to
+# ROOT/var/lib/omarkable/unit-backup/ first. Nothing under /usr/lib is touched. Prints one line per
+# change; a failure prints systemctl's own error and returns non-zero.
+omk_mask_units() {   # ROOT UNIT...
+  _mr=${1%/}; shift
+  _todo=
+  for _mu in "$@"; do
+    case $_mu in '' | -* | */* | . | ..) omk_say "not a unit name: '$_mu'"; return 1 ;; esac
+    _mp=$_mr/etc/systemd/system/$_mu
+    if [ -L "$_mp" ]; then
+      _mt=$(readlink "$_mp")
+      [ "$_mt" = /dev/null ] && continue
+      rm -f "$_mp" || { omk_say "could not remove the link $_mp (to $_mt) to mask $_mu"; return 1; }
+      echo "removed the link $_mp -> $_mt (systemctl mask refuses an existing link)"
+    elif [ -d "$_mp" ]; then
+      omk_say "$_mp is a directory; $_mu cannot be masked"; return 1
+    elif [ -e "$_mp" ]; then
+      mkdir -p "$_mr/var/lib/omarkable/unit-backup" && mv -f "$_mp" "$_mr/var/lib/omarkable/unit-backup/$_mu" \
+        || { omk_say "could not move $_mp aside to mask $_mu"; return 1; }
+      echo "moved the unit file $_mp to $_mr/var/lib/omarkable/unit-backup/$_mu (systemctl mask refuses an existing file)"
+    fi
+    _todo="$_todo $_mu"
+  done
+  [ -n "$_todo" ] || return 0
+  if [ -n "$_mr" ]; then
+    # shellcheck disable=SC2086  # unit names: no spaces or globs (checked above)
+    omk_loud "systemctl --root=$_mr mask$_todo" systemctl --root="$_mr" mask $_todo || return 1
+  else
+    # shellcheck disable=SC2086
+    omk_loud "systemctl mask$_todo" systemctl mask $_todo || return 1
+  fi
+  echo "masked$_todo"
 }
 
 # Write one lpgpr attribute and read it back.

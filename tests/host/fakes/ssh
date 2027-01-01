@@ -110,7 +110,8 @@ rw() {
   sed -e "s#/home/root#@OMKHOMEROOT@#g" -e "s#/root/\\.ssh#$root/root/.ssh#g" -e "s#@OMKHOMEROOT@#$root/home/root#g" \
     -e "s#/var/lib/omarkable/state#$root/var/lib/omarkable/state#g" -e "s#/proc/#@OMKPROC@#g" \
     -e "s#/sys/#$root/sys/#g" -e "s#@OMKPROC@#$root/proc/#g" -e "s#/etc/os-release#$root/etc/os-release#g" \
-    -e "s#/run/#$root/run/#g" -e "s#/usr/bin/omarkable-#$root/usr/bin/omarkable-#g"
+    -e "s#/run/#$root/run/#g" -e "s#/usr/bin/omarkable-#$root/usr/bin/omarkable-#g" \
+    -e "s#/usr/lib/plugins/#$root/usr/lib/plugins/#g"
 }
 devsh=/bin/sh
 [ -x /bin/dash ] && devsh=/bin/dash

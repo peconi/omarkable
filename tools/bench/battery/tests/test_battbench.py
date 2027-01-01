@@ -126,6 +126,28 @@ class Plans(unittest.TestCase):
             with self.assertRaises(planmod.PlanError):
                 planmod.parse_line(bad, 1)
 
+    def test_btclosed(self):
+        """The closed Bluetooth core asleep or awake (lane btclosed): omk9's btnxpuart omk_sleep_closed 0, 1, 0, 1
+        for 40 min sleeps each, Saver (Bluetooth blocked as the owner has it), the Marker off its charger."""
+        pl = self.load("btclosed")
+        sleeps = [p for p in pl["phases"] if p["workload"] == "sleep"]
+        self.assertEqual([(p["name"], p["btclosed"]) for p in sleeps],
+                         [("sleep-btclosed0-1", "0"), ("sleep-btclosed1-1", "1"), ("sleep-btclosed0-2", "0"),
+                          ("sleep-btclosed1-2", "1")])
+        for p in sleeps:
+            self.assertEqual((p["profile"], p["measure"], p["pen"], p["bt"], p["wakenet"]),
+                             ("saver", 2400, "off", "product", "product"))
+        self.assertLessEqual(planmod.estimate(pl) / 3600, 3.2)
+        self.assertIn("btclosed=1", planmod.describe(pl))
+        # an awake phase takes it too (the blocked core's awake cost); no option = the kernel's value untouched
+        self.assertEqual(planmod.parse_line("i saver off none 25 600 btclosed=1", 1)["btclosed"], "1")
+        self.assertNotIn("btclosed", planmod.parse_line("i saver off none 25 600", 1))
+        self.assertNotIn("btclosed", planmod.parse_line("s saver off sleep 0 600", 1))
+        for bad in ("x saver off sleep 0 600 btclosed=2", "x saver off none 30 90 btclosed=yes",
+                    "x saver off sleep 0 600 btclosed="):
+            with self.assertRaises(planmod.PlanError, msg=bad):
+                planmod.parse_line(bad, 1)
+
     def test_sleepgap(self):
         """The sleep gap bench (lane sleepgap2, SLEEPGAP.md): as found, Bluetooth up, Wake on LAN skipped, the key
         light 0, as found, Bluetooth up; 40 min each, Saver, the Marker off its charger."""
@@ -342,6 +364,9 @@ class FakeCmd:
                 self.windows = [w for w in self.windows if w["id"] != wid]
             return 0, "", ""
         if a[:2] == ["iw", "dev"] and "link" in a:
+            if getattr(self, "not_connected", 0) > 0:     # a radio still re-associating after its driver's reload
+                self.not_connected -= 1
+                return 0, "Not connected.\n", ""
             return 0, "Connected to 00:11:22:33:44:55 (on wlan0)\n\tSSID: HisHomeNetwork\n", ""
         if a[:2] == ["omarkable-display", "sleep"]:
             # the product's sleep: the pen charger guard blocks the nfc switch, the e-paper power-down wait,
@@ -356,6 +381,8 @@ class FakeCmd:
             with open(soft) as f:
                 self.charger_on_asleep = f.read().strip() == "0"
             self.t_sleep = time.time()
+            par = os.path.join(self.root, "sys/module/btnxpuart/parameters/omk_sleep_closed")
+            self.bt_param_asleep = open(par).read().strip() if os.path.exists(par) else None
             self.hooks_asleep = {}
             for k, p in sorted(runner.DEV_SLEEP_HOOKS.items()):
                 if os.path.exists(p):
@@ -368,8 +395,24 @@ class FakeCmd:
             if was == "0":
                 write(soft, "0")
             return 0, "", ""
+        if a[0] == "btmgmt":
+            # the kernel's management interface: powers the controller only while its switch is unblocked
+            soft = os.path.join(self.root, "sys/class/rfkill/rfkill1/soft")
+            with open(soft) as f:
+                blocked = f.read().strip() == "1"
+            self.btmgmt = getattr(self, "btmgmt", []) + [(a[1:], blocked)]
+            if blocked:
+                return 1, "", "Set Powered for hci0 failed with status 0x12 (Blocked through rfkill)"
+            self.bt_ps_lines = getattr(self, "bt_ps_lines", []) + ["hci0: Entering ps_state = 0x00 (open)"]
+            par = os.path.join(self.root, "sys/module/btnxpuart/parameters/omk_sleep_closed")
+            if os.path.exists(par) and open(par).read().strip() == "Y":
+                self.bt_ps_lines.append("hci0: Entering ps_state = 0x01 (closed)")
+            return 0, "hci0 Set Powered complete, settings: powered bondable ssp br/edr le secure-conn\n", ""
         if a[0] == "journalctl":
             t0 = getattr(self, "t_sleep", time.time())
+            ps = "".join("%.6f omarkable kernel: Bluetooth: %s\n" % (t0 - 1, x) for x in getattr(self, "bt_ps_lines", []))
+            if ps and not hasattr(self, "t_sleep"):
+                return 0, ps, ""
             return 0, ("%.6f omarkable kernel: PM: suspend entry (deep)\n%.6f omarkable kernel: PM: Triggering "
                        "wakeup from IRQ 5 (rtc)\n%.6f omarkable kernel: PM: suspend exit\n") % (t0, t0 + 0.1, t0 + 0.2), ""
         if a[0] == "systemctl" and a[-1] == runner.MARKER_UNIT:
@@ -405,8 +448,11 @@ class FakeKbd:
         pass
 
 
-def fake_tablet(tmp, online="0", light="2047", light_user="2047\n", profile="saver"):
+def fake_tablet(tmp, online="0", light="2047", light_user="2047\n", profile="saver", bt_param=None):
     s = os.path.join(tmp, "sys")
+    if bt_param is not None:   # omk9's btnxpuart parameter (None: a kernel without it, omk8)
+        write(os.path.join(s, "module/btnxpuart/parameters/omk_sleep_closed"), bt_param + "\n")
+        write(os.path.join(s, "class/bluetooth/hci0/type"), "Primary")
     bat = {"status": "Discharging", "capacity": "70", "capacity_hires": "70.512", "charge_now": "4000000",
            "charge_full": "5525000", "charge_counter": "9000000", "voltage_now": "8100000",
            "current_now": "-180000", "current_avg": "-181000", "power_now": "-1458000", "power_avg": "-1460000",
@@ -702,6 +748,93 @@ class Restore(unittest.TestCase):
         back = runner.restore(t, found, {"windows": [], "scratch": []})
         self.assertTrue(all(v == "ok" for k, v in back), back)
         self.assertEqual([p for p in paths.values() if os.path.exists(p)], [])
+
+    def test_btclosed_sets_the_kernel_switch_for_its_phase_and_cycles_a_blocked_radio(self):
+        """btclosed= (lane btclosed): the runner writes omk_sleep_closed for the phase, powers the blocked
+        controller on and off once so its state follows, blocks it again, and puts the value found back."""
+        for found, opts, want in (("N", "btclosed=1", "Y"), ("Y", "btclosed=0", "N"), ("N", "btclosed=0", "N")):
+            t, cmd = fake_tablet(tempfile.mkdtemp(dir=self.tmp), bt_param=found)
+            rc, meta, state, out = self.run_plan(t, cmd, "s saver off sleep 0 600 pen=off %s\n" % opts)
+            self.assertEqual(rc, 0, state)
+            self.assertEqual(cmd.bt_param_asleep, want, opts)
+            self.assertEqual(t.rd("module/btnxpuart/parameters/omk_sleep_closed"), found, opts)   # as found
+            self.assertEqual(t.rd("class/rfkill/rfkill1/soft"), "1", opts)                       # blocked again
+            self.assertEqual([(x[0], x[1]) for x in cmd.btmgmt], [(["--index", "0", "power", "on"], False)], opts)
+            with open(os.path.join(out, "phases.jsonl")) as f:
+                rec = json.loads(f.readline())
+            self.assertEqual(rec["btclosed"], opts.split("=")[1])
+            self.assertEqual(rec["bt_closed"]["cycle"], "powered on")
+            self.assertEqual(rec["bt_closed"]["back"], "1")
+            self.assertEqual(rec["bt_closed"]["now"], want)
+            self.assertIn("hci0: Entering ps_state = 0x00 (open)", rec["bt_closed"]["ps"])
+            self.assertEqual("hci0: Entering ps_state = 0x01 (closed)" in rec["bt_closed"]["ps"], want == "Y", opts)
+        # an awake phase too, and a phase without the option leaves the kernel's value alone
+        t, cmd = fake_tablet(tempfile.mkdtemp(dir=self.tmp), bt_param="N")
+        rc, meta, state, out = self.run_plan(t, cmd, "a saver off none 25 90 btclosed=1\nb saver off none 25 90\n")
+        self.assertEqual(rc, 0, state)
+        with open(os.path.join(out, "phases.jsonl")) as f:
+            recs = [json.loads(l) for l in f]
+        self.assertEqual([r.get("btclosed") for r in recs], ["1", None])
+        self.assertEqual(len(cmd.btmgmt), 1)
+        self.assertEqual(t.rd("module/btnxpuart/parameters/omk_sleep_closed"), "N")
+
+    def test_btclosed_leaves_bluetooth_he_has_on_alone(self):
+        t, cmd = fake_tablet(self.tmp, bt_param="N")
+        t.wr("class/rfkill/rfkill1/soft", "0")
+        rc, meta, state, out = self.run_plan(t, cmd, "s saver off sleep 0 600 pen=off btclosed=1\n")
+        self.assertEqual(rc, 0, state)
+        self.assertEqual(getattr(cmd, "btmgmt", []), [])
+        self.assertEqual(t.rd("class/rfkill/rfkill1/soft"), "0")
+        self.assertEqual(cmd.bt_param_asleep, "Y")       # the parameter is written all the same
+        self.assertEqual(t.rd("module/btnxpuart/parameters/omk_sleep_closed"), "N")
+        with open(os.path.join(out, "phases.jsonl")) as f:
+            self.assertTrue(json.loads(f.readline())["bt_closed"]["cycle"].startswith("skipped"))
+
+    def test_btclosed_refused_on_a_kernel_without_the_parameter(self):
+        t, cmd = fake_tablet(self.tmp)      # omk8: no omk_sleep_closed
+        pl = planmod.parse("s saver off sleep 0 600 pen=off btclosed=1\n", "t")
+        out = os.path.join(self.tmp, "out")
+        self.assertEqual(runner.Run(t, pl, out).go(), 3)
+        with open(os.path.join(out, "state")) as f:
+            self.assertIn("omk_sleep_closed", f.read())
+        self.assertEqual([c for c in cmd.calls if c[:2] == ["omarkable-display", "sleep"] or c[0] == "btmgmt"], [])
+
+    def test_restore_puts_the_bluetooth_switch_back(self):
+        # review (quick, low): a cycle cut short (a failed re-block, a signal) must not leave Bluetooth on
+        t, cmd = fake_tablet(self.tmp, bt_param="N")
+        found = runner.capture(t)
+        t.wr("class/rfkill/rfkill1/soft", "0")
+        back = runner.restore(t, found, {"windows": [], "scratch": []})
+        self.assertTrue(all(v == "ok" for k, v in back), back)
+        self.assertEqual(t.rd("class/rfkill/rfkill1/soft"), "1")
+
+    def test_a_failed_reblock_is_retried_and_reported(self):
+        t, cmd = fake_tablet(self.tmp, bt_param="N")
+        real = t.wr
+        fails = []
+
+        def wr(rel, value):
+            if rel == "class/rfkill/rfkill1/soft" and value == "1" and not fails:
+                fails.append(rel)
+                raise OSError(5, "Input/output error")
+            return real(rel, value)
+        t.wr = wr
+        rec = runner.bt_closed_set(t, "1")
+        self.assertEqual(fails, ["class/rfkill/rfkill1/soft"])
+        self.assertEqual(t.rd("class/rfkill/rfkill1/soft"), "1")
+        self.assertEqual(rec["back"], "1")
+
+    def test_restore_puts_the_kernel_switch_back(self):
+        t, cmd = fake_tablet(self.tmp, bt_param="N")
+        found = runner.capture(t)
+        self.assertEqual(found["bt_closed"], "N")
+        t.wr("module/btnxpuart/parameters/omk_sleep_closed", "Y")
+        back = runner.restore(t, found, {"windows": [], "scratch": []})
+        self.assertTrue(all(v == "ok" for k, v in back), back)
+        self.assertEqual(t.rd("module/btnxpuart/parameters/omk_sleep_closed"), "N")
+        t2, cmd2 = fake_tablet(tempfile.mkdtemp(dir=self.tmp))
+        self.assertIsNone(runner.capture(t2)["bt_closed"])
+        self.assertTrue(all(v == "ok" for k, v in runner.restore(t2, runner.capture(t2), {"windows": [], "scratch": []})))
 
     def test_nfc_phases_hold_the_switch_and_put_back_what_they_found(self):
         # the penstock lane: the NFC chip's awake cost, blocked then unblocked; the Marker rule's daemon
@@ -1429,6 +1562,269 @@ class Slumber(unittest.TestCase):
                            text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("page every 60 s", p.stdout)
+
+
+# ---- the overnight plan (lane overnightplan): one unplugged night, dark, with its own floor and pairs ---------
+class OvernightPlanParse(unittest.TestCase):
+    def test_the_overnight_plan(self):
+        """btclosed 1 0 1 0 first (the core as found after it), then Wake on LAN on/off, the key light 0/as found,
+        as found at the start and the end; 30 min sleeps, Saver, light 0, the Marker's charger off; under 7.5 h."""
+        pl = planmod.load(os.path.join(TOOL, "plans", "overnight.plan"))
+        got = [(p["name"], p.get("btclosed"), p["wakenet"], p["kblight"], p["bt"]) for p in pl["phases"]]
+        self.assertEqual(got, [
+            ("sleep-asfound-start", None, "product", "product", "product"),
+            ("sleep-btclosed1-1", "1", "product", "product", "product"),
+            ("sleep-btclosed0-1", "0", "product", "product", "product"),
+            ("sleep-btclosed1-2", "1", "product", "product", "product"),
+            ("sleep-btclosed0-2", "0", "product", "product", "product"),
+            ("sleep-wakenet-on-1", None, "product", "product", "product"),
+            ("sleep-wakenet-off-1", None, "off", "product", "product"),
+            ("sleep-wakenet-on-2", None, "product", "product", "product"),
+            ("sleep-wakenet-off-2", None, "off", "product", "product"),
+            ("sleep-kblight0-1", None, "product", "0", "product"),
+            ("sleep-kblight-asfound-1", None, "product", "product", "product"),
+            ("sleep-kblight0-2", None, "product", "0", "product"),
+            ("sleep-asfound-end", None, "product", "product", "product")])
+        for p in pl["phases"]:
+            self.assertEqual((p["workload"], p["profile"], p["light"], p["pen"], p["wifi_ps"]),
+                             ("sleep", "saver", 0, "off", "product"), p["name"])
+            self.assertGreaterEqual(p["measure"], 1200, p["name"])     # the counter's 20 min (docs, Precision)
+        self.assertLess(planmod.estimate(pl), 7.5 * 3600)
+        self.assertLessEqual(planmod.estimate(pl), 7.0 * 3600)       # half an hour of margin for the overheads
+        self.assertEqual((pl["min_battery"], pl["dark"], pl["max_hours"]), (20, True, 7.5))
+        self.assertLess(planmod.estimate(pl) + len(pl["phases"]) * runner.PHASE_OVERHEAD_S / 2, 7.5 * 3600)
+        self.assertEqual([x["label"] for x in pl["pairs"]], ["btclosed", "wakenet", "kblight", "baseline"])
+        order = [p["name"] for p in pl["phases"]]
+        for pr in pl["pairs"]:
+            # interleaved: in the night's order the two arms alternate (A B A B or B A B A)
+            seq = sorted([(order.index(n), "a") for n in pr["a"]] + [(order.index(n), "b") for n in pr["b"]])
+            arms = [x[1] for x in seq]
+            self.assertTrue(all(x != y for x, y in zip(arms, arms[1:])), (pr["label"], arms))
+        # the comparisons in the order of their value: each one done before the next starts
+        last = [max(order.index(n) for n in pr["a"] + pr["b"]) for pr in pl["pairs"][:3]]
+        self.assertEqual(last, sorted(last))
+        self.assertIn("pair btclosed", planmod.describe(pl))
+        self.assertIn("battery floor 20 %", planmod.describe(pl))
+
+    def test_directives(self):
+        base = "a saver off sleep 0 600\nb saver off sleep 0 600\n"
+        pl = planmod.parse("@min_battery 25\n@dark on\n@pair x a b\n" + base, "t")
+        self.assertEqual((pl["min_battery"], pl["dark"], pl["pairs"]), (25, True, [{"label": "x", "a": ["a"], "b": ["b"]}]))
+        pl = planmod.parse(base, "t")
+        self.assertEqual((pl.get("min_battery"), pl.get("dark", False), pl.get("pairs", [])), (None, False, []))
+        for bad in ("@min_battery 0\n", "@min_battery 95\n", "@min_battery x\n", "@dark maybe\n", "@foo 1\n",
+                    "@pair x a c\n", "@pair x a,b b\n", "@pair x a\n", "@pair X a b\n", "@pair x a b\n@pair x a b\n",
+                    "@dark on\ni saver low none 30 90\n", "@max_hours 0\n", "@max_hours 15\n", "@max_hours x\n"):
+            with self.assertRaises(planmod.PlanError, msg=bad):
+                planmod.parse(bad + base, "t")
+
+
+class OvernightRun(unittest.TestCase):
+    """The overnight plan on the fake tablet: every sleep 1 s, the sleeps' order, the light at each wake, the
+    aborts (charger, battery floor, a signal) and the end state."""
+    setUp = Restore.setUp
+    tearDown = Restore.tearDown
+    run_plan = Restore.run_plan
+    hook_paths = Restore.hook_paths
+
+    def night(self, spy=None, answer=None, **kw):
+        kw.setdefault("bt_param", "N")
+        kw.setdefault("light", "0")
+        kw.setdefault("light_user", "1500\n")
+        t, cmd = fake_tablet(tempfile.mkdtemp(dir=self.tmp), profile="balanced", **kw)
+        paths = self.hook_paths()
+        real = t.cmd
+        seen = []
+
+        def wrapped(argv, user, timeout):
+            if argv[:2] == ["omarkable-display", "sleep"]:
+                st = {"hooks": sorted(k for k, p in paths.items() if os.path.exists(p)),
+                      "param": t.rd("module/btnxpuart/parameters/omk_sleep_closed"),
+                      "bt": t.rd("class/rfkill/rfkill1/soft"), "light": t.rd(runner.FL + "/brightness")}
+                seen.append(st)
+                res = real(argv, user, timeout)
+                if spy:
+                    spy(len(seen), t, cmd)
+                if answer:     # the display daemon's answer to the test sleep (its state, one JSON line)
+                    res = (res[0], answer(len(seen)), res[2])
+                return res
+            return real(argv, user, timeout)
+        t.cmd = wrapped
+        with open(os.path.join(TOOL, "plans", "overnight.plan")) as f:
+            text = f.read()
+        rc, meta, state, out = self.run_plan(t, cmd, text)
+        self.out = out
+        recs = []
+        if os.path.exists(os.path.join(out, "phases.jsonl")):
+            with open(os.path.join(out, "phases.jsonl")) as f:
+                recs = [json.loads(l) for l in f]
+        return rc, meta, state, recs, seen, t, cmd, paths
+
+    def assert_put_back(self, t, cmd, paths, meta):
+        self.assertEqual(t.rd(runner.FL + "/brightness"), "0")                     # dark to the end
+        with open(os.path.join(os.path.dirname(t.sysfs), "run/omarkable-light-user")) as f:
+            self.assertEqual(f.read(), "1500\n")                                   # his level for his wake
+        self.assertEqual([c for c in cmd.calls if c[:2] == ["omarkable-status", "light-set"]], [])
+        self.assertEqual(t.rd("module/btnxpuart/parameters/omk_sleep_closed"), "N")
+        self.assertEqual(t.rd("class/rfkill/rfkill1/soft"), "1")
+        self.assertEqual([k for k, p in paths.items() if os.path.exists(p)], [])
+        self.assertEqual(t.rd("power/wake_lock"), "omarkable-panel")
+        self.assertEqual(cmd.profile, "balanced")
+        end = meta["end_check"]
+        self.assertEqual((end["light"], end["hooks"], end["bt_closed"], end["bt_switches"], end["agent_locks"]),
+                         ("0", [], "N", {"rfkill1": "1"}, []))
+        self.assertEqual(end["wake_net"], "on")
+
+    def test_the_night_runs_dark_in_order_and_puts_everything_back(self):
+        def lit(n, t, cmd):     # the 4th wake comes back lit (a product path that missed the test alarm)
+            if n == 4:
+                t.wr(runner.FL + "/brightness", "1500")
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(lit)
+        self.assertEqual(rc, 0, state)
+        self.assertEqual(len(recs), 13)
+        self.assertEqual([(s["hooks"], s["param"]) for s in seen], [
+            ([], "N"), ([], "Y"), ([], "N"), ([], "Y"), ([], "N"), ([], "N"), (["wakenet"], "N"), ([], "N"),
+            (["wakenet"], "N"), (["kblight"], "N"), ([], "N"), (["kblight"], "N"), ([], "N")])
+        self.assertEqual({s["light"] for s in seen}, {"0"})       # every sleep starts dark, the 5th too
+        self.assertEqual({s["bt"] for s in seen}, {"1"})
+        self.assertEqual([r.get("light_at_wake") for r in recs], ["0"] * 3 + ["1500"] + ["0"] * 9)
+        self.assertEqual([c for c in cmd.calls if c[0] == "swaymsg" and c[1].startswith("workspace")], [])
+        self.assert_put_back(t, cmd, paths, meta)
+        # the summary: every segment, the four comparisons, the lit wake flagged, the end state
+        s = battbench.analyze_dir(self.out)
+        self.assertEqual([r["phase"] for r in s["sleeps"]], [r["name"] for r in recs])
+        self.assertEqual([(p["label"], p["pairs"]) for p in s["pairs"]],
+                         [("btclosed", 2), ("wakenet", 2), ("kblight", 2), ("baseline", 1)])
+        self.assertIn("lit-at-wake", s["sleeps"][3]["flags"])
+        self.assertEqual(s["run"]["end_check"]["light"], "0")
+        self.assertIn("btclosed: B - A", battbench.show_summary(s))
+
+    def test_each_timed_wake_keeps_the_sleeping_page_and_a_lock_is_flagged(self):
+        # benchsleeppage 2026-12-31: the product's test alarm wake is dark (the Sleeping page stays, no lock is
+        # drawn); the daemon's answer says so (last_sleep.page). The record keeps the page each wake left up, and
+        # a wake that drew the lock (an older daemon, or the owner's wake) is flagged lock-at-wake.
+        def answer(n):
+            ls = {"rc": 0, "rtc_wake": True}
+            if n != 5:
+                ls["page"] = "sleeping"
+            return json.dumps({"daemon": True, "last_sleep": ls}) + "\n"
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(answer=answer)
+        self.assertEqual(rc, 0, state)
+        self.assertEqual([r.get("page_at_wake") for r in recs], ["sleeping"] * 4 + ["lock"] + ["sleeping"] * 8)
+        s = battbench.analyze_dir(self.out)
+        self.assertEqual([i for i, x in enumerate(s["sleeps"]) if "lock-at-wake" in x["flags"]], [4])
+        self.assertEqual(runner.wake_page(""), None)              # no answer: unknown, no flag
+        self.assertEqual(runner.wake_page('{"last_sleep": {}}'), None)
+        self.assertEqual(runner.wake_page("noise\n" + answer(1)), "sleeping")
+
+    def test_a_charger_plugged_in_stops_the_night_and_puts_everything_back(self):
+        def plug(n, t, cmd):
+            if n == 3:
+                t.wr("class/power_supply/max77963-charger/online", "1")
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(plug)
+        self.assertEqual(rc, 4)
+        self.assertIn("aborted: plugged in", state)
+        self.assertEqual(len(seen), 3)
+        self.assert_put_back(t, cmd, paths, meta)
+
+    def test_the_battery_floor_stops_the_night_and_puts_everything_back(self):
+        def drain(n, t, cmd):
+            if n == 2:
+                t.wr(runner.BAT + "/capacity", "19")
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(drain)
+        self.assertEqual(rc, 4)
+        self.assertIn("aborted: battery 19 % is under the plan's floor of 20 %", state)
+        self.assertEqual(len(seen), 2)
+        self.assert_put_back(t, cmd, paths, meta)
+
+    def test_no_sleep_starts_that_would_end_after_the_time_limit(self):
+        saved = runner.PHASE_OVERHEAD_S
+        self.addCleanup(setattr, runner, "PHASE_OVERHEAD_S", saved)
+        runner.PHASE_OVERHEAD_S = 0
+        real = planmod.parse
+
+        def short(text, name="plan"):     # the plan's 7.5 h as 3.6 s: a few of the 1 s test sleeps fit
+            return real(text.replace("@max_hours 7.5", "@max_hours 0.001"), name)
+        planmod.parse = short
+        self.addCleanup(setattr, planmod, "parse", real)
+        during = []
+
+        def peek(n, t, cmd):            # review (quick, medium): meta.json has the deadline while the run goes on
+            if n == 1:
+                with open(os.path.join(os.path.dirname(t.sysfs), "out", "meta.json")) as f:
+                    during.append(json.load(f).get("deadline"))
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(peek)
+        self.assertEqual(len(during), 1)
+        self.assertRegex(during[0] or "", r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
+        self.assertEqual(rc, 4, state)
+        self.assertIn("would end after the plan's 0.001 h (@max_hours): stopped before it", state)
+        self.assertTrue(1 <= len(seen) < 13, len(seen))
+        self.assert_put_back(t, cmd, paths, meta)
+
+    def test_a_night_under_the_floor_is_refused(self):
+        t, cmd = fake_tablet(self.tmp, bt_param="N", light="0")
+        t.wr(runner.BAT + "/capacity", "15")
+        pl = planmod.load(os.path.join(TOOL, "plans", "overnight.plan"))
+        out = os.path.join(self.tmp, "out")
+        self.assertEqual(runner.Run(t, pl, out).go(), 3)
+        with open(os.path.join(out, "state")) as f:
+            self.assertIn("refused: battery 15 % is under the plan's floor of 20 %", f.read())
+        self.assertEqual([c for c in cmd.calls if c[:2] == ["omarkable-display", "sleep"]], [])
+
+    def test_a_signal_during_a_sleep_puts_everything_back(self):
+        def term(n, t, cmd):
+            if n == 2:          # in the first btclosed=1 sleep: its parameter is Y and Bluetooth was cycled
+                os.kill(os.getpid(), signal.SIGTERM)
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(term)
+        self.assertEqual(rc, 4)
+        self.assertIn("aborted: signal 15", state)
+        self.assert_put_back(t, cmd, paths, meta)
+
+    def test_bluetooth_is_put_back_as_found_between_segments(self):
+        def leave_open(n, t, cmd):      # a sleep that left Bluetooth unblocked (a wake path that missed it)
+            if n == 6:
+                t.wr("class/rfkill/rfkill1/soft", "0")
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(leave_open)
+        self.assertEqual(rc, 0, state)
+        self.assertEqual({s["bt"] for s in seen}, {"1"})
+
+    def test_a_wake_on_lan_sleep_waits_for_the_wifi_link(self):
+        def drop(n, t, cmd):            # after a wakenet=off sleep the radio's driver comes back and re-associates
+            if n == 7:
+                cmd.not_connected = 3
+        real_links = []
+        rc, meta, state, recs, seen, t, cmd, paths = self.night(drop)
+        self.assertEqual(rc, 0, state)
+        self.assertEqual(recs[7]["wifi_link"]["connected"], True)
+        self.assertGreaterEqual(recs[7]["wifi_link"]["tries"], 4)
+        self.assertEqual(recs[6].get("wifi_link"), None)         # not armed: nothing to wait for
+        self.assertEqual(recs[5]["wifi_link"]["tries"], 1)
+
+    def test_restore_in_a_dark_run_leaves_the_light_off(self):
+        t, cmd = fake_tablet(self.tmp, light="2047", light_user="2047\n")
+        found = runner.capture(t)
+        back = runner.restore(t, found, {"windows": [], "scratch": [], "dark": True})
+        self.assertTrue(all(v == "ok" for k, v in back), back)
+        self.assertEqual(t.rd(runner.FL + "/brightness"), "0")
+        with open(os.path.join(self.tmp, "run/omarkable-light-user")) as f:
+            self.assertEqual(f.read(), "2047\n")
+
+
+class OvernightPairs(unittest.TestCase):
+    def test_pairs_give_each_delta_with_its_interval(self):
+        sleeps = [{"phase": n, "mW": v} for n, v in (("a1", 90.0), ("b1", 62.0), ("a2", 92.0), ("b2", 60.0),
+                                                     ("s", 88.0), ("e", 91.0))]
+        pairs = [{"label": "bt", "a": ["a1", "a2"], "b": ["b1", "b2"]}, {"label": "base", "a": ["s"], "b": ["e"]},
+                 {"label": "cut", "a": ["a1", "zz"], "b": ["b1", "yy"]}]
+        res = battbench.plan_pairs(sleeps, [], pairs)
+        bt = res[0]
+        self.assertEqual((bt["label"], bt["pairs"], bt["mean_mW"], bt["diffs_mW"], bt["a_mW"], bt["b_mW"]),
+                         ("bt", 2, -30.0, [-28.0, -32.0], 91.0, 61.0))
+        self.assertAlmostEqual(bt["ci95_mW"], 12.71 * 2.828 / 1.414, delta=0.2)
+        self.assertEqual(bt["verdict"], "better")
+        self.assertEqual((res[1]["mean_mW"], res[1]["ci95_mW"]), (3.0, None))
+        self.assertEqual((res[2]["pairs"], res[2]["missing"]), (1, ["zz", "yy"]))
+        self.assertIn("bt: B - A = -30.0 mW +- 25.4 (95 %, 2 pairs: -28.0, -32.0)", battbench.show_pairs(res))
 
 
 if __name__ == "__main__":

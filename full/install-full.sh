@@ -328,6 +328,50 @@ blockers=
 block() { echo "BLOCKED: $*"; blockers="${blockers}  - $*
 "; }
 have() { command -v "$1" >/dev/null 2>&1; }
+# ---------------------------------------------------------------- stock capabilities
+# What full mode needs from a stock release, read from the release itself instead of matched by
+# its version (docs/compat.md). A release listed in stock-bases.txt was reviewed and started on a
+# tablet; any other release is accepted when every check in stock_capabilities holds, and refused
+# with the named reason when one does not. The symbol names are the bridge's own
+# (bridge/src/engine.c; tools/compat/tests compares them).
+OMK_SYM_INSTANCE=_ZN13EPFramebuffer8instanceEv
+OMK_SYM_SWAP3=_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE
+OMK_SYM_SWAP4=_ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE
+# engine_abi LIB: 3 or 4 (the swapBuffers overload the bridge will call), 0 when the library lacks
+# EPFramebuffer::instance or both overloads. grep reads all of strings' output (no early exit, so
+# no SIGPIPE under pipefail); no match is not an error here.
+engine_abi() {
+  _syms=$(strings -n 8 "$1" 2>/dev/null | grep -x -F -e "$OMK_SYM_INSTANCE" -e "$OMK_SYM_SWAP3" -e "$OMK_SYM_SWAP4" || true)
+  case $_syms in *"$OMK_SYM_INSTANCE"*) ;; *) echo 0; return 0 ;; esac
+  case $_syms in *"$OMK_SYM_SWAP3"*) echo 3 ;; *"$OMK_SYM_SWAP4"*) echo 4 ;; *) echo 0 ;; esac
+}
+# stock_capabilities: for a release not in stock-bases.txt. Every fact full mode takes from the
+# stock side: the display engine's entry points (the bridge resolves them at run time and detects
+# the swapBuffers overload), the running kernel with its module tree (copied as one set), the FIT
+# configuration names the slot's U-Boot starts, and the updater's A/B target selection. The rest of
+# the inventory (slots, counters, boot flow, Developer Mode) runs for every release.
+stock_capabilities() {
+  _cap=1
+  if ! have strings; then block "missing tool on the stock OS: strings (needed to read the display engine's entry points)"; return 0; fi
+  _lib=$S/usr/lib/plugins/scenegraph/libqsgepaper.so
+  if [ ! -f "$_lib" ]; then
+    block "reMarkable OS $os_version has no display engine at /usr/lib/plugins/scenegraph/libqsgepaper.so: the display bridge has nothing to drive"; _cap=0
+  else
+    stock_engine_abi=$(engine_abi "$_lib"); echo "stock_engine_abi=$stock_engine_abi"
+    if [ "$stock_engine_abi" = 0 ]; then
+      block "reMarkable OS $os_version's display engine lacks EPFramebuffer::instance or a swapBuffers the bridge knows (QRect, EPScreenMode, flags; or with EPContentType): omarkable's display cannot start on this release yet"; _cap=0
+    fi
+  fi
+  [ -d "$S/lib/modules/$kernel" ] || { block "the running kernel's module tree /lib/modules/$kernel is missing (full mode copies it with the kernel)"; _cap=0; }
+  _cfg=$(strings -n 8 "$S/boot/fitImage" 2>/dev/null | grep -c 'conf-freescale_ferrari-rev-' || true)
+  [ "${_cfg:-0}" -gt 0 ] 2>/dev/null || { block "the stock /boot/fitImage has no conf-freescale_ferrari-rev-* configuration, the name the Paper Pro's U-Boot starts"; _cap=0; }
+  _swa=$S/usr/lib/swupdate/conf.d/09-swupdate-args
+  if ! grep -q 'stable,copy1' "$_swa" 2>/dev/null || ! grep -q 'stable,copy2' "$_swa" 2>/dev/null; then
+    block "the stock updater's slot selection is not the A/B one full mode knows (/usr/lib/swupdate/conf.d/09-swupdate-args has no stable,copy1 and stable,copy2)"; _cap=0
+  fi
+  [ "$_cap" = 1 ] && echo "stock_base=unreviewed $os_version: every stock capability full mode needs is there (display engine ABI $stock_engine_abi, kernel $kernel with its modules, the FIT configurations, the A/B updater); not yet started on a tablet with this release. A first start that fails returns to the reMarkable by itself."
+  return 0
+}
 # SHA-256 of a stream. The whole-slot hashes (4 GiB a pass, five passes in an install) dominated
 # the install: the stock sha256sum is BusyBox's, about 48 MB/s on the A53 cores (95 s a pass), while
 # the stock openssl uses the cores' SHA-2 instructions, about 280 MB/s through a pipe, faster than
@@ -394,9 +438,11 @@ inventory_common() {
   fit_sha=$(sha_of "$S/boot/fitImage"); qsg_sha=$(sha_of "$S/usr/lib/plugins/scenegraph/libqsgepaper.so")
   echo "stock_fitimage_sha256=$fit_sha"
   echo "stock_libqsgepaper_sha256=$qsg_sha"
-  if ! awk -v o="$os_version" -v k="$kernel" -v f="$fit_sha" -v q="$qsg_sha" \
+  if awk -v o="$os_version" -v k="$kernel" -v f="$fit_sha" -v q="$qsg_sha" \
       '!/^#/ && NF >= 4 && $1 == o && $2 == k && $3 == f && $4 == q { ok = 1 } END { exit ok ? 0 : 1 }' "$OMK_STOCK_BASES"; then
-    block "stock OS $os_version (kernel $kernel) is not a supported base in full/stock-bases.txt, or its fitImage or libqsgepaper differs"
+    echo "stock_base=reviewed (full/stock-bases.txt)"
+  else
+    stock_capabilities
   fi
 
   secboot=$(lp secboot)
@@ -454,8 +500,10 @@ inventory_prepare_image() {
     _tested=$(base_env tested_remarkable_os)
     case " $_tested " in
       *" $os_version "*) echo "base_tested_on=$os_version" ;;
+      # The image carries nothing of the stock release: whether this release can run it is decided
+      # by the stock checks above (reviewed, or every capability there), not by the test list.
       *) if [ "$(base_env allow_untested)" = 1 ]; then echo "base_tested_on=not $os_version (allowed: --allow-untested-os)"
-         else block "the base image was not tested on reMarkable OS $os_version (tested: ${_tested:-none})"; fi ;;
+         else echo "base_tested_on=not $os_version (tested: ${_tested:-none}; the stock checks above decide)"; fi ;;
     esac
     _need=$(( $(base_env tree_kib 2>/dev/null || echo 0) * 2 + 1048576 ))
     free_kb=$(df -Pk "$S/home" 2>/dev/null | awk 'NR == 2 { print $4 }')
@@ -909,13 +957,15 @@ do_system_config_base() {   # target
   # here); "*" allows key logins and still no password login.
   awk -F: 'BEGIN { OFS = ":" } $1 == "root" { $2 = "*" } { print }' "$t/etc/shadow" > "$t/etc/shadow.omk" \
     && chmod 0600 "$t/etc/shadow.omk" && mv "$t/etc/shadow.omk" "$t/etc/shadow" || return 1
+  # Masks through omk_mask_units: a unit that is already a link in /etc (Arch's autovt@.service) is
+  # replaced, never a silent refusal.
   # shellcheck disable=SC2086
-  systemctl --root="$t" mask $OMK_MASK_IN_FULL >/dev/null 2>&1 || return 1
+  omk_mask_units "$t" $OMK_MASK_IN_FULL || return 1
   mkdir -p "$t/etc/systemd/system-generators" || return 1
   for g in $OMK_MASK_GENERATORS; do ln -sf /dev/null "$t/etc/systemd/system-generators/$g" || return 1; done
   do_user_masks "$t" || return 1
   # shellcheck disable=SC2086
-  systemctl --root="$t" enable $OMK_ENABLE_IN_FULL >/dev/null 2>&1 || { echo "could not enable: $OMK_ENABLE_IN_FULL" >&2; return 1; }
+  omk_loud "systemctl --root=$t enable $OMK_ENABLE_IN_FULL" systemctl --root="$t" enable $OMK_ENABLE_IN_FULL || return 1
   mkdir -p "$t/var/log/journal" "$t/var/log/omarkable"
 }
 
@@ -1129,11 +1179,67 @@ verify_tree() {   # dir kernel_release
 do_size_check() {   # dir: the stage must fit the budget
   used_kb=$(du -sxk "$1" | cut -f1)
   echo "stage size: $((used_kb / 1024)) MiB (budget $((OMK_MAX_USED_BYTES / 1048576)) MiB)"
-  [ $((used_kb * 1024)) -le "$OMK_MAX_USED_BYTES" ] || {
-    echo "the stage is over the budget; add entries to slim-paths.txt or slim-packages.txt. Largest trees (KiB):" >&2
-    du -xk -d 2 "$1/usr" "$1/opt" "$1/home" "$1/var" 2>/dev/null | sort -n | tail -n 12 >&2
-    return 1
-  }
+  [ $((used_kb * 1024)) -le "$OMK_MAX_USED_BYTES" ] || { stage_size_report "$1" "$used_kb" 0; return 1; }
+}
+# The same gate as early as the stage's packages are final (after the package step and the move of
+# data-apps.txt's apps), minutes before the last steps: the stage plus what is still to come (the
+# reMarkable pieces, the display runtime, omarkable's kernel: slot_extra_kb).
+early_size_check() {   # dir
+  used_kb=$(du -sxk "$1" | cut -f1); extra_kb=$(slot_extra_kb)
+  echo "stage so far: $((used_kb / 1024)) MiB, with $((extra_kb / 1024)) MiB still to come (budget $((OMK_MAX_USED_BYTES / 1048576)) MiB)"
+  [ $(((used_kb + extra_kb) * 1024)) -le "$OMK_MAX_USED_BYTES" ] || { stage_size_report "$1" "$used_kb" "$extra_kb"; return 1; }
+}
+# Packages a user installed by name that omarkable does not know, largest first ("KIB NAME"): explicit
+# in pacman's records (%REASON% is not 1), named by none of omarkable's package lists (light mode's
+# rootfs/packages.txt, the default apps' lists, the full-mode additions and leave-outs, data-apps.txt,
+# whose apps go to the data partition anyway) nor Omarchy's own (the stage's
+# /usr/share/omarchy/install/*.packages). Sizes are pacman's installed sizes (%SIZE%).
+stage_user_pkgs() {   # tree
+  _known=$OMK_STAGE/known-packages.list
+  # Without omarkable's own lists every package would look like the user's: refuse to name any.
+  for _f in "$OMK_PAYLOAD/rootfs/packages.txt" "$OMK_SLIM_PKGS" "$OMK_DATA_APPS"; do
+    [ -r "$_f" ] || { echo "$_f is missing" >&2; return 1; }
+  done
+  { for _f in "$OMK_PAYLOAD/rootfs/packages.txt" "$OMK_PAYLOAD"/apps/defaults/*.txt "$OMK_SLIM_PKGS" \
+      "$1"/usr/share/omarchy/install/*.packages; do
+      [ ! -f "$_f" ] || sed 's/#.*//' "$_f"
+    done | awk 'NF { sub(/^[?]/, "", $1); print $1 }'
+    omk_data_apps_list "$OMK_DATA_APPS" | awk '{ print $2 }'
+    for _p in $OMK_FULL_PKGS; do echo "$_p"; done
+  } > "$_known" || return 1
+  for _d in "$1"/var/lib/pacman/local/*/desc; do [ -f "$_d" ] && echo "$_d"; done | while IFS= read -r _d; do
+    awk 'BEGIN { r = 0; s = 0 }
+      /^%[A-Z]+%$/ { k = $0; next }
+      $0 == "" { k = ""; next }
+      k == "%NAME%" { n = $0 }
+      k == "%SIZE%" { s = $0 }
+      k == "%REASON%" { r = $0 }
+      END { if (n != "" && r != 1) printf "%d %s\n", s / 1024, n }' "$_d"
+  done | awk -v f="$_known" 'BEGIN { while ((getline l < f) > 0) known[l] = 1 } !($2 in known)' | sort -rn
+  rm -f "$_known"
+}
+# What a user reads when the system does not fit: the measured size, the budget, the biggest packages
+# installed by name that omarkable does not know, and the command that removes enough of them.
+stage_size_report() {   # tree stage_kb still_to_come_kb
+  _total=$(($2 + $3)); _budget=$((OMK_MAX_USED_BYTES / 1024)); _over=$((_total - _budget))
+  {
+    echo "full mode's system does not fit its slot: $((_total / 1024)) MiB measured ($(($2 / 1024)) MiB in the stage + $(($3 / 1024)) MiB still to come), the budget is $((_budget / 1024)) MiB: $((_over / 1024 + 1)) MiB over."
+    if ! _up=$(stage_user_pkgs "$1"); then
+      echo "The biggest packages installed by name cannot be listed: omarkable's package lists are missing from the payload."
+    elif _up=$(printf '%s\n' "$_up" | sed '/^$/d' | head -n 10) && [ -n "$_up" ]; then
+      echo "The biggest packages installed by name that neither omarkable nor Omarchy installs (installed size):"
+      printf '%s\n' "$_up" | awk '{ printf "    %6d MiB  %s\n", $1 / 1024, $2 }'
+      _fix=$(printf '%s\n' "$_up" | awk -v o="$_over" 's < o { s += $1; printf "%s%s", c, $2; c = " " } END { print (s < o ? " (not enough alone)" : "") }')
+      echo "Remove what full mode does not need from light mode, then run the install again. In light mode's terminal:"
+      echo "    sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Rns ${_fix% (not enough alone)}"
+      case $_fix in *"(not enough alone)") echo "That alone is not enough: the packages of omarkable and Omarchy are over the budget too (developers: slim-paths.txt, slim-packages.txt, data-apps.txt)." ;; esac
+    else
+      echo "No package installed by name is outside omarkable's and Omarchy's lists (developers: slim-paths.txt, slim-packages.txt, data-apps.txt)."
+    fi
+    echo "Largest trees in the stage (KiB):"
+    du -xk -d 2 "$1/usr" "$1/opt" "$1/home" "$1/var" 2>/dev/null | sort -n | tail -n 12
+    echo "Nothing was written to a slot."
+  } >&2
 }
 
 do_build_image() {   # stage dir -> image file of exactly the slot's size, checked, with image.env
@@ -1143,7 +1249,7 @@ do_build_image() {   # stage dir -> image file of exactly the slot's size, check
   # A 16 MiB journal (mke2fs would pick 64 MiB) leaves 48 MiB more for the system.
   mke2fs -t ext4 -F -q -L omarkable -b 4096 -I 256 -N "$OMK_INODES" -m 1 -J size=16 -O "$OMK_EXT4_FEATURES" \
     -E lazy_itable_init=0,lazy_journal_init=0 -d "$OMK_STAGE_ROOT" "$OMK_IMAGE.partial" "$blocks" || return 1
-  e2fsck -fn "$OMK_IMAGE.partial" >/dev/null 2>&1 || { echo "e2fsck found problems in the new image" >&2; return 1; }
+  omk_loud "e2fsck -fn of the new image (it found problems)" e2fsck -fn "$OMK_IMAGE.partial" || return 1
   feats=$(dumpe2fs -h "$OMK_IMAGE.partial" 2>/dev/null | sed -n 's/^Filesystem features: *//p')
   [ "$feats" = "$OMK_EXT4_FEATURE_LINE" ] || { echo "image features '$feats' differ from the stock root's" >&2; return 1; }
   bc=$(dumpe2fs -h "$OMK_IMAGE.partial" 2>/dev/null | sed -n 's/^Block count: *//p')
@@ -1371,11 +1477,15 @@ do_restore_owners() {   # tree
 do_keyring() {   # tree (the stage)
   stage_mount || { stage_umount; return 1; }
   rc=0
-  in_stage pacman-key --init >/dev/null 2>&1 && in_stage pacman-key --populate archlinuxarm >/dev/null 2>&1 || rc=1
+  omk_loud "pacman-key --init" in_stage pacman-key --init && omk_loud "pacman-key --populate archlinuxarm" in_stage pacman-key --populate archlinuxarm || rc=1
   if [ "$rc" = 0 ]; then
-    in_stage pacman-key --add "/$OMK_BASE_KEY_FILE" >/dev/null 2>&1 \
-      && in_stage gpg --homedir /etc/pacman.d/gnupg --batch --with-colons --fingerprint "$OMK_OMARCHY_KEY" 2>/dev/null | grep -q "^fpr:::::::::$OMK_OMARCHY_KEY:" \
-      && in_stage pacman-key --lsign-key "$OMK_OMARCHY_KEY" >/dev/null 2>&1 || rc=1
+    omk_loud "pacman-key --add /$OMK_BASE_KEY_FILE" in_stage pacman-key --add "/$OMK_BASE_KEY_FILE" || rc=1
+  fi
+  if [ "$rc" = 0 ] && ! in_stage gpg --homedir /etc/pacman.d/gnupg --batch --with-colons --fingerprint "$OMK_OMARCHY_KEY" 2>/dev/null | grep -q "^fpr:::::::::$OMK_OMARCHY_KEY:"; then
+    echo "Omarchy's key in the image does not have the pinned fingerprint $OMK_OMARCHY_KEY" >&2; rc=1
+  fi
+  if [ "$rc" = 0 ]; then
+    omk_loud "pacman-key --lsign-key $OMK_OMARCHY_KEY" in_stage pacman-key --lsign-key "$OMK_OMARCHY_KEY" || rc=1
   fi
   in_stage gpgconf --homedir /etc/pacman.d/gnupg --kill all >/dev/null 2>&1 || true
   stage_umount || rc=1
@@ -1393,6 +1503,7 @@ prepare_steps_from_image() {
   omk_write "file owners and modes from the packages' own records (pacman's mtree), the session user's home to omk" do_restore_owners "$R" || return 1
   omk_write "move the app directories of data-apps.txt out of $R into $OMK_STAGE_APPS (storage puts them on the data partition)" \
     do_data_apps "$R" || return 1
+  omk_check "the stage fits the budget of $OMK_MAX_USED_BYTES bytes with what is still to come" early_size_check "$R" || return 1
   omk_write "copy from the running stock slot, on the tablet: /boot, /lib/modules/$kernel, /lib/firmware, /usr/share/remarkable (waveforms), /etc/modprobe.d/*.conf" \
     do_copy_stock "$R" "$kernel" || return 1
   omk_write "collect the display runtime into $R/usr/lib/omarkable/vendor with the bridge's collector" do_collect_vendor "$R" || return 1
@@ -1423,6 +1534,8 @@ prepare_steps() {
     do_stage_packages || return 1
   omk_write "move the app directories of data-apps.txt ($(omk_data_apps_list "$OMK_DATA_APPS" | awk '{ printf "%s%s", s, $1; s = " " }')) out of $R into $OMK_STAGE_APPS, leaving empty mount points: storage puts them on the data partition and full mode binds them at every start" \
     do_data_apps "$R" || return 1
+  omk_check "the stage fits the budget of $OMK_MAX_USED_BYTES bytes with what is still to come (before the reMarkable pieces, the keys and the image)" \
+    early_size_check "$R" || return 1
   omk_write "copy from the running stock slot, on the tablet: /boot (fitImage, u-boot.itb, SRK hash), /lib/modules/$kernel, /lib/firmware, /usr/share/remarkable (waveforms), /etc/modprobe.d/*.conf; and the panel bridge binary" \
     do_copy_stock "$R" "$kernel" || return 1
   omk_write "collect the display runtime (engine, Qt, stock glibc and loader, devconfig shim) into $R/usr/lib/omarkable/vendor with the bridge's collector" \
@@ -1654,7 +1767,7 @@ kernel_pin_inventory() {   # stock kernel release of the slot or of the running 
   echo "kernel_fitimage=$kfit_name sha256 $kfit_sha"
   echo "kernel_modules=$kmod_name sha256 $kmod_sha"
   [ "$(pin OMK_KERNEL_STOCK_RELEASE)" = "$1" ] \
-    || block "omarkable's kernel $ktag was built from the source of the stock kernel $(pin OMK_KERNEL_STOCK_RELEASE); this slot's stock kernel is $1"
+    || block "omarkable's kernel $ktag was built from reMarkable's source of the stock kernel $(pin OMK_KERNEL_STOCK_RELEASE) (reMarkable OS $(pin OMK_KERNEL_STOCK_OS)); this slot's stock kernel is $1. Install with reMarkable's own kernel (--kernel stock) until an omarkable kernel built from this release's source is out"
   kart=$(kernel_artifacts_dir); echo "kernel_artifacts=$kart"
   if [ ! -f "$kart/$kfit_name" ] || [ ! -f "$kart/$kmod_name" ]; then
     block "omarkable's kernel files are not in $kart ($kfit_name, $kmod_name); the host installer copies them (./install-omarchy-full.sh), or copy them there from https://github.com/$(pin OMK_KERNEL_REPO)/releases/tag/$ktag; or choose reMarkable's kernel with --kernel stock"

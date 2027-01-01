@@ -32,7 +32,7 @@ See [Recovery](recovery.md) for instructions.
 
 - omarkable is early software. A bug or a hardware fault can leave your tablet unable to start.
 - A dead battery or a pulled cable can cut a write off halfway.
-- A reMarkable update may change how the tablet works internally. The installer refuses versions of the reMarkable OS it has not been tested on unless you pass `--allow-untested-os`.
+- A reMarkable update may change how the tablet works internally. On a reMarkable OS version omarkable has not been tested on, the installer checks what omarkable needs from it, refuses when something is missing and says so when it goes on ([compat.md](compat.md)).
 - With automatic updates on, a reMarkable update replaces full mode's system. Your notebooks are unaffected by that replacement.
 - The recovery steps may not cover changes you make beyond these instructions, such as editing system files, running undocumented commands or overriding an installer refusal.
 - Restoring the reMarkable OS does not guarantee that you can recover lost data.

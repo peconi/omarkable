@@ -151,7 +151,7 @@ if [ -n "$fn" ] && grep -qx 'systemctl stop getty@tty1.service autovt@tty6.servi
    && [ "$(lno "$FAKE/calls" 'vt-guard lock')" -gt "$(lno "$FAKE/calls" 'systemctl stop')" ]; then
   ok "update: stops the running VT gettys (never the serial one), then locks the VT (systemd's TTYReset turns it back to text)"
 else bad "update: stop_vt_gettys" "$FAKE/calls"; fi
-m=$(lno "$apply" 'for u in $OMK_MASK_IN_FULL; do'); c=$(grep -n -x '      stop_vt_gettys' "$apply" | sed -n '1s/:.*//p'); c=${c:-0}
+m=$(lno "$apply" 'omk_mask_units / $OMK_MASK_IN_FULL'); c=$(grep -n -x '      stop_vt_gettys' "$apply" | sed -n '1s/:.*//p'); c=${c:-0}
 if [ "$m" -gt 0 ] && [ "$c" -gt "$m" ]; then ok "update: stop_vt_gettys runs after the masks are in place"
 else bad "update: stop_vt_gettys call (mask loop line $m, call line $c)"; fi
 

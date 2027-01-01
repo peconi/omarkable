@@ -25,4 +25,22 @@ for f in /home/root/omarkable/full/state/installed-root_*.env; do
   [ -f "$f" ] && printf 'full_installed=%s\n' "$(basename "$f" .env | sed 's/^installed-//')"
 done
 printf 'auto_update=%s\n' "$(awk -F= '/^\[/ { g = $0; next } g == "[General]" && $1 == "AutoUpdate" { print $2 }' /home/root/.config/remarkable/xochitl.conf 2>/dev/null | head -n 1)"
+# The stock kernel and the display engine's entry points (the names of bridge/src/engine.c and
+# full/install-full.sh, compared by tools/compat/tests): engine_abi 3 or 4 is the swapBuffers overload
+# the bridge will call, 0 means the engine lacks one it needs, empty means it could not be read.
+printf 'stock_kernel=%s\n' "$(cat /proc/sys/kernel/osrelease 2>/dev/null)"
+e=/usr/lib/plugins/scenegraph/libqsgepaper.so
+if [ -f "$e" ] && command -v strings >/dev/null 2>&1; then
+  s=$(strings -n 8 "$e" 2>/dev/null | grep -x -F -e _ZN13EPFramebuffer8instanceEv \
+    -e _ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE \
+    -e _ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE || true)
+  case $s in
+    *_ZN13EPFramebuffer8instanceEv*)
+      case $s in *_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE*) a=3 ;; *_ZN13EPFramebuffer11swapBuffersE5QRect13EPContentType12EPScreenMode6QFlagsINS_10UpdateFlagEE*) a=4 ;; *) a=0 ;; esac ;;
+    *) a=0 ;;
+  esac
+  printf 'engine_abi=%s\n' "$a"
+else
+  echo engine_abi=
+fi
 echo omk-probe-end

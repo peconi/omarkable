@@ -1,0 +1,16 @@
+# btclosed: what the IW612's Bluetooth core costs through a sleep while Bluetooth is blocked and closed (lane
+# btclosed, 2026-12-31; kernel patch 0012, omarkable kernel v6.12.49-omk9). btclosed=0 writes btnxpuart's
+# omk_sleep_closed N (the core awake while closed, every kernel before omk9), btclosed=1 writes Y (put to sleep by
+# its device-wakeup GPIO); the runner then powers the blocked controller on and off once so the core follows the
+# value, and puts the value found back at the end. Saver (Bluetooth soft-blocked, as the owner has it), light off,
+# the Marker off its charger (pen=off), the Type Folio attached, Wake on LAN On, unplugged. Interleaved so
+# temperature and gauge drift cancel: 0, 1, 0, 1. Reading: btclosed0 minus btclosed1 = the closed core awake
+# (SLEEPGAP.md row 1, expected 20 to 35 mW). Needs omk9: refused on a kernel without the parameter.
+# docs/battery-tests.md, "Bluetooth core asleep while closed", is the runbook. About 2 h 50 min.
+# NAME PROFILE LIGHT WORKLOAD SETTLE MEASURE [options]; tools/bench/battery/plan.py says what each column means.
+
+idle-saver-off            saver  off  none   25    90 max=150
+sleep-btclosed0-1         saver  off  sleep   0  2400 pen=off btclosed=0       expect_mw=90
+sleep-btclosed1-1         saver  off  sleep   0  2400 pen=off btclosed=1       expect_mw=60
+sleep-btclosed0-2         saver  off  sleep   0  2400 pen=off btclosed=0       expect_mw=90
+sleep-btclosed1-2         saver  off  sleep   0  2400 pen=off btclosed=1       expect_mw=60

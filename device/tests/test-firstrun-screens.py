@@ -1052,4 +1052,161 @@ else:
        "(every size, both hands, PIN and passphrase, the reset steps too, no text under it), "
        "a tap sets Low, Medium, Full, Off through omarkable-status light-set without the PIN, the PIN entry untouched, "
        "solid/half/hollow as the bar, a partial update of the sun alone; no front light, no sun")
+
+# --- the lock screen's start (lockfast4): its first frame imports no ctypes, shutil or subprocess (each
+# cost the lock screen time at a session start), and the runner omarkable-lock starts it through uses
+# the UI's bytecode compiled at install only while that matches the UI's source.
+LAZY = ("ctypes", "shutil", "subprocess")
+FIRST_FRAME = r"""
+import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+ui, fl, lazy = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
+before = [m for m in lazy if m in sys.modules]
+loader = importlib.machinery.SourceFileLoader("fui", ui)
+fui = importlib.util.module_from_spec(importlib.util.spec_from_loader("fui", loader))
+loader.exec_module(fui)
+fui.FRONTLIGHT = fl
+fui.boottime = lambda: 100.0
+os.environ["OMK_LOCK_STATUS"] = "kind=pin wait=0 at=99.5"
+class T:
+    out = []
+    def size(self):
+        return 34, 102, 2160, 1620
+    def write(self, d):
+        self.out.append(d if isinstance(d, str) else d.decode("latin-1"))
+app = fui.App("lock")
+app.start()
+app.term = T()
+app.render(force=True)
+frame = [m for m in lazy if m in sys.modules]
+fui.usb_up()   # a later step that runs a program: its import comes then
+print("before=%s frame=%s later=%s step=%s recheck=%s sun=%s drawn=%d" % (
+    ",".join(before), ",".join(frame), ",".join(m for m in lazy if m in sys.modules), app.step, app.recheck,
+    app.light is not None, len("".join(T.out))))
+"""
+ff_home = tempfile.mkdtemp(prefix="omk-fr-lazy.")
+atexit.register(shutil.rmtree, ff_home, True)
+ff_fl = os.path.join(ff_home, "light")
+os.makedirs(ff_fl)
+for n, v in (("actual_brightness", "50"), ("max_brightness", "100")):
+    with open(os.path.join(ff_fl, n), "w") as f:
+        f.write(v + "\n")
+ff_env = dict(os.environ, HOME=ff_home, XDG_CACHE_HOME=os.path.join(ff_home, "cache"), XDG_RUNTIME_DIR=ff_home,
+              OMK_STATE_DIR=state, PATH=os.path.join(ff_home, "nobin"))
+ff = subprocess.run([sys.executable, "-I", "-c", FIRST_FRAME, UI, ff_fl, ",".join(LAZY)], env=ff_env,
+                    capture_output=True, text=True, timeout=60)
+got = dict(kv.split("=", 1) for kv in ff.stdout.split() if "=" in kv)
+if ff.returncode == 0 and got.get("before") == "" and got.get("frame") == "" and got.get("later") == "subprocess" \
+        and got.get("step") == "lock" and got.get("recheck") == "True" and got.get("sun") == "True" \
+        and int(got.get("drawn", "0")) > 1000:
+    ok("the lock screen's first frame (its status from omarkable-lock, the sun up) imports none of %s; "
+       "subprocess comes with the first program it runs" % ", ".join(LAZY))
+else:
+    bad("the lock screen's first frame imports %r (none of %s expected), rc %s %r %r"
+        % (got.get("frame"), LAZY, ff.returncode, ff.stdout.strip()[-300:], ff.stderr.strip()[-600:]))
+
+import marshal  # noqa: E402
+PYRUN = os.path.join(HERE, "..", "..", "rootfs", "lib", "omarkable_pyrun.py")
+pr_bad = []
+pr = os.path.realpath(tempfile.mkdtemp(prefix="omk-pyrun."))
+atexit.register(shutil.rmtree, pr, True)
+os.makedirs(os.path.join(pr, "lib"))
+os.makedirs(os.path.join(pr, "bin"))
+pr_run = os.path.join(pr, "lib", "omarkable_pyrun.py")
+pr_script = os.path.join(pr, "bin", "tool")
+pr_tag = sys.implementation.cache_tag
+pr_pyc = os.path.join(pr, "lib", "__pycache__", "tool.%s.pyc" % pr_tag)
+if os.path.exists(PYRUN):
+    shutil.copy(PYRUN, pr_run)
+
+
+def pr_write(text):
+    with open(pr_script, "w") as f:
+        f.write(text)
+
+
+def pr_call(*args):
+    p = subprocess.run([sys.executable, "-I", pr_run] + list(args), capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def pr_poke(data=None, size=None):
+    """Overwrite the cache's first bytes with DATA, or cut it to SIZE."""
+    with open(pr_pyc, "r+b") as f:
+        if data is not None:
+            f.write(data)
+        if size is not None:
+            f.truncate(size)
+
+
+def pr_forge(code_text, flags=3, source=None):
+    """A .pyc for the script's current source (or SOURCE) whose code is CODE_TEXT: it runs only if used."""
+    with open(pr_script, "rb") as f:
+        src = f.read() if source is None else source
+    os.makedirs(os.path.dirname(pr_pyc), exist_ok=True)
+    if os.path.lexists(pr_pyc):
+        os.unlink(pr_pyc)
+    with open(pr_pyc, "wb") as f:
+        f.write(importlib.util.MAGIC_NUMBER + flags.to_bytes(4, "little") + importlib.util.source_hash(src)
+                + marshal.dumps(compile(code_text, pr_script, "exec")))
+    os.chmod(pr_pyc, 0o644)
+
+
+SRC = ('import sys\nprint("source", __name__, __file__ == sys.argv[0], " ".join(sys.argv[1:]))\n'
+       'if __name__ == "__main__":\n    sys.exit(3)\n')
+if not os.path.exists(pr_run):
+    pr_bad.append("no runner rootfs/lib/omarkable_pyrun.py")
+else:
+    pr_write(SRC)
+    rc, out, err = pr_call(pr_script, "a", "b c")
+    if (rc, out) != (3, "source __main__ True a b c") or os.path.exists(pr_pyc):
+        pr_bad.append("no cache: %r (runs the source as __main__, its exit status and arguments; writes nothing)"
+                      % ((rc, out, err[-200:]),))
+    rc, out, err = pr_call("--compile", pr_script)
+    head, mode = b"", None
+    if os.path.exists(pr_pyc):
+        with open(pr_pyc, "rb") as f:
+            head = f.read(16)
+        mode = os.stat(pr_pyc).st_mode & 0o777
+    if rc != 0 or out != pr_pyc or head[4:8] != b"\x03\x00\x00\x00" or mode != 0o644:
+        pr_bad.append("--compile: %r, flags %r (a checked-hash .pyc, mode 0644, in lib/__pycache__)" % ((rc, out, err[-200:]), head[4:8]))
+    rc, out, err = pr_call(pr_script, "x")
+    if (rc, out) != (3, "source __main__ True x"):
+        pr_bad.append("its own compiled bytecode: %r" % ((rc, out, err[-200:]),))
+    pr_forge('print("cache")\n')
+    rc, out, err = pr_call(pr_script)
+    if (rc, out) != (0, "cache"):
+        pr_bad.append("a current cache is not used: %r" % ((rc, out, err[-200:]),))
+    pr_write(SRC + "# changed\n")   # stale: the script changed after the compile
+    rc, out, err = pr_call(pr_script, "y")
+    if (rc, out) != (3, "source __main__ True y"):
+        pr_bad.append("a stale cache (the script changed) was used: %r" % ((rc, out, err[-200:]),))
+    for what, fn in (("timestamp .pyc (flags 0)", lambda: pr_forge('print("cache")\n', flags=0)),
+                     ("unchecked hash .pyc (flags 1)", lambda: pr_forge('print("cache")\n', flags=1)),
+                     ("group-writable cache", lambda: (pr_forge('print("cache")\n'), os.chmod(pr_pyc, 0o664))),
+                     ("wrong magic", lambda: (pr_forge('print("cache")\n'), pr_poke(data=b"\0\0\0\0"))),
+                     ("truncated code", lambda: (pr_forge('print("cache")\n'), pr_poke(size=24))),
+                     ("cache that is a link", lambda: (pr_forge('print("cache")\n'), os.rename(pr_pyc, pr_pyc + ".t"),
+                                                       os.symlink(pr_pyc + ".t", pr_pyc)))):
+        fn()
+        rc, out, err = pr_call(pr_script, "z")
+        if (rc, out) != (3, "source __main__ True z"):
+            pr_bad.append("%s was used: %r" % (what, (rc, out, err[-200:])))
+    # the real UI through the runner, from its own compiled bytecode (its usage line, exit 2)
+    shutil.copy(UI, os.path.join(pr, "bin", "omarkable-firstrun-ui"))
+    rc, out, err = pr_call("--compile", os.path.join(pr, "bin", "omarkable-firstrun-ui"))
+    rc2, out2, err2 = pr_call(os.path.join(pr, "bin", "omarkable-firstrun-ui"), "bogus")
+    if rc != 0 or rc2 != 2 or not err2.startswith("usage: omarkable-firstrun-ui "):
+        pr_bad.append("the UI from its bytecode: %r %r" % ((rc, err[-200:]), (rc2, err2[-200:])))
+    with open(os.path.join(HERE, "..", "..", "rootfs", "setup-chroot.sh")) as f:
+        setup = f.read()
+    if 'omarkable_pyrun.py" --compile "$S/bin/omarkable-firstrun-ui"' not in setup:
+        pr_bad.append("setup-chroot.sh does not compile omarkable-firstrun-ui with the runner")
+if pr_bad:
+    bad("the lock UI's cached compile: " + "; ".join(pr_bad))
+else:
+    ok("the lock UI's cached compile: the runner runs a script as __main__ (arguments, exit status), uses the "
+       "checked-hash .pyc --compile wrote (setup-chroot.sh, share/lib/__pycache__) only while it matches the source; "
+       "a changed script, a timestamp or unchecked .pyc, a group-writable, linked, bad or truncated cache: the "
+       "source, as before; a run writes no cache; the real UI runs from its bytecode")
 sys.exit(failed)
