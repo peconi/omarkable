@@ -84,11 +84,12 @@ PASSCODE_NOTES = {   # (title, text); the copy went through Astra (2027-01-01)
     "stuck": ("Restart the tablet", "Your files are unlocked, but the desktop didn't restart."),
     # omarkable-storage: full mode runs another OP-TEE than the reMarkable OS, so the key store cannot
     # open the files here once a passcode was set (turning it off again does not help); no pad, no try
-    # (docs/storage.md section 4a). Copy through Astra (2027-01-01, omk-safecopy)
-    "unchecked": ("Files safe, temporary home until a fix",
-                  "On this reMarkable OS version, full mode can't open files if a passcode was ever set. "
-                  "Your files are safe and still open in reMarkable OS. We're testing a fix. Skip starts "
-                  "with a temporary home folder."),
+    # (docs/storage.md section 4a). The fix: the installer copies the reMarkable OS's bootloader
+    # (docs/bootloader-align.md). Copy through Astra (2027-01-01, omk-alignux)
+    "unchecked": ("Files are safe. Rerun the installer",
+                  "Full mode's older bootloader can't open files once a passcode is set. Files are safe. "
+                  "Rerun the installer on your computer or run install-full.sh bootloader align in "
+                  "reMarkable OS. Skip uses a temporary home folder."),
 }
 
 

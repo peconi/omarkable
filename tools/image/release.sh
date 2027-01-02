@@ -24,7 +24,9 @@
 #        as a user's computer sees it: every mirror of host/image-mirrors.conf and the GitHub release TAG
 #        serve the same index with a good signature (host/image-signers of this checkout, or FILE), the
 #        installer's pick for OS (default: the image's first tested OS) is V, and the image downloaded
-#        from the first mirror and from GitHub has the index's sha256 and size (the other mirrors: size)
+#        from the first mirror and from GitHub has the index's sha256 and size (the other mirrors: size);
+#        for an OS no image is tested on, the installer's pick after its Continue? prompt (an image whose
+#        min_remarkable_os is not newer) must be V, and the line says "untested, offered after the prompt"
 #   tools/image/release.sh add-tested-os OS [--image VERSION] [--execute]
 #        a new reMarkable release passed the compat check (tools/compat/watch-stock.sh) and started once
 #        on a tablet: OS joins the image's tested list (default: the newest stable image) in the mirrors'
@@ -346,7 +348,7 @@ do_github() {
 
 # ---- verify: what a user's computer sees
 do_verify() {
-  local srcs=() s i=0 line sha size os ref='' full got
+  local srcs=() s i=0 line sha size os ref='' full got untested
   [ -n "$VERSION" ] || die "verify: --version is required" 2
   OMK_REPO=$REPO omk_image_config
   for s in $OMK_IMAGE_MIRRORS; do case $s in */releases/*) ;; *) srcs+=("${s%/}") ;; esac; done
@@ -362,9 +364,17 @@ do_verify() {
   line=$(grep "^image version=$VERSION channel=stable " "$W/v1/index.txt") || die "verify: the index does not list $VERSION on stable"
   os=${OS:-$(omk_idx_field "$line" tested_remarkable_os | cut -d, -f1)}
   got=$(omk_idx_field "$(omk_idx_pick "$W/v1/index.txt" stable "$os" 0)" version)
-  [ "$got" = "$VERSION" ] || die "verify: the installer's pick for reMarkable OS $os is '$got', not $VERSION"
+  # No image is tested on OS: the installer offers one to an untested release at or above its
+  # min_remarkable_os after its Continue? prompt (host/image.sh omk_image_probe, allow=1 for a capable
+  # or --allow-untested-os release), so that pick counts, and says so.
+  untested=
+  if [ -z "$got" ]; then
+    untested=" (untested, offered after the prompt)"
+    got=$(omk_idx_field "$(omk_idx_pick "$W/v1/index.txt" stable "$os" 1)" version)
+  fi
+  [ "$got" = "$VERSION" ] || die "verify: the installer's pick for reMarkable OS $os$untested is '$got', not $VERSION"
   sha=$(omk_idx_field "$line" sha256) size=$(omk_idx_field "$line" size)
-  say "verify: ${#srcs[@]} source(s) serve the same index, signature good; the pick for reMarkable OS $os is $VERSION"
+  say "verify: ${#srcs[@]} source(s) serve the same index, signature good; the pick for reMarkable OS $os$untested is $VERSION"
   i=0
   for s in "${srcs[@]}"; do
     i=$((i + 1)); full=0

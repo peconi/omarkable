@@ -1,0 +1,13 @@
+# reMarkable's imx-boot per release (the file in its signed update, checked against sw-description):
+# release bytes sha256. bootloader align requires the running release's boot partition to match when
+# its release is listed here (docs/bootloader-align.md); an unlisted release is proven by its
+# /boot/u-boot.itb alone. bootloader restore (and uninstall from the slot's backup) writes a saved
+# area back only when it is one of these files byte for byte (review bootcheck3 T3).
+3.26.0.68 2391464 47f8f5b12e36891590ae284ea7749f2842216063ed7512c53ec38b8615b47c88
+3.27.0.97 2391464 0d2e51561109f9ffb874b633da04bc757aa49978370f6e03e67f7ef5c9a58e2d
+3.27.1.0 2391464 1fc92461a76b9bc2d712cfae8ad4548027d77a2f7d6c8db28328eaa0d7aa6b48
+3.27.3.0 2391464 eafb6a9f9dae41458d0e9141db48cabada9a5beee13fbf37ab79462ff1588bfa
+3.28.0.172 2391464 07bab849b00aca088b33c80a4efaf7f86f85aafaa7677a38b0f48d1eb04114ed
+3.29.0.153 2379080 5b5c1db60c381828864267d81833272eb7d93edb3d811269dc2b972ed98f6fd3
+3.29.1.0 2379080 2141f36f47d11311513ee3bffb56ea0ff9f96181832421130a2b8fa9f7b27b7e
+3.30.0.121 2459544 845c46e6b93cdec12f34c504894c049807484cd4d1bf2d0c2c22dd0161a842b0

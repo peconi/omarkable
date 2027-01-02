@@ -373,6 +373,25 @@ out=$(OMK_UPDATE_PACMAN_CMD="$W/fake-pacman" OMK_UPDATE_OMARCHY_CMD="$W/fake-oma
 eq "--system --refresh exits 0" "$rc" 0
 eq "--refresh first moves the packages to the channel's versions, marked as Omarchy's" "$(cat "$W/pacman.log")" "1 -Syyuu"
 eq "--refresh then runs omarchy update" "$(cat "$W/omarchy.log" 2>/dev/null)" "omarchy-update [-y]"
+# Full mode on a tablet with a reMarkable passcode, before it is typed on full mode's first screen: the
+# data partition (pacman's downloads) is closed, so the installer's --system failed at the free-space
+# check (bootalign2 F3). It keeps the job for after the unlock (omarkable-storage after-unlock add),
+# says so plainly and exits 0; with the files open (or no passcode) it runs as before.
+mkdir -p "$T/usr/lib/omarkable/full" "$T/usr/bin"
+printf '#!/bin/sh\nexit 0\n' > "$T/usr/lib/omarkable/full/boot-ok"; chmod +x "$T/usr/lib/omarkable/full/boot-ok"
+printf '#!/bin/sh\necho "storage $*" >> "%s"\ncase $1 in locked) [ -f "%s" ] ;; after-unlock) echo "Your files are locked. This runs after you unlock with your reMarkable passcode." ;; esac\n' \
+  "$W/storage.log" "$W/storage-locked" > "$T/usr/bin/omarkable-storage"; chmod +x "$T/usr/bin/omarkable-storage"
+: > "$W/storage-locked"; : > "$W/pacman.log"; rm -f "$W/omarchy.log"
+out=$(OMK_UPDATE_PACMAN_CMD="$W/fake-pacman" OMK_UPDATE_OMARCHY_CMD="$W/fake-omarchy-update" U update --system --refresh --yes 2>&1 </dev/null); rc=$?
+eq "--system while full mode's files are locked (reMarkable passcode not typed) exits 0" "$rc" 0
+has "--system while locked says plainly it finishes after the unlock" "$out" "Your files are locked. This runs after you unlock with your reMarkable passcode."
+infile "--system while locked keeps the job, with its refresh, for after the unlock" "storage after-unlock add system refresh" "$W/storage.log"
+if [ -s "$W/pacman.log" ] || [ -e "$W/omarchy.log" ]; then bad "--system while locked runs nothing now" "$(cat "$W/pacman.log" "$W/omarchy.log" 2>/dev/null)"; else ok "--system while locked runs nothing now"; fi
+rm -f "$W/storage-locked"
+out=$(OMK_UPDATE_PACMAN_CMD="$W/fake-pacman" OMK_UPDATE_OMARCHY_CMD="$W/fake-omarchy-update" U update --system --yes 2>&1 </dev/null); rc=$?
+eq "--system with full mode's files open runs omarchy update as before" "$rc:$(cat "$W/omarchy.log" 2>/dev/null)" "0:omarchy-update [-y]"
+eq "--system with the files open keeps no job" "$(grep -c 'after-unlock' "$W/storage.log")" 1
+rm -f "$T/usr/bin/omarkable-storage" "$T/usr/lib/omarkable/full/boot-ok"; : > "$W/pacman.log"; rm -f "$W/omarchy.log"
 # As root (the installer's update right after an image install, over ssh) omarchy update goes to the
 # desktop's user with upstream's OMARCHY_PATH: its scripts stop without it ("OMARCHY_PATH: unbound
 # variable", seen on the tablet 2026-12-28).

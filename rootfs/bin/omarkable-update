@@ -16,6 +16,8 @@
 #                                  Omarchy's supported update (as the desktop's user; root hands it to that user);
 #                                  --refresh first moves every package to the channel's versions (pacman -Syyuu,
 #                                  marked as Omarchy's), once after the package sources changed
+#                                  (in full mode, while the files are locked by a reMarkable passcode not
+#                                  typed yet, it runs once right after the unlock)
 #   omarkable-update system-channel [stable|rc|edge]   the packages' channel (Omarchy's; default stable)
 #   omarkable update --kernel              a newly pinned kernel (full mode): the existing kernel choice,
 #                                  with its plan, the typed confirmation and one armed attempt
@@ -53,6 +55,7 @@ S=$TR/usr/local/share/omarkable
 UPD=$TR/var/lib/omarkable/update
 FULLDIR=$TR/usr/lib/omarkable/full
 KERNDIR=$TR/var/lib/omarkable/kernel
+STORAGE_BIN=$TR/usr/bin/omarkable-storage   # full mode's data partition (locked until the reMarkable passcode)
 SELF=/usr/local/bin/omarkable-update
 [ -n "$TR" ] && SELF=$0
 DEFAULT_URL=https://github.com/peconi/omarkable.git
@@ -801,6 +804,19 @@ cmd_system() {
     esac
     shift
   done
+  # Full mode on a tablet with a reMarkable passcode: until it is typed on full mode's first screen, the
+  # data partition (pacman's downloads) is closed, and the computer's installer runs this before that
+  # (it stopped at the free-space check, 3.30 install 2027-01-01). Then the update waits for the unlock
+  # instead of failing: omarkable-storage keeps the job (root; sudo asks for the PIN) and runs it once
+  # the files are open. A tablet whose files open at start, and light mode, go on as before.
+  if is_full && [ -x "$STORAGE_BIN" ] && "$STORAGE_BIN" locked > /dev/null 2>&1; then
+    if [ -n "$TR" ] || [ "$(id -u)" = 0 ]; then
+      if [ "$refresh" = 1 ]; then "$STORAGE_BIN" after-unlock add system refresh; else "$STORAGE_BIN" after-unlock add system; fi
+      return $?
+    fi
+    if [ "$refresh" = 1 ]; then as_root system --yes --refresh; else as_root system --yes; fi
+    return $?
+  fi
   echo "Omarchy and the system packages update with omarchy update, Omarchy's own update (Omarchy's $(system_channel) channel: Arch Linux ARM on Omarchy's mirror, and Omarchy's packages)."
   if [ -n "$TR" ] || [ "$(id -u)" = 0 ]; then pacman_sources; fi
   if is_full; then echo "Full mode: pacman's downloads and the large apps stay on the reMarkable's data partition."; fi

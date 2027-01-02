@@ -5,7 +5,7 @@
 # reMarkable OS versions omarkable was tested on (IMG_VERSION in /etc/os-release). Others install
 # after one warning and Continue? [Y/n] (Enter, --yes or --allow-untested-os go on), because the
 # display bridge depends on reMarkable's display library, which an OS update can change.
-OMK_SUPPORTED_OS_VERSIONS="3.29.1.0"
+OMK_SUPPORTED_OS_VERSIONS="3.29.1.0 3.30.0.121"
 
 OMK_NEED_KB_LIGHT=4194304  # first light install: root tarball, unpacked root, packages (about 4 GB)
 OMK_NEED_KB_UPDATE=1048576 # light install over an existing root/ (about 1 GB)
@@ -105,7 +105,7 @@ omk_check_os() {
       ;;
     *) abi_read=0 ;;
   esac
-  omk_warn "Your tablet runs reMarkable OS $shown. omarkable was tested only on $OMK_SUPPORTED_OS_VERSIONS."
+  omk_warn "Your tablet runs reMarkable OS $shown. omarkable was tested only on $(printf '%s\n' "$OMK_SUPPORTED_OS_VERSIONS" | sed 's/ /, /g; s/, \([^,]*\)$/ and \1/')."
   if [ "$abi_read" = 1 ]; then
     omk_info "Your display passed the check, so omarkable will most likely work. If installation fails, it stops and tells you why."
   else

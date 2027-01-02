@@ -717,6 +717,26 @@ if [ $rc7 = 0 ] && [ "$(cat "$L3/opt/1Password/1password")" = x ] && ! grep -q '
   && [ $rc8 = 0 ] && [ "$(ls -A "$L4/opt/1Password")" = 1password ] && ! grep -q 'no package owns' "$W/lo8"; then
   ok "omarkable-left-out: without full mode's data-apps.txt (light mode), or when the package is installed, nothing is moved"
 else bad "omarkable-left-out: moved files without data-apps.txt (rc=$rc7)" "$W/lo7"; fi
+# Full mode on a tablet with a reMarkable passcode: the computer's installer runs this before the
+# passcode is typed on full mode's first screen, while the data partition (pacman's downloads, the
+# large apps) is closed, and it failed (bootalign2 F3). It keeps the job for after the unlock instead
+# (omarkable-storage after-unlock add), says so plainly and exits 0; with the files open (or a tablet
+# without a passcode) it installs as before.
+LK=$W/leftout-locked; mkdir -p "$LK/var/lib/omarkable" "$LK/usr/bin" "$LK/usr/local/share/omarkable/apps/defaults"
+printf 'package 1password defaults LicenseRef-1Password-Proprietary\n' > "$LK/var/lib/omarkable/image-left-out.txt"
+printf '#!/bin/bash\necho ran >> "%s/ran"\n' "$LK" > "$LK/usr/local/share/omarkable/apps/defaults/install.sh"
+printf '#!/bin/sh\necho "storage $*" >> "%s/storage-calls"\ncase $1 in locked) [ -f "%s/locked" ] ;; after-unlock) echo "Your files are locked. This runs after you unlock with your reMarkable passcode." ;; esac\n' \
+  "$LK" "$LK" > "$LK/usr/bin/omarkable-storage"; chmod +x "$LK/usr/bin/omarkable-storage"
+: > "$LK/locked"
+OMK_ROOT=$LK bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo-locked" 2>&1; rcl=$?
+ranl=no; [ -e "$LK/ran" ] && ranl=yes; [ -f "$LK/var/lib/omarkable/image-left-out.txt" ] || ranl=list-gone
+rm -f "$LK/locked"
+OMK_ROOT=$LK bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/lo-open" 2>&1; rco=$?
+if [ $rcl = 0 ] && [ $ranl = no ] && grep -qx 'Your files are locked. This runs after you unlock with your reMarkable passcode.' "$W/lo-locked" \
+  && [ "$(grep -c '^storage after-unlock add left-out$' "$LK/storage-calls")" = 1 ] \
+  && [ $rco = 0 ] && [ "$(cat "$LK/ran")" = ran ] && [ -f "$LK/var/lib/omarkable/image-left-out.done" ]; then
+  ok "omarkable-left-out: while full mode's files are locked (reMarkable passcode not typed) it keeps the job for after the unlock, says so and exits 0; with them open it installs as before"
+else bad "omarkable-left-out: locked files (rc=$rcl/$rco ran=$ranl)" "$W/lo-locked"; fi
 # An install that wrote into the directory and then failed (pacman stopped midway): the earlier copy
 # stays aside (never mixed with the new files), and the next run that installs the package deletes it.
 L5=$W/leftout-partial; mkdir -p "$L5/var/lib/omarkable" "$L5/usr/local/share/omarkable/apps/defaults" "$L5/opt/1Password" "$L5/usr/lib/omarkable/full"
@@ -946,9 +966,24 @@ relrun verify --version "$PV" --tag v1.0.900 >"$W/r4" 2>&1; rc=$?
 if [ $rc = 1 ] && grep -q "releases/download/v1.0.900: the image does not match the index" "$W/r4"; then ok "release.sh verify: a GitHub asset that does not match the signed index fails the check"
 else bad "release.sh verify, corrupt GitHub asset (rc=$rc)" "$W/r4"; fi
 cp "$A/$PF" "$GA/v1.0.900/$PF"
-relrun verify --version "$PV" --tag v1.0.900 --os 3.31.0.9 >"$W/r5" 2>&1; rc=$?
-if [ $rc = 1 ] && grep -q "the installer's pick for reMarkable OS 3.31.0.9 is '', not $PV" "$W/r5"; then ok "release.sh verify: an image the installer would not pick for the OS fails the check"
-else bad "release.sh verify, OS not tested (rc=$rc)" "$W/r5"; fi
+relrun verify --version "$PV" --tag v1.0.900 --os 3.25.0.1 >"$W/r5" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "the installer's pick for reMarkable OS 3.25.0.1 (untested, offered after the prompt) is '', not $PV" "$W/r5"; then ok "release.sh verify: an OS below the image's min_remarkable_os, which the installer would not pick it for, fails the check"
+else bad "release.sh verify, OS below min_remarkable_os (rc=$rc)" "$W/r5"; fi
+# The installer offers an image to an untested release at or above its min_remarkable_os after its
+# prompt (host/image.sh omk_image_probe: allow=1 for a capable or --allow-untested-os release), so
+# verify --os passes there too and says so (release10: --os 3.26.0.68 failed on v1.0.1355, min 3.26.0.68)
+relrun verify --version "$PV" --tag v1.0.900 --os 3.26.0.68 >"$W/r5m" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "the pick for reMarkable OS 3.26.0.68 (untested, offered after the prompt) is $PV" "$W/r5m"; then ok "release.sh verify --os: an untested OS equal to min_remarkable_os passes (untested, offered after the prompt), as the installer picks"
+else bad "release.sh verify, OS = min_remarkable_os (rc=$rc)" "$W/r5m"; fi
+relrun verify --version "$PV" --tag v1.0.900 --os 3.31.0.9 >"$W/r5n" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "the pick for reMarkable OS 3.31.0.9 (untested, offered after the prompt) is $PV" "$W/r5n"; then ok "release.sh verify --os: a newer untested OS passes (untested, offered after the prompt)"
+else bad "release.sh verify, newer untested OS (rc=$rc)" "$W/r5n"; fi
+relrun verify --version "$PV" --tag v1.0.900 --os 3.29.1.0 >"$W/r5t" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q "the pick for reMarkable OS 3.29.1.0 is $PV" "$W/r5t" && ! grep -q untested "$W/r5t"; then ok "release.sh verify --os: a tested OS passes without the untested note"
+else bad "release.sh verify, tested OS (rc=$rc)" "$W/r5t"; fi
+relrun verify --version "$PV" --tag v1.0.900 --os 3.31.0.5 >"$W/r5o" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "the installer's pick for reMarkable OS 3.31.0.5 is 'v1.0.612-bbbbbbb', not $PV" "$W/r5o"; then ok "release.sh verify --os: an OS another image is tested on still needs the tested pick (no untested fallback)"
+else bad "release.sh verify, OS tested on another image (rc=$rc)" "$W/r5o"; fi
 relrun carry --execute --tag v1.0.901 >"$W/r5b" 2>&1; rc=$?
 if [ $rc = 0 ] && cmp -s "$GA/v1.0.901/$PF" "$A/$PF" && cmp -s "$GA/v1.0.901/index.txt" "$A/index.txt" && cmp -s "$GA/v1.0.901/index.txt.sig" "$A/index.txt.sig" \
    && [ "$(cut -d' ' -f1 "$GA/v1.0.901/$PF.sha256")" = "$(sha "$A/$PF")" ] && grep -q "No new base image for this release: the assets carry $PF" "$GA/v1.0.901.notes"; then

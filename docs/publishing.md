@@ -130,7 +130,9 @@ tools/publish-public.sh image        # bakes, publishes, attaches and verifies t
 When the GitHub release itself failed, create it first with the printed `gh release create` command,
 then run `image`. Each step of `release.sh` also runs by itself (`bake`, `publish`, `github`, `verify`;
 `--help`), for example to verify a published image again: `tools/image/release.sh verify --version
-v1.0.N-SHA7 --tag v1.0.N`.
+v1.0.N-SHA7 --tag v1.0.N`. `--os OS` checks the installer's pick for another reMarkable OS: for a release no image is tested on, the
+pick an untested release gets after the installer's `Continue? [Y/n]` (an image whose `min_remarkable_os` is
+not newer), and the line says `untested, offered after the prompt`.
 
 A really small release (a one-line fix, notes) may go without a new image:
 `tools/publish-public.sh --no-image "a one-line fix" --execute`. The reason is required; the release notes

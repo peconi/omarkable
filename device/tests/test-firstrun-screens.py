@@ -1365,12 +1365,14 @@ try:
     if a.step != "capped" or pc_calls():
         pc_bad.append("capped at start: %s, calls %s" % (a.step, pc_calls()))
     # the key store cannot check a passcode here (omarkable-storage: another OP-TEE than the reMarkable
-    # slot's): no pad, no try; the files are safe, a fix is being tested, Skip to the temporary home.
+    # slot's): no pad, no try; the files are safe, how to fix it (the installer again, or bootloader
+    # align on the reMarkable side), Skip to the temporary home.
     # No advice to turn the passcode off: once one was set, turning it off does not help (tablet, 2027-01-01)
     a = pc_app(ASKS % 3 + "OMK_STORAGE_PASSCODE_CHECK=unavailable\n")
     t = " ".join(text(render(a)).split())
     acts = [h[4][0] for h in render(a).hits]
-    if a.step != "unchecked" or "safe" not in t or "temporary" not in t or "fix" not in t \
+    if a.step != "unchecked" or "safe" not in t or "temporary" not in t or "installer" not in t \
+            or "bootloader align" not in t or "testing a fix" in t \
             or "Security > Passcode" in t or "turn" in t.lower() \
             or "digit" in acts or "ok" in acts or "Skip" not in t or pc_calls():
         pc_bad.append("unchecked: %s %r %s" % (a.step, t[:240], acts))

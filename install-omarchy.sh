@@ -64,6 +64,13 @@ Options:
                        kernel (full/kernel-pin.env), downloaded once from its GitHub release over
                        https, or from OMK_KERNEL_DIR; a start that fails falls back to the reMarkable
                        OS. stock is reMarkable's own kernel, byte for byte
+  --bootloader-align yes|no|ask
+                       full mode only: when full mode's bootloader differs from the reMarkable OS's
+                       (after a reMarkable update), copy the reMarkable OS's own into full mode, so
+                       your reMarkable passcode opens your files there (docs/bootloader-align.md).
+                       ask (the default) asks once, default yes; a run with --yes copies only with
+                       yes. Only a bootloader omarkable lists byte for byte (full/lib/imx-boot.sha256)
+                       is copied. no is remembered on the tablet for later switches
   -n, --dry-run        show what would happen; change nothing here or on the tablet
                        (read-only checks of the tablet still run when key login works)
   -y, --yes            answer yes to confirmations (never to the typed ones: FULL, OFF/KEEP); leaves
@@ -83,6 +90,7 @@ Options:
 
 For scripts and tests without a terminal, the typed answers can come from the environment:
   OMK_CONFIRM_FULL=FULL  OMK_AUTO_UPDATE=off|keep   (never set them for someone else's tablet)
+  OMK_BOOTLOADER_ALIGN=yes|no|ask   the same as --bootloader-align
   OMK_KERNEL_DIR=DIR     omarkable's kernel files from DIR instead of a download (checked the same way)
 
 Exit codes:
@@ -149,6 +157,12 @@ omk_parse_args() {
         shift
         ;;
       --method=*) omk_set_method "${1#*=}" ;;
+      --bootloader-align)
+        [ $# -ge 2 ] || omk_usage_error "--bootloader-align takes yes, no or ask"
+        omk_set_bootloader_align "$2"
+        shift
+        ;;
+      --bootloader-align=*) omk_set_bootloader_align "${1#*=}" ;;
       --host | --key | --wait)
         [ $# -ge 2 ] || omk_usage_error "$1 needs a value"
         omk_set_value "$1" "$2"
@@ -195,6 +209,14 @@ omk_set_method() {
   case $1 in
     image | tablet) OMK_METHOD=$1 OMK_METHOD_GIVEN=1 ;;
     *) omk_usage_error "--method takes image or tablet" ;;
+  esac
+}
+
+OMK_BA_GIVEN=0
+omk_set_bootloader_align() {
+  case $1 in
+    yes | no | ask) OMK_BOOTLOADER_ALIGN=$1 OMK_BA_GIVEN=1 ;;
+    *) omk_usage_error "--bootloader-align takes yes, no or ask" ;;
   esac
 }
 
@@ -419,6 +441,13 @@ omk_main() {
   if [ "$OMK_METHOD_GIVEN" = 1 ] && [ "$OMK_MODE" != full ]; then
     omk_usage_error "--method goes with --full"
   fi
+  if [ "$OMK_BA_GIVEN" = 1 ] && [ "$OMK_MODE" != full ]; then
+    omk_usage_error "--bootloader-align goes with --full"
+  fi
+  case ${OMK_BOOTLOADER_ALIGN:-ask} in
+    yes | no | ask) ;;
+    *) omk_usage_error "OMK_BOOTLOADER_ALIGN takes yes, no or ask" ;;
+  esac
   OMK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/omarkable.XXXXXX") || {
     echo "error: cannot create a temporary folder" >&2
     exit "$OMK_E_GENERIC"

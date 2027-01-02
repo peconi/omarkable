@@ -481,29 +481,40 @@ t_refusals() {
   absent "$C/dev/home/root/omarkable"
   finish_case
 
-  # An untested release (3.30.0.121, reMarkable's kernel 6.18.37) whose display engine has every entry
+  # An untested release (3.31.0.9) whose display engine has every entry
   # point the bridge uses: light mode goes on without --allow-untested-os; an engine without them is
   # refused by name, with or without that flag (docs/compat.md).
   new_case untested-os-capable
   preseed_key
-  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  sed 's/3.29.1.0/3.31.0.9/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
   mkdir -p "$C/dev/usr/lib/plugins/scenegraph"
   printf '\177ELF\000%s\000%s\000' "_ZN13EPFramebuffer8instanceEv" "_ZN13EPFramebuffer11swapBuffersE5QRect12EPScreenMode6QFlagsINS_10UpdateFlagEE" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
   inst "" --light --yes --wait 0
   expect_rc 0
-  has "Your tablet runs reMarkable OS 3.30.0.121. omarkable was tested only on 3.29.1.0."
+  has "Your tablet runs reMarkable OS 3.31.0.9. omarkable was tested only on 3.29.1.0 and 3.30.0.121."
   has "Continue? [Y/n] yes (--yes)"
   finish_case
 
   new_case refuse-untested-os-engine
   preseed_key
-  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  sed 's/3.29.1.0/3.31.0.9/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
   mkdir -p "$C/dev/usr/lib/plugins/scenegraph"
   printf '\177ELF\000%s\000' "_ZN13EPFramebuffer8instanceEv" >"$C/dev/usr/lib/plugins/scenegraph/libqsgepaper.so"
   inst "" --light --yes --allow-untested-os --wait 0
   expect_rc 7
   has "its display engine lacks an entry point omarkable's display bridge needs"
   absent "$C/dev/home/root/omarkable"
+  finish_case
+
+  # 3.30.0.121 is on the tested list (tested on a tablet: bootalign2, freshuser): no warning, no question
+  new_case tested-os-3.30
+  preseed_key
+  sed 's/3.29.1.0/3.30.0.121/' "$C/dev/etc/os-release" >"$C/tmp/os" && cp "$C/tmp/os" "$C/dev/etc/os-release"
+  inst "" --light --yes --wait 0
+  expect_rc 0
+  has "reMarkable OS 3.30.0.121 (tested)"
+  lacks "Continue? [Y/n]"
+  lacks "was tested only on"
   finish_case
 
   # Any reMarkable OS release installs (owner 2027-01-01): an untested one whose display engine could
@@ -515,7 +526,7 @@ t_refusals() {
   inst "n
 " --light --wait 0
   expect_rc 7
-  has "Your tablet runs reMarkable OS 3.31.0.9. omarkable was tested only on 3.29.1.0."
+  has "Your tablet runs reMarkable OS 3.31.0.9. omarkable was tested only on 3.29.1.0 and 3.30.0.121."
   has "Continue? [Y/n]"
   absent "$C/dev/home/root/omarkable"
   inst "" --light --yes --wait 0
@@ -968,7 +979,7 @@ t_older_releases() {
     older_release "$v" "$k" "$a"
     inst "" --light --yes --wait 0
     expect_rc 0
-    has "Your tablet runs reMarkable OS $v. omarkable was tested only on 3.29.1.0."
+    has "Your tablet runs reMarkable OS $v. omarkable was tested only on 3.29.1.0 and 3.30.0.121."
     has "Your display passed the check, so omarkable will most likely work."
     has "Continue? [Y/n] yes (--yes)"
     file_has "$LOG/device-scripts.log" "install-light OMK_YES=1"
@@ -1255,6 +1266,438 @@ FULL
   finish_case
 }
 
+# alignux: full mode's bootloader. When full mode's boot partition differs from the reMarkable OS's and
+# the source is a pinned imx-boot whose guards pass, the installer asks once (default yes) before FULL,
+# and on yes runs install-full.sh bootloader align (plan, execute with the plan id, its own phrase)
+# right before the switch. Non-interactive runs copy only with --bootloader-align=yes.
+ba_before_switch() {   # the align's execute comes before the switch's
+  local l1 l2
+  l1=$(grep -n '^install-full bootloader-align execute=1' "$LOG/device-scripts.log" | head -n 1 | cut -d: -f1)
+  l2=$(grep -n '^install-full switch execute=1' "$LOG/device-scripts.log" | head -n 1 | cut -d: -f1)
+  [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ] || bad "the bootloader align did not run right before the switch"
+}
+t_bootalign() {
+  local q="Use the same bootloader as your reMarkable OS for full mode? [Y/n]:"
+  new_case full-bootalign-ask-yes
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  # Build it now? y, the ssh alias: Enter, the bootloader question: Enter (the default, yes)
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+
+
+" --full --wait 0
+  expect_rc 0
+  has "Full mode will start through the same bootloader as your reMarkable OS, so your reMarkable passcode works."
+  has "omarkable saves the current one first, checks every byte, and \`bootloader restore\` puts it back."
+  has "$q"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=0"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  ba_before_switch
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=auto"
+  has "omarkable full mode is running on root_b"
+  finish_case
+
+  new_case full-bootalign-ask-no
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  # Build it now? y, the ssh alias: n, the bootloader question: n
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+n
+n
+" --full --wait 0
+  expect_rc 0
+  has "$q"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-setting-no"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=off"
+  has "--bootloader-align=yes"
+  # the next install remembers the no: no question, nothing copied (back on the reMarkable OS first)
+  echo stock >"$C/devcfg/os"
+  inst "FULL
+" --full --yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  has "not copied: you chose no before (or ran bootloader restore); --bootloader-align=yes copies it."
+  file_has "$LOG/device-scripts.log" "install-full bootloader-status"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  finish_case
+
+  new_case full-bootalign-noninteractive
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  has "not copied: --yes does not answer this question; --bootloader-align=yes copies it"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  echo stock >"$C/devcfg/os"   # back on the reMarkable OS for the second install
+  inst "FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  ba_before_switch
+  finish_case
+
+  new_case full-bootalign-equal
+  preseed_key
+  with_full
+  light_installed
+  inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  has "full mode's bootloader is the reMarkable OS's already"
+  finish_case
+
+  new_case full-bootalign-unpinned
+  preseed_key
+  with_full
+  light_installed
+  echo unpinned >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  has "not one of reMarkable's imx-boot files omarkable lists"
+  has "install-full.sh bootloader align"
+  finish_case
+
+  # pinned at the question, not pinned in the align's own plan: nothing is executed
+  new_case full-bootalign-plan-unpinned
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  EXTRA_ENV="FAKE_ALIGN_PLAN_UNPINNED=1" inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=0"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  has "omarkable full mode is running on root_b"
+  finish_case
+
+  new_case full-bootalign-guard
+  preseed_key
+  with_full
+  light_installed
+  echo guard >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  has "does not hold the running reMarkable OS's /boot/u-boot.itb"
+  finish_case
+
+  new_case full-bootalign-fails
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  EXTRA_ENV="FAKE_ALIGN_FAIL=1" inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 12
+  file_lacks "$LOG/device-scripts.log" "switch execute=1"
+  has "the bootloader copy did not finish"
+  finish_case
+
+  # ---- review bootcheck5: H1 (first), M1, L1, L3 and the surviving host mutants H2-H5, H7, H8
+  # H1: the input ends at the question: nothing is copied (an end of input is no answer, never a yes)
+  new_case full-bootalign-eof
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  # Build it now? y, the ssh alias: Enter, then the input ends at the bootloader question
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+
+" --full --wait 0
+  expect_rc 0
+  has "$q"
+  has "not copied: no answer; --bootloader-align=yes copies it"
+  # L3: the question says yes also keeps the copy after later reMarkable updates, and how to turn it off
+  has "as they do after a reMarkable update"
+  has "bootloader setting ask"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  has "omarkable full mode is running on root_b"
+  finish_case
+
+  # M1: the switch would refuse full mode's area as it is (bootloader_target_known=no, e.g. a reMarkable
+  # release before 3.26): a declined copy stops before FULL and writes nothing, whatever declined it
+  new_case full-bootalign-unknown-target
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  echo unknown >"$C/devcfg/bootloader_target"
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+n
+n
+" --full --wait 0
+  expect_rc 13
+  has "$q"
+  has "stopped. Nothing was written to a slot or a boot partition. The tablet won't start full mode with its current bootloader (u-boot 2025.04-gcaca3f2591c5)"
+  has "answer yes to the bootloader question"
+  has 'install-full.sh bootloader align` on the reMarkable side (it also turns on automatic copying), then run this installer again'
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  lacks "$q"
+  has "stopped. Nothing was written to a slot or a boot partition."
+  inst "off
+FULL
+" --full --yes --bootloader-align=no --wait 0
+  expect_rc 13
+  has "stopped. Nothing was written to a slot or a boot partition."
+  mkdir -p "$C/dev/home/root/omarkable/full/state" && printf 'align=off\n' >"$C/dev/home/root/omarkable/full/state/bootloader.env"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "not copied: you chose no before"
+  has "stopped. Nothing was written to a slot or a boot partition."
+  file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=off"
+  # yes goes on: the copy makes the area known before the switch
+  inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  ba_before_switch
+  has "omarkable full mode is running on root_b"
+  finish_case
+
+  # L1: power lost between the copy's last byte and its marker's removal (equal areas plus op=align): the
+  # installer asks nothing and runs bootloader align, which reads the area back and clears the marker
+  new_case full-bootalign-unfinished
+  preseed_key
+  with_full
+  light_installed
+  echo align >"$C/devcfg/bootloader_marker"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  has "An earlier bootloader copy was marked unfinished"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  ba_before_switch
+  absent "$C/devcfg/bootloader_marker"
+  has "omarkable verified the copy and cleared the unfinished mark"
+  has "omarkable full mode is running on root_b"
+  # another unfinished write over equal areas (restore): stops before FULL and names the command
+  echo stock >"$C/devcfg/os"
+  echo restore >"$C/devcfg/bootloader_marker"
+  inst "FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has 'An earlier `bootloader restore` did not finish'
+  has 'install-full.sh bootloader restore`, then run this installer again'
+  file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+  finish_case
+
+  # H2: the copy's run ends without OMK_BOOTLOADER_DONE: it did not finish, no switch
+  new_case full-bootalign-nodone
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  EXTRA_ENV="FAKE_ALIGN_NODONE=1" inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 12
+  has "the bootloader copy did not finish"
+  file_lacks "$LOG/device-scripts.log" "switch execute=1"
+  finish_case
+
+  # H3: a plan that names no phrase is not executed
+  new_case full-bootalign-nophrase
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  EXTRA_ENV="FAKE_ALIGN_NOPHRASE=1" inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  has "the tablet's plan names no plan id or phrase"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=0"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align execute=1"
+  finish_case
+
+  # H4: the tablet's setting yes (an earlier yes) copies without asking, also with --yes
+  new_case full-bootalign-setting-yes
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  mkdir -p "$C/dev/home/root/omarkable/full/state" && printf 'align=auto\n' >"$C/dev/home/root/omarkable/full/state/bootloader.env"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  lacks "$q"
+  has "it will be copied before the restart (you chose this before)"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  finish_case
+
+  # H5: --bootloader-align=no is recorded on the tablet after FULL (later switches copy nothing)
+  new_case full-bootalign-opt-no
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --bootloader-align=no --wait 0
+  expect_rc 0
+  has "not copied (--bootloader-align=no)"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-setting-no"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=off"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  finish_case
+
+  # H8: a status whose bootloader_aligned is neither yes nor no: not checked, nothing asked or copied
+  new_case full-bootalign-unknown-value
+  preseed_key
+  with_full
+  light_installed
+  echo weird >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+  expect_rc 0
+  has "Full mode's bootloader: not checked (the tablet could not report it)"
+  lacks "$q"
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  finish_case
+
+  new_case full-bootalign-usage
+  inst "" --full --bootloader-align=maybe --wait 0
+  expect_rc 2
+  has "--bootloader-align takes yes, no or ask"
+  inst "" --light --bootloader-align=yes --wait 0
+  expect_rc 2
+  has "--bootloader-align goes with --full"
+  finish_case
+}
+
+t_bootalign_bc6() {
+  local q="Use the same bootloader as your reMarkable OS for full mode? [Y/n]:"
+  # review bootcheck6 M1: a leftover align marker over equal areas with an explicit no. This run's
+  # --bootloader-align=no: the clear runs (it copies nothing) and automatic copying stays off
+  new_case full-bootalign-bc6-clearno-opt
+  preseed_key
+  with_full
+  light_installed
+  echo align >"$C/devcfg/bootloader_marker"
+  inst "off
+FULL
+" --full --yes --bootloader-align=no --wait 0
+  expect_rc 0
+  lacks "$q"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-align execute=1 plan-id=fake-bootloader-align confirm=ALIGN boot1"
+  file_has "$LOG/device-scripts.log" "bootloader-setting-no"
+  absent "$C/devcfg/bootloader_marker"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=off"
+  file_lacks "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=auto"
+  has "automatic copying stays off (--bootloader-align=no)"
+  finish_case
+  # a no recorded on the tablet: the tablet's clear keeps it (the host does not turn it on)
+  new_case full-bootalign-bc6-clearno-recorded
+  preseed_key
+  with_full
+  light_installed
+  echo align >"$C/devcfg/bootloader_marker"
+  mkdir -p "$C/dev/home/root/omarkable/full/state" && printf 'align=off\n' >"$C/dev/home/root/omarkable/full/state/bootloader.env"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  absent "$C/devcfg/bootloader_marker"
+  file_lacks "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=auto"
+  finish_case
+
+  # N2: the areas change between the status and the clear's plan: the clear executes nothing (it would be
+  # an unpinned copy under the clear's name)
+  new_case full-bootalign-bc6-clear-changed
+  preseed_key
+  with_full
+  light_installed
+  echo align >"$C/devcfg/bootloader_marker"
+  echo differ >"$C/devcfg/bootloader_after_status"
+  inst "off
+FULL
+" --full --yes --wait 0
+  has "full mode's bootloader changed since the check, so its unfinished mark was not cleared; nothing was written."
+  file_lacks "$LOG/device-scripts.log" "install-full bootloader-align execute=1"
+  file_has "$C/devcfg/bootloader_marker" "align"
+  finish_case
+
+  # L1, L2: the stops say what was not written, and name the real reason
+  new_case full-bootalign-bc6-texts
+  preseed_key
+  with_full
+  light_installed
+  echo differ >"$C/devcfg/bootloader"
+  echo unknown >"$C/devcfg/bootloader_target"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "stopped. Nothing was written to a slot or a boot partition. The tablet won't start full mode with its current bootloader (u-boot 2025.04-gcaca3f2591c5)."
+  lacks "stopped before writing anything"
+  has "(it also turns on automatic copying)"
+  # the reason is an unfinished write, not an unknown bootloader
+  rm -f "$C/devcfg/bootloader_target"
+  echo updater >"$C/devcfg/bootloader_marker"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "stopped. Nothing was written to a slot or a boot partition. A reMarkable update changed full mode's boot partition during an earlier run and may not have finished"
+  lacks "doesn't recognize it"
+  # equal areas: an updater marker names align and says it turns automatic copying on; a marker that names
+  # no operation is not called a reMarkable update
+  echo equal >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has 'install-full.sh bootloader align` (it also turns on automatic copying; `bootloader setting no` turns that off again)'
+  echo unknown >"$C/devcfg/bootloader_marker"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "An earlier write to full mode's boot partition did not finish"
+  lacks "A reMarkable update changed"
+  has 'install-full.sh bootloader align` (it also turns on automatic copying'
+  file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+  finish_case
+}
+
 t_uninstall() {
   new_case uninstall-light
   preseed_key
@@ -1331,6 +1774,9 @@ REMOVE
   # Full mode's own files on the data partition: Enter keeps them (the default), and the end says where.
   has "Type REMOVE DATA to delete them, or press Enter to keep them"
   has "kept: /home/omarkable on the tablet"
+  # the hint names a command that still exists: --all removed the reMarkable-side install-full.sh
+  has "remove it later with: ./uninstall-omarchy.sh --full"
+  lacks "install-full.sh storage remove"
   exists "$C/dev/home/omarkable/full-home/omk"
   file_lacks "$LOG/device-scripts.log" "install-full storage execute=1 plan-id=fake-storage-remove"
   file_has "$LOG/device-scripts.log" "omarkable-reboot-to-remarkable --yes"
@@ -1351,6 +1797,39 @@ REMOVE
   has "full mode is not installed"
   has "nothing to remove"
   file_lacks "$LOG/device-scripts.log" "execute=1"
+  finish_case
+
+  # --from running|backup picks the source of the reMarkable OS for the spare slot (default: the
+  # tablet's own content-checked choice); the kept data's hint names a command that still exists
+  # after --all removed the reMarkable-side copy of install-full.sh (freshuser U2, L1).
+  new_case uninstall-from-and-data-hint
+  preseed_key
+  with_full
+  light_installed
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off" inst "" --full --yes --wait 0
+  expect_rc 0
+  uninst "" --all --from elsewhere --wait 0
+  expect_rc 2
+  has "--from takes running or backup"
+  uninst "" --light --from running --wait 0
+  expect_rc 2
+  has "--from goes with --full or --all"
+  uninst "" --all --from= --wait 0
+  expect_rc 2
+  has "--from needs a value: running or backup"
+  uninst "reMarkable
+RESTORE root_b
+
+REMOVE
+" --all --from running --wait 0
+  expect_rc 0
+  file_has "$LOG/device-scripts.log" "install-full uninstall execute=0 plan-id= confirm= auto-update= kernel= from=running"
+  file_has "$LOG/device-scripts.log" "install-full uninstall execute=1 plan-id=fake-uninstall confirm=RESTORE root_b auto-update= kernel= from=running"
+  absent "$C/dev/home/root/omarkable"
+  exists "$C/dev/home/omarkable/full-home/omk"
+  has "kept: /home/omarkable on the tablet (remove it later with: ./uninstall-omarchy.sh --full"
+  has "./uninstall-omarchy.sh --full asks again"
+  lacks "storage remove"
   finish_case
 
   new_case uninstall-full-keeps-light
@@ -1938,7 +2417,7 @@ UPSTREAM=$WORK/upstream
 mkdir -p "$UPSTREAM"
 awk 'BEGIN { srand(7); for (i = 0; i < 30000; i++) printf "%08x\n", int(rand() * 4294967295) }' >"$UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz"
 
-CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_older_releases t_uninstall t_cli t_keys t_ssh_alias"
+CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_older_releases t_bootalign t_bootalign_bc6 t_uninstall t_cli t_keys t_ssh_alias"
 for FLAVOR in bsd gnu; do
   for pair in $BASHES; do
     BASHV=bash${pair%%=*}

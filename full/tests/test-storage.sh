@@ -377,6 +377,16 @@ case $1 in
     while :; do /bin/sleep 0.05; done ;;
   */homekey)
     echo "homekey $2" >> "$FAKE/calls"
+    # No ask (no passcode now): homekey logs in to the user token with its built-in PIN. Under another
+    # OP-TEE than the one that stored the token's PIN (builtin-refused) the login is refused and counted
+    # (tablet 2027-01-01: the passcode turned off on 3.30, full mode on 3.29's OP-TEE).
+    if [ "$2" = load ] && [ ! -f "$FAKE/homekey-asks" ]; then
+      if [ -f "$FAKE/builtin-refused" ]; then
+        echo "homekey login user-token built-in PIN refused" >> "$FAKE/calls"
+        echo "Error loading from keystore: Operation not permitted" >&2; echo "failed to log in to token" >&2; exit 1
+      fi
+      echo "homekey login user-token built-in PIN accepted" >> "$FAKE/calls"
+    fi
     # Stock 3.30 homekey + systemd-ask-password 259.5 (disassembled and emulated under qemu-aarch64,
     # docs/storage.md section 4a): ask_password_agent opens /run/systemd/ask-password/ BEFORE checking
     # the kernel keyring, so without that directory it fails immediately with ENOENT and stops before
@@ -429,6 +439,19 @@ PY
       if [ "$got" = "$(cat "$FAKE/homekey-asks")" ]; then echo "homekey login user-token accepted" >> "$FAKE/calls"
       else echo "homekey login user-token refused" >> "$FAKE/calls"; echo "failed to log in to token" >&2; exit 237; fi
     fi ;;
+  */pkcs11-tool)
+    # The stock pkcs11-tool's token list (OpenSC format, the tablet's slots): user-token's flags from
+    # $FAKE/token-flags, device-token's from $FAKE/device-token-flags; without token-flags it fails.
+    [ -f "$FAKE/token-flags" ] || { echo "error: PKCS11 function C_GetSlotList failed" >&2; exit 1; }
+    dflags="login required, rng, token initialized, PIN initialized, user PIN to be changed"
+    [ -f "$FAKE/device-token-flags" ] && dflags=$(cat "$FAKE/device-token-flags")
+    for s in 0:device-token:"$dflags" 1:user-token:"$(cat "$FAKE/token-flags")"; do
+      n=${s%%:*}; r=${s#*:}; label=${r%%:*}; fl=${r#*:}
+      printf 'Slot %s (0x%s): OP-TEE PKCS11 TA - TEE UUID fd02c9da-306c-48c7-a49c-bbd827ae86ee\n' "$n" "$n"
+      printf '  token label        : %s\n  token manufacturer : Linaro\n  token model        : OP-TEE TA\n' "$label"
+      printf '  token flags        : %s\n  hardware version   : 0.0\n  firmware version   : 0.1\n  pin min/max        : 4/128\n' "$fl"
+    done
+    printf 'Slot 2 (0x2): OP-TEE PKCS11 TA - TEE UUID fd02c9da-306c-48c7-a49c-bbd827ae86ee\n  token state:   uninitialized\n' ;;
 esac
 EOF
 cat > "$ub/keyctl" <<'EOF'
@@ -543,10 +566,54 @@ PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=
 check "passcode: at boot homekey asks under another OP-TEE: exit 8 (not 5), no login" \
   '[ $rc = 8 ] && called "homekey load" && ! called "homekey login"' "$FAKE/calls"
 
+# A passcode set and then turned off again on 3.30 (tablet 2027-01-01): homekey asks nothing and logs in
+# with its built-in PIN, which 3.29's OP-TEE refuses and counts as one of the 7 tries. The user token's
+# flags, read without a login by the stock pkcs11-tool, say whether a passcode was ever set: 3.30 marks
+# the token with 0x10000000 and keeps the mark after the passcode is turned off. Under another OP-TEE
+# than the slot's and with that mark, no login at all (exit 8, the safe screen); without it, as before.
+P11="chroot /usr/bin/pkcs11-tool --module /usr/lib/libckteec.so.0 --list-token-slots"
+flag_tablet() {   # name user-token-flags [matching]
+  unlock_tablet "$1"; printf '%s\n' "$2" > "$FAKE/token-flags"
+  mkdir -p "$T/run/omarkable/storage-stock/usr/bin"; printf '#!/bin/sh\n' > "$T/run/omarkable/storage-stock/usr/bin/pkcs11-tool"
+  chmod +x "$T/run/omarkable/storage-stock/usr/bin/pkcs11-tool"
+  [ "${3:-}" = matching ] || echo "[    0.110301] optee: revision 4.8 (0f992e9626996f8e)" > "$FAKE/dmesg"
+}
+no_login_read() { [ "$(grep -c "pkcs11-tool" "$FAKE/calls")" = 1 ] && called "$P11" && ! grep -q -e '--login' -e '--pin' -e '--so-pin' -e '--init' "$FAKE/calls"; }
+flag_tablet flag-never "login required, rng, token initialized, PIN initialized, user PIN to be changed"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: never set (no 0x10000000), another OP-TEE: homekey logs in with its built-in PIN as before and the partition opens" \
+  '[ $rc = 0 ] && called "homekey load" && called "homekey login user-token built-in PIN accepted" && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+flag_tablet flag-set "login required, rng, token initialized, PIN initialized, other flags=0x10000000"; printf '%s' 246813 > "$FAKE/homekey-asks"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: a passcode set (0x10000000), another OP-TEE: exit 8 before homekey runs, no login, nothing mapped, the log says why" \
+  '[ $rc = 8 ] && ! called "homekey load" && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && grep -q "passcode was set (flag 0x10000000" "$T/var/log/omarkable/storage.log" && grep -q "no login: a passcode was set" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+check "token flags: read once with the stock pkcs11-tool --list-token-slots in the reMarkable root, never with --login, --pin or --init" \
+  'no_login_read' "$FAKE/calls"
+flag_tablet flag-off "login required, rng, token initialized, PIN initialized, user PIN to be changed, other flags=0x10000000"; : > "$FAKE/builtin-refused"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: a passcode set then turned off (PIN to be changed, 0x10000000 kept), another OP-TEE: exit 8, homekey never runs, so its built-in PIN spends no try" \
+  '[ $rc = 8 ] && ! called "homekey load" && ! called "homekey login" && [ ! -e "$T/dev/mapper/omarkable-rmhome" ] && no_login_read' "$FAKE/calls"
+flag_tablet flag-other "login required, rng, token initialized, PIN initialized, user PIN to be changed, other flags=0x10000040"; : > "$FAKE/builtin-refused"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: 0x10000000 among other unknown bits counts too (exit 8, no homekey)" '[ $rc = 8 ] && ! called "homekey load"' "$FAKE/calls"
+flag_tablet flag-device "login required, rng, token initialized, PIN initialized, user PIN to be changed"
+echo "login required, rng, token initialized, PIN initialized, other flags=0x10000000" > "$FAKE/device-token-flags"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: only user-token's flags count (the mark on device-token alone: homekey runs as before)" \
+  '[ $rc = 0 ] && called "homekey login user-token built-in PIN accepted"' "$FAKE/calls"
+flag_tablet flag-unreadable "x"; rm -f "$FAKE/token-flags"
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: a token list that cannot be read leaves the unlock as it was (homekey runs), logged" \
+  '[ $rc = 0 ] && called "homekey load" && grep -q "flags could not be read" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+flag_tablet flag-matching "login required, rng, token initialized, PIN initialized, user PIN to be changed, other flags=0x10000000" matching
+PATH="$ub:$PATH" st _unlock-ns /dev/mmcblk0p2 0 < /dev/null > "$T/out" 2>&1; rc=$?
+check "token flags: the OP-TEE running is the slot's own: no change (no token read, homekey's built-in login opens the partition)" \
+  '[ $rc = 0 ] && ! called "pkcs11-tool" && called "homekey login user-token built-in PIN accepted" && [ -e "$T/dev/mapper/omarkable-rmhome" ]' "$FAKE/calls"
+
 tablet boot-unchecked; set_data; populate_data; echo unchecked > "$FAKE/unlock"
 st boot > /dev/null 2>&1
-check "passcode: at boot under another OP-TEE: temporary home, the state says the passcode cannot be checked (the pad stays away), the files are safe and a fix is being tested (turning the passcode off does not help: no such advice), no failed-unlock mark" \
-  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && [ "$(state OMK_STORAGE_ASK)" = passcode ] && [ "$(state OMK_STORAGE_PASSCODE_CHECK)" = unavailable ] && grep -q "safe and untouched" "$T/run/omarkable/storage.state" && grep -q "fix is being tested" "$T/run/omarkable/storage.state" && ! grep -qi -e "Security > Passcode" -e "passcode off" "$T/run/omarkable/storage.state" && [ ! -e "$T/var/lib/omarkable/storage/unlock-failed" ]' "$T/run/omarkable/storage.state"
+check "passcode: at boot under another OP-TEE: temporary home, the state says the passcode cannot be checked (the pad stays away), the files are safe and how to fix it (the installer again, or bootloader align; turning the passcode off does not help: no such advice), no failed-unlock mark" \
+  '[ "$(state OMK_STORAGE_STATE)" = fallback ] && [ "$(state OMK_STORAGE_ASK)" = passcode ] && [ "$(state OMK_STORAGE_PASSCODE_CHECK)" = unavailable ] && grep -q "safe and untouched" "$T/run/omarkable/storage.state" && grep -q "installer" "$T/run/omarkable/storage.state" && grep -q "bootloader align" "$T/run/omarkable/storage.state" && ! grep -q "fix is being tested" "$T/run/omarkable/storage.state" && ! grep -qi -e "Security > Passcode" -e "passcode off" "$T/run/omarkable/storage.state" && [ ! -e "$T/var/lib/omarkable/storage/unlock-failed" ]' "$T/run/omarkable/storage.state"
 echo unchecked > "$FAKE/unlock"; : > "$FAKE/calls"
 printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
 check "passcode: unlock under another OP-TEE tries nothing, counts nothing, says the files are safe and gives no turn-it-off advice" \
@@ -871,6 +938,148 @@ check "wiring: the installer enables omarkable-storage.service and copies the li
   'grep -q "^OMK_ENABLE_IN_FULL=.*omarkable-storage.service" "$full/install-full.sh" && grep -q "omk-slot.sh omk-storage.sh" "$full/install-full.sh"'
 check "wiring: the service never blocks the start for long and releases the data partition at shutdown" \
   'grep -q "^TimeoutStartSec=150" "$full/overlay/etc/systemd/system/omarkable-storage.service" && grep -q "^ExecStop=/usr/bin/omarkable-storage shutdown" "$full/overlay/etc/systemd/system/omarkable-storage.service"'
+# ---------------------------------------------------------------- after the unlock
+# On a tablet with a reMarkable passcode the computer's installer ends (omarkable update --system,
+# omarkable-left-out) while full mode's first screen still waits for the passcode, so the data partition
+# (pacman's downloads, the large apps) is closed and both failed (bootalign2 F3, 2027-01-01). Each now
+# keeps a job for after the unlock and says so; the unlock, or a session start with the files open,
+# runs each once in the background. A tablet whose files open at start never keeps one.
+cat > "$bin/systemd-run" <<'EOF'
+#!/bin/sh
+echo "systemd-run $*" >> "$FAKE/calls"
+while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done
+exec "$OMK_TEST_BASH" "$@"
+EOF
+cat > "$bin/ip" <<'EOF'
+#!/bin/sh
+[ -f "$FAKE/offline" ] && exit 0
+case $* in "route show default") echo "default via 10.0.0.1 dev wlan0" ;; esac
+exit 0
+EOF
+cat > "$bin/setpriv" <<'EOF'
+#!/bin/sh
+echo "setpriv $*" >> "$FAKE/calls"
+while [ $# -gt 0 ]; do [ "$1" = -- ] && { shift; break; }; shift; done
+exec "$@"
+EOF
+# the notification runs with a cleared environment: the fake setpriv records its whole command line
+printf '#!/bin/sh\nexit 0\n' > "$bin/notify-send"
+chmod +x "$bin/systemd-run" "$bin/ip" "$bin/setpriv" "$bin/notify-send"
+OMK_TEST_BASH=$BASH_BIN; export OMK_TEST_BASH
+fake_jobs() {   # the two commands in the slot, recording each run; FAKE/fail-NAME makes one fail
+  mkdir -p "$T/usr/local/bin"
+  for j in update left-out; do
+    printf '#!/bin/sh\necho "%s $*" >> "$FAKE/jobs"\necho "%s output"\n[ -f "$FAKE/fail-%s" ] && { echo "omarkable-%s: not finished: defaults" >&2; exit 1; }\nexit 0\n' \
+      "$j" "$j" "$j" "$j" > "$T/usr/local/bin/omarkable-$j"
+    chmod +x "$T/usr/local/bin/omarkable-$j"
+  done
+}
+AU=var/lib/omarkable/storage/after-unlock
+MSG="Your files are locked. This runs after you unlock with your reMarkable passcode."
+tablet au-locked; set_data; populate_data; fake_jobs; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+st locked; rc=$?
+check "after the unlock: locked while the reMarkable waits for its passcode (a temporary home)" '[ $rc = 0 ]'
+st after-unlock add left-out > "$T/out1" 2>&1; rc1=$?
+st after-unlock add system refresh > "$T/out2" 2>&1; rc2=$?
+st after-unlock add system > "$T/out3" 2>&1; rc3=$?
+check "after the unlock: each command keeps its job (a refresh asked once stays), exits 0 and says plainly the files are locked; nothing runs yet" \
+  '[ "$rc1$rc2$rc3" = 000 ] && [ "$(cat "$T/out1")" = "$MSG" ] && [ "$(cat "$T/out3")" = "$MSG" ] && [ -f "$T/$AU/left-out" ] && [ "$(cat "$T/$AU/system")" = refresh ] && [ ! -e "$FAKE/jobs" ] && ! called systemd-run' "$T/out1"
+st after-unlock add something > "$T/out" 2>&1; rc=$?
+check "after the unlock: only the two known jobs are kept" '[ $rc = 2 ] && [ ! -e "$T/$AU/something" ]' "$T/out"
+st status > "$T/out" 2>&1
+check "after the unlock: status names the jobs that wait" 'grep -qx "after_unlock: system left-out (each runs once after unlock)" "$T/out"' "$T/out"
+st ensure-home > /dev/null 2>&1
+check "after the unlock: a session start on the temporary home runs nothing" '[ ! -e "$FAKE/jobs" ] && ! called systemd-run'
+echo "pass:246813" > "$FAKE/unlock"; : > "$FAKE/calls"
+printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "after the unlock: the unlock opens the files and starts the kept jobs once, in the background (unit omarkable-after-unlock), the system update first as the installer ran them, and forgets them" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_STATE)" = data ] && [ "$(grep -c "^systemd-run .*--unit=omarkable-after-unlock .*_after-unlock-jobs" "$FAKE/calls")" = 1 ] && [ "$(cat "$FAKE/jobs")" = "$(printf "update system --yes --refresh\nleft-out --yes")" ] && [ ! -e "$T/$AU/system" ] && [ ! -e "$T/$AU/left-out" ]' "$T/var/log/omarkable/storage.log"
+check "after the unlock: their own output goes to after-unlock.log; no notification when they succeed" \
+  'grep -q "^update output" "$T/var/log/omarkable/after-unlock.log" && grep -q "^left-out output" "$T/var/log/omarkable/after-unlock.log" && ! called notify-send' "$T/var/log/omarkable/after-unlock.log"
+: > "$FAKE/calls"; st ensure-home > /dev/null 2>&1
+check "after the unlock: the next session start runs nothing again" '[ "$(wc -l < "$FAKE/jobs" | tr -d " ")" = 2 ] && ! called systemd-run'
+tablet au-fail; set_data; populate_data; fake_jobs; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+st after-unlock add left-out > /dev/null 2>&1; : > "$FAKE/fail-left-out"
+echo "pass:246813" > "$FAKE/unlock"; printf '246813\n' | st unlock > /dev/null 2>&1
+check "after the unlock: a job that fails shows a notification on the desktop, as its user, with its own last line, the log and how to run it again; it is not run again by itself" \
+  'called "setpriv --reuid=$TUID .* notify-send -a omarkable -u critical" && grep -q "not finished: defaults" "$FAKE/calls" && grep -q "^Details: /var/log/omarkable/after-unlock.log" "$FAKE/calls" && grep -q "^Try again in a terminal: sudo omarkable-left-out" "$FAKE/calls" && [ ! -e "$T/$AU/left-out" ] && grep -q "after-unlock: left-out failed" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+tablet au-session; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/left-out"
+st ensure-home > /dev/null 2>&1
+check "after the unlock: a session start with the files open runs a job kept before a restart" '[ "$(cat "$FAKE/jobs" 2>/dev/null)" = "left-out --yes" ] && called systemd-run'
+tablet au-never; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+st locked; rc=$?
+st ensure-home > /dev/null 2>&1
+check "after the unlock: a tablet whose files open at start (no passcode) is never locked and keeps or runs nothing" \
+  '[ $rc = 1 ] && [ "$(state OMK_STORAGE_STATE)" = data ] && [ ! -e "$T/$AU" ] && ! called systemd-run && [ ! -e "$FAKE/jobs" ]'
+tablet au-slot; fake_jobs; st boot > /dev/null 2>&1; st locked; rc=$?
+check "after the unlock: a home kept in the slot is never locked" '[ $rc = 1 ]'
+# ---- review bootcheck5 L4, L5 and the surviving mutants S3, S5, S6, S9
+LOCKF=run/omarkable/after-unlock.lock
+# L4: a job whose command finds the files closed again keeps itself again (it exits 0 with the message):
+# the log must not call it finished
+tablet au-again; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/system"
+printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\n: > "%s/%s/system"\necho "%s"\nexit 0\n' "$T" "$AU" "$MSG" > "$T/usr/local/bin/omarkable-update"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock: a job that kept itself again (the files closed while it started) is logged as waiting again, not as finished, and no failure is shown" \
+  'grep -q "after-unlock: system waits again" "$T/var/log/omarkable/storage.log" && ! grep -q "after-unlock: system finished" "$T/var/log/omarkable/storage.log" && [ -f "$T/$AU/system" ] && ! called notify-send' "$T/var/log/omarkable/storage.log"
+# L4: a stale lock file naming a live process (a PID reused after a crash) does not skip the run
+tablet au-pid; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/left-out"; echo $$ > "$T/$LOCKF"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock: a lock file left with a live PID in it (PID reuse) does not skip the run" '[ "$(cat "$FAKE/jobs" 2>/dev/null)" = "left-out --yes" ]' "$T/var/log/omarkable/storage.log"
+# S6: while a runner holds the lock, a second runs nothing
+mkdir -p "$T/$AU" && : > "$T/$AU/left-out"; : > "$FAKE/jobs"
+( flock 9 && st _after-unlock-jobs > /dev/null 2>&1 ) 9> "$T/$LOCKF"
+check "after the unlock: a second runner while one holds the lock runs nothing" \
+  '[ ! -s "$FAKE/jobs" ] && [ -f "$T/$AU/left-out" ] && grep -q "after-unlock: already running" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+# L4: an add waits for the jobs' lock (two adds at once could drop a refresh): held past the wait, nothing
+# is written and the caller is told
+tablet au-addlock; set_data; populate_data; fake_jobs; echo ask > "$FAKE/unlock"; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU"; printf 'refresh\n' > "$T/$AU/system"
+( export OMK_STORAGE_AU_LOCK_WAIT=1; flock 8 && st after-unlock add system > "$T/out" 2>&1; echo $? > "$T/rc" ) 8> "$T/$AU/.lock"
+check "after the unlock: an add waits for the jobs' lock and writes nothing while another holds it" \
+  '[ "$(cat "$T/rc")" = 6 ] && [ "$(cat "$T/$AU/system")" = refresh ] && grep -q "could not keep the job" "$T/out"' "$T/out"
+st after-unlock add system > /dev/null 2>&1
+check "after the unlock: with the lock free the add keeps the job, and the refresh asked for before stays" '[ "$(cat "$T/$AU/system")" = refresh ]'
+# S3: the files close while the first job runs: the next job waits (each job checks the state itself)
+tablet au-close; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/system" && : > "$T/$AU/left-out"
+printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\nsed "s/^OMK_STORAGE_STATE=.*/OMK_STORAGE_STATE=fallback/" "%s/run/omarkable/storage.state" > "%s/st.x" && mv "%s/st.x" "%s/run/omarkable/storage.state"\nexit 0\n' "$T" "$T" "$T" "$T" > "$T/usr/local/bin/omarkable-update"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock: when the files close during a job, the next one is not run and stays kept" \
+  '[ "$(cat "$FAKE/jobs")" = "update system --yes" ] && [ -f "$T/$AU/left-out" ] && grep -q "after-unlock: the files are closed again; left-out waits" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+# S9: an add while the files are open already starts the run at once and says nothing about a lock
+tablet au-open; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1; : > "$FAKE/calls"
+st after-unlock add left-out > "$T/out" 2>&1; rc=$?
+check "after the unlock: an add while the files are open starts the jobs at once, with no locked message" \
+  '[ $rc = 0 ] && called "systemd-run .*--unit=omarkable-after-unlock" && ! grep -q "locked" "$T/out"' "$T/out"
+# S5: add refuses a user that is not root on a tablet (no test tree), before anything else
+OMK_STORAGE_LIB=$lib "$BASH_BIN" "$tool" after-unlock add system > "$work/au-user" 2>&1; rc=$?
+check "after the unlock: add refuses a user that is not root" '[ $rc = 3 ] && grep -q "refused: run as root" "$work/au-user"' "$work/au-user"
+# L5: under another OP-TEE (no unlock can happen until the bootloader is copied) the message says to run
+# the installer again first, and promises no unlock before that
+tablet au-nocheck; set_data; populate_data; fake_jobs; echo unchecked > "$FAKE/unlock"; st boot > /dev/null 2>&1
+st after-unlock add system > "$T/out" 2>&1; rc=$?
+check "after the unlock: on a tablet whose key store cannot check the passcode the message says to run the installer again first" \
+  '[ $rc = 0 ] && [ "$(state OMK_STORAGE_PASSCODE_CHECK)" = unavailable ] && grep -q "Run the installer again on your computer and answer yes to the bootloader question" "$T/out" && ! grep -qx "$MSG" "$T/out" && [ -f "$T/$AU/system" ]' "$T/out"
+
+# ---- review bootcheck6: the surviving mutants N12, N14
+# N12: the runner takes a job only under the jobs' lock: while an add holds it past the wait, the runner
+# runs nothing and the job stays kept
+tablet au-takelock; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/system"; : > "$FAKE/jobs"
+( export OMK_STORAGE_AU_LOCK_WAIT=1; flock 8 && st _after-unlock-jobs > /dev/null 2>&1 ) 8> "$T/$AU/.lock"
+check "after the unlock: the runner takes no job while another holds the jobs' lock, and the job stays kept" \
+  '[ ! -s "$FAKE/jobs" ] && [ -f "$T/$AU/system" ] && grep -q "after-unlock: system.s file is busy; it waits" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+# N14: a job never holds the runner's lock (fd 9): nothing it leaves running can keep later runs out
+tablet au-fd9; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/left-out"
+printf '#!/bin/sh\nif (: >&9) 2>/dev/null; then echo fd9-open >> "$FAKE/jobs"; else echo fd9-closed >> "$FAKE/jobs"; fi\nexit 0\n' > "$T/usr/local/bin/omarkable-left-out"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock: a job runs without the runner's lock descriptor (fd 9)" '[ "$(cat "$FAKE/jobs" 2>/dev/null)" = fd9-closed ]' "$T/var/log/omarkable/storage.log"
+
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -S warning -s bash "$tool" > "$work/sc" 2>&1 && shellcheck -S warning -s sh "$lib" >> "$work/sc" 2>&1; sc_rc=$?
   check "shellcheck: omarkable-storage and omk-storage.sh" '[ $sc_rc = 0 ]' "$work/sc"

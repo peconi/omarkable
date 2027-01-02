@@ -28,6 +28,13 @@
 #                                       desktop from its temporary home to the real one; at most 3
 #                                       wrong passcodes, then it asks for retry (the reMarkable locks
 #                                       after 7). Exit 6 wrong passcode (and a line left=N), 7 too many
+#   omarkable-storage locked            exit 0 while the home belongs on the data partition and that is
+#                                       not open (the reMarkable passcode not typed yet, a temporary home)
+#   omarkable-storage after-unlock add system [refresh] | add left-out
+#                                       what `omarkable update --system` and `omarkable-left-out` do while
+#                                       the files are locked: keep the job for after the unlock
+#   omarkable-storage after-unlock run  start the kept jobs once the files are open (the unlock and
+#                                       ensure-home do this): each runs once, in the background
 #   omarkable-storage bar               one short warning for the bar (empty when all is well)
 #   omarkable-storage boot | shutdown   omarkable-storage.service (at start and at shutdown)
 #   omarkable-storage ensure-home       the session's last check before it starts the desktop
@@ -253,6 +260,36 @@ passcode_check() {   # stock_root: ok | mismatch | unknown (logged)
   esac
   echo "$c"
 }
+# Whether a passcode was ever set on the reMarkable's key store, read without a login. 3.30's PKCS#11
+# TA marks the user token with flag 0x10000000 once it has handled a passcode and keeps the mark after
+# the passcode is turned off (tablet 2027-01-01: "user PIN to be changed, other flags=0x10000000" with
+# the passcode off again; a 3.30 tablet that never had one shows no such flag). The stock pkcs11-tool
+# (every release from 3.26.0.68 to 3.30.0.121) lists the tokens with C_GetSlotList, C_GetSlotInfo and
+# C_GetTokenInfo only: no session and no C_Login without --login or --pin (OpenSC pkcs11-tool.c), and
+# OP-TEE's PKCS#11 TA moves a PIN counter only inside a PIN check (check_user_pin, check_so_pin in
+# ta/pkcs11/src/pkcs11_token.c), so the read costs none of the 7 tries.
+# set | never | unknown (logged); unknown leaves the unlock as it was.
+passcode_history() {   # stock_root
+  local out flags other h=unknown
+  if [ -x "$1/usr/bin/pkcs11-tool" ]; then
+    out=$(timeout -k 2 10 chroot "$1" /usr/bin/pkcs11-tool --module /usr/lib/libckteec.so.0 --list-token-slots </dev/null 2>/dev/null) || out=
+    flags=$(printf '%s\n' "$out" | awk '
+      /^Slot / { label = "" }
+      /^[[:space:]]*token label[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); label = $0 }
+      /^[[:space:]]*token flags[[:space:]]*:/ && label == "user-token" { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }')
+    if [ -n "$flags" ]; then
+      h=never
+      other=$(printf '%s\n' "$flags" | sed -n 's/.*other flags=\(0x[0-9a-fA-F]\{1,8\}\).*/\1/p')
+      if [ -n "$other" ] && [ $((other & 0x10000000)) != 0 ]; then h="set"; fi
+    fi
+  fi
+  case $h in
+    set) log "unlock: the reMarkable's user token shows a passcode was set (flag 0x10000000, read without a login: $flags)" ;;
+    never) log "unlock: the reMarkable's user token shows no passcode was ever set ($flags)" ;;
+    *) log "unlock: the reMarkable's user token flags could not be read (pkcs11-tool --list-token-slots); the unlock goes on as before" ;;
+  esac
+  echo "$h"
+}
 unlock_ns() {   # stock_dev
   local m=$STOCK_MNT
   trap 'cleanup_ns; exit 1' TERM INT HUP
@@ -273,6 +310,19 @@ unlock_ns() {   # stock_dev
   # A passcode only when the key store can check it here (above): otherwise exit 8 before homekey runs,
   # so no try of the key store's 7 is spent.
   if [ "${2:-0}" = 1 ] && [ "$(passcode_check "$m")" != ok ]; then return 8; fi
+  # No passcode given and the key store cannot check one here: when the user token shows a passcode was
+  # ever set, homekey's login with the built-in PIN is refused under this OP-TEE too and counts as one
+  # of the 7 tries (tablet 2027-01-01: the passcode turned off on 3.30, homekey asked nothing, 3.29's
+  # OP-TEE refused the login). So exit 8 before homekey runs: the same safe screen as with a passcode.
+  # A token that never had one (and a matching OP-TEE) keeps the unlock as it was.
+  local pc=
+  if [ "${2:-0}" != 1 ]; then
+    pc=$(passcode_check "$m")
+    if [ "$pc" != ok ] && [ "$(passcode_history "$m")" = set ]; then
+      log "unlock: no login: a passcode was set and this OP-TEE cannot check the key store's PIN (no try of the 7 spent)"
+      return 8
+    fi
+  fi
   # homekey and dmsetup in one session keyring: dm-crypt finds the key there by name.
   # The reMarkable's passcode (docs/storage.md section 4a): once the reMarkable OS has set its key
   # store's user-token PIN to the user's passcode (3.30 does; raw ASCII digits, verified in xochitl,
@@ -323,7 +373,7 @@ unlock_ns() {   # stock_dev
     exit $rc' _ "$0" "$m" "$MAPPER_NAME" "$size" "${2:-0}" >> "$LOG" 2>&1
   local rc=$?
   # homekey asked and none was given: say whether a passcode could be checked here at all (8: not)
-  if [ "$rc" = 5 ] && [ "$(passcode_check "$m")" != ok ]; then return 8; fi
+  if [ "$rc" = 5 ] && [ "${pc:-$(passcode_check "$m")}" != ok ]; then return 8; fi
   return "$rc"
 }
 
@@ -367,7 +417,7 @@ open_data() {
         # start, which never uses a passcode; only a failure of the key itself is not retried by itself.
         case $urc in
           5) ask=passcode; reason="the reMarkable asks for its passcode to open the data partition: sudo omarkable-storage unlock"; return 1 ;;
-          8) ask=passcode unchecked=1; reason="a reMarkable passcode was set. On this release, full mode can't open the data partition because the new key store needs its matching bootloader. Your files are safe and untouched and still open in reMarkable OS. A fix is being tested. Your home folder is temporary"; return 1 ;;
+          8) ask=passcode unchecked=1; reason="a passcode was set, so full mode's older bootloader can't unlock the data partition. Your files are safe and untouched and still open in reMarkable OS. Rerun the installer on your computer to copy the reMarkable OS bootloader, or run install-full.sh bootloader align in reMarkable OS. Your home folder is temporary."; return 1 ;;
           6) ask=passcode wrong=1; reason="the reMarkable did not accept that passcode (its key store locks after 7 wrong ones in a row): sudo omarkable-storage unlock"; return 1 ;;
         esac
         mkdir -p "$VAR" && date '+%F %T unlock failed' > "$FAILED"
@@ -619,7 +669,8 @@ do_shutdown() {
 # The session's last check: a home must be mounted when the data partition is wanted.
 do_ensure_home() {
   [ "$(env_value)" = data ] || return 0
-  is_mnt "$HOME_DIR" && return 0
+  # a session start with the files open runs what waited for them (after the unlock below)
+  if is_mnt "$HOME_DIR"; then do_after_unlock_run; return 0; fi
   temp_home "omarkable-storage did not finish at start" && write_state fallback "omarkable-storage did not finish at start"
   return 0
 }
@@ -673,6 +724,7 @@ do_status() {
   unview
   [ -e "$FAILED" ] && echo "unlock_failed: $(cat "$FAILED") (omarkable-storage retry)"
   [ -f "$TRIES" ] && echo "passcode_tries: $(passcode_tries) wrong of $PASSCODE_MAX here (omarkable-storage retry)"
+  au_pending && echo "after_unlock:$(for j in $AU_JOBS; do [ -f "$AU_DIR/$j" ] && printf ' %s' "$j"; done) (each runs once after unlock)"
   return 0
 }
 
@@ -983,6 +1035,124 @@ do_switch_home() {   # the desktop from its temporary home to the one on the ope
   log "switch: home state $(state_get OMK_STORAGE_STATE)"
   [ "$user" = 1 ] && systemctl start user@1000.service
   [ "$was" = 1 ] && systemctl start omarkable-session
+  do_after_unlock_run
+  return 0
+}
+
+# ------------------------------------------------------------------ after the unlock
+# On a tablet with a reMarkable passcode, full mode's first screen waits for it, and until it is typed
+# the data partition (pacman's downloads, the large apps) is closed. The computer's installer ends
+# before that, so its `omarkable update --system` stopped at the free-space check and
+# `omarkable-left-out` was refused by the data-apps hook (3.30 install, 2027-01-01). Now both keep a
+# job here while the files are locked (`after-unlock add`: root, one file per job, a fixed command
+# each) and say so. Once the files are open (the unlock's switch above, or a session start with the
+# home on the data partition: ensure-home) each job runs once, in the background as the unit
+# omarkable-after-unlock, in the installer's order, its output in the journal and in
+# /var/log/omarkable/after-unlock.log. A job that fails is not run again by itself: the desktop shows
+# a notification with the command's own last line and how to run it again. Files that open at start
+# (no passcode) never keep a job, so nothing changes there.
+AU_DIR=$VAR/after-unlock
+AU_LOG=$LOGDIR/after-unlock.log
+AU_LOCK=$RUN/after-unlock.lock
+AU_JOBS="system left-out"
+AU_ONLINE_WAIT=${OMK_STORAGE_ONLINE_WAIT:-120}
+AU_MSG="Your files are locked. This runs after you unlock with your reMarkable passcode."
+# review bootcheck5 L5: under another OP-TEE (full mode's older bootloader, unlock_ns's exit 8) no unlock can
+# happen until the reMarkable OS's bootloader is copied, so the message must not promise one
+AU_MSG_NOCHECK="Your files are locked. Full mode can't unlock them until it uses your reMarkable OS's bootloader. Run the installer again on your computer and answer yes to the bootloader question. This runs after you unlock with your reMarkable passcode."
+# the jobs' files: one writer at a time (two adds at once could drop a refresh, an add could land between
+# the runner's read and its removal of a job: review bootcheck5 L4). Wait at most AU_LOCK_WAIT s.
+AU_FLOCK=$AU_DIR/.lock
+AU_LOCK_WAIT=${OMK_STORAGE_AU_LOCK_WAIT:-30}
+files_locked() { [ "$(env_value)" = data ] && [ "$(state_get OMK_STORAGE_STATE)" != data ]; }
+au_pending() { local j; for j in $AU_JOBS; do [ -f "$AU_DIR/$j" ] && return 0; done; return 1; }
+do_after_unlock_add() {   # job [refresh]
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "refused: run as root" >&2; return 3; }
+  local job=${1:-} opt=${2:-}
+  case $job:$opt in
+    system: | system:refresh | left-out:) ;;
+    *) echo "usage: omarkable-storage after-unlock add system [refresh] | add left-out" >&2; return 2 ;;
+  esac
+  [ "$(env_value)" = data ] || { echo "refused: the home is not kept on the data partition (storage.env)" >&2; return 3; }
+  { mkdir -p "$AU_DIR" && au_keep "$job" "$opt" 8> "$AU_FLOCK"; } \
+    || { echo "could not keep the job in ${AU_DIR#"$R"}" >&2; return 6; }
+  # the files may have opened between the caller's check and this record: then it starts now
+  if ! files_locked; then log "after-unlock: $job kept; the files are open already"; do_after_unlock_run; return 0; fi
+  log "after-unlock: $job${opt:+ ($opt)} waits for the unlock (state $(state_get OMK_STORAGE_STATE))"
+  if [ "$(state_get OMK_STORAGE_PASSCODE_CHECK)" = unavailable ]; then echo "$AU_MSG_NOCHECK"; else echo "$AU_MSG"; fi
+  return 0
+}
+au_keep() {   # job opt, with fd 8 on the jobs' lock file: record the job under that lock
+  local job=$1 opt=$2
+  flock -w "$AU_LOCK_WAIT" 8 || return 1
+  # a refresh asked for once stays asked for
+  [ "$job" = system ] && [ -z "$opt" ] && grep -qx refresh "$AU_DIR/$job" 2>/dev/null && opt=refresh
+  printf '%s\n' "$opt" > "$AU_DIR/$job.new" && mv -f "$AU_DIR/$job.new" "$AU_DIR/$job"
+}
+au_take() {   # job, with fd 8 on the jobs' lock file: print its option and forget it (it runs once)
+  flock -w "$AU_LOCK_WAIT" 8 || return 1
+  sed -n '1p' "$AU_DIR/$1"
+  rm -f "$AU_DIR/$1"
+}
+do_after_unlock_run() {   # the kept jobs, in the background, once the files are open
+  [ "$(state_get OMK_STORAGE_STATE)" = data ] && au_pending || return 0
+  log "after-unlock: the files are open; starting the jobs that waited for them"
+  # one unit name: a second start while it runs is refused, and the jobs' own lock covers the rest
+  systemd-run --no-block --collect --quiet --unit=omarkable-after-unlock --setenv=HOME=/root "$0" _after-unlock-jobs \
+    || log "after-unlock: not started (omarkable-after-unlock already running?)"
+  return 0
+}
+au_wait_online() {   # the installer ran these online; Wi-Fi may still be connecting after a start
+  local waited=0
+  while [ -z "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ]; do
+    [ "$waited" -ge "$AU_ONLINE_WAIT" ] && { log "after-unlock: no network route after $AU_ONLINE_WAIT s; the jobs run anyway"; return 0; }
+    sleep 5; waited=$((waited + 5))
+  done
+}
+au_notify() {   # title body: a notification on the desktop, as its user
+  local uid gid; uid=$(uid_of); gid=$(gid_of)
+  setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i HOME="/home/$U" PATH="$PATH" \
+    XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    notify-send -a omarkable -u critical "$1" "$2" > /dev/null 2>&1 || log "after-unlock: the notification could not be shown"
+}
+do_after_unlock_jobs() {
+  [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "refused: run as root" >&2; return 3; }
+  mkdir -p "$RUN" "$AU_DIR" "$LOGDIR" || return 6
+  # one runner: a lock the kernel drops with its holder, so neither a crash nor a reused PID (the old pid
+  # file) can skip a run (review bootcheck5 L4)
+  exec 9> "$AU_LOCK" || return 6
+  if ! flock -n 9; then log "after-unlock: already running"; return 0; fi
+  au_wait_online
+  local job opt title again rc out last
+  for job in $AU_JOBS; do
+    [ -f "$AU_DIR/$job" ] || continue
+    # the files must still be open (a shutdown may have begun): the rest waits for the next unlock
+    [ "$(state_get OMK_STORAGE_STATE)" = data ] || { log "after-unlock: the files are closed again; $job waits"; break; }
+    # once: the job is gone before it runs, so a failure is shown and never retried by itself
+    opt=$(au_take "$job" 8> "$AU_FLOCK") || { log "after-unlock: $job's file is busy; it waits"; break; }
+    case $job in
+      system)
+        set -- "$R/usr/local/bin/omarkable-update" system --yes; [ "$opt" = refresh ] && set -- "$@" --refresh
+        title="The system update did not finish"; again="omarkable update --system" ;;
+      left-out)
+        set -- "$R/usr/local/bin/omarkable-left-out" --yes
+        title="Some apps could not be installed"; again="sudo omarkable-left-out" ;;
+    esac
+    log "after-unlock: running $job"
+    printf '%s after the unlock: %s\n' "$(date '+%F %T')" "$again" >> "$AU_LOG"
+    out=$AU_DIR/.$job.out; : > "$out"
+    # 9>&-: nothing the job leaves running may hold the runner's lock
+    "$@" 9>&- < /dev/null 2>&1 | tee -a "$AU_LOG" "$out"; rc=${PIPESTATUS[0]}
+    last=$(grep -v '^[[:space:]]*$' "$out" | tail -n 1); rm -f "$out"
+    # the files closed between this loop's check and the command's own: it kept itself again (review
+    # bootcheck5 L4), so it is not finished and shows no failure; it runs after the next unlock
+    if [ -f "$AU_DIR/$job" ]; then log "after-unlock: $job waits again (the files closed while it started)"; continue; fi
+    if [ "$rc" = 0 ]; then log "after-unlock: $job finished"; continue; fi
+    log "after-unlock: $job failed (exit $rc); see ${AU_LOG#"$R"}"
+    au_notify "$title" "${last:+$last
+}Details: ${AU_LOG#"$R"}
+Try again in a terminal: $again"
+  done
   return 0
 }
 
@@ -996,7 +1166,7 @@ while [ $# -gt 0 ]; do
     --plan-id) plan_id_given=${2:-}; shift ;;
     --confirm) confirm_given=${2:-}; shift ;;
     --json) json=--json ;;
-    *) if [ "$cmd" = _unlock-ns ] || [ "$cmd" = _askpass-agent ]; then break; fi; echo "unknown argument: $1" >&2; exit 2 ;;
+    *) if [ "$cmd" = _unlock-ns ] || [ "$cmd" = _askpass-agent ] || [ "$cmd" = after-unlock ]; then break; fi; echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
@@ -1013,6 +1183,14 @@ case $cmd in
   _askpass-agent) [ -n "${1:-}" ] || { echo "usage: omarkable-storage _askpass-agent STOCK_ROOT" >&2; exit 2; }; do_askpass_agent "$1"; exit $? ;;
   unlock) do_unlock; exit $? ;;
   _switch-home) do_switch_home; exit 0 ;;
+  locked) files_locked; exit $? ;;
+  after-unlock)
+    case ${1:-} in
+      add) shift; do_after_unlock_add "$@"; exit $? ;;
+      run) do_after_unlock_run; exit 0 ;;
+      *) echo "usage: omarkable-storage after-unlock add system [refresh] | add left-out | run" >&2; exit 2 ;;
+    esac ;;
+  _after-unlock-jobs) do_after_unlock_jobs; exit $? ;;
   retry)
     unlock_lock || { echo "refused: another unlock is running" >&2; exit 3; }
     rm -f "$FAILED" "$TRIES"

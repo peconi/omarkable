@@ -21,6 +21,10 @@ bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && sed 's/^
 bin=$work/bin; mkdir -p "$bin"; log=$work/writes.log; : > "$log"
 stub_write() { printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 99\n' "$1" "$log" > "$bin/$1"; chmod +x "$bin/$1"; }
 for t in mkfs.ext4 mke2fs e2fsck mount umount systemctl systemd-run chroot setsid dd gzip gunzip sync pacman; do stub_write "$t"; done
+# gunzip -c only reads (to stdout): the uninstall plan reads a backup's first 2 KiB through it
+# (backup_holds); anything else (gunzip FILE writes FILE's copy) stays a recording stub
+real_gunzip=${OMK_TEST_DEVICE_TOOLS:+$OMK_TEST_DEVICE_TOOLS/gunzip}; [ -n "$real_gunzip" ] && [ -x "$real_gunzip" ] || real_gunzip=$(command -v gunzip)
+printf '#!/bin/sh\nif [ "$1" = -c ]; then exec "%s" "$@"; fi\necho "gunzip $*" >> "%s"\nexit 99\n' "$real_gunzip" "$log" > "$bin/gunzip"; chmod +x "$bin/gunzip"
 cat > "$bin/mmc" <<EOF
 #!/bin/sh
 if [ "\$1 \$2" = "extcsd read" ]; then
@@ -69,6 +73,11 @@ sys.exit(rc)
 EOF
 fi
 chmod +x "$bin"/*
+# tools/test-busybox.sh: the code under test (install-full.sh and its libraries, in runit and lib) runs
+# with the reMarkable OS's own tools and shell (OMK_TEST_DEVICE_TOOLS, nothing of the host's on its
+# PATH but the stubs); the harness keeps the host's.
+DEV_PATH=$PATH; DEV_SH="sh"
+if [ -n "${OMK_TEST_DEVICE_TOOLS:-}" ]; then DEV_PATH=$OMK_TEST_DEVICE_TOOLS; DEV_SH=$OMK_TEST_DEVICE_TOOLS/sh; fi
 
 # ---- fixture: a stock tablet running slot $1 (a or b), 4 GiB slots as on the device
 fixture() {
@@ -149,8 +158,8 @@ XPATH=
 runit() {   # out-file args...
   o=$1; shift
   : > "$log"
-  PATH="$XPATH$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_FULL_TEST_STOCK_BASES=$BASES OMK_MMC=mmc \
-    OMK_FULL_TEST_KERNEL_PIN=$work/kernel-pin.env sh "$script" "$@" > "$o" 2>&1
+  PATH="$XPATH$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_FULL_TEST_STOCK_BASES=$BASES OMK_MMC=mmc \
+    OMK_FULL_TEST_KERNEL_PIN=$work/kernel-pin.env OMK_FULL_TEST_IMXBOOT_PINS=$work/imxboot-pins "$DEV_SH" "$script" "$@" > "$o" 2>&1
 }
 no_writes() { if [ -s "$log" ]; then bad "$1: a write tool ran" "$log"; else ok "$1: no write tool ran"; fi; }
 
@@ -632,6 +641,8 @@ uninstall_fixture() {   # $1 = what root_b holds: omarkable | stock | unreadable
   printf 'auto_update=off\nprevious=absent\n' > "$H/full/state/auto-update.env"
   printf '[General]\nAutoUpdate=false\nInputLocale=en_US\n' > "$R/home/root/.config/remarkable/xochitl.conf"
   for n in 1 2; do echo "gz $n" > "$H/full/backup/root_b-$n.img.gz"; echo "abc$n  raw-mmcblk0p3" > "$H/full/backup/root_b-$n.img.gz.sha256"; done
+  # root_b-1 was saved from a slot that held the reMarkable OS (its content record says so)
+  printf 'holds=stock\nhow=the slot read read-only before it was saved\n' > "$H/full/backup/root_b-1.img.gz.env"
   m=$R/fake-mnt/mmcblk0p3; mkdir -p "$m/etc" "$m/boot"
   case $1 in
     omarkable) printf 'NAME="omarkable"\nID=omarkable\nID_LIKE=arch\n' > "$m/etc/os-release" ;;
@@ -662,6 +673,67 @@ else bad "uninstall without backup (rc=$rc)" "$work/o40"; fi
 # 40b. --from running forces the copy even with a backup
 uninstall_fixture omarkable; runit "$work/o40b" uninstall --from running; rc=$?
 if [ $rc = 0 ] && grep -q 'source=running' "$work/o40b" && ! grep -q 'write the backup' "$work/o40b"; then ok "uninstall --from running ignores the backups"; else bad "--from running (rc=$rc)" "$work/o40b"; fi
+
+# 40c-40h. the backup's CONTENT decides whether it is a source (freshuser U2): a reinstall over an
+#     omarkable slot had saved that slot as root_a-1, uninstall picked it because it existed, wrote
+#     4 GB, found omarkable in the slot and failed, and every rerun did the same (a loop).
+# sb_gz FILE LABEL MKFS_TIME: a gzip whose ext4 superblock (at 1 KiB) has that label and mkfs time
+sb_gz() {
+  { head -c 1080 /dev/zero; printf '\123\357'; head -c 62 /dev/zero
+    printf '%s' "$2"; head -c $((16 - ${#2})) /dev/zero; head -c 128 /dev/zero; le4 "$3"
+    head -c 4096 /dev/zero; } | gzip -c > "$1"
+}
+le4() { _v=$1; _i=0; while [ "$_i" -lt 4 ]; do printf "\\$(printf '%03o' $((_v & 255)))"; _v=$((_v >> 8)); _i=$((_i + 1)); done; }
+RMT=1302044400   # reMarkable's release images: ext4 made at this time (2011-04-05 23:00 UTC), no label
+# 40c. every backup's content record says omarkable: the running reMarkable OS is the source, and the
+#      plan names each backup it passed over
+uninstall_fixture omarkable
+for n in 1 2; do printf 'holds=omarkable\n' > "$H/full/backup/root_b-$n.img.gz.env"; done
+runit "$work/o40c" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=running' "$work/o40c" && ! grep -q 'would write: write the backup' "$work/o40c" \
+   && grep -q 'would write: copy the running reMarkable slot' "$work/o40c" \
+   && grep -q 'backup: .*root_b-1.img.gz is not the reMarkable OS: it holds omarkable' "$work/o40c" \
+   && grep -q 'backup: .*root_b-2.img.gz is not the reMarkable OS: it holds omarkable' "$work/o40c"; then
+  ok "uninstall: a backup that holds omarkable is never the source; the running reMarkable OS is"
+else bad "uninstall with omarkable backups (rc=$rc)" "$work/o40c"; fi
+no_writes "uninstall plan over omarkable backups"
+# 40d. a backup from an older payload (no content record) whose file system is omarkable's (label
+#      omarkable): the content is read from its superblock, read-only, and it is passed over
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env
+sb_gz "$H/full/backup/root_b-1.img.gz" omarkable 1767225600; sb_gz "$H/full/backup/root_b-2.img.gz" "" 0
+runit "$work/o40d" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=running' "$work/o40d" && grep -q "root_b-1.img.gz is not the reMarkable OS: it holds omarkable (no content record; its file system has omarkable's label)" "$work/o40d" \
+   && grep -q 'root_b-2.img.gz is not the reMarkable OS: it holds unknown' "$work/o40d"; then
+  ok "uninstall: an older backup without a content record is read from its superblock; omarkable's or an unknown one is passed over"
+else bad "uninstall with an older omarkable backup (rc=$rc)" "$work/o40d"; fi
+no_writes "uninstall plan reading a backup's superblock"
+# 40e. an older backup whose superblock is a reMarkable release's (no label, reMarkable's build time)
+#      is still the source (3.26-3.29 tablets with a backup of the slot as it was before omarkable)
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
+runit "$work/o40e" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-1.img.gz' "$work/o40e" && grep -q 'would write: write the backup .*root_b-1.img.gz back' "$work/o40e"; then
+  ok "uninstall: an older backup with a reMarkable release's superblock is still the source"
+else bad "uninstall with an older stock backup (rc=$rc)" "$work/o40e"; fi
+# 40f. --from backup when no backup holds the reMarkable OS: refused before anything is written
+uninstall_fixture omarkable; for n in 1 2; do printf 'holds=omarkable\n' > "$H/full/backup/root_b-$n.img.gz.env"; done
+runit "$work/o40f" uninstall --from backup; rc=$?
+if [ $rc = 3 ] && grep -q 'BLOCKED: --from backup: no backup of root_b .*holds the reMarkable OS.*--from running' "$work/o40f"; then
+  ok "uninstall --from backup refuses a backup that does not hold the reMarkable OS"
+else bad "--from backup over omarkable backups (rc=$rc)" "$work/o40f"; fi
+# 40g. the restore's own check marks the backup when the slot does not hold the reMarkable OS after it
+#      (the slot then holds exactly the backup's bytes): the next plan copies the running OS (no loop)
+uninstall_fixture omarkable; rm -f "$H"/full/backup/root_b-1.img.gz.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
+runit "$work/o40g" _restore-check "$H/full/backup/root_b-1.img.gz"; rc=$?
+runit "$work/o40g2" uninstall; rc2=$?
+if [ $rc != 0 ] && grep -qx 'holds=omarkable' "$H/full/backup/root_b-1.img.gz.env" && grep -q 'does not hold the reMarkable OS after the restore' "$work/o40g" \
+   && grep -q 'run it again' "$work/o40g" && [ $rc2 = 0 ] && grep -q 'source=running' "$work/o40g2"; then
+  ok "a restore whose check finds no reMarkable OS marks its backup, and the next uninstall copies the running OS"
+else bad "restore check marks the backup (rc=$rc/$rc2)" "$work/o40g"; fi
+# 40h. the install saves a slot with its content record beside it, written before the .sha256 that makes
+#      it a backup (an omarkable slot is labelled as such, never taken for the reMarkable OS)
+if sed -n '/^do_backup_if_needed()/,/^}/p' "$script" | awk '/backup_record "\$file"/ {a=NR} /> "\$file.sha256"/ {b=NR} END {exit !(a && b && a < b)}'; then
+  ok "the install's backup writes its content record before its .sha256"
+else bad "do_backup_if_needed does not record what the saved slot holds"; fi
 
 # 41. root_b already holds the reMarkable OS (restored before, or replaced by a reMarkable
 #     update): no slot write, only AutoUpdate and the files
@@ -1541,6 +1613,744 @@ if [ -f "$dp" ] && sed -n '/^\[Unit\]$/,/^\[/p' "$dp" | grep -qx 'ConditionPathE
 else bad "no drop-in with ConditionPathExists=/dev/fuse for xdg-document-portal ($dp)"; fi
 if sed -n '/^do_system_config_base()/,/^}/p' "$full/install-full.sh" | grep -q 'do_user_masks "$t"'; then ok "the system config (slot and base image) runs do_user_masks"
 else bad "the system config never runs do_user_masks"; fi
+
+# ---- 70-79. bootloader alignment (docs/bootloader-align.md): full mode's eMMC boot partition gets the
+# reMarkable OS's own imx-boot area, byte for byte, with the partition saved first, a read-back, nothing
+# outside the area touched, force_ro back to 1, and the saved area as the way back. Fake boot partitions:
+# 4 MiB files under the fake tree, as on the tablet (33 KiB reserved, imx-boot, persist, devconfig).
+rdbin=$work/rdbin; wrbin=$work/wrbin; mkdir -p "$rdbin" "$wrbin"; walog=$work/bootwrites.log
+realdd=$(PATH=$DEV_PATH command -v dd)
+printf '#!/bin/sh\nfor a in "$@"; do case $a in of=*) echo "dd $*" >> "%s"; exit 99 ;; esac; done\nexec %s "$@"\n' "$log" "$realdd" > "$rdbin/dd"
+printf '#!/bin/sh\nfor a in "$@"; do case $a in of=*) echo "dd $*" >> "%s" ;; esac; done\nexec %s "$@"\n' "$walog" "$realdd" > "$wrbin/dd"
+# sync records whether an unfinished-write marker is there at that moment (the marker must reach the card
+# before the first byte: review bootcheck2 N3)
+printf '#!/bin/sh\nif ls "$OMK_HOME"/full/state/bootloader-writing-* >/dev/null 2>&1; then echo "sync marker=yes" >> "%s"; else echo "sync marker=no" >> "%s"; fi\nexit 0\n' "$walog" "$walog" > "$wrbin/sync"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\nexit 0\n' "$walog" > "$wrbin/systemctl"
+chmod +x "$rdbin/dd" "$wrbin/dd" "$wrbin/sync" "$wrbin/systemctl"
+mkboot() {   # node u-boot-version persist-char [noivt]
+  f=$R/dev/$1
+  dd if=/dev/zero bs=1024 count=4096 2>/dev/null | tr '\000' "$3" > "$f"
+  dd if=/dev/zero bs=1024 count=33 2>/dev/null | tr '\000' 'H' | dd of="$f" bs=1024 conv=notrunc 2>/dev/null
+  printf 'devconfig-%s' "$1" | dd of="$f" bs=1024 seek=4094 conv=notrunc 2>/dev/null
+  { if [ -z "${4:-}" ]; then printf '\321\000\040\101'; else printf 'NOPE'; fi
+    i=0; while [ $i -lt 200 ]; do printf 'spl-%s-%s\000' "$2" "$i"; i=$((i + 1)); done
+    printf 'U-Boot SPL %s\000TF-A OP-TEE %s\000U-Boot %s\000' "$2" "$2" "$2"; } > "$f.area"
+  # imx-boot = a 359424-byte SPL part + u-boot.itb (reMarkable's layout), so the itb sits at 384 KiB
+  head -c $((359424 - $(wc -c < "$f.area"))) /dev/zero >> "$f.area"
+  i=0; while [ $i -lt 300 ]; do printf 'itb %s %s\n' "$2" "$i"; i=$((i + 1)); done > "$work/itb-$1"
+  cat "$work/itb-$1" >> "$f.area"; wc -c < "$f.area" | tr -d ' ' > "$work/len-$1"
+  dd if="$f.area" of="$f" bs=1024 seek=33 conv=notrunc 2>/dev/null; rm -f "$f.area"
+  d=$R/sys/class/block/$1; mkdir -p "$d" "$R/sys/block/$1"
+  echo 8192 > "$d/size"; case $1 in *boot0) mm=179:8 ;; *) mm=179:16 ;; esac
+  echo "$mm" > "$d/dev"; echo "$mm" > "$R/dev/$1.majmin"; echo 1 > "$R/sys/block/$1/force_ro"
+}
+bootparts() {   # running slot: its partition holds 3.30's imx-boot, the other 3.29's; the running root's
+  # /boot/u-boot.itb and the release pin match the running one's, root_part read-only as on 3.2x
+  if [ "$1" = b ]; then src=mmcblk0boot1; mkboot mmcblk0boot1 2025.04-ge5f45eb01208 P; mkboot mmcblk0boot0 2025.04-gcaca3f2591c5 Q
+  else src=mmcblk0boot0; mkboot mmcblk0boot0 2025.04-ge5f45eb01208 P; mkboot mmcblk0boot1 2025.04-gcaca3f2591c5 Q; fi
+  cp "$work/itb-$src" "$R/boot/u-boot.itb"
+  n=$(cat "$work/len-$src")
+  echo "3.29.1.0 $n $(dd if="$R/dev/$src" bs=1024 skip=33 2>/dev/null | head -c "$n" | sha256sum | cut -c1-64)" > "$work/imxboot-pins"
+  # the other partition's imx-boot is an older pinned release's (bootloader restore writes back only those)
+  if [ "$src" = mmcblk0boot1 ]; then oth=mmcblk0boot0; else oth=mmcblk0boot1; fi; n=$(cat "$work/len-$oth")
+  echo "3.28.0.172 $n $(dd if="$R/dev/$oth" bs=1024 skip=33 2>/dev/null | head -c "$n" | sha256sum | cut -c1-64)" >> "$work/imxboot-pins"
+  chmod 444 "$R/sys/devices/platform/lpgpr/root_part"
+}
+fsha() { sha256sum < "$1" | cut -c1-64; }
+area() { dd if="$1" bs=1024 skip=33 count=2560 2>/dev/null | sha256sum | cut -c1-64; }
+outside() { { dd if="$1" bs=1024 count=33 2>/dev/null; dd if="$1" bs=1024 skip=2593 2>/dev/null; } | sha256sum | cut -c1-64; }
+lib() {   # out-file shell code run with the slot library and the bootloader library, writes allowed
+  o=$1; shift
+  ( export OMK_FULL_SYSROOT=$R; PATH="$wrbin:$bin:$DEV_PATH"; . "$full/lib/omk-slot.sh"; . "$full/lib/omk-bootalign.sh"; OMK_EXECUTE=1; eval "$*" ) > "$o" 2>&1
+}
+installed_b_to_a() {   # fixture b (the owner's tablet: the reMarkable OS on root_b, full mode on root_a)
+  fixture b; bootparts b; mkdir -p "$H/full/state"
+  printf 'slot=a\nfitimage_sha256=%s\n' "$FIT" > "$H/full/state/installed-root_a.env"
+}
+
+# 70. the library: inventory, then the copy: full mode's area becomes the reMarkable OS's, the whole
+#     partition is saved first, nothing outside the area changes, force_ro ends at 1, the source is untouched
+if [ -f "$full/lib/omk-bootalign.sh" ]; then
+  fixture b; bootparts b
+  b0=$R/dev/mmcblk0boot0; b1=$R/dev/mmcblk0boot1
+  orig0=$(fsha "$b0"); orig1=$(fsha "$b1"); out0=$(outside "$b0"); a1=$(area "$b1")
+  lib "$work/o70a" 'omk_ba_inventory b a'
+  if grep -q 'bootloader_source=mmcblk0boot1 .*u-boot=2025.04-ge5f45eb01208' "$work/o70a" && grep -q 'bootloader_target=mmcblk0boot0 .*u-boot=2025.04-gcaca3f2591c5' "$work/o70a" \
+     && grep -q 'bootloader_aligned=no' "$work/o70a"; then ok "bootalign: inventory names both boot partitions, their U-Boot versions, not aligned"
+  else bad "bootalign inventory" "$work/o70a"; fi
+  : > "$walog"; lib "$work/o70b" 'omk_ba_align mmcblk0boot1 mmcblk0boot0 "$R/bk/boot0.img" "$R/wd"'; rc=$?
+  if [ $rc = 0 ] && [ "$(area "$b0")" = "$a1" ] && [ "$(outside "$b0")" = "$out0" ] && [ "$(fsha "$b1")" = "$orig1" ] \
+     && [ "$(fsha "$R/bk/boot0.img")" = "$orig0" ] && [ "$(cut -c1-64 "$R/bk/boot0.img.sha256")" = "$orig0" ] \
+     && [ "$(cat "$R/sys/block/mmcblk0boot0/force_ro")" = 1 ] && [ "$(cat "$R/sys/block/mmcblk0boot1/force_ro")" = 1 ] \
+     && ! grep -q 'of=[^ ]*mmcblk0boot1' "$walog" && [ ! -e "$R/wd/new-area" ]; then
+    ok "bootalign: the copy makes full mode's imx-boot area the reMarkable OS's, saves the partition whole first, changes nothing outside the area or in the source, force_ro back to 1"
+  else bad "bootalign copy (rc=$rc)" "$work/o70b"; fi
+  lib "$work/o70c" 'omk_ba_inventory b a'
+  if grep -q 'bootloader_aligned=yes' "$work/o70c"; then ok "bootalign: aligned after the copy"; else bad "bootalign: not aligned after the copy" "$work/o70c"; fi
+  # 70d. the way back: the saved area returns, the partition is byte for byte what it was
+  lib "$work/o70d" 'omk_ba_restore mmcblk0boot0 "$R/bk/boot0.img" "$R/wd"'; rc=$?
+  if [ $rc = 0 ] && [ "$(fsha "$b0")" = "$orig0" ] && [ "$(cat "$R/sys/block/mmcblk0boot0/force_ro")" = 1 ]; then
+    ok "bootalign: restore puts the saved imx-boot area back (the partition byte for byte as before)"
+  else bad "bootalign restore (rc=$rc)" "$work/o70d"; fi
+  # 70e. a write that lands wrong: the copy fails, the saved area goes back, force_ro 1
+  lib "$work/o70e" 'OMK_BA_TEST_CORRUPT=40000; omk_ba_align mmcblk0boot1 mmcblk0boot0 "$R/bk/boot0.img" "$R/wd"'; rc=$?
+  if [ $rc = 1 ] && [ "$(fsha "$b0")" = "$orig0" ] && grep -q 'holds its previous imx-boot area again' "$work/o70e" \
+     && [ "$(cat "$R/sys/block/mmcblk0boot0/force_ro")" = 1 ]; then
+    ok "bootalign: a bad read-back puts the previous area back and fails (the partition byte for byte as before)"
+  else bad "bootalign bad read-back (rc=$rc)" "$work/o70e"; fi
+  # 70f. the checks: a source without an i.MX boot image, a partition of the wrong size, a device node mismatch
+  fixture b; bootparts b; mkboot mmcblk0boot1 2025.04-ge5f45eb01208 P noivt; echo 4096 > "$R/sys/class/block/mmcblk0boot0/size"
+  lib "$work/o70f" 'omk_ba_checks mmcblk0boot1 mmcblk0boot0'; rc=$?
+  if [ $rc = 1 ] && grep -q 'holds no i.MX boot image' "$work/o70f" && grep -q 'mmcblk0boot0 is not a 4 MiB eMMC boot partition' "$work/o70f"; then
+    ok "bootalign: checks refuse a source without an i.MX boot image and a target that is not a 4 MiB boot partition"
+  else bad "bootalign checks (rc=$rc)" "$work/o70f"; fi
+else
+  bad "bootalign: full/lib/omk-bootalign.sh is missing"
+fi
+
+# 71. bootloader status and the align plan: read-only, both versions, the typed ALIGN boot0, refused
+#     while full mode is not installed or a reMarkable update is staged
+XPATH="$rdbin:"
+fixture b; bootparts b
+runit "$work/o71a" bootloader status; rc=$?
+if [ $rc = 0 ] && grep -q 'bootloader_source=mmcblk0boot1' "$work/o71a" && grep -q 'bootloader_aligned=no' "$work/o71a" && grep -q 'automatic_alignment=off' "$work/o71a"; then
+  ok "bootloader status: read-only, both boot partitions, not aligned, automatic alignment off"
+else bad "bootloader status (rc=$rc)" "$work/o71a"; fi
+no_writes "bootloader status"
+runit "$work/o71b" bootloader align; rc=$?
+if [ $rc = 3 ] && grep -q 'full mode is not installed on root_a' "$work/o71b"; then ok "bootloader align refused while full mode is not installed"; else bad "bootloader align without full mode (rc=$rc)" "$work/o71b"; fi
+installed_b_to_a
+runit "$work/o71c" bootloader align; rc=$?
+if [ $rc = 0 ] && grep -q 'would write: save /dev/mmcblk0boot0 whole' "$work/o71c" && grep -q 'from /dev/mmcblk0boot1 over /dev/mmcblk0boot0' "$work/o71c" \
+   && grep -q 'would write: turn automatic alignment on' "$work/o71c" && grep -q -- '--confirm "ALIGN boot0"' "$work/o71c" && grep -q '^PLAN_ID=' "$work/o71c" \
+   && ! grep -q 'bootpart enable' "$work/o71c"; then
+  ok "bootloader align plan: save boot0 whole, copy boot1's imx-boot area over it, automatic alignment on, typed ALIGN boot0, boot selection untouched"
+else bad "bootloader align plan (rc=$rc)" "$work/o71c"; fi
+no_writes "bootloader align plan"
+runit "$work/o71d" bootloader align
+if [ -n "$(grep '^PLAN_ID=' "$work/o71c")" ] && [ "$(grep '^PLAN_ID=' "$work/o71c")" = "$(grep '^PLAN_ID=' "$work/o71d")" ]; then ok "bootloader align plan id is stable"; else bad "bootloader align plan id" "$work/o71d"; fi
+echo 1 > "$R/sys/devices/platform/lpgpr/swu_status"; runit "$work/o71e" bootloader align; rc=$?; echo 0 > "$R/sys/devices/platform/lpgpr/swu_status"
+mkboot mmcblk0boot1 2025.04-ge5f45eb01208 P noivt; runit "$work/o71f" bootloader align; rc2=$?
+if [ $rc = 3 ] && grep -q 'reMarkable update is staged' "$work/o71e" && [ $rc2 = 3 ] && grep -q 'holds no i.MX boot image' "$work/o71f"; then
+  ok "bootloader align refused with a staged reMarkable update and with a source that holds no boot image"
+else bad "bootloader align refusals ($rc/$rc2)" "$work/o71f"; fi
+runit "$work/o71g" bootloader align --execute --plan-id x --confirm "ALIGN boot0"; rc=$?
+if [ $rc = 2 ] && grep -q 'test hook' "$work/o71g"; then ok "bootloader align --execute refused under the test hook"; else bad "bootloader align --execute under the hook (rc=$rc)" "$work/o71g"; fi
+XPATH=
+
+# 72. the steps themselves (test hook): aligned, recorded, automatic alignment on; again: nothing to do;
+#     restore: byte for byte back, automatic alignment off
+installed_b_to_a; orig0=$(fsha "$R/dev/mmcblk0boot0"); a1=$(area "$R/dev/mmcblk0boot1")
+XPATH="$wrbin:"; runit "$work/o72a" _boot-align; rc=$?
+rec=$H/full/state/bootloader-mmcblk0boot0.env
+if [ $rc = 0 ] && [ "$(area "$R/dev/mmcblk0boot0")" = "$a1" ] && grep -q '^align=auto$' "$H/full/state/bootloader.env" \
+   && grep -q '^previous_uboot=2025.04-gcaca3f2591c5$' "$rec" && grep -q '^aligned_uboot=2025.04-ge5f45eb01208$' "$rec" && grep -q '^state=aligned$' "$rec" \
+   && bk=$(sed -n 's/^backup=//p' "$rec") && [ "$(fsha "$bk")" = "$orig0" ]; then
+  ok "bootloader align: boot0 holds the reMarkable OS's imx-boot, the record names the saved partition, automatic alignment on"
+else bad "bootloader align steps (rc=$rc)" "$work/o72a"; fi
+# 72a2. the record is written before the copy: a copy that reads back wrong still leaves it, naming the
+#      saved partition (the way back never depends on a write that comes after the copy)
+installed_b_to_a; orig0b=$(fsha "$R/dev/mmcblk0boot0")
+export OMK_BA_TEST_CORRUPT=40000; XPATH="$wrbin:"; runit "$work/o72a2" _boot-align; rc=$?; unset OMK_BA_TEST_CORRUPT
+rec=$H/full/state/bootloader-mmcblk0boot0.env
+if [ $rc = 6 ] && [ "$(fsha "$R/dev/mmcblk0boot0")" = "$orig0b" ] && grep -q '^state=failed$' "$rec" 2>/dev/null \
+   && bk2=$(sed -n 's/^backup=//p' "$rec") && [ "$(fsha "$bk2")" = "$orig0b" ] && ! grep -q '^align=auto$' "$H/full/state/bootloader.env" 2>/dev/null; then
+  ok "bootloader align: a copy that reads back wrong leaves boot0 as it was, a record naming the saved partition, automatic alignment off"
+else bad "bootloader align with a bad read-back (rc=$rc)" "$work/o72a2"; fi
+if [ ! -e "$H/full/state/bootloader-writing-mmcblk0boot0" ]; then ok "bootloader align: the marker goes once the previous area is written back and reads back"
+else bad "bootloader align: the marker stays after the previous area was written back" "$work/o72a2"; fi
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o72a" _boot-align
+XPATH="$rdbin:"; runit "$work/o72b" bootloader align; rc=$?
+if [ $rc = 0 ] && grep -q '^NOTHING_TO_DO:' "$work/o72b" && ! grep -q '^PLAN_ID=' "$work/o72b"; then ok "bootloader align when aligned: NOTHING_TO_DO"; else bad "bootloader align when aligned (rc=$rc)" "$work/o72b"; fi
+runit "$work/o72c" bootloader restore; rc=$?
+if [ $rc = 0 ] && grep -q 'would write: write the imx-boot area saved in' "$work/o72c" && grep -q -- '--confirm "RESTORE boot0"' "$work/o72c"; then ok "bootloader restore plan: the saved area back, typed RESTORE boot0"; else bad "bootloader restore plan (rc=$rc)" "$work/o72c"; fi
+no_writes "bootloader restore plan"
+XPATH="$wrbin:"; runit "$work/o72d" _boot-restore; rc=$?
+if [ $rc = 0 ] && [ "$(fsha "$R/dev/mmcblk0boot0")" = "$orig0" ] && grep -q '^align=off$' "$H/full/state/bootloader.env"; then
+  ok "bootloader restore: boot0 byte for byte as before the align, automatic alignment off"
+else bad "bootloader restore steps (rc=$rc)" "$work/o72d"; fi
+XPATH=
+
+# 73. switch: with automatic alignment off a difference is only a note; on, the copy is the switch's
+#     first write (before the counter and the selection); aligned, nothing extra
+XPATH="$rdbin:"
+installed_b_to_a; runit "$work/o73a" switch; rc=$?
+if [ $rc = 0 ] && grep -q "note: full mode starts through /dev/mmcblk0boot0's bootloader (u-boot 2025.04-gcaca3f2591c5), not the reMarkable OS's (u-boot 2025.04-ge5f45eb01208)" "$work/o73a" \
+   && ! grep -q 'align full mode' "$work/o73a"; then ok "switch with automatic alignment off: a note names both bootloaders, nothing written to boot0"
+else bad "switch note (rc=$rc)" "$work/o73a"; fi
+no_writes "switch plan with a bootloader note"
+printf 'align=auto\n' > "$H/full/state/bootloader.env"; runit "$work/o73b" switch; rc=$?
+ln1=$(grep -n "would write: align full mode's bootloader first" "$work/o73b" | cut -d: -f1); ln2=$(grep -n 'lpgpr roota_errcnt=2' "$work/o73b" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$ln1" ] && [ -n "$ln2" ] && [ "$ln1" -lt "$ln2" ]; then ok "switch with automatic alignment on: the copy comes before the counter and the selection"
+else bad "switch with automatic alignment (rc=$rc)" "$work/o73b"; fi
+no_writes "switch plan with alignment"
+cp "$R/dev/mmcblk0boot1" "$work/b1.copy"; dd if="$work/b1.copy" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+runit "$work/o73c" switch; rc=$?
+if [ $rc = 0 ] && grep -q 'bootloader_aligned=yes' "$work/o73c" && ! grep -q 'align full mode' "$work/o73c" && ! grep -q '^note: full mode starts through' "$work/o73c"; then ok "switch when aligned: no bootloader step, no note"
+else bad "switch when aligned (rc=$rc)" "$work/o73c"; fi
+XPATH=
+
+# 74. uninstall: a slot restored from its backup gets the saved imx-boot back (the pair as before
+#     omarkable); --from running keeps the aligned one (the pair of the running slot)
+uninstall_fixture omarkable; bootparts a
+mkdir -p "$H/full/backup"; cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+dd if="$R/dev/mmcblk0boot0" of="$R/dev/mmcblk0boot1" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'node=mmcblk0boot1\nbackup=%s\nprevious_uboot=2025.04-gcaca3f2591c5\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot1.env"
+XPATH="$rdbin:"; runit "$work/o74a" uninstall; rc=$?
+ln1=$(grep -n 'would write: write the backup .*root_b-1' "$work/o74a" | cut -d: -f1); ln2=$(grep -n 'would write: write the imx-boot area saved before bootloader align' "$work/o74a" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$ln1" ] && [ -n "$ln2" ] && [ "$ln1" -lt "$ln2" ] && grep -q 'bootloader_restore=' "$work/o74a"; then
+  ok "uninstall from the backup: root_b first, then boot1's imx-boot saved before the align"
+else bad "uninstall with an aligned bootloader (rc=$rc)" "$work/o74a"; fi
+no_writes "uninstall plan with an aligned bootloader"
+runit "$work/o74b" uninstall --from running; rc=$?
+if [ $rc = 0 ] && grep -q "keeps the reMarkable OS's own imx-boot" "$work/o74b" && ! grep -q 'saved before bootloader align' "$work/o74b"; then
+  ok "uninstall --from running keeps the aligned bootloader"
+else bad "uninstall --from running with an aligned bootloader (rc=$rc)" "$work/o74b"; fi
+XPATH=
+
+# 75. the slot carries the library (the dev loop copies full/lib/* into /usr/lib/omarkable/full), and
+#     the shell syntax of the library
+if sh -n "$full/lib/omk-bootalign.sh" 2>"$work/o75" && grep -q 'omk-bootalign.sh' "$full/install-full.sh"; then ok "omk-bootalign.sh: syntax, sourced by install-full.sh"; else bad "omk-bootalign.sh syntax or sourcing" "$work/o75"; fi
+
+# ---- 76-82. review bootcheck H1, H2, M1, M2, L1 (docs/bootloader-align.md sections 4 and 6)
+# 76. H1: a write that never reads back (copy, the saved area and the source all land wrong) leaves the
+#     bootloader-writing marker; switch and uninstall refuse the slot; restore repairs it and clears it
+installed_b_to_a
+export OMK_BA_TEST_CORRUPT=40000 OMK_BA_TEST_CORRUPT_N=3; XPATH="$wrbin:"; runit "$work/o76a" _boot-align; rc=$?; unset OMK_BA_TEST_CORRUPT OMK_BA_TEST_CORRUPT_N
+mk=$H/full/state/bootloader-writing-mmcblk0boot0
+XPATH="$rdbin:"; runit "$work/o76b" switch; rc2=$?; runit "$work/o76c" uninstall; rc3=$?
+if [ $rc = 6 ] && [ -f "$mk" ] && grep -q 'CRITICAL' "$work/o76a" && [ $rc2 = 3 ] && grep -q 'BLOCKED: a bootloader write to /dev/mmcblk0boot0 did not finish' "$work/o76b" \
+   && ! grep -q '^PLAN_ID=' "$work/o76b" && [ $rc3 = 3 ] && grep -q 'did not finish' "$work/o76c"; then
+  ok "H1: an unverified bootloader write leaves its marker; switch and uninstall refuse the slot"
+else bad "H1 marker (rc=$rc/$rc2/$rc3)" "$work/o76b"; fi
+no_writes "switch and uninstall plans with a torn boot partition"
+XPATH="$wrbin:"; runit "$work/o76d" _boot-restore; rc=$?
+XPATH="$rdbin:"; runit "$work/o76e" switch; rc2=$?
+if [ $rc = 0 ] && [ ! -e "$mk" ] && [ "$(fsha "$R/dev/mmcblk0boot0")" = "$(fsha "$H/full/backup/$(ls "$H/full/backup" | grep '^mmcblk0boot0-.*img$')")" ] && [ $rc2 = 0 ]; then
+  ok "H1: bootloader restore repairs the torn partition (byte for byte as saved), clears the marker, switch plans again"
+else bad "H1 repair (rc=$rc/$rc2)" "$work/o76d"; fi
+# 77. H1 (3): the copy and the saved area both land wrong, the source area is written once more and reads back
+installed_b_to_a; a1=$(area "$R/dev/mmcblk0boot1")
+export OMK_BA_TEST_CORRUPT=40000 OMK_BA_TEST_CORRUPT_N=2; XPATH="$wrbin:"; runit "$work/o77" _boot-align; rc=$?; unset OMK_BA_TEST_CORRUPT OMK_BA_TEST_CORRUPT_N
+if [ $rc = 0 ] && [ "$(area "$R/dev/mmcblk0boot0")" = "$a1" ] && [ ! -e "$H/full/state/bootloader-writing-mmcblk0boot0" ] && grep -q '^state=aligned$' "$H/full/state/bootloader-mmcblk0boot0.env"; then
+  ok "H1: when the saved area does not read back either, the reMarkable OS's own area is written again (no torn partition)"
+else bad "H1 source retry (rc=$rc)" "$work/o77"; fi
+# 78. H1: an unknown area (no i.MX image) with no marker: switch refuses
+installed_b_to_a; head -c 8192 /dev/zero | dd of="$R/dev/mmcblk0boot0" bs=1024 seek=33 conv=notrunc 2>/dev/null
+XPATH="$rdbin:"; runit "$work/o78" switch; rc=$?
+if [ $rc = 3 ] && grep -q 'BLOCKED: /dev/mmcblk0boot0 holds no known imx-boot' "$work/o78"; then ok "H1: switch refuses a boot partition that holds no known imx-boot"; else bad "H1 unknown area (rc=$rc)" "$work/o78"; fi
+# 79. H2: align stops the reMarkable updater first, refuses while swupdate runs, re-checks swu_status
+installed_b_to_a; XPATH="$rdbin:"; runit "$work/o79a" bootloader align; rc=$?
+l1=$(grep -n 'would write: stop the reMarkable updater' "$work/o79a" | cut -d: -f1); l2=$(grep -n 'will check: no swupdate process runs' "$work/o79a" | cut -d: -f1)
+l3=$(grep -n 'will check: no reMarkable update became pending' "$work/o79a" | cut -d: -f1); l4=$(grep -n 'would write: save /dev/mmcblk0boot0 whole' "$work/o79a" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ -n "$l4" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ]; then
+  ok "H2: the align plan stops the reMarkable updater, checks swupdate and swu_status, then writes"
+else bad "H2 align plan (rc=$rc)" "$work/o79a"; fi
+mkdir -p "$R/proc/4242"; echo swupdate > "$R/proc/4242/comm"; o0=$(fsha "$R/dev/mmcblk0boot0"); : > "$walog"
+XPATH="$wrbin:"; runit "$work/o79b" _boot-align; rc=$?; rm -rf "$R/proc/4242"
+if [ $rc = 6 ] && [ "$(fsha "$R/dev/mmcblk0boot0")" = "$o0" ] && grep -q 'systemctl mask --runtime --now' "$walog" && ! grep -q 'of=.*mmcblk0boot0' "$walog" && grep -q 'swupdate still runs' "$work/o79b"; then
+  ok "H2: align refuses while swupdate runs (updater masked first, nothing written)"
+else bad "H2 swupdate running (rc=$rc)" "$work/o79b"; fi
+printf 'align=auto\n' > "$H/full/state/bootloader.env"; XPATH="$rdbin:"; runit "$work/o79c" switch; rc=$?
+l1=$(grep -n 'will check: no swupdate process runs' "$work/o79c" | cut -d: -f1); l2=$(grep -n "would write: align full mode's bootloader first" "$work/o79c" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]; then ok "H2: switch's automatic alignment checks for swupdate first"; else bad "H2 switch alignment (rc=$rc)" "$work/o79c"; fi
+XPATH=
+# 80. M1: the source must hold the running root's /boot/u-boot.itb and, for a pinned release, reMarkable's file
+installed_b_to_a; echo changed >> "$R/boot/u-boot.itb"; XPATH="$rdbin:"; runit "$work/o80a" bootloader align; rc=$?
+installed_b_to_a; echo "3.29.1.0 1000 0000000000000000000000000000000000000000000000000000000000000000" > "$work/imxboot-pins"; runit "$work/o80b" bootloader align; rc2=$?; XPATH=
+if [ $rc = 3 ] && grep -q "does not hold the running reMarkable OS's /boot/u-boot.itb" "$work/o80a" && [ $rc2 = 3 ] && grep -q "is not reMarkable's 3.29.1.0 file" "$work/o80b"; then
+  ok "M1: align refuses a source that is not the running release's bootloader (u-boot.itb, pinned imx-boot)"
+else bad "M1 source proof ($rc/$rc2)" "$work/o80b"; fi
+if grep -q '^3.30.0.121 2459544 845c46e6b93cdec12f34c504894c049807484cd4d1bf2d0c2c22dd0161a842b0$' "$full/lib/imx-boot.sha256" && grep -q '^3.29.1.0 2379080 2141f36f' "$full/lib/imx-boot.sha256"; then
+  ok "M1: the pins hold reMarkable's 3.29.1.0 and 3.30.0.121 imx-boot"; else bad "M1 pins file"; fi
+# 81. M2: a record from an earlier cycle (reMarkable wrote the partition since) is ignored by uninstall and refused by restore
+uninstall_fixture omarkable; bootparts a
+mkdir -p "$H/full/backup"; cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+printf 'node=mmcblk0boot1\nbackup=%s\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "0123456789012345678901234567890123456789012345678901234567890123" > "$H/full/state/bootloader-mmcblk0boot1.env"
+mkboot mmcblk0boot1 2025.04-gnewer0000000 R
+XPATH="$rdbin:"; runit "$work/o81a" uninstall; rc=$?; runit "$work/o81b" bootloader restore; rc2=$?; XPATH=
+if [ $rc = 0 ] && grep -q 'no longer holds what bootloader align wrote' "$work/o81a" && ! grep -q 'saved before bootloader align' "$work/o81a" \
+   && [ $rc2 = 3 ] && grep -q 'a reMarkable update wrote it since' "$work/o81b"; then
+  ok "M2: a stale bootloader record is not restored over the pair reMarkable wrote (uninstall keeps it, restore refuses)"
+else bad "M2 stale record ($rc/$rc2)" "$work/o81a"; fi
+# 82b. a marker left by a run that stopped before its first byte (the area already the reMarkable OS's):
+#      align clears it instead of leaving the slot refused
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'align=auto\n' > "$H/full/state/bootloader.env"; echo op=align > "$H/full/state/bootloader-writing-mmcblk0boot0"
+XPATH="$wrbin:"; runit "$work/o82b" _boot-align; rc=$?; XPATH=
+if [ $rc = 0 ] && [ ! -e "$H/full/state/bootloader-writing-mmcblk0boot0" ]; then ok "a stale marker over an aligned area is cleared by bootloader align"; else bad "stale marker (rc=$rc)" "$work/o82b"; fi
+# 82. L1: reMarkable's legacy A/B scheme (root_part writable) is refused
+installed_b_to_a; chmod 644 "$R/sys/devices/platform/lpgpr/root_part"; XPATH="$rdbin:"; runit "$work/o82" bootloader align; rc=$?; XPATH=
+if [ $rc = 3 ] && grep -q "legacy A/B scheme" "$work/o82"; then ok "L1: bootloader align refuses the legacy A/B scheme"; else bad "L1 legacy scheme (rc=$rc)" "$work/o82"; fi
+
+# ---- 83-89. review bootcheck2 (N1-N4, L-a, L-d) and the reMarkable OS's BusyBox
+# 83. N1: the reMarkable OS's head is BusyBox's, which has no -c. With a head that refuses -c the way it
+#     does, switch and uninstall still pass the bootloader guard over two different real-looking areas,
+#     and the align plan proves its source (tools/test-busybox.sh runs everything with the real one)
+nohc=$work/nohc; mkdir -p "$nohc"
+printf '#!/bin/sh\nfor a in "$@"; do case $a in -c*) echo "head: invalid option -- '"'"'c'"'"'" >&2; exit 1 ;; esac; done\nexec %s "$@"\n' "$(PATH=$DEV_PATH command -v head)" > "$nohc/head"; chmod +x "$nohc/head"
+installed_b_to_a; XPATH="$nohc:$rdbin:"; runit "$work/o83a" switch; rc=$?; runit "$work/o83b" bootloader align; rc2=$?
+uninstall_fixture omarkable; bootparts a; runit "$work/o83c" uninstall; rc3=$?; XPATH=
+if [ $rc = 0 ] && grep -q "^note: full mode starts through /dev/mmcblk0boot0's bootloader" "$work/o83a" && [ $rc2 = 0 ] && ! grep -q BLOCKED "$work/o83b" \
+   && [ $rc3 = 0 ] && ! grep -q BLOCKED "$work/o83c"; then
+  ok "N1: with BusyBox's head (no -c) switch and uninstall pass the guard and align proves its source"
+else bad "N1 head without -c ($rc/$rc2/$rc3)" "$work/o83a"; cat "$work/o83b" "$work/o83c" | sed 's/^/     | /'; fi
+if ! grep -n 'head -c' "$full/lib/omk-bootalign.sh" > "$work/o83d"; then ok "N1: omk-bootalign.sh uses no head -c"; else bad "N1: head -c in omk-bootalign.sh" "$work/o83d"; fi
+# 84. N2: the Type Folio chord runs the payload's installer; align refuses while it predates the guard
+installed_b_to_a; mkdir -p "$H/payload/full"; printf '#!/bin/sh\necho old installer\n' > "$H/payload/full/install-full.sh"
+XPATH="$rdbin:"; runit "$work/o84a" bootloader align; rc=$?
+cp "$script" "$H/payload/full/install-full.sh"; runit "$work/o84b" bootloader align; rc2=$?; XPATH=
+if [ $rc = 3 ] && grep -q "chord's installer .* predates the bootloader guard" "$work/o84a" && [ $rc2 = 0 ] && ! grep -q BLOCKED "$work/o84b"; then
+  ok "N2: bootloader align refuses while the chord's installer predates the guard, plans once it carries it"
+else bad "N2 chord installer ($rc/$rc2)" "$work/o84a"; fi
+# 85. N3: the marker (and the record and the saved partition) reach the card before the first byte of
+#     align and of restore: a sync with the marker present after the backup, before the first write
+walines() {   # out: line numbers of the backup write, the last sync with the marker before the first target write, that write
+  _bl=$(grep -n 'dd .*of=[^ ]*\.img\.part' "$walog" | sed -n '1s/:.*//p')
+  _tl=$(grep -n -E 'dd .*of=[^ ]*/dev/mmcblk0boot0( |$)' "$walog" | sed -n '1s/:.*//p')
+  _sl=$(sed -n "1,${_tl:-1}p" "$walog" | grep -n '^sync marker=yes$' | sed -n '$s/:.*//p')
+  echo "${_bl:-0} ${_sl:-0} ${_tl:-0}"
+}
+installed_b_to_a; : > "$walog"; XPATH="$wrbin:"; runit "$work/o85a" _boot-align; rc=$?
+set -- $(walines); cp "$walog" "$work/o85a.log"
+: > "$walog"; runit "$work/o85b" _boot-restore; rc2=$?; XPATH=
+set -- "$@" $(walines); cp "$walog" "$work/o85b.log"
+if [ $rc = 0 ] && [ "$1" -gt 0 ] && [ "$2" -gt "$1" ] && [ "$3" -gt "$2" ] && [ $rc2 = 0 ] && [ "$5" -gt 0 ] && [ "$6" -gt "$5" ]; then
+  ok "N3: align and restore sync with the marker written, after the backup, before the first byte"
+else bad "N3 sync before the first byte (align $rc: $1 $2 $3; restore $rc2: $5 $6)" "$work/o85a.log"; sed 's/^/     | /' "$work/o85b.log"; fi
+# 86. N4: swu_status is checked right before the copy on the switch path (a reMarkable update that
+#     finished since the plan wrote its own imx-boot there), and before uninstall writes the saved area back
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; XPATH="$rdbin:"; runit "$work/o86a" switch; rc=$?
+l1=$(grep -n 'will check: no swupdate process runs' "$work/o86a" | sed -n '1s/:.*//p'); l2=$(grep -n 'will check: no stock update became pending' "$work/o86a" | sed -n '1s/:.*//p')
+l3=$(grep -n "would write: align full mode's bootloader first" "$work/o86a" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ]; then ok "N4: switch checks swupdate and swu_status right before the automatic alignment"
+else bad "N4 switch (rc=$rc)" "$work/o86a"; fi
+uninstall_fixture omarkable; bootparts a
+mkdir -p "$H/full/backup"; cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+dd if="$R/dev/mmcblk0boot0" of="$R/dev/mmcblk0boot1" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'node=mmcblk0boot1\nbackup=%s\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot1.env"
+runit "$work/o86b" uninstall; rc=$?
+l1=$(grep -n 'will check: no stock update became pending' "$work/o86b" | sed -n '$s/:.*//p'); l2=$(grep -n 'would write: write the imx-boot area saved before bootloader align' "$work/o86b" | cut -d: -f1)
+l0=$(grep -n 'would write: write the backup' "$work/o86b" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$l0" ] && [ -n "$l1" ] && [ -n "$l2" ] && [ "$l0" -lt "$l1" ] && [ "$l1" -lt "$l2" ]; then ok "N4: uninstall checks swu_status right before it writes the saved imx-boot back"
+else bad "N4 uninstall (rc=$rc)" "$work/o86b"; fi
+# 87. L-a: restore stops the updater and checks swupdate and swu_status before its write; the switch
+#     path refuses the legacy A/B scheme
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o87x" _boot-align; XPATH="$rdbin:"; runit "$work/o87a" bootloader restore; rc=$?
+l1=$(grep -n 'would write: stop the reMarkable updater' "$work/o87a" | cut -d: -f1); l2=$(grep -n 'will check: no swupdate process runs' "$work/o87a" | cut -d: -f1)
+l3=$(grep -n 'will check: no reMarkable update became pending' "$work/o87a" | cut -d: -f1); l4=$(grep -n 'would write: write the imx-boot area saved in' "$work/o87a" | cut -d: -f1)
+if [ $rc = 0 ] && [ -n "$l1" ] && [ -n "$l2" ] && [ -n "$l3" ] && [ -n "$l4" ] && [ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ]; then
+  ok "L-a: the restore plan stops the reMarkable updater, checks swupdate and swu_status, then writes"
+else bad "L-a restore plan (rc=$rc)" "$work/o87a"; fi
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; chmod 644 "$R/sys/devices/platform/lpgpr/root_part"; runit "$work/o87b" switch; rc=$?; XPATH=
+if [ $rc = 3 ] && grep -q 'automatic alignment is on but root_part is writable' "$work/o87b"; then ok "L-a: switch's automatic alignment refuses the legacy A/B scheme"
+else bad "L-a switch legacy scheme (rc=$rc)" "$work/o87b"; fi
+# 87c. L-a: when the saved area does not read back, restore writes the reMarkable OS's own area instead
+fixture b; bootparts b
+lib "$work/o87c0" 'omk_ba_align mmcblk0boot1 mmcblk0boot0 "$R/bk/boot0.img" "$R/wd"'
+lib "$work/o87c" 'OMK_BA_TEST_CORRUPT=40000; omk_ba_restore mmcblk0boot0 "$R/bk/boot0.img" "$R/wd" mmcblk0boot1'
+if [ "$(area "$R/dev/mmcblk0boot0")" = "$(area "$R/dev/mmcblk0boot1")" ] && grep -q "holds the reMarkable OS's own imx-boot area, read back" "$work/o87c"; then
+  ok "L-a: a restore that does not read back writes the reMarkable OS's own area instead"
+else bad "L-a restore fallback" "$work/o87c"; fi
+# 88. L-d: a saved area that is not an i.MX boot image with a U-Boot version is never written back
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o88x" _boot-align
+bk=$(sed -n 's/^backup=//p' "$H/full/state/bootloader-mmcblk0boot0.env")
+printf 'NOPE' | dd of="$bk" bs=1 seek=33792 conv=notrunc 2>/dev/null; echo "$(fsha "$bk")  ${bk##*/}" > "$bk.sha256"
+XPATH="$rdbin:"; runit "$work/o88a" bootloader restore; rc=$?; XPATH=
+if [ $rc = 3 ] && grep -q 'holds no i.MX boot image with a U-Boot version at 33 KiB' "$work/o88a"; then ok "L-d: restore refuses a saved area that is no i.MX boot image"
+else bad "L-d saved area check (rc=$rc)" "$work/o88a"; fi
+# 89. the AutoUpdate write keeps xochitl.conf's own mode without chmod --reference (BusyBox's chmod has none)
+nocr=$work/nocr; mkdir -p "$nocr"
+printf '#!/bin/sh\nfor a in "$@"; do case $a in --reference*) echo "chmod: unrecognized option %s" >&2; exit 1 ;; esac; done\nexec %s "$@"\n' "'--reference'" "$(PATH=$DEV_PATH command -v chmod)" > "$nocr/chmod"; chmod +x "$nocr/chmod"
+xf=$work/xochitl89.conf; printf '[General]\nAutoUpdate=true\n' > "$xf"; chmod 600 "$xf"
+( PATH="$nocr:$bin:$DEV_PATH"; OMK_XOCHITL_CONF=$xf; eval "$(sed -n '/^write_auto_update_key()/,/^}/p' "$full/install-full.sh")"; write_auto_update_key false ) > "$work/o89" 2>&1; rc=$?
+if [ $rc = 0 ] && grep -q '^AutoUpdate=false$' "$xf" && [ "$(PATH="$bin:$PATH" stat -c %a "$xf")" = 600 ]; then ok "AutoUpdate write keeps xochitl.conf's mode (no chmod --reference)"
+else bad "AutoUpdate write mode (rc=$rc, mode $(PATH="$bin:$PATH" stat -c %a "$xf"))" "$work/o89"; fi
+
+# ---- 90-94. review bootcheck3 (R1, T1, T3, T4)
+# 90. R1: the updater's `mask --now` can kill reMarkable's update-bootloader.sh in the middle of its dd;
+#     the torn area keeps an i.MX header and a U-Boot string. A systemctl that changes one byte of boot0's
+#     imx-boot area when it masks stands for that.
+flip=$work/flipbin; mkdir -p "$flip"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\ncase "$*" in *"mask --runtime --now"*) printf Z | %s of="$OMK_FULL_SYSROOT/dev/mmcblk0boot0" bs=1 seek=40000 conv=notrunc 2>/dev/null ;; esac\nexit 0\n' "$walog" "$realdd" > "$flip/systemctl"
+chmod +x "$flip/systemctl"
+nob0() { ! grep -q -E 'dd .*of=[^ ]*/dev/mmcblk0boot0( |$)' "$walog" && ! ls "$H/full/backup"/mmcblk0boot0-*.img >/dev/null 2>&1; }
+# 90a. switch, automatic alignment off: stops before the counter, the flag and the selection, leaves the
+#      marker, and a new plan (which would read the torn area as its own) is refused
+installed_b_to_a; : > "$walog"; XPATH="$flip:$wrbin:"; runit "$work/o90a" _switch-steps; rc=$?; cp "$log" "$work/o90a.log"
+XPATH="$rdbin:"; runit "$work/o90b" switch; rc2=$?; XPATH=
+if [ $rc = 6 ] && ! grep -q 'bootpart' "$work/o90a.log" && [ "$(cat "$R/sys/devices/platform/lpgpr/roota_errcnt")" = 0 ] \
+   && [ "$(cat "$R/sys/devices/platform/lpgpr/swu_applied")" = 0 ] && grep -q "imx-boot area changed since the plan" "$work/o90a" \
+   && [ -f "$H/full/state/bootloader-writing-mmcblk0boot0" ] && [ $rc2 = 3 ] && grep -q 'BLOCKED: a reMarkable update changed /dev/mmcblk0boot0 during an earlier run' "$work/o90b"; then
+  ok "R1: switch stops when the boot partition changed at the updater stop (no counter, flag or selection), and a new plan is refused"
+else bad "R1 switch (rc=$rc/$rc2)" "$work/o90a"; sed 's/^/     | /' "$work/o90a.log"; fi
+# 90b. switch with automatic alignment on: nothing saved or copied over the changed area
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; : > "$walog"
+XPATH="$flip:$wrbin:"; runit "$work/o90c" _switch-steps; rc=$?; cp "$log" "$work/o90c.log"; XPATH=
+if [ $rc = 6 ] && nob0 && ! grep -q 'bootpart' "$work/o90c.log" && [ -f "$H/full/state/bootloader-writing-mmcblk0boot0" ]; then
+  ok "R1: switch's automatic alignment saves and writes nothing over an area that changed at the updater stop"
+else bad "R1 switch with alignment (rc=$rc)" "$work/o90c"; sed 's/^/     | /' "$walog"; fi
+# 90c. bootloader align and restore: nothing written after the updater stop changed the area
+installed_b_to_a; : > "$walog"; XPATH="$flip:$wrbin:"; runit "$work/o90d" _boot-align; rc=$?; XPATH=
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o90x" _boot-align; : > "$walog"; XPATH="$flip:$wrbin:"; runit "$work/o90e" _boot-restore; rc2=$?; XPATH=
+if [ $rc = 6 ] && grep -q "imx-boot area changed since the plan" "$work/o90d" && [ $rc2 = 6 ] && ! grep -q -E 'dd .*of=[^ ]*/dev/mmcblk0boot0( |$)' "$walog" \
+   && [ -f "$H/full/state/bootloader-writing-mmcblk0boot0" ]; then
+  ok "R1: bootloader align and restore write nothing over an area that changed at the updater stop, and leave the marker"
+else bad "R1 align/restore ($rc/$rc2)" "$work/o90d"; sed 's/^/     | /' "$work/o90e"; fi
+# 90d. the library: given the plan's sum, the copy and the way back touch nothing once the area differs
+fixture b; bootparts b; o0=$(fsha "$R/dev/mmcblk0boot0")
+lib "$work/o90f" 'omk_ba_align mmcblk0boot1 mmcblk0boot0 "$R/bk/boot0.img" "$R/wd" 0123456789abcdef'; rc=$?
+cp "$R/dev/mmcblk0boot0" "$work/b0.img"; fsha "$work/b0.img" > "$work/b0.img.sha256"
+lib "$work/o90g" 'omk_ba_restore mmcblk0boot0 "$work/b0.img" "$R/wd" mmcblk0boot1 0123456789abcdef'; rc2=$?
+if [ $rc = 1 ] && [ $rc2 = 1 ] && [ "$(fsha "$R/dev/mmcblk0boot0")" = "$o0" ] && [ ! -e "$R/bk/boot0.img" ] && grep -q 'no longer the one the plan read' "$work/o90f" \
+   && grep -q 'no longer the one the plan read' "$work/o90g"; then ok "R1: omk_ba_align and omk_ba_restore refuse an area that is not the plan's"
+else bad "R1 library plan sum ($rc/$rc2)" "$work/o90f"; sed 's/^/     | /' "$work/o90g"; fi
+# 90e. every other plan that stops the updater checks the same right after it: install, uninstall
+afterstop() {   # out-file: the line after the first updater stop is the area check
+  _l=$(grep -n 'would write: stop the stock updater' "$1" | sed -n '1s/:.*//p')
+  [ -n "$_l" ] && sed -n "$((_l + 2))p" "$1" | grep -q "will check: /dev/$2's imx-boot area is still the one the plan read (sha256 [0-9a-f]*), and no swupdate process runs"
+}
+fixture a; prepared_image b; bootparts a; XPATH="$rdbin:"; runit "$work/o90h" plan; rc=$?
+uninstall_fixture omarkable; bootparts a; runit "$work/o90i" uninstall; rc2=$?
+installed_b_to_a; runit "$work/o90j" switch; rc3=$?; XPATH=
+lc=$(grep -n 'would write: lpgpr roota_errcnt=2' "$work/o90j" | cut -d: -f1)
+if [ $rc = 0 ] && afterstop "$work/o90h" mmcblk0boot1 && [ $rc2 = 0 ] && afterstop "$work/o90i" mmcblk0boot1 && [ $rc3 = 0 ] && afterstop "$work/o90j" mmcblk0boot0 \
+   && [ -n "$lc" ] && sed -n "$((lc - 1))p" "$work/o90j" | grep -q "will check: /dev/mmcblk0boot0's imx-boot area is still the one the plan read"; then
+  ok "R1: the install, uninstall and switch plans check the boot partition and swupdate right after the updater stop (switch again right before the counter)"
+else bad "R1 install/uninstall/switch plans ($rc/$rc2/$rc3)" "$work/o90h"; sed 's/^/     | /' "$work/o90i" "$work/o90j"; fi
+# 91. T1: switch's automatic copy proves its source first (the running root's u-boot.itb)
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; echo changed >> "$R/boot/u-boot.itb"
+XPATH="$rdbin:"; runit "$work/o91" switch; rc=$?; XPATH=
+if [ $rc = 3 ] && grep -q "BLOCKED: /dev/mmcblk0boot1 does not hold the running reMarkable OS's /boot/u-boot.itb" "$work/o91" && ! grep -q '^PLAN_ID=' "$work/o91"; then
+  ok "T1: switch with automatic alignment refuses a source that is not the running release's bootloader"
+else bad "T1 switch source proof (rc=$rc)" "$work/o91"; fi
+# 92. T3: a saved area torn after its i.MX header and U-Boot string (a killed write) is not written back
+#     by restore or by uninstall from the backup: it is none of reMarkable's pinned imx-boot files
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o92x" _boot-align
+bk=$(sed -n 's/^backup=//p' "$H/full/state/bootloader-mmcblk0boot0.env")
+printf 'Z' | dd of="$bk" bs=1 seek=$((33792 + 300000)) conv=notrunc 2>/dev/null; echo "$(fsha "$bk")  ${bk##*/}" > "$bk.sha256"
+XPATH="$rdbin:"; runit "$work/o92a" bootloader restore; rc=$?
+uninstall_fixture omarkable; bootparts a
+mkdir -p "$H/full/backup"; cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"
+printf 'Z' | dd of="$H/full/backup/mmcblk0boot1-old.img" bs=1 seek=$((33792 + 300000)) conv=notrunc 2>/dev/null; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+dd if="$R/dev/mmcblk0boot0" of="$R/dev/mmcblk0boot1" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'node=mmcblk0boot1\nbackup=%s\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot1.env"
+runit "$work/o92b" uninstall; rc2=$?; XPATH=
+if [ $rc = 3 ] && grep -q "that is, byte for byte, reMarkable's imx-boot of a release listed in" "$work/o92a" && [ $rc2 = 3 ] && grep -q "that is, byte for byte, reMarkable's imx-boot of a release listed in" "$work/o92b"; then
+  ok "T3: restore and uninstall refuse a saved area that keeps an i.MX header and a U-Boot string but is no pinned imx-boot"
+else bad "T3 torn saved area ($rc/$rc2)" "$work/o92a"; sed 's/^/     | /' "$work/o92b"; fi
+if [ "$(grep -c '^3\.2[6-9]\.\|^3\.30\.' "$full/lib/imx-boot.sha256")" = 8 ] && grep -q '^3.26.0.68 2391464 47f8f5b12e36891590ae284ea7749f2842216063ed7512c53ec38b8615b47c88$' "$full/lib/imx-boot.sha256"; then
+  ok "T3: the pins list reMarkable's imx-boot of every release from 3.26.0.68 to 3.30.0.121"; else bad "T3 pins 3.26-3.30"; fi
+# 93. T4: a target whose U-Boot version string the check does not know is refused, and the refusal
+#     names bootloader align as the way on
+installed_b_to_a; mkboot mmcblk0boot0 2019.04-rc1 Q; XPATH="$rdbin:"; runit "$work/o93" switch; rc=$?; XPATH=
+if [ $rc = 3 ] && grep -q 'BLOCKED: /dev/mmcblk0boot0 holds no known imx-boot' "$work/o93" && grep -q 'bootloader align: it saves this area and copies the reMarkable OS' "$work/o93"; then
+  ok "T4: an unknown U-Boot version in the target is refused with bootloader align as the way on"
+else bad "T4 unknown U-Boot (rc=$rc)" "$work/o93"; fi
+
+# 94. the updater as it was: every OMK_UPDATER_UNITS unit that was active before a run is started again
+#     after the unmask, sockets first (the tablet run: swupdate.socket stayed inactive after align); a
+#     one-shot action unit (rm-apply-ota) is never started. A systemctl that records its calls and answers
+#     is-active from a list.
+scb=$work/scbin; mkdir -p "$scb"; scl=$work/sc.log
+printf 'swupdate.service\nswupdate.socket\nupdate-engine.service\nrm-apply-ota.service\nmdm-software-force-restart.service\n' > "$work/active-units"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n[ "$1" = -q ] && shift\nif [ "$1" = is-active ]; then grep -qx "$2" "%s" && exit 0; exit 3; fi\nexit 0\n' "$scl" "$work/active-units" > "$scb/systemctl"
+chmod +x "$scb/systemctl"
+starts() {   # log: the start calls after the last unmask, one line
+  _u=$(grep -n 'systemctl unmask' "$1" | sed -n '$s/:.*//p')
+  [ -n "$_u" ] && sed -n "$((_u + 1)),\$p" "$1" | sed -n 's/^systemctl start //p' | tr '\n' ' '
+}
+want='swupdate.socket swupdate.service update-engine.service '
+installed_b_to_a; : > "$scl"; XPATH="$scb:$wrbin:"; runit "$work/o94a" _boot-align; rc=$?; s1=$(starts "$scl")
+fixture a; : > "$scl"; XPATH="$scb:"; runit "$work/o94b" _rollback; rc2=$?; s2=$(starts "$scl")
+fixture a; : > "$scl"; XPATH="$scb:$okbin:"; runit "$work/o94c" _arm-watchdog; rc3=$?; XPATH=
+if [ $rc = 0 ] && [ "$s1" = "$want" ] && [ "$s2" = "$want" ] && [ $rc3 = 0 ] \
+   && grep -q '^for u in  *swupdate.socket swupdate.service update-engine.service; do systemctl start "$u"; done$' "$R/run/omarkable-full/switch-watchdog.sh"; then
+  ok "updater: align, the switch rollback and the switch watchdog start every unit that ran before, sockets first, never rm-apply-ota"
+else bad "updater restart (align $rc '$s1', rollback $rc2 '$s2', watchdog $rc3)" "$scl"; sed 's/^/     | /' "$R/run/omarkable-full/switch-watchdog.sh" 2>/dev/null; fi
+if sed -n '/^  switch)$/,/;;$/p' "$script" | grep -q 'record_updater_state'; then ok "updater: switch records the units' state before its steps"; else bad "updater: switch does not record the units' state"; fi
+
+# 95. alignux: bootloader status tells the host installer whether it may offer the copy by default:
+#     the areas differ, the source is one of reMarkable's pinned imx-boot files, and every guard the
+#     align runs passes (source proof, the nodes, the chord's installer). Read-only, nothing blocked.
+unpin_source() { grep -v '^3\.29\.1\.0 ' "$work/imxboot-pins" > "$work/pins.x"; mv "$work/pins.x" "$work/imxboot-pins"; }
+XPATH="$rdbin:"
+installed_b_to_a; runit "$work/o95a" bootloader status; rc=$?
+if [ $rc = 0 ] && grep -q '^bootloader_source_pinned=3.29.1.0$' "$work/o95a" && grep -q '^bootloader_align_offer=yes$' "$work/o95a" \
+   && grep -q '^bootloader_setting=ask$' "$work/o95a"; then ok "alignux status: areas differ, the source is a pinned imx-boot, the guards pass: the installer may offer the copy; nobody chose yet (ask)"
+else bad "alignux status offer (rc=$rc)" "$work/o95a"; fi
+no_writes "alignux status"
+installed_b_to_a; unpin_source; runit "$work/o95b" bootloader status; rc=$?
+if [ $rc = 0 ] && grep -q '^bootloader_source_pinned=no$' "$work/o95b" && grep -q '^bootloader_align_offer=no$' "$work/o95b" \
+   && grep -q "^bootloader_align_offer_reason=.*not one of reMarkable's imx-boot files omarkable lists" "$work/o95b"; then ok "alignux status: a source that is not pinned is never offered by default, and says why"
+else bad "alignux status unpinned (rc=$rc)" "$work/o95b"; fi
+installed_b_to_a; echo changed >> "$R/boot/u-boot.itb"; runit "$work/o95c" bootloader status; rc=$?
+if [ $rc = 0 ] && grep -q '^bootloader_source_pinned=3.29.1.0$' "$work/o95c" && grep -q '^bootloader_align_offer=no$' "$work/o95c" \
+   && grep -q "^bootloader_align_offer_reason=.*does not hold the running reMarkable OS's /boot/u-boot.itb" "$work/o95c" && ! grep -q '^BLOCKED' "$work/o95c"; then
+  ok "alignux status: a pinned source whose guard fails is not offered (the guard's reason), status itself not blocked"
+else bad "alignux status guard (rc=$rc)" "$work/o95c"; fi
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+runit "$work/o95d" bootloader status; rc=$?
+if [ $rc = 0 ] && grep -q '^bootloader_aligned=yes$' "$work/o95d" && ! grep -q '^bootloader_align_offer=' "$work/o95d"; then ok "alignux status: areas equal, no offer at all"
+else bad "alignux status equal (rc=$rc)" "$work/o95d"; fi
+# 96. switch: automatic alignment on but the source is not pinned: no automatic copy, a note on how to
+#     proceed; nobody chose yet (ask) or the copy is off (no): notes that say how to fix it
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; unpin_source; runit "$work/o96a" switch; rc=$?
+if [ $rc = 0 ] && ! grep -q "align full mode's bootloader first" "$work/o96a" && grep -q '^note: .*not copied automatically' "$work/o96a" \
+   && grep -q '^note: .*bootloader align' "$work/o96a"; then ok "alignux switch: automatic alignment on, source not pinned: nothing copied, the note says how to proceed"
+else bad "alignux switch unpinned (rc=$rc)" "$work/o96a"; fi
+no_writes "alignux switch unpinned"
+installed_b_to_a; runit "$work/o96b" switch; rc=$?
+if [ $rc = 0 ] && grep -q '^note: .*run the installer on your computer again' "$work/o96b" && grep -q '^note: .*bootloader align' "$work/o96b"; then
+  ok "alignux switch: nobody chose yet: the note says to run the installer again or bootloader align"
+else bad "alignux switch ask note (rc=$rc)" "$work/o96b"; fi
+installed_b_to_a; printf 'align=off\n' > "$H/full/state/bootloader.env"; runit "$work/o96c" switch; rc=$?
+if [ $rc = 0 ] && grep -q '^note: .*the copy is off' "$work/o96c" && grep -q '^note: .*bootloader align' "$work/o96c"; then ok "alignux switch: copy off: the note says so and how to turn it on"
+else bad "alignux switch off note (rc=$rc)" "$work/o96c"; fi
+# 97. bootloader setting yes|no|ask: the choice for later switches (no boot partition write)
+installed_b_to_a; runit "$work/o97a" bootloader setting no; rc=$?
+runit "$work/o97b" bootloader status; s1=$(sed -n 's/^bootloader_setting=//p' "$work/o97b")
+runit "$work/o97c" bootloader setting yes; rc2=$?; a2=$(sed -n 's/^align=//p' "$H/full/state/bootloader.env")
+runit "$work/o97d" bootloader setting ask; rc3=$?; a3=$(sed -n 's/^align=//p' "$H/full/state/bootloader.env")
+runit "$work/o97e" bootloader setting maybe; rc4=$?
+if [ $rc = 0 ] && grep -q '^OMK_BOOTLOADER_SETTING=no$' "$work/o97a" && [ "$s1" = no ] && [ $rc2 = 0 ] && [ "$a2" = auto ] \
+   && [ $rc3 = 0 ] && [ "$a3" = ask ] && [ $rc4 = 2 ]; then ok "alignux: bootloader setting yes|no|ask records the choice for later switches, refuses anything else"
+else bad "alignux setting ($rc/$s1/$rc2/$a2/$rc3/$a3/$rc4)" "$work/o97a"; fi
+no_writes "alignux setting"
+
+# ---- 98. review bootcheck4 (L1-L4 and the test gaps B4f, B4g, B4j, B4l, B4m, B4n, B4o, B4r)
+XPATH="$rdbin:"
+mk0=$H/full/state/bootloader-writing-mmcblk0boot0
+# 98a. L4: an area torn before the plan read it (it keeps its i.MX header and U-Boot string, but it is none
+#      of reMarkable's listed imx-boot files) is refused by switch, with the installer and align as the way on
+installed_b_to_a; printf 'Z' | dd of="$R/dev/mmcblk0boot0" bs=1 seek=40000 conv=notrunc 2>/dev/null
+runit "$work/o98a" switch; rc=$?
+if [ $rc = 3 ] && grep -q 'BLOCKED: /dev/mmcblk0boot0 holds no known imx-boot' "$work/o98a" && grep -q 'Run the installer on your computer again' "$work/o98a" \
+   && grep -q 'bootloader align: it saves this area and copies the reMarkable OS' "$work/o98a" && ! grep -q '^PLAN_ID=' "$work/o98a"; then
+  ok "L4: switch refuses a torn area that keeps an i.MX header and a U-Boot string, and names the installer and bootloader align"
+else bad "L4 torn area at the plan (rc=$rc)" "$work/o98a"; fi
+# 98b. L3: the updater changes the area at the stop and the marker cannot be written: the message says
+#      nothing records it, and the next switch plan still refuses the torn area
+installed_b_to_a; mkdir -p "$mk0.part"; : > "$walog"; XPATH="$flip:$wrbin:"; runit "$work/o98b" _switch-steps; rc=$?; cp "$log" "$work/o98b.log"
+rmdir "$mk0.part"; XPATH="$rdbin:"; runit "$work/o98c" switch; rc2=$?
+if [ $rc = 6 ] && [ ! -e "$mk0" ] && ! grep -q 'bootpart' "$work/o98b.log" && grep -q 'could not be written' "$work/o98b" \
+   && ! grep -q 'makes switch and uninstall refuse' "$work/o98b" && grep -q 'before the next switch' "$work/o98b" \
+   && [ $rc2 = 3 ] && grep -q 'BLOCKED: /dev/mmcblk0boot0 holds no known imx-boot' "$work/o98c"; then
+  ok "L3: a marker that cannot be written is said plainly, and the next switch still refuses the torn area"
+else bad "L3 marker write failed (rc=$rc/$rc2)" "$work/o98b"; sed 's/^/     | /' "$work/o98c"; fi
+# 98b2. the marker is written but the sync after it fails: the message still says the marker blocks the
+#       slot (it is there), not that nothing records it (review bootfix5 deep #1)
+fsb=$work/fsyncbin; mkdir -p "$fsb"; printf '#!/bin/sh\nexit 1\n' > "$fsb/sync"; chmod +x "$fsb/sync"
+installed_b_to_a; XPATH="$flip:$fsb:$wrbin:"; runit "$work/o98b2" _switch-steps; rc=$?; XPATH="$rdbin:"
+if [ $rc = 6 ] && [ -f "$mk0" ] && grep -q 'makes switch and uninstall refuse' "$work/o98b2" && ! grep -q 'could not be written' "$work/o98b2"; then
+  ok "L3: a failed sync after the marker landed does not say the marker is missing"
+else bad "L3 sync after the marker (rc=$rc)" "$work/o98b2"; fi
+# 98c. the areas are equal (every switch after an align; 3.26 to 3.29 tablets): pinned or not, switch
+#      takes them; B4l: the R1 check runs there too
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+runit "$work/o98d" switch; rc=$?; : > "$work/imxboot-pins"; runit "$work/o98e" switch; rc2=$?
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+: > "$walog"; XPATH="$flip:$wrbin:"; runit "$work/o98f" _switch-steps; rc3=$?; cp "$log" "$work/o98f.log"; XPATH="$rdbin:"
+if [ $rc = 0 ] && [ $rc2 = 0 ] && ! grep -q '^BLOCKED' "$work/o98d" "$work/o98e" && [ $rc3 = 6 ] && ! grep -q 'bootpart' "$work/o98f.log" \
+   && grep -q "imx-boot area changed since the plan" "$work/o98f" && [ -f "$mk0" ]; then
+  ok "equal areas: switch takes them pinned or not, and stops when the updater stop changed them (R1 with equal areas)"
+else bad "equal areas (rc=$rc/$rc2/$rc3)" "$work/o98d"; sed 's/^/     | /' "$work/o98e" "$work/o98f"; fi
+# 98d. L1: an updater marker on a slot full mode is not installed on: bootloader align runs and clears it;
+#      switch names align for it; uninstall of a slot that holds the reMarkable OS lets it go
+fixture b; bootparts b; mkdir -p "$H/full/state"; printf 'op=updater\nnode=mmcblk0boot0\n' > "$mk0"
+runit "$work/o98g" bootloader align; rc=$?
+XPATH="$wrbin:"; runit "$work/o98h" _boot-align; rc2=$?; XPATH="$rdbin:"
+l1ok=0; [ ! -e "$mk0" ] && [ "$(area "$R/dev/mmcblk0boot0")" = "$(area "$R/dev/mmcblk0boot1")" ] && l1ok=1
+installed_b_to_a; printf 'op=updater\nnode=mmcblk0boot0\n' > "$mk0"; runit "$work/o98i" switch; rc3=$?
+uninstall_fixture stock; bootparts a; printf 'op=updater\nnode=mmcblk0boot1\n' > "$H/full/state/bootloader-writing-mmcblk0boot1"; runit "$work/o98j" uninstall; rc4=$?
+if [ $rc = 0 ] && grep -q '^PLAN_ID=' "$work/o98g" && [ $rc2 = 0 ] && [ "$l1ok" = 1 ] \
+   && [ $rc3 = 3 ] && grep 'BLOCKED: .*mmcblk0boot0' "$work/o98i" | grep -q 'bootloader align' && ! grep 'BLOCKED: .*mmcblk0boot0' "$work/o98i" | grep -q 'bootloader restore' \
+   && [ $rc4 = 0 ] && ! grep -q '^BLOCKED' "$work/o98j" && grep -q '^note: .*bootloader-writing-mmcblk0boot1 .*goes with' "$work/o98j"; then
+  ok "L1: an updater marker is cleared by bootloader align before full mode is installed; switch names align; uninstall of a reMarkable slot lets it go"
+else bad "L1 updater marker (rc=$rc/$rc2/$rc3/$rc4)" "$work/o98g"; sed 's/^/     | /' "$work/o98h" "$work/o98i" "$work/o98j"; fi
+# 98e. L2: with a reMarkable update staged, the updater stays stopped (unmasked for the restart), and says so
+fixture a; echo 1 > "$R/sys/devices/platform/lpgpr/swu_status"; : > "$scl"; XPATH="$scb:"; runit "$work/o98k" _rollback; s1=$(starts "$scl")
+fixture a; XPATH="$scb:$okbin:"; runit "$work/o98l" _arm-watchdog; XPATH="$rdbin:"
+if grep -q 'systemctl unmask' "$scl" && [ -z "$s1" ] && grep -q 'a reMarkable update is staged (swu_status=1)' "$work/o98k" \
+   && grep -q '^if \[ "$(omk_lp_get swu_status 2>/dev/null)" = 0 \]; then$' "$R/run/omarkable-full/switch-watchdog.sh"; then
+  ok "L2: a staged reMarkable update keeps swupdate and update-engine stopped until the restart (rollback and watchdog), and says so"
+else bad "L2 staged update ('$s1')" "$work/o98k"; sed 's/^/     | /' "$scl"; fi
+# 98f. B4f, B4g: kernel set from the reMarkable side and restore of a slot check the area right after the stop
+stock_kernel_fixture; bootparts a; runit "$work/o98m" kernel set omarkable; rc=$?
+uninstall_fixture omarkable; bootparts a; runit "$work/o98n" restore "$H/full/backup/root_b-1.img.gz"; rc2=$?
+if [ $rc = 0 ] && afterstop "$work/o98m" mmcblk0boot1 && [ $rc2 = 0 ] && afterstop "$work/o98n" mmcblk0boot1; then
+  ok "R1: the kernel set (reMarkable side) and slot restore plans check the boot partition right after the updater stop"
+else bad "R1 kernel set / restore plans ($rc/$rc2)" "$work/o98m"; sed 's/^/     | /' "$work/o98n"; fi
+# 98g. B4o: no pins file: nothing counts as pinned (switch refuses an unlisted area, status says no)
+installed_b_to_a; rm -f "$work/imxboot-pins"; runit "$work/o98o" switch; rc=$?; runit "$work/o98p" bootloader status; rc2=$?
+if [ $rc = 3 ] && grep -q 'BLOCKED: /dev/mmcblk0boot0 holds no known imx-boot' "$work/o98o" && [ $rc2 = 0 ] && grep -q '^bootloader_source_pinned=no$' "$work/o98p"; then
+  ok "no pins file: switch refuses the unlisted area and status says the source is not pinned (fail closed)"
+else bad "missing pins ($rc/$rc2)" "$work/o98o"; sed 's/^/     | /' "$work/o98p"; fi
+# 98h. B4j: a swupdate that survives the stop stops the switch before the counter
+svb=$work/svbin; mkdir -p "$svb"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\ncase "$*" in *"mask --runtime --now"*) mkdir -p "$OMK_FULL_SYSROOT/proc/4242"; echo swupdate > "$OMK_FULL_SYSROOT/proc/4242/comm" ;; esac\nexit 0\n' "$walog" > "$svb/systemctl"
+chmod +x "$svb/systemctl"
+installed_b_to_a; XPATH="$svb:$wrbin:"; runit "$work/o98q" _switch-steps; rc=$?; cp "$log" "$work/o98q.log"; rm -rf "$R/proc/4242"; XPATH="$rdbin:"
+if [ $rc = 6 ] && grep -q 'swupdate still runs (pid 4242)' "$work/o98q" && ! grep -q 'bootpart' "$work/o98q.log"; then
+  ok "R1: a swupdate that survives the updater stop stops the switch before the counter and the selection"
+else bad "R1 swupdate after the stop (rc=$rc)" "$work/o98q"; fi
+# 98i. B4m, B4n: the area changes after the post-stop check, as the marker lands: align and restore compare
+#      the plan's sum once more before the first byte and write nothing
+mvb=$work/mvbin; mkdir -p "$mvb"; realmv=$(PATH=$DEV_PATH command -v mv)
+printf '#!/bin/sh\ncase "$3" in */bootloader-writing-mmcblk0boot0) grep -qE "^op=(align|restore)$" "$2" && printf Z | %s of="$OMK_FULL_SYSROOT/dev/mmcblk0boot0" bs=1 seek=40000 conv=notrunc 2>/dev/null ;; esac\nexec %s "$@"\n' "$realdd" "$realmv" > "$mvb/mv"
+chmod +x "$mvb/mv"
+installed_b_to_a; : > "$walog"; XPATH="$mvb:$wrbin:"; runit "$work/o98r" _boot-align; rc=$?; nbk=$(ls "$H/full/backup"/mmcblk0boot0-*.img 2>/dev/null | wc -l | tr -d ' ')
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o98x" _boot-align; : > "$walog"; XPATH="$mvb:$wrbin:"; runit "$work/o98s" _boot-restore; rc2=$?; XPATH="$rdbin:"
+if [ $rc = 6 ] && grep -q 'no longer the one the plan read' "$work/o98r" && [ "$nbk" = 0 ] \
+   && [ $rc2 = 6 ] && grep -q 'no longer the one the plan read' "$work/o98s" && ! grep -q -E 'dd .*of=[^ ]*/dev/mmcblk0boot0( |$)' "$walog"; then
+  ok "R1: align and restore compare the plan's sum right before the first byte and write nothing over a changed area"
+else bad "R1 plan sum before the first byte ($rc/$rc2)" "$work/o98r"; sed 's/^/     | /' "$work/o98s"; fi
+# 98j. B4c, B4i: the switch with automatic alignment reads the area once more right before the counter
+#      (it must be the copy), and uninstall from the backup right before it writes the saved area back
+installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; runit "$work/o98t" switch; rc=$?
+lc=$(grep -n 'would write: lpgpr roota_errcnt=2' "$work/o98t" | cut -d: -f1); s1=$(area "$R/dev/mmcblk0boot1")
+uninstall_fixture omarkable; bootparts a
+mkdir -p "$H/full/backup"; cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+dd if="$R/dev/mmcblk0boot0" of="$R/dev/mmcblk0boot1" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'node=mmcblk0boot1\nbackup=%s\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot1.env"
+runit "$work/o98u" uninstall; rc2=$?
+l0=$(grep -n 'would write: write the backup' "$work/o98u" | cut -d: -f1); l2=$(grep -n 'would write: write the imx-boot area saved before bootloader align' "$work/o98u" | cut -d: -f1)
+l1=$(grep -n "will check: /dev/mmcblk0boot1's imx-boot area is still the one the plan read" "$work/o98u" | sed -n '$s/:.*//p')
+if [ $rc = 0 ] && [ -n "$lc" ] && sed -n "$((lc - 1))p" "$work/o98t" | grep -q "will check: /dev/mmcblk0boot0's imx-boot area is still the one the plan read (sha256 $s1)" \
+   && [ $rc2 = 0 ] && [ -n "$l0" ] && [ -n "$l1" ] && [ -n "$l2" ] && [ "$l0" -lt "$l1" ] && [ "$l1" -lt "$l2" ]; then
+  ok "R1: the aligned switch checks the copy right before the counter; uninstall checks the area right before it writes the saved one back"
+else bad "R1 aligned switch / uninstall re-reads ($rc/$rc2)" "$work/o98t"; sed 's/^/     | /' "$work/o98u"; fi
+
+# ---- 99. review bootcheck5 (M1, L1, L2 and the surviving mutants T1, T2)
+XPATH="$rdbin:"
+# 99a. M1: status says whether a switch would take full mode's area as it is (the switch's own guard): the
+#      host installer stops before FULL when it would not and the copy is declined. Read-only.
+installed_b_to_a; runit "$work/o99a" bootloader status; rc=$?
+installed_b_to_a; printf 'Z' | dd of="$R/dev/mmcblk0boot0" bs=1 seek=40000 conv=notrunc 2>/dev/null; : > "$log"; runit "$work/o99b" bootloader status; rc2=$?
+if [ $rc = 0 ] && grep -q '^bootloader_target_known=yes$' "$work/o99a" && ! grep -q '^bootloader_write_unfinished=' "$work/o99a" \
+   && [ $rc2 = 0 ] && grep -q '^bootloader_target_known=no$' "$work/o99b" && grep -q '^bootloader_align_offer=yes$' "$work/o99b" && ! grep -q '^BLOCKED' "$work/o99b"; then
+  ok "M1: bootloader status says whether a switch would take full mode's area (a listed one yes, a torn one no), status itself not blocked"
+else bad "M1 status target_known ($rc/$rc2)" "$work/o99a"; sed 's/^/     | /' "$work/o99b"; fi
+no_writes "M1 status"
+# 99b. L1: power lost between the copy's last byte and the marker's removal: equal areas plus op=align.
+#      status reports the marker (the host treats it like a difference), the align plan reads the area back
+#      before the marker goes, and afterwards status is clean and automatic alignment on
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'op=align\nnode=mmcblk0boot0\n' > "$mk0"
+runit "$work/o99c" bootloader status; rc=$?; runit "$work/o99d" bootloader align; rc2=$?
+XPATH="$wrbin:"; runit "$work/o99e" _boot-align; rc3=$?; XPATH="$rdbin:"; runit "$work/o99f" bootloader status
+if [ $rc = 0 ] && grep -q '^bootloader_aligned=yes$' "$work/o99c" && grep -q '^bootloader_target_known=no$' "$work/o99c" && grep -q '^bootloader_write_unfinished=align$' "$work/o99c" \
+   && [ $rc2 = 0 ] && grep -q '^PLAN_ID=' "$work/o99d" && grep -q "will check: /dev/mmcblk0boot0 reads back as the reMarkable OS's imx-boot" "$work/o99d" && ! grep -q 'NOTHING_TO_DO' "$work/o99d" \
+   && [ $rc3 = 0 ] && [ ! -e "$mk0" ] && grep -q '^bootloader_target_known=yes$' "$work/o99f" && ! grep -q '^bootloader_write_unfinished=' "$work/o99f" \
+   && grep -q '^align=auto$' "$H/full/state/bootloader.env"; then
+  ok "L1: equal areas with a leftover align marker: status reports it, align reads the area back and clears it"
+else bad "L1 leftover align marker ($rc/$rc2/$rc3)" "$work/o99c"; sed 's/^/     | /' "$work/o99d" "$work/o99e" "$work/o99f"; fi
+# 99c. L2: a re-align over an area an earlier align left torn keeps the record's earlier saved area (a whole
+#      listed imx-boot) as the way back; the torn one is saved under its own name, and restore takes the good one
+installed_b_to_a; good=$H/full/backup/mmcblk0boot0-good.img; mkdir -p "$H/full/backup"
+cp "$R/dev/mmcblk0boot0" "$good"; fsha "$good" > "$good.sha256"; gsha=$(area "$R/dev/mmcblk0boot0")
+printf 'node=mmcblk0boot0\nbackup=%s\nprevious_sha256=%s\nprevious_uboot=2025.04-gcaca3f2591c5\naligned_sha256=%s\nstate=copying\n' "$good" "$gsha" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot0.env"
+dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=100 conv=notrunc 2>/dev/null; tsha=$(area "$R/dev/mmcblk0boot0")
+printf 'op=align\nnode=mmcblk0boot0\n' > "$mk0"
+XPATH="$wrbin:"; runit "$work/o99g" _boot-align; rc=$?; XPATH="$rdbin:"; runit "$work/o99h" bootloader restore; rc2=$?
+rec=$H/full/state/bootloader-mmcblk0boot0.env
+if [ $rc = 0 ] && grep -q "^backup=$good$" "$rec" && grep -q "^previous_sha256=$gsha$" "$rec" && grep -q '^state=aligned$' "$rec" \
+   && ls "$H/full/backup/mmcblk0boot0-$(printf '%s' "$tsha" | cut -c1-16).img" > /dev/null 2>&1 && grep -q '^note: An earlier .bootloader align. did not finish' "$work/o99g" \
+   && [ $rc2 = 0 ] && grep -q '^PLAN_ID=' "$work/o99h" && ! grep -q 'holds no i.MX boot image' "$work/o99h"; then
+  ok "L2: a re-align over a torn area keeps the earlier whole imx-boot as the record's way back (restore takes it)"
+else bad "L2 re-align over a torn area ($rc/$rc2)" "$work/o99g"; sed 's/^/     | /' "$rec" "$work/o99h"; fi
+# 99d. T1: status offers the copy only when the Type Folio chord's installer carries the guard (the guards
+#      align runs); T2: status says yes for automatic alignment on (align=auto)
+installed_b_to_a; mkdir -p "$H/payload/full"; printf '#!/bin/sh\necho old installer\n' > "$H/payload/full/install-full.sh"
+runit "$work/o99i" bootloader status; rc=$?; rm -rf "$H/payload"
+installed_b_to_a; runit "$work/o99j" bootloader setting yes; runit "$work/o99k" bootloader status; rc2=$?
+if [ $rc = 0 ] && grep -q '^bootloader_align_offer=no$' "$work/o99i" && grep -q "^bootloader_align_offer_reason=.*predates the bootloader guard" "$work/o99i" \
+   && [ $rc2 = 0 ] && grep -q '^bootloader_setting=yes$' "$work/o99k"; then
+  ok "T1, T2: status offers no copy while the chord's installer predates the guard, and says yes once automatic alignment is on"
+else bad "T1/T2 status ($rc/$rc2)" "$work/o99i"; sed 's/^/     | /' "$work/o99k"; fi
+
+# ---- 100. review bootcheck6 (H1, M1 and the surviving mutants N6-N10)
+XPATH="$rdbin:"
+rec=$H/full/state/bootloader-mmcblk0boot0.env
+# 100a. H1: full mode's area torn under a marker (op updater: a reMarkable update stopped mid-write; op align:
+#       power lost mid-copy with no whole earlier backup). bootloader align's save fails (the backup directory
+#       cannot be written), so it writes nothing: the marker stays, the record names no torn area as the way
+#       back, status says a switch would not take the area, and switch refuses it
+for op in updater align; do
+  installed_b_to_a
+  dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=100 conv=notrunc 2>/dev/null; tsha=$(area "$R/dev/mmcblk0boot0")
+  printf 'op=%s\nnode=mmcblk0boot0\n' "$op" > "$mk0"
+  rm -rf "$H/full/backup"; : > "$H/full/backup"
+  XPATH="$wrbin:"; runit "$work/o100a-$op" _boot-align; rc=$?; XPATH="$rdbin:"; rm -f "$H/full/backup"
+  runit "$work/o100b-$op" bootloader status; runit "$work/o100c-$op" switch; rc2=$?
+  if [ $rc = 6 ] && grep -q 'could not save /dev/mmcblk0boot0; nothing written' "$work/o100a-$op" && [ -e "$mk0" ] && [ "$(area "$R/dev/mmcblk0boot0")" = "$tsha" ] \
+     && ! grep -q "^previous_sha256=$tsha$" "$rec" && grep -q '^bootloader_target_known=no$' "$work/o100b-$op" \
+     && [ $rc2 = 3 ] && grep -q 'BLOCKED: .*mmcblk0boot0' "$work/o100c-$op" && ! grep -q '^PLAN_ID=' "$work/o100c-$op"; then
+    ok "H1[$op]: an align that wrote nothing over a torn area leaves the marker, records no torn way back, and switch still refuses it"
+  else bad "H1[$op] torn area after an align that wrote nothing ($rc/$rc2)" "$work/o100a-$op"; sed 's/^/     | /' "$rec" "$work/o100b-$op" "$work/o100c-$op"; fi
+done
+# 100b. H1: the save lands (it holds the torn area), the copy does not read back and the torn area is put
+#       back: the marker stays; bootloader restore (the saved one is the torn one) refuses to vouch for it;
+#       only a copy that reads back clears the marker
+installed_b_to_a
+dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=100 conv=notrunc 2>/dev/null; tsha=$(area "$R/dev/mmcblk0boot0")
+printf 'op=updater\nnode=mmcblk0boot0\n' > "$mk0"
+export OMK_BA_TEST_CORRUPT=40000 OMK_BA_TEST_CORRUPT_N=1; XPATH="$wrbin:"; runit "$work/o100d" _boot-align; rc=$?; unset OMK_BA_TEST_CORRUPT OMK_BA_TEST_CORRUPT_N
+m1=no; [ -e "$mk0" ] && m1=yes
+runit "$work/o100e" _boot-restore; rc2=$?; m2=no; [ -e "$mk0" ] && m2=yes
+XPATH="$rdbin:"; runit "$work/o100f" bootloader restore; rc3=$?; runit "$work/o100g" switch; rc4=$?
+XPATH="$wrbin:"; runit "$work/o100h" _boot-align; rc5=$?; XPATH="$rdbin:"; runit "$work/o100i" switch; rc6=$?
+if [ $rc = 6 ] && [ $m1 = yes ] && [ "$(area "$R/dev/mmcblk0boot0")" != "$tsha" ] && [ $rc2 = 3 ] && [ $m2 = yes ] \
+   && [ $rc3 = 3 ] && grep -q 'BLOCKED: .*restore cannot vouch for it' "$work/o100f" && [ $rc4 = 3 ] \
+   && [ $rc5 = 0 ] && [ ! -e "$mk0" ] && [ $rc6 = 0 ] && grep -q '^PLAN_ID=' "$work/o100i"; then
+  ok "H1: a copy put back over a torn area leaves the marker; restore of the torn save is refused; a copy that reads back clears it"
+else bad "H1 torn save ($rc/$m1/$rc2/$m2/$rc3/$rc4/$rc5/$rc6)" "$work/o100d"; sed 's/^/     | /' "$work/o100e" "$work/o100f" "$work/o100h"; fi
+# 100c. M1: an align marker over equal areas (power lost after the copy's last byte). A no recorded after
+#       the copy started stays no when the clear runs; a no recorded before it (the copy itself was the
+#       later yes) becomes auto, as the copy would have left it
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'op=align\nnode=mmcblk0boot0\nstarted_utc=2026-12-02T10:00:00Z\n' > "$mk0"; runit "$work/o100j" bootloader setting no
+runit "$work/o100k" bootloader align; XPATH="$wrbin:"; runit "$work/o100l" _boot-align; rc=$?; XPATH="$rdbin:"
+s1=$(tr '\n' ' ' < "$H/full/state/bootloader.env")
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'op=align\nnode=mmcblk0boot0\nstarted_utc=2026-12-02T10:00:00Z\n' > "$mk0"; printf 'align=off\nchanged_utc=2026-12-01T10:00:00Z\n' > "$H/full/state/bootloader.env"
+XPATH="$wrbin:"; runit "$work/o100m" _boot-align; rc2=$?; XPATH="$rdbin:"
+if [ $rc = 0 ] && [ ! -e "$mk0" ] && echo "$s1" | grep -q '^align=off ' && grep -q 'keep automatic alignment off' "$work/o100k" && ! grep -q 'turn automatic alignment on' "$work/o100k" \
+   && [ $rc2 = 0 ] && grep -q '^align=auto$' "$H/full/state/bootloader.env"; then
+  ok "M1: the clear of a leftover align marker keeps a no recorded after the copy started, and turns an older no to auto"
+else bad "M1 clear keeps a no ($rc/$rc2: $s1)" "$work/o100k"; sed 's/^/     | /' "$work/o100l" "$work/o100m"; fi
+# 100d. N6, N7, N10: the clear's read-back right before the marker goes is real. A systemctl that changes
+#       one byte of boot0's area when the updater state is read (after the plan) stands for a write in between
+flip2=$work/flip2bin; mkdir -p "$flip2"
+printf '#!/bin/sh\ncase "$*" in *"is-active"*) printf Z | %s of="$OMK_FULL_SYSROOT/dev/mmcblk0boot0" bs=1 seek=40000 conv=notrunc 2>/dev/null ;; esac\nexit 1\n' "$realdd" > "$flip2/systemctl"
+chmod +x "$flip2/systemctl"
+installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'op=align\nnode=mmcblk0boot0\n' > "$mk0"
+XPATH="$flip2:$wrbin:"; runit "$work/o100n" _boot-align; rc=$?; XPATH="$rdbin:"; m1=no; [ -e "$mk0" ] && m1=yes
+installed_b_to_a; XPATH="$wrbin:"; runit "$work/o100x" _boot-align; runit "$work/o100y" _boot-restore; rc2=$?
+printf 'op=restore\nnode=mmcblk0boot0\n' > "$mk0"
+XPATH="$flip2:$wrbin:"; runit "$work/o100o" _boot-restore; rc3=$?; XPATH="$rdbin:"; m2=no; [ -e "$mk0" ] && m2=yes
+if [ $rc = 6 ] && [ $m1 = yes ] && grep -q "reads back as the reMarkable OS's imx-boot" "$work/o100n" \
+   && [ $rc2 = 0 ] && [ $rc3 = 6 ] && [ $m2 = yes ] && grep -q 'reads back as the saved imx-boot' "$work/o100o"; then
+  ok "N6, N7, N10: an area that changed after the plan does not read back, so the align or restore marker stays"
+else bad "N6/N7/N10 read-back before the clear ($rc/$m1/$rc2/$rc3/$m2)" "$work/o100n"; sed 's/^/     | /' "$work/o100o"; fi
+# 100e. N8: an earlier backup that is not a whole listed imx-boot is not kept as the way back.
+#       N9: with no marker (the area is whole: a re-align after a reMarkable update) the record names this save
+installed_b_to_a; good=$H/full/backup/mmcblk0boot0-good.img; mkdir -p "$H/full/backup"
+cp "$R/dev/mmcblk0boot0" "$good"; printf 'Z' | dd of="$good" bs=1 seek=40000 conv=notrunc 2>/dev/null; fsha "$good" > "$good.sha256"
+printf 'node=mmcblk0boot0\nbackup=%s\nprevious_sha256=%s\nprevious_uboot=2025.04-gcaca3f2591c5\nstate=copying\n' "$good" "$(area "$good")" > "$rec"
+dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 skip=33 seek=33 count=100 conv=notrunc 2>/dev/null
+printf 'op=align\nnode=mmcblk0boot0\n' > "$mk0"
+XPATH="$wrbin:"; runit "$work/o100p" _boot-align; rc=$?; XPATH="$rdbin:"; r1=$(sed -n 's/^backup=//p' "$rec")
+installed_b_to_a; good=$H/full/backup/mmcblk0boot0-good.img; mkdir -p "$H/full/backup"
+cp "$R/dev/mmcblk0boot0" "$good"; fsha "$good" > "$good.sha256"; gsha=$(area "$good")
+printf 'node=mmcblk0boot0\nbackup=%s\nprevious_sha256=%s\nprevious_uboot=2025.04-gcaca3f2591c5\nstate=aligned\n' "$good" "$gsha" > "$rec"
+XPATH="$wrbin:"; runit "$work/o100q" _boot-align; rc2=$?; XPATH="$rdbin:"; r2=$(sed -n 's/^backup=//p' "$rec")
+if [ $rc = 0 ] && [ -n "$r1" ] && [ "$r1" != "$good" ] && ! grep -q '^note: An earlier' "$work/o100p" \
+   && [ $rc2 = 0 ] && [ "$r2" = "$H/full/backup/mmcblk0boot0-$(printf '%s' "$gsha" | cut -c1-16).img" ] && grep -q "^previous_sha256=$gsha$" "$rec"; then
+  ok "N8, N9: the record keeps an earlier backup only when it is a whole listed imx-boot and the area was read under an align or restore marker"
+else bad "N8/N9 earlier backup ($rc/$rc2: $r1 / $r2)" "$work/o100p"; sed 's/^/     | /' "$work/o100q" "$rec"; fi
+XPATH=
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

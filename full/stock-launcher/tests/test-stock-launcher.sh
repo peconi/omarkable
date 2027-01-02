@@ -14,6 +14,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/omk-launcher-test.XXXXXX") || exit 1
 work=$(cd "$work" && pwd -P)
 # the fake stock root is made read-only by the fake mount; give the cleanup its write bits back
 trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
+# tools/test-busybox.sh: the code under test (the launcher, install-full.sh) runs with the reMarkable
+# OS's own tools and shell (OMK_TEST_DEVICE_TOOLS, nothing of the host's on its PATH); the harness
+# keeps the host's.
+DEV_PATH=$PATH; DEV_SH="sh"
+if [ -n "${OMK_TEST_DEVICE_TOOLS:-}" ]; then DEV_PATH=$OMK_TEST_DEVICE_TOOLS; DEV_SH=$OMK_TEST_DEVICE_TOOLS/sh; fi
 pass=0; fail=0
 ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && [ -f "$2" ] && sed 's/^/     | /' "$2"; }
@@ -65,8 +70,8 @@ ltree() {   # a fake stock tablet for the watcher; $1 = uptime in seconds
   EVF=$work/events.bin; : > "$EVF"
 }
 watch_run() {   # out: run the watcher over $EVF
-  PATH="$stub:$PATH" OMK_HOME=$H OMK_LAUNCHER_SYSROOT=$LS OMK_LAUNCHER_DEVICE=$EVF \
-    OMK_LAUNCHER_INSTALLER=$work/fake-install-full.sh sh "$launcher" run > "$1" 2>&1
+  PATH="$stub:$DEV_PATH" OMK_HOME=$H OMK_LAUNCHER_SYSROOT=$LS OMK_LAUNCHER_DEVICE=$EVF \
+    OMK_LAUNCHER_INSTALLER=$work/fake-install-full.sh "$DEV_SH" "$launcher" run > "$1" 2>&1
 }
 calls() { grep -c . "$work/inst.log" 2>/dev/null || true; }
 
@@ -140,13 +145,13 @@ ltree; printf 'NAME="omarkable"\nID=omarkable\n' > "$LS/etc/os-release"; { chord
 check "L14 does nothing outside the reMarkable OS" '[ "$(calls)" = 0 ] && grep -q "not the reMarkable OS" "$work/l14"' "$work/l14"
 
 # L16: the device-test helper writes events the watcher reads as the chord (same byte layout)
-ltree; PATH="$stub:$PATH" OMK_INJECT_DEVICE=$EVF sh "$here/inject-chord.sh" 1 2 > "$work/l16a" 2>&1
+ltree; PATH="$stub:$DEV_PATH" OMK_INJECT_DEVICE=$EVF "$DEV_SH" "$here/inject-chord.sh" 1 2 > "$work/l16a" 2>&1
 watch_run "$work/l16"
 check "L16 inject-chord.sh writes whole events the watcher reads as two chords" \
   '[ "$(($(wc -c < "$EVF")))" = $((2 * 12 * 24)) ] && [ "$(calls)" = 2 ]' "$work/l16"
 
 # L15: the sysroot hook needs a fake tree
-ltree; rm "$LS/fake-launcher-tree"; OMK_LAUNCHER_SYSROOT=$LS sh "$launcher" status > "$work/l15" 2>&1; rc=$?
+ltree; rm "$LS/fake-launcher-tree"; PATH=$DEV_PATH OMK_LAUNCHER_SYSROOT=$LS "$DEV_SH" "$launcher" status > "$work/l15" 2>&1; rc=$?
 check "L15 the test hook refuses a tree without its marker" '[ "$rc" = 2 ]' "$work/l15"
 
 # ---------------------------------------------------------------- install-full.sh launcher ...
@@ -245,7 +250,7 @@ stree() {   # a fake stock tablet running root_a with omarkable installed on roo
 }
 lrun() {   # out args...: install-full.sh launcher ARGS from the fake payload
   _o=$1; shift
-  PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc sh "$H/payload/full/install-full.sh" launcher "$@" > "$_o" 2>&1
+  PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc "$DEV_SH" "$H/payload/full/install-full.sh" launcher "$@" > "$_o" 2>&1
 }
 writes() { grep -v -e 'is-active' "$slog" 2>/dev/null | grep -c . || true; }
 
@@ -303,7 +308,7 @@ check "I8 --auto-update off goes into launcher.env" '[ "$rc" = 0 ] && [ "$rc2" =
 
 # I9: the slot's flat copy of install-full.sh has no launcher
 fl=$work/flat; mkdir -p "$fl"; cp "$full/install-full.sh" "$fl/"; cp "$full/lib/omk-slot.sh" "$fl/"
-PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H sh "$fl/install-full.sh" launcher status > "$work/i9" 2>&1; rc=$?
+PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H "$DEV_SH" "$fl/install-full.sh" launcher status > "$work/i9" 2>&1; rc=$?
 check "I9 the slot copy of install-full.sh points to the reMarkable side" '[ "$rc" = 2 ] && grep -q "from the payload on the reMarkable side" "$work/i9"' "$work/i9"
 
 # ---------------------------------------------------------------- the startup unit on root_a (--persist)
@@ -374,7 +379,7 @@ rm -f "$R/fake-overlay-pins"
 # P6: a write inside the window fails: what was written is taken off root_a, read-only again, exit 6
 stree; lrun "$work/p6a" install --persist; pid=$(sed -n 's/^PLAN_ID=//p' "$work/p6a")
 printf '#!/bin/sh\necho "ln: failed" >&2\nexit 1\n' > "$work/ln-fails"; mkdir -p "$work/lnbin"; cp "$work/ln-fails" "$work/lnbin/ln"; chmod +x "$work/lnbin/ln"
-PATH="$work/lnbin:$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc sh "$H/payload/full/install-full.sh" launcher install --persist --execute --plan-id "$pid" --confirm "STARTUP root_a" > "$work/p6" 2>&1 < /dev/null; rc=$?
+PATH="$work/lnbin:$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc "$DEV_SH" "$H/payload/full/install-full.sh" launcher install --persist --execute --plan-id "$pid" --confirm "STARTUP root_a" > "$work/p6" 2>&1 < /dev/null; rc=$?
 check "P6 a failed write on root_a: taken back, read-only again, the second mount gone, exit 6" \
   '[ "$rc" = 6 ] && [ "$(rsnap)" = "$(cat "$work/rs-before")" ] && root_ro && [ ! -L "$RMNT_T" ] && [ ! -e "$R/run/systemd/system/omarkable-stock-launcher.service" ] && [ ! -e "$H/full/launcher" ] && [ ! -e "$R/run/omarkable-full.lock" ]' "$work/p6"
 
@@ -398,21 +403,76 @@ rm -f "$R/fake-mount-root-too"
 stree; lrun "$work/p8a" install --persist; pid=$(sed -n 's/^PLAN_ID=//p' "$work/p8a")
 lrun "$work/p8b" install --persist --execute --plan-id "$pid" --confirm "STARTUP root_a" < /dev/null
 mkdir -p "$R/fake-mnt/mmcblk0p3/usr/lib/omarkable/full" "$R/fake-mnt/mmcblk0p3/etc"; printf 'ID=omarkable\n' > "$R/fake-mnt/mmcblk0p3/etc/os-release"
-PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc sh "$H/payload/full/install-full.sh" uninstall --from running > "$work/p8" 2>&1; rc=$?
+PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc "$DEV_SH" "$H/payload/full/install-full.sh" uninstall --from running > "$work/p8" 2>&1; rc=$?
 check "P8 uninstall's plan removes the startup unit from root_a before it copies root_a" \
   '[ "$rc" = 0 ] && grep -q "launcher_startup_unit=present" "$work/p8" && awk "/^would write: remove the reMarkable-side launcher/ {a=NR} /^would write: copy the running reMarkable slot/ {b=NR} END {exit !(a && b && a<b)}" "$work/p8"' "$work/p8"
 # P9: the uninstaller's removal step itself, as install-full.sh runs it (holding the full-mode lock)
 : > "$R/run/omarkable-full.lock"; : > "$mlog"
-PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_LAUNCHER_CALLER=install-full sh "$H/payload/full/stock-launcher/install-launcher.sh" _uninstall > "$work/p9" 2>&1; rc=$?
+PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_LAUNCHER_CALLER=install-full "$DEV_SH" "$H/payload/full/stock-launcher/install-launcher.sh" _uninstall > "$work/p9" 2>&1; rc=$?
 check "P9 uninstall's step: unit and link off root_a (read back as before), read-only, the runtime unit stopped" \
   '[ "$rc" = 0 ] && [ "$(rsnap)" = "$(cat "$work/rs-before")" ] && root_ro && [ ! -e "$R/run/systemd/system/omarkable-stock-launcher.service" ] && grep -q "systemctl stop omarkable-stock-launcher.service" "$slog"' "$work/p9"
 rm -f "$R/run/omarkable-full.lock"
-PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_LAUNCHER_CALLER=install-full sh "$H/payload/full/stock-launcher/install-launcher.sh" _uninstall > "$work/p9b" 2>&1; rc=$?
+PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_LAUNCHER_CALLER=install-full "$DEV_SH" "$H/payload/full/stock-launcher/install-launcher.sh" _uninstall > "$work/p9b" 2>&1; rc=$?
 check "P9b the step refuses to run on its own (no full-mode lock held)" '[ "$rc" = 2 ]' "$work/p9b"
 mkdir -p "$R/fake-mnt/mmcblk0p3/boot"; printf 'NAME="Codex Linux"\n' > "$R/fake-mnt/mmcblk0p3/etc/os-release"; rm -rf "$R/fake-mnt/mmcblk0p3/usr"; echo k > "$R/fake-mnt/mmcblk0p3/boot/fitImage"
 chmod -R u+w "$H/full"; rm -rf "$H/full"
-PATH="$bin:$PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc sh "$H/payload/full/install-full.sh" uninstall > "$work/p9c" 2>&1; rc=$?
+PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_MMC=mmc "$DEV_SH" "$H/payload/full/install-full.sh" uninstall > "$work/p9c" 2>&1; rc=$?
 check "P9c uninstall with nothing else left still reports nothing to do once root_a is clean" '[ "$rc" = 0 ] && grep -q NOTHING_TO_DO "$work/p9c" && grep -q "launcher_startup_unit=absent" "$work/p9c"' "$work/p9c"
+
+# P11-P13: a reMarkable update after the first install --persist (freshuser U1). The record of
+# /etc/systemd/system was taken on 3.29.1.0; the update brings a root with other stock units
+# (3.30 added timezone-sync.timer and dropped crashuploader); the launcher is put on the new root
+# again. Uninstall's removal step then compared the new root with 3.29's list and failed (exit 6)
+# on files of reMarkable's own image, in every first uninstall after an update.
+rm_update() {   # the fake stock root becomes release $1 with another unit set, the startup unit gone
+  chmod -R u+w "$FR"
+  rm -f "$FR/$PU" "$FR/$PL"
+  printf 'NAME="Codex Linux"\nIMG_VERSION="%s"\n' "$1" > "$FR/etc/os-release"
+  printf 'NAME="Codex Linux"\nIMG_VERSION="%s"\n' "$1" > "$R/etc/os-release"
+  rm -f "$FR/etc/systemd/system/multi-user.target.wants/crashuploader.service"
+  mkdir -p "$FR/etc/systemd/system/timers.target.wants"
+  printf '[Unit]\nDescription=timezone sync\n' > "$FR/etc/systemd/system/timezone-sync.timer"
+  ln -s /etc/systemd/system/timezone-sync.timer "$FR/etc/systemd/system/timers.target.wants/timezone-sync.timer"
+  chmod -R a-w "$FR"
+}
+persist_install() {   # out: launcher install --persist, plan then execute
+  lrun "$1a" install --persist; _pid=$(sed -n 's/^PLAN_ID=//p' "$1a")
+  lrun "$1" install --persist --execute --plan-id "$_pid" --confirm "STARTUP root_a" < /dev/null
+}
+un_step() {   # out: uninstall's removal step, as install-full.sh runs it (holding the full-mode lock)
+  : > "$R/run/omarkable-full.lock"
+  PATH="$bin:$DEV_PATH" OMK_FULL_SYSROOT=$R OMK_HOME=$H OMK_LAUNCHER_CALLER=install-full "$DEV_SH" "$H/payload/full/stock-launcher/install-launcher.sh" _uninstall > "$1" 2>&1; _rc=$?
+  rm -f "$R/run/omarkable-full.lock"; return $_rc
+}
+stree; chmod -R u+w "$FR"; printf '[Unit]\n' > "$FR/etc/systemd/system/crashuploader.service"
+ln -s /etc/systemd/system/crashuploader.service "$FR/etc/systemd/system/multi-user.target.wants/crashuploader.service"; chmod -R a-w "$FR"
+persist_install "$work/p11"
+rm_update 3.30.0.121; rsnap > "$work/rs-330"
+persist_install "$work/p11b"; rc=$?
+check "P11 install --persist on the updated root records that root's own unit set (slot and release)" \
+  '[ "$rc" = 0 ] && grep -qx "root=root_a 3.30.0.121" "$H/full/launcher/startup.env" && grep -q "timezone-sync.timer" "$H/full/launcher/startup-before.list" && ! grep -q "wants/crashuploader" "$H/full/launcher/startup-before.list"' "$work/p11b"
+un_step "$work/p11c"; rc=$?
+check "P11b uninstall's step after a reMarkable update: passes, the updated root reads back as before the launcher, read-only" \
+  '[ "$rc" = 0 ] && grep -q OMK_LAUNCHER_STARTUP_REMOVED "$work/p11c" && [ "$(rsnap)" = "$(cat "$work/rs-330")" ] && root_ro && [ ! -L "$RMNT_T" ]' "$work/p11c"
+
+# P12: a record written by an older payload (no root= line, taken on 3.29) and the startup unit put on
+# the updated root by that payload (it kept the old record): the tablet of freshuser run 1. The step
+# checks the launcher's own paths and passes; the stock files of the new release do not matter.
+stree; persist_install "$work/p12"; rm_update 3.30.0.121; rsnap > "$work/rs-330b"
+chmod -R u+w "$FR"; cp "$sl/omarkable-stock-launcher.service" "$FR/$PU"; ln -s /etc/systemd/system/omarkable-stock-launcher.service "$FR/$PL"; chmod -R a-w "$FR"
+sed -i.bak '/^root=/d' "$H/full/launcher/startup.env"; rm -f "$H/full/launcher/startup.env.bak"
+un_step "$work/p12b"; rc=$?
+check "P12 an older record (another release, no root= line): the step passes, the launcher's paths are gone, the rest untouched" \
+  '[ "$rc" = 0 ] && grep -q OMK_LAUNCHER_STARTUP_REMOVED "$work/p12b" && [ "$(rsnap)" = "$(cat "$work/rs-330b")" ] && root_ro && grep -q "only the launcher" "$work/p12b"' "$work/p12b"
+
+# P13: whatever the record, no omarkable file may stay in /etc/systemd/system: a leftover one fails the
+# step (exit 6) and is named
+stree; persist_install "$work/p13"; rm_update 3.30.0.121
+chmod -R u+w "$FR"; cp "$sl/omarkable-stock-launcher.service" "$FR/$PU"; ln -s /etc/systemd/system/omarkable-stock-launcher.service "$FR/$PL"
+printf '[Unit]\n' > "$FR/etc/systemd/system/omarkable-leftover.service"; chmod -R a-w "$FR"
+un_step "$work/p13b"; rc=$?
+check "P13 an omarkable unit left in /etc/systemd/system fails the step and is named (exit 6)" \
+  '[ "$rc" = 6 ] && grep -q "omarkable-leftover.service" "$work/p13b" && root_ro' "$work/p13b"
 
 # ---------------------------------------------------------------- static checks
 u=$sl/omarkable-stock-launcher.service

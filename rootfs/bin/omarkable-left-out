@@ -6,7 +6,8 @@
 # that list, so they fetch those from their official sources exactly as the on-tablet install does
 # ([omarchy] for the packages). In full mode the large apps land on the
 # data partition by omarkable-storage's pacman hooks. The computer's installer runs it after the first
-# start when the tablet is online; offline, run it later on the tablet. After a reinstall that kept
+# start when the tablet is online; offline, run it later on the tablet. While full mode's files are
+# locked (a reMarkable passcode not typed yet) it waits and runs once right after the unlock. After a reinstall that kept
 # full mode's data, an earlier install's copy of such an app there (no package owns it, so pacman
 # would refuse it as conflicting files) is set aside first and deleted once the package is installed.
 #
@@ -41,6 +42,13 @@ if [ "$mode" = ask ]; then
   IFS= read -r ans || ans=
   case $ans in y | Y | yes) ;; *) echo "nothing installed"; exit 0 ;; esac
 fi
+# Full mode on a tablet with a reMarkable passcode: until it is typed on full mode's first screen, the
+# data partition that holds pacman's downloads and these apps is closed, and the computer's installer
+# runs this before that (the data-apps hook refused it, 3.30 install 2027-01-01). Then the install
+# waits for the unlock instead of failing: omarkable-storage keeps the job and runs it once the files
+# are open. A tablet whose files open at start, and light mode (no omarkable-storage), go on as before.
+STORAGE=$R/usr/bin/omarkable-storage
+if [ -x "$STORAGE" ] && "$STORAGE" locked > /dev/null 2>&1; then "$STORAGE" after-unlock add left-out; exit $?; fi
 failed=''
 # A reinstall that kept full mode's data (the reMarkable's own update over full mode's slot, or an
 # uninstall without REMOVE DATA, then an install) finds the earlier install's large apps on the data

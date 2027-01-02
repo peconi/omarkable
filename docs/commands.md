@@ -894,6 +894,8 @@ omarkable root (the booted slot, or the light chroot through `omarkable update` 
                                  Omarchy's supported update (as the desktop's user; root hands it to that user);
                                  --refresh first moves every package to the channel's versions (pacman -Syyuu,
                                  marked as Omarchy's), once after the package sources changed
+                                 (in full mode, while the files are locked by a reMarkable passcode not
+                                 typed yet, it runs once right after the unlock)
   omarkable-update system-channel [stable|rc|edge]   the packages' channel (Omarchy's; default stable)
   omarkable update --kernel              a newly pinned kernel (full mode): the existing kernel choice,
                                  with its plan, the typed confirmation and one armed attempt
@@ -999,7 +1001,8 @@ not pass on (packages/proprietary.txt: 1Password, Claude Code) and lists it in
 that list, so they fetch those from their official sources exactly as the on-tablet install does
 ([omarchy] for the packages). In full mode the large apps land on the
 data partition by omarkable-storage's pacman hooks. The computer's installer runs it after the first
-start when the tablet is online; offline, run it later on the tablet. After a reinstall that kept
+start when the tablet is online; offline, run it later on the tablet. While full mode's files are
+locked (a reMarkable passcode not typed yet) it waits and runs once right after the unlock. After a reinstall that kept
 full mode's data, an earlier install's copy of such an app there (no package owns it, so pacman
 would refuse it as conflicting files) is set aside first and deleted once the package is installed.
 
@@ -1082,6 +1085,13 @@ data-apps.txt (Codex and 1Password, too large for the slot).
                                       desktop from its temporary home to the real one; at most 3
                                       wrong passcodes, then it asks for retry (the reMarkable locks
                                       after 7). Exit 6 wrong passcode (and a line left=N), 7 too many
+  omarkable-storage locked            exit 0 while the home belongs on the data partition and that is
+                                      not open (the reMarkable passcode not typed yet, a temporary home)
+  omarkable-storage after-unlock add system [refresh] | add left-out
+                                      what `omarkable update --system` and `omarkable-left-out` do while
+                                      the files are locked: keep the job for after the unlock
+  omarkable-storage after-unlock run  start the kept jobs once the files are open (the unlock and
+                                      ensure-home do this): each runs once, in the background
   omarkable-storage bar               one short warning for the bar (empty when all is well)
   omarkable-storage boot | shutdown   omarkable-storage.service (at start and at shutdown)
   omarkable-storage ensure-home       the session's last check before it starts the desktop
@@ -1337,6 +1347,13 @@ Options:
                        kernel (full/kernel-pin.env), downloaded once from its GitHub release over
                        https, or from OMK_KERNEL_DIR; a start that fails falls back to the reMarkable
                        OS. stock is reMarkable's own kernel, byte for byte
+  --bootloader-align yes|no|ask
+                       full mode only: when full mode's bootloader differs from the reMarkable OS's
+                       (after a reMarkable update), copy the reMarkable OS's own into full mode, so
+                       your reMarkable passcode opens your files there (docs/bootloader-align.md).
+                       ask (the default) asks once, default yes; a run with --yes copies only with
+                       yes. Only a bootloader omarkable lists byte for byte (full/lib/imx-boot.sha256)
+                       is copied. no is remembered on the tablet for later switches
   -n, --dry-run        show what would happen; change nothing here or on the tablet
                        (read-only checks of the tablet still run when key login works)
   -y, --yes            answer yes to confirmations (never to the typed ones: FULL, OFF/KEEP); leaves
@@ -1356,6 +1373,7 @@ Options:
 
 For scripts and tests without a terminal, the typed answers can come from the environment:
   OMK_CONFIRM_FULL=FULL  OMK_AUTO_UPDATE=off|keep   (never set them for someone else's tablet)
+  OMK_BOOTLOADER_ALIGN=yes|no|ask   the same as --bootloader-align
   OMK_KERNEL_DIR=DIR     omarkable's kernel files from DIR instead of a download (checked the same way)
 
 Exit codes:
@@ -1408,8 +1426,8 @@ Modes:
                  is installed, because --full needs them.
   --full         leave full mode for good. If the tablet runs full mode, it first restarts into the
                  reMarkable OS (type reMarkable). Then, on the reMarkable side: the spare slot
-                 gets the reMarkable OS back (from the backup made before full mode was
-                 written, or a copy of the running reMarkable slot when there is none), checked;
+                 gets the reMarkable OS back (from a backup of it, when one holds the reMarkable
+                 OS, else a copy of the running reMarkable slot), checked;
                  the reMarkable's automatic updates go back to the value they had; full mode's
                  files (/home/root/omarkable/full) are removed (type RESTORE root_b).
   --all          --full, then --light (type REMOVE): nothing of omarkable is left on the tablet.
@@ -1420,6 +1438,11 @@ Options:
   --host HOST    the tablet's address (default 10.11.99.1, the USB-C cable)
   --key FILE     SSH key to use (default ~/.ssh/omarkable_ed25519)
   --wait SECONDS how long to wait for the tablet (default 180) and for a restart (default 420)
+  --from running|backup
+                 with --full or --all: where the spare slot's reMarkable OS comes from. running:
+                 a copy of the reMarkable slot that runs now (always possible); backup: the oldest
+                 backup that holds the reMarkable OS (refused when none does). Default: that
+                 backup when there is one, else running; a backup holding omarkable is never used.
   -v, --verbose  print more detail
   -h, --help     show this help
 

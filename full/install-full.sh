@@ -32,12 +32,25 @@
 #                    slot, the same image the vendor's updater writes to either slot), check it,
 #                    put AutoUpdate back as it was, remove /home/root/omarkable/full; first of all
 #                    the launcher's startup unit comes off the running reMarkable root.
-#                    --from running|backup chooses the source (default: backup when one exists)
+#                    --from running|backup chooses the source (default: the oldest backup whose
+#                    content is the reMarkable OS, else a copy of the running slot; backup_holds)
 #   auto-update off|on|restore   switch the reMarkable OS's automatic updates off (or
 #                    back on, or back to the value recorded when omarkable switched them off):
 #                    its updater writes new releases into the inactive slot, which is omarkable's
 #   status           read-only: slots, counters, flags, automatic updates, what is installed
 #   kernel status    read-only: which kernel the omarkable slot starts, checked against its manifest
+#   bootloader status|align|restore   full mode's eMMC boot partition and the reMarkable OS's:
+#                    status is read-only; align saves full mode's boot partition whole, then copies
+#                    the reMarkable OS's own signed imx-boot (SPL, TF-A, OP-TEE, U-Boot; the 2560 KiB
+#                    area at 33 KiB) into it, read back, and turns automatic alignment on (every later
+#                    switch aligns first when the two differ); restore writes the saved area back and
+#                    turns it off. Typed phrases "ALIGN boot0" / "RESTORE boot0" (or boot1).
+#                    The host installer asks once (default yes) and runs align itself, only for a
+#                    source that is one of reMarkable's pinned imx-boot files (lib/imx-boot.sha256).
+#   bootloader setting yes|no|ask   the choice for later switches: yes copies the reMarkable OS's
+#                    imx-boot first when the two differ (a pinned source only), no never does, ask
+#                    (the start) leaves it to the installer's question; a switch itself asks nothing.
+#                    docs/bootloader-align.md
 #   storage          put full mode's home on the reMarkable's data partition (docs/storage.md):
 #                    /home/omarkable/full-home/omk, seeded from the slot's /home/omk and verified,
 #                    and OMK_STORAGE=data in the slot's /etc/omarkable/storage.env. Typed phrase
@@ -84,12 +97,15 @@
 # Environment equivalents: OMK_FULL_PLAN_ID, OMK_FULL_CONFIRM.
 #
 # What it never writes: the running stock slot (one exception the owner approved: the launcher's
-# startup unit and its link, `launcher install --persist`, removed by uninstall), the eMMC boot partitions (bootloaders,
-# persist, devconfig), the partition table, the data partition (p1), the swap partition
+# startup unit and its link, `launcher install --persist`, removed by uninstall), the eMMC boot partitions'
+# reserved head, persist and devconfig areas, the running slot's boot partition, the partition table, the data partition (p1), the swap partition
 # (p4), the encrypted home partition (p5) as a block device, fuses or secure-boot state, the
 # light-mode root (read only, as the source of the copy).
 # What it writes, listed in the plan: files under /home/root/omarkable/full/ (stage, image,
-# backups, state); the inactive root partition (install, restore); for `switch` only, the
+# backups, state); the inactive root partition (install, restore); after `bootloader align` (the
+# owner's typed consent), the imx-boot area of the inactive slot's boot partition, only ever with a
+# byte-for-byte copy of the running reMarkable OS's own (bootloader align, switch, bootloader restore
+# and uninstall put the saved one back); for `switch` only, the
 # inactive slot's error counter, the swu_applied flag (boot_flow only if it is not already
 # regular) and the eMMC PARTITION_CONFIG boot-partition-enable field, each read back and
 # restored on failure.
@@ -112,6 +128,12 @@ if ! command -v omk_identify_slots >/dev/null 2>&1; then
     . "$OMK_SELF_DIR/omk-slot.sh"
   fi
 fi
+# Full mode's bootloader: the reMarkable OS's own imx-boot in full mode's boot partition
+# (docs/bootloader-align.md).
+for _l in "$OMK_SELF_DIR/lib/omk-bootalign.sh" "$OMK_SELF_DIR/omk-bootalign.sh"; do
+  # shellcheck source=full/lib/omk-bootalign.sh
+  [ -f "$_l" ] && { . "$_l"; break; }
+done
 # The user data on the reMarkable's data partition (storage; docs/storage.md).
 for _l in "$OMK_SELF_DIR/lib/omk-storage.sh" "$OMK_SELF_DIR/omk-storage.sh"; do
   # shellcheck source=full/lib/omk-storage.sh
@@ -227,6 +249,7 @@ OMK_BASE_ENV_FILE=usr/lib/omarkable/full/base-image.env
 OMK_BASE_CAPS_FILE=usr/lib/omarkable/full/base-caps.txt
 OMK_BASE_MARK=var/lib/omarkable/base-image-build
 kernel_opt=; kernel_action=; kernel_artifacts=; kernel_hook_tree=; kernel_flag=0; tree_kernel_expect=; ks_ready=0
+ba_action=; ba_value=; ba_switch=0; ba_undo=0
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 # `launcher ...`: the reMarkable-side launcher (Type Folio chord -> this script's switch), with its
 # own plan, plan id, phrase and read-back in full/stock-launcher/ (docs/stock-launcher.md).
@@ -276,8 +299,18 @@ while [ $# -gt 0 ]; do
     _kernel-apply) cmd=$1; [ $# -ge 3 ] || { usage >&2; exit 2; }; kernel_hook_tree=$2; kernel_opt=$3; shift 2 ;;   # test hook only
     _auto-update-write) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;
     _wifi) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
+    _restore-check) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
     _rm-prefs) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
     restore) cmd=restore; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;
+    bootloader) cmd=bootloader; [ $# -ge 2 ] || { echo "bootloader takes status, align, restore or setting" >&2; exit 2; }
+      case $2 in
+        status | align | restore) ba_action=$2; shift ;;
+        setting) ba_action=setting; ba_value=${3:-}; shift
+          case $ba_value in yes | no | ask) shift ;; *) echo "bootloader setting takes yes, no or ask" >&2; exit 2 ;; esac ;;
+        *) echo "bootloader takes status, align, restore or setting" >&2; exit 2 ;;
+      esac ;;
+    _boot-align | _boot-restore) cmd=$1 ;;   # test hooks only: bootloader align/restore's steps on the fake tree
+    _switch-steps) cmd=$1 ;;   # test hook only: switch's steps on the fake tree (the selection goes to the mmc stub)
     auto-update) cmd=auto-update; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift
       case $backup_arg in on | off | restore) ;; *) usage >&2; exit 2 ;; esac ;;
     --auto-update) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto_update_decision=$2; shift
@@ -895,7 +928,7 @@ do_overlay() {   # target: copy the overlay and the slot library, all owned by r
   cp -a "$OMK_OVERLAY/." "$t/" || return 1
   (cd "$OMK_OVERLAY" && find . -mindepth 1) | while IFS= read -r f; do chown -h 0:0 "$t/${f#./}" || exit 1; done || return 1
   mkdir -p "$t/usr/lib/omarkable/full" || return 1
-  for f in omk-slot.sh omk-storage.sh data-apps.txt; do
+  for f in omk-slot.sh omk-storage.sh data-apps.txt omk-bootalign.sh imx-boot.sha256; do
     cp "$OMK_SELF_DIR/lib/$f" "$t/usr/lib/omarkable/full/$f" && chown 0:0 "$t/usr/lib/omarkable/full/$f" \
       && chmod 0644 "$t/usr/lib/omarkable/full/$f" || return 1
   done
@@ -1597,19 +1630,41 @@ prepare_steps() {
 }
 
 # ---------------------------------------------------------------- install helpers
+# Each updater unit that was active before the run is started again after the unmask, sockets first (the
+# tablet run 2027-01-01: swupdate.socket stayed inactive after bootloader align, because only the two
+# services were recorded, so the updater took no request until the next start). rm-apply-ota and
+# mdm-software-force-restart are one-shot actions (rm-apply-ota runs at a reboot and switches the slot
+# when an update is staged): starting one acts, it restores nothing, so they are never started here.
+OMK_UPDATER_ACTION_UNITS="rm-apply-ota.service mdm-software-force-restart.service"
 updater_restart_list=
 record_updater_state() {
   updater_restart_list=
-  for u in swupdate.service update-engine.service; do
+  for u in $OMK_UPDATER_UNITS; do
+    case $u in *.socket) systemctl -q is-active "$u" 2>/dev/null && updater_restart_list="$updater_restart_list $u" ;; esac
+  done
+  for u in $OMK_UPDATER_UNITS; do
+    case $u in *.socket) continue ;; esac
+    case " $OMK_UPDATER_ACTION_UNITS " in *" $u "*) continue ;; esac
     systemctl -q is-active "$u" 2>/dev/null && updater_restart_list="$updater_restart_list $u"
   done
   return 0
 }
+# A staged reMarkable update (swu_status not 0) survives only while swupdate stays stopped: swupdate.sh
+# confirms the state and writes swu_status=0 when it starts, and update-engine Requires it, so
+# rm-apply-ota would not switch at the restart (review bootcheck4 L2). The units are unmasked (the
+# restart runs rm-apply-ota) and left stopped until that restart.
 restore_updater() {
   # shellcheck disable=SC2086
   systemctl unmask --runtime $OMK_UPDATER_UNITS >/dev/null 2>&1 || true
-  # shellcheck disable=SC2086
-  [ -n "$updater_restart_list" ] && systemctl start $updater_restart_list >/dev/null 2>&1 || true
+  _us=$(lp swu_status)
+  if [ "$_us" != 0 ] && [ -n "$updater_restart_list" ]; then
+    echo "note: a reMarkable update is staged (swu_status=$_us):$updater_restart_list stay stopped until the next restart, which installs it (swupdate would confirm and drop it if it started now; a socket among them would start it)" >&2
+    return 0
+  fi
+  for u in $updater_restart_list; do
+    systemctl start "$u" >/dev/null 2>&1 || echo "warning: $u was active before this run and did not start again (systemctl start $u)" >&2
+  done
+  return 0
 }
 
 # Exit traps run under set -e: one failing command ends the trap before the lock is removed and
@@ -1639,7 +1694,10 @@ do_backup_if_needed() {   # dev file
   raw=$(dd if="$dev" bs=4M 2>/dev/null | sha_stream)
   [ -n "$raw" ] || { echo "could not read $dev" >&2; return 1; }
   for s in "$OMK_FULL_DIR"/backup/root_"$OMK_TGT_SLOT"-*.img.gz.sha256; do
-    [ -f "$s" ] && [ "$(cut -d' ' -f1 "$s")" = "$raw" ] && { echo "backup: $dev is already saved in ${s%.sha256}"; return 0; }
+    if [ -f "$s" ] && [ "$(cut -d' ' -f1 "$s")" = "$raw" ]; then
+      [ -f "${s%.sha256}.env" ] || backup_record "${s%.sha256}" "$(target_os)" "the slot read read-only, byte for byte the same as this backup"
+      echo "backup: $dev is already saved in ${s%.sha256}"; return 0
+    fi
   done
   if [ -f "$OMK_FULL_DIR/state/installing-root_$OMK_TGT_SLOT.env" ]; then
     echo "backup: skipped, $dev holds a partial write from an interrupted install"; return 0
@@ -1653,13 +1711,19 @@ do_backup_if_needed() {   # dev file
   if [ -f "$last" ] && [ "$(env_get "$last" image_sha256)" = "$raw" ]; then
     echo "backup: skipped, $dev holds exactly the image installed before (never started)"; return 0
   fi
+  # What the slot holds goes beside the backup (its content record), written before the .sha256
+  # that makes it a backup: uninstall takes only a backup of the reMarkable OS as its source, and an
+  # omarkable slot saved here is labelled as such (freshuser U2).
+  bholds=$(target_os)
   dd if="$dev" bs=4M 2>/dev/null | gzip_fast > "$file.partial" || { rm -f "$file.partial"; return 1; }
   back=$(gunzip -c "$file.partial" | sha_stream)
   [ "$raw" = "$back" ] || { echo "backup does not decompress to the slot's bytes" >&2; rm -f "$file.partial"; return 1; }
   mv "$file.partial" "$file" || return 1
+  backup_record "$file" "$bholds" "the slot read read-only before it was saved" || return 1
   printf '%s  raw-%s\n' "$raw" "$(basename "$dev")" > "$file.sha256"
   sync
-  echo "backup: $file ($(du -k "$file" | cut -f1) KiB, sha256 of the slot $raw)"
+  echo "backup: $file ($(du -k "$file" | cut -f1) KiB, sha256 of the slot $raw, holds $bholds)"
+  [ "$bholds" = stock ] || echo "backup: it holds $bholds, not the reMarkable OS: kept for restore, never the uninstaller's source"
 }
 
 # --backup skip leaves the backup out only when the slot holds a reMarkable release (target_os reads
@@ -1718,6 +1782,7 @@ install_steps() {
   # shellcheck disable=SC2086
   omk_write "stop the stock updater for this session only (masks live in /run and vanish at reboot): $OMK_UPDATER_UNITS" \
     systemctl mask --runtime --now $OMK_UPDATER_UNITS || return 1
+  ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
   omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
   omk_write "create $OMK_FULL_DIR/backup and state" mkdir -p "$OMK_FULL_DIR/backup" "$OMK_FULL_DIR/state" || return 1
   omk_check "$OMK_IMAGE still has sha256 $img_sha" check_image || return 1
@@ -2110,6 +2175,7 @@ kernel_steps_stock() {
   dev=/dev/$OMK_TGT_DEV
   # shellcheck disable=SC2086
   omk_write "stop the stock updater for this session only (runtime masks): $OMK_UPDATER_UNITS" systemctl mask --runtime --now $OMK_UPDATER_UNITS || return 1
+  ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
   omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
   omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
     check_target_idle "$OMK_TGT_DEV" || return 1
@@ -2190,7 +2256,8 @@ write_auto_update_key() {
     g == "[General]" && /^AutoUpdate=/ { if (!done) { if (val != "") print "AutoUpdate=" val; done = 1 } next }
     { print }
     END { if (!done && val != "") { if (g != "[General]") print "[General]"; print "AutoUpdate=" val } }' "$f" > "$f.omk" || return 1
-  chmod --reference="$f" "$f.omk" 2>/dev/null || chmod 0644 "$f.omk"
+  # the file's own mode (BusyBox chmod has no --reference; its stat -c does)
+  _am=$(stat -c %a "$f" 2>/dev/null) && chmod "$_am" "$f.omk" 2>/dev/null || chmod 0644 "$f.omk"
   mv "$f.omk" "$f" || return 1
   sync || true
 }
@@ -2256,6 +2323,8 @@ switch_preflight() {
   if [ -z "$S" ] || [ -d "$S/fake-mnt/$OMK_TGT_DEV" ]; then
     with_slot_ro "$OMK_TGT_DEV" switch_slot_checks || block "could not mount root_$OMK_TGT_SLOT read-only to check it"
   fi
+  bootalign_target_guard switch
+  bootalign_switch_check
 }
 
 # Inside the slot to be started: either kernel, as long as the slot matches its own manifests.
@@ -2279,9 +2348,21 @@ switch_steps() {
   # shellcheck disable=SC2086
   omk_write "stop the stock updater and block sleep and hibernation for this session (runtime masks): $OMK_UPDATER_UNITS $OMK_SLEEP_UNITS" \
     systemctl mask --runtime --now $OMK_UPDATER_UNITS $OMK_SLEEP_UNITS || return 1
+  ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
   omk_write "save the boot state before the change to $OMK_FULL_DIR/state/boot-state-before-switch.env" save_boot_state || return 1
   auto_update_step || return 1
+  if [ "$ba_switch" = 1 ]; then
+    # both right before the copy: a reMarkable update that finished since the plan has written its own
+    # imx-boot into this boot partition, and the copy must not go over it
+    omk_check "no swupdate process runs" check_no_swupdate || return 1
+    omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
+    omk_write "align full mode's bootloader first (automatic alignment is on): save /dev/$OMK_BA_TGT to $ba_bk, copy the reMarkable OS's imx-boot area (u-boot $OMK_BA_SRC_VER, sha256 $OMK_BA_SRC_SHA) from /dev/$OMK_BA_SRC over /dev/$OMK_BA_TGT's (u-boot $OMK_BA_TGT_VER), read back; on a mismatch the saved area goes back and the switch stops" \
+      ba_do_align || return 1
+  fi
   omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
+  # again right before the counter, the flag and the selection: the area this start will run
+  if [ "$ba_switch" = 1 ]; then ba_area_check "$ba_guard_node" "$OMK_BA_SRC_SHA" || return 1
+  else ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1; fi
   omk_lp_set "root${tgt}_errcnt" 2 || return 1   # one attempt: SPL raises it to 3 for this start; unacknowledged, the next start falls back
   omk_lp_set swu_applied 1 || return 1           # a fallback then clears this flag instead of setting RESCUE
   if [ "$(lp boot_flow)" != regular ]; then omk_lp_set boot_flow regular || return 1; fi
@@ -2307,7 +2388,8 @@ switch_rollback() {
     omk_lp_set swu_applied 1 || true
   fi
   # shellcheck disable=SC2086
-  systemctl unmask --runtime $OMK_UPDATER_UNITS $OMK_SLEEP_UNITS >/dev/null 2>&1 || true
+  systemctl unmask --runtime $OMK_SLEEP_UNITS >/dev/null 2>&1 || true
+  restore_updater
 }
 
 arm_switch_watchdog() {
@@ -2323,6 +2405,9 @@ if omk_select_slot '$OMK_RUN_SLOT'; then
   omk_lp_set swu_applied 0
 fi
 systemctl unmask --runtime $OMK_UPDATER_UNITS $OMK_SLEEP_UNITS
+if [ "\$(omk_lp_get swu_status 2>/dev/null)" = 0 ]; then
+for u in $updater_restart_list; do systemctl start "\$u"; done
+else echo 'omarkable: swu_status is not 0 (a reMarkable update is staged) or unreadable; its updater stays stopped until the restart' > /dev/kmsg; fi
 echo 'omarkable: switch watchdog restored the stock boot selection' > /dev/kmsg
 EOF
   chmod 700 "$w" || return 1
@@ -2334,11 +2419,441 @@ EOF
     || { echo "could not arm the switch watchdog (systemd-run failed); not rebooting" >&2; return 1; }
 }
 
+# ---------------------------------------------------------------- bootloader (docs/bootloader-align.md)
+# Full mode starts through the boot partition of its own slot (mmcblk0boot0 for root_a, mmcblk0boot1
+# for root_b), which keeps the imx-boot of whichever reMarkable release last wrote that slot. `bootloader
+# align` copies the running reMarkable OS's imx-boot area into it (reMarkable's own signed bootloader,
+# byte for byte: omk-bootalign.sh) after saving it whole; `bootloader restore` puts the saved area back.
+OMK_BA_SETTING=$OMK_FULL_DIR/state/bootloader.env
+OMK_BA_EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+# reMarkable's imx-boot per release (lib/imx-boot.sha256; flat beside this script in a slot)
+OMK_BA_PINS=$OMK_SELF_DIR/lib/imx-boot.sha256
+[ -f "$OMK_BA_PINS" ] || OMK_BA_PINS=$OMK_SELF_DIR/imx-boot.sha256
+if [ -n "$S" ]; then OMK_BA_PINS=${OMK_FULL_TEST_IMXBOOT_PINS:-$OMK_BA_PINS}; fi
+# A write to the node has started and not yet read back verified (the copy or the saved area):
+# switch and uninstall refuse the slot while it exists.
+ba_marker() { echo "$OMK_FULL_DIR/state/bootloader-writing-$1"; }   # node
+ba_release() { sed -n 's/^IMG_VERSION=//p' "$S/etc/os-release" 2>/dev/null | tr -d '"' | sed -n '1p'; }
+# reMarkable's current A/B scheme binds slot and boot partition (root_part read-only, 444); on the
+# legacy one (644) its own updater writes both boot partitions (update-bootloader.sh postinst, which
+# runs this same `stat -c %a` on the reMarkable OS; stat is in the tool check below).
+ba_schema_ok() { [ "$(stat -c %a "$OMK_LPGPR/root_part" 2>/dev/null)" = 444 ]; }
+check_no_swupdate() {
+  for _p in "$S"/proc/[0-9]*; do
+    [ "$(cat "$_p/comm" 2>/dev/null)" = swupdate ] \
+      && { echo "swupdate still runs (pid ${_p##*/}): a reMarkable update may be writing the boot partitions" >&2; return 1; }
+  done
+  return 0
+}
+ba_source_checks() {   # BLOCKED lines unless both nodes are sane and the source is proven
+  if ! _bp=$(omk_ba_checks "$OMK_BA_SRC" "$OMK_BA_TGT"); then ba_block_lines "$_bp"; fi
+  if ! _bp=$(omk_ba_source_proof "$OMK_BA_SRC" "$S/boot/u-boot.itb" "$OMK_BA_PINS" "$(ba_release)"); then ba_block_lines "$_bp"; fi
+}
+# The Type Folio chord runs the payload's installer ($OMK_PAYLOAD/full, full/stock-launcher), not this
+# one: while it predates the bootloader guard, a switch by chord during or after an align or restore
+# that did not read back would start full mode through that boot partition with no check.
+ba_chord_guard_check() {
+  _pi=$OMK_PAYLOAD/full/install-full.sh
+  [ -f "$_pi" ] || return 0
+  grep -q '^bootalign_target_guard() {' "$_pi" 2>/dev/null && return 0
+  block "the Type Folio chord's installer $_pi predates the bootloader guard, so a switch by chord could start root_$OMK_TGT_SLOT through a boot partition this run leaves unverified: put this tree's full/ there first (update from the computer, or copy it), then run this again"
+}
+# The saved area is written back only when it is an i.MX boot image with a U-Boot version and one of
+# reMarkable's pinned imx-boot files: a target torn before the first align (a killed reMarkable update)
+# must not come back as the way back (review bootcheck3 T3). Under an unfinished-write marker the same
+# holds for an area that already equals the saved one (review bootcheck6 H1: an align that saved a torn
+# area and put it back): restore clears that marker only over a whole listed imx-boot.
+ba_saved_image_check() {
+  if [ "$ba_old" = "$OMK_BA_TGT_SHA" ]; then
+    omk_ba_image_ok "$ba_saved" "$OMK_BA_PINS" \
+      || block "/dev/$OMK_BA_TGT holds the area saved in $ba_saved, but a bootloader write there did not finish ($(ba_marker "$OMK_BA_TGT")) and that area is no whole imx-boot of a release listed in $OMK_BA_PINS, so restore cannot vouch for it: run $0 bootloader align (it copies the reMarkable OS's own imx-boot there and reads it back)"
+    return 0
+  fi
+  omk_ba_image_ok "$ba_saved" "$OMK_BA_PINS" \
+    || block "$ba_saved holds no i.MX boot image with a U-Boot version at 33 KiB that is, byte for byte, reMarkable's imx-boot of a release listed in $OMK_BA_PINS (the area /dev/$OMK_BA_TGT held before bootloader align was not a whole imx-boot, or its release is not listed): it is not written back; /dev/$OMK_BA_TGT keeps the reMarkable OS's own"
+}
+ba_stop_updater_steps() {   # the reMarkable updater's update-bootloader.sh writes the same boot partitions
+  # shellcheck disable=SC2086
+  omk_write "stop the reMarkable updater for this run (runtime masks, --now): $OMK_UPDATER_UNITS" systemctl mask --runtime --now $OMK_UPDATER_UNITS || return 1
+  omk_check "no swupdate process runs" check_no_swupdate || return 1
+  omk_check "no reMarkable update became pending (swu_status=0)" check_no_update || return 1
+  ba_area_check "$OMK_BA_TGT" "$OMK_BA_TGT_SHA"
+}
+# After every `mask --now` of the reMarkable updater (review bootcheck3 R1). The stop ends swupdate's
+# whole unit (KillMode=mixed), so it can kill reMarkable's update-bootloader.sh in the middle of its dd
+# into the inactive slot's boot partition. A torn area keeps the new i.MX header and a U-Boot string,
+# which the guard's fallback accepts: only the sum the plan read tells it apart. So: no swupdate left,
+# and NODE's area still the plan's; otherwise the unfinished-write marker is left (switch and uninstall
+# refuse the slot until bootloader align or restore reads back, so a new plan cannot take the torn
+# area as its own) and the run stops before the next write.
+ba_area_unchanged() {   # node sha256-the-plan-read
+  check_no_swupdate || return 1
+  _au=$(omk_ba_region_sha "$1")
+  [ "$_au" = "$2" ] && return 0
+  _am=$(ba_marker "$1")
+  _aw=1
+  { mkdir -p "$OMK_FULL_DIR/state" \
+    && printf 'op=updater\nnode=%s\nplan_sha256=%s\nnow_sha256=%s\nstarted_utc=%s\n' "$1" "$2" "$_au" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_am.part" \
+    && mv -f "$_am.part" "$_am"; } 2>/dev/null || { _aw=0; rm -f "$_am.part" 2>/dev/null; }
+  sync 2>/dev/null || true   # a failed flush does not unwrite the marker: the message follows the file
+  _at="/dev/$1's imx-boot area changed since the plan (sha256 $2, now $_au): a reMarkable update wrote it, or was stopped while it wrote. Nothing more is written and the boot selection is untouched"
+  if [ "$_aw" = 1 ]; then
+    echo "$_at; $_am makes switch and uninstall refuse the slot until $0 bootloader align (it copies the reMarkable OS's own imx-boot there, after saving this one) reads back" >&2
+  else
+    # review bootcheck4 L3: no marker, so only the guard's own test stands between a torn area and a switch
+    echo "$_at. WARNING: $_am could not be written (is $OMK_FULL_DIR's partition full?), so nothing records this: a later switch still refuses the area unless it is the reMarkable OS's own or one of reMarkable's imx-boot files omarkable lists, whole. Run $0 bootloader align (it copies the reMarkable OS's own imx-boot there, after saving this one) before the next switch" >&2
+  fi
+  return 1
+}
+# The inactive slot's boot partition area as the plan reads it, for the plans that do not run the guard
+# (install, restore, kernel set from the reMarkable side): their mask --now is checked the same way.
+ba_plan_target_read() {
+  ba_guard_node=; ba_guard_sha=
+  [ -n "${OMK_TGT_SLOT:-}" ] || return 0
+  _pn=$(omk_slot_bootnode "$OMK_TGT_SLOT") || return 0
+  [ -e "$(omk_ba_dev "$_pn")" ] || return 0
+  _ps=$(omk_ba_region_sha "$_pn"); ba_readable "$_ps" || return 0
+  ba_guard_node=$_pn; ba_guard_sha=$_ps
+}
+ba_area_check() {   # node sha: the step after a mask --now; nothing to check without a boot partition (a test tree)
+  [ -n "$1" ] || return 0
+  omk_check "/dev/$1's imx-boot area is still the one the plan read (sha256 $2), and no swupdate process runs" ba_area_unchanged "$1" "$2"
+}
+
+# switch and uninstall: refuse a slot whose boot partition is mid-write or holds an unknown area. A bad
+# SPL in the enabled boot partition runs no reMarkable code at all: no counter, no fallback, only the
+# ROM's USB recovery mode (docs/bootloader-align.md section 6).
+# Known, for a switch: the running reMarkable OS's own area byte for byte (it started this system, so it
+# is not torn; 3.26 to 3.29 tablets with equal areas, pinned or not), one bootloader align saved or
+# wrote (its record), or one of reMarkable's imx-boot files listed in $OMK_BA_PINS. An i.MX header and
+# a U-Boot string alone are not enough: a reMarkable update stopped mid-dd keeps both (review bootcheck4
+# L3, L4). uninstall never starts the slot, so it keeps that older test as its last one; mode nowrite
+# (uninstall when the slot already holds the reMarkable OS: it writes neither the slot nor the boot
+# partition) lets an updater marker go with $OMK_FULL_DIR and reads no area (review bootcheck4 L1).
+ba_marker_op() { env_get "$(ba_marker "$1")" op; }   # node
+bootalign_target_guard() {   # [switch|uninstall|nowrite]
+  ba_guard_node=; ba_guard_sha=; _gm=${1:-switch}
+  [ -n "${OMK_RUN_SLOT:-}" ] && [ -n "${OMK_TGT_SLOT:-}" ] || return 0
+  _tn=$(omk_slot_bootnode "$OMK_TGT_SLOT"); _sn=$(omk_slot_bootnode "$OMK_RUN_SLOT")
+  if [ -e "$(ba_marker "$_tn")" ]; then
+    if [ "$(ba_marker_op "$_tn")" = updater ]; then
+      if [ "$_gm" = nowrite ]; then
+        echo "note: $(ba_marker "$_tn") (a reMarkable update changed /dev/$_tn during an earlier run) goes with $OMK_FULL_DIR: uninstall writes neither root_$OMK_TGT_SLOT nor /dev/$_tn"
+        return 0
+      fi
+      block "a reMarkable update changed /dev/$_tn during an earlier run, or was stopped while it wrote it ($(ba_marker "$_tn")): run $0 bootloader align (it saves this area, copies the reMarkable OS's own imx-boot there and turns automatic alignment on; bootloader setting no turns that off again) until it reads back; root_$OMK_TGT_SLOT must not start through /dev/$_tn before that"
+    else
+      block "a bootloader write to /dev/$_tn did not finish ($(ba_marker "$_tn")): run $0 bootloader restore (or bootloader align) until it reads back; root_$OMK_TGT_SLOT must not start through /dev/$_tn before that"
+    fi
+    return 0
+  fi
+  [ "$_gm" = nowrite ] && return 0
+  if [ ! -e "$(omk_ba_dev "$_tn")" ]; then [ -n "$S" ] && return 0; block "cannot read /dev/$_tn"; return 0; fi
+  _ga=$(omk_ba_region_sha "$_tn")
+  ba_readable "$_ga" || { block "cannot read /dev/$_tn"; return 0; }
+  ba_guard_node=$_tn; ba_guard_sha=$_ga   # the area this plan read: checked again after the updater stops (R1)
+  [ "$_ga" = "$(omk_ba_region_sha "$_sn")" ] && return 0
+  _gr=$(ba_record "$_tn")
+  if [ -f "$_gr" ]; then
+    { [ "$_ga" = "$(env_get "$_gr" previous_sha256)" ] || [ "$_ga" = "$(env_get "$_gr" aligned_sha256)" ]; } && return 0
+  fi
+  omk_ba_known_image_at "$(omk_ba_dev "$_tn")" "$OMK_BA_PINS" > /dev/null && return 0
+  [ "$_gm" = uninstall ] && omk_ba_ivt_ok "$_tn" && [ -n "$(omk_ba_uboot "$_tn")" ] && return 0
+  block "/dev/$_tn holds no known imx-boot (sha256 $_ga: not the reMarkable OS's, not one bootloader align saved or wrote, and none of reMarkable's imx-boot files listed in $OMK_BA_PINS): root_$OMK_TGT_SLOT must not start through it. A reMarkable release this omarkable does not list yet wrote it, or it is torn (a reMarkable update stopped while it wrote). Run the installer on your computer again (it offers the copy), or run $0 bootloader align: it saves this area and copies the reMarkable OS's own imx-boot there (docs/bootloader-align.md sections 4 and 6)"
+}
+ba_setting() { _v=$(env_get "$OMK_BA_SETTING" align); echo "${_v:-off}"; }
+# the owner's choice for later switches: yes (align=auto), no (align=off), ask (none yet, or align=ask)
+ba_choice() { case $(env_get "$OMK_BA_SETTING" align) in auto) echo yes ;; off) echo no ;; *) echo ask ;; esac; }
+# the reMarkable OS's area starts with one of reMarkable's pinned imx-boot files: prints its release
+ba_source_pinned() { omk_ba_known_image_at "$(omk_ba_dev "$OMK_BA_SRC")" "$OMK_BA_PINS"; }
+ba_unpinned_why() { echo "the reMarkable OS's imx-boot (release $(ba_release)) is not one of reMarkable's imx-boot files omarkable lists ($OMK_BA_PINS)"; }
+# bootloader status, when the two areas differ: may the host installer offer the copy by default (its
+# question, default yes)? Only for a pinned source whose guards, the ones align runs, all pass.
+ba_offer() {
+  _or=
+  if ! ba_source_pinned > /dev/null; then
+    _or="$(ba_unpinned_why): it is never copied by default; update omarkable, or copy it by hand: $0 bootloader align"
+  else
+    _og=$(blockers=; ba_source_checks; ba_chord_guard_check)
+    _or=$(printf '%s\n' "$_og" | sed -n 's/^BLOCKED: //p' | sed -n '1p')
+  fi
+  if [ -z "$_or" ]; then echo "bootloader_align_offer=yes"; else echo "bootloader_align_offer=no"; echo "bootloader_align_offer_reason=$_or"; fi
+}
+# bootloader status, for the host installer (review bootcheck5 M1, L1): would a switch start full mode
+# through its boot partition as it is now (the switch's own guard), and did a bootloader write there not
+# finish (its marker: op align, restore or updater)? With bootloader_target_known=no the installer stops
+# before FULL unless the copy goes ahead; with equal areas and op=align (power lost between the copy's
+# last byte and the marker's removal) it runs bootloader align, which reads the area back and clears it.
+ba_status_target() {
+  if (blockers=; bootalign_target_guard switch) | grep -q '^BLOCKED'; then echo "bootloader_target_known=no"; else echo "bootloader_target_known=yes"; fi
+  [ -e "$(ba_marker "$OMK_BA_TGT")" ] || return 0
+  _su=$(ba_marker_op "$OMK_BA_TGT"); echo "bootloader_write_unfinished=${_su:-unknown}"
+}
+ba_record() { echo "$OMK_FULL_DIR/state/bootloader-$1.env"; }   # node
+ba_backup_file() { echo "$OMK_FULL_DIR/backup/$1-$(printf '%s' "$2" | cut -c1-16).img"; }   # node area-sha
+ba_readable() { [ -n "$1" ] && [ "$1" != "$OMK_BA_EMPTY_SHA" ]; }
+ba_saved_area_sha() { dd if="$1" bs=1024 skip="$OMK_BA_OFF_K" count="$OMK_BA_LEN_K" 2>/dev/null | omk_ba_sha; }
+ba_ro_back() { [ -n "${OMK_BA_TGT:-}" ] && omk_ba_force_ro "$OMK_BA_TGT" 1 >/dev/null 2>&1; return 0; }
+ba_block_lines() {   # "problem: ..." lines -> BLOCKED lines
+  _ol=$IFS; IFS='
+'
+  for _bl in $1; do block "${_bl#problem: }"; done
+  IFS=$_ol
+}
+
+bootloader_inventory() {
+  ba_nothing=0
+  model=$(tr -d '\000' < "$S/proc/device-tree/model" 2>/dev/null || echo "?")
+  echo "device_model=$model"
+  [ "$model" = "reMarkable Ferrari" ] || block "not a reMarkable Paper Pro (model: $model)"
+  grep -q '^NAME="Codex Linux"' "$S/etc/os-release" 2>/dev/null \
+    || { block "run this on the reMarkable OS: full mode's bootloader is aligned from the reMarkable side"; return 0; }
+  if omk_identify_slots; then
+    echo "running_slot=$OMK_RUN_SLOT (/dev/$OMK_RUN_DEV)"
+    echo "target_slot=$OMK_TGT_SLOT (/dev/$OMK_TGT_DEV)"
+  else
+    block "the slots could not be identified with certainty (see messages above)"; return 0
+  fi
+  [ "$(lp swu_status)" = 0 ] || block "a reMarkable update is staged (swu_status=$(lp swu_status)): it writes /dev/$(omk_slot_bootnode "$OMK_TGT_SLOT") itself at the next restart; restart, let it finish, then run this again"
+  for t in dd sha256sum hexdump tr grep sed cut wc sync awk stat; do have "$t" || block "missing tool on the reMarkable OS: $t"; done
+  ba_schema_ok || block "root_part is writable (reMarkable's legacy A/B scheme, where slot and boot partition are not bound): bootloader align is for the current scheme only"
+  [ -z "$blockers" ] || return 0
+  omk_ba_inventory "$OMK_RUN_SLOT" "$OMK_TGT_SLOT"
+  { ba_readable "$OMK_BA_SRC_SHA" && ba_readable "$OMK_BA_TGT_SHA"; } || { block "could not read /dev/$OMK_BA_SRC and /dev/$OMK_BA_TGT"; return 0; }
+  echo "automatic_alignment=$(ba_setting)"
+  echo "bootloader_setting=$(ba_choice)"
+  if _pr=$(ba_source_pinned); then echo "bootloader_source_pinned=$_pr"; else echo "bootloader_source_pinned=no"; fi
+  [ "$ba_action" = status ] && [ "$OMK_BA_SRC_SHA" != "$OMK_BA_TGT_SHA" ] && ba_offer
+  [ "$ba_action" = status ] && ba_status_target
+  ba_saved=$(env_get "$(ba_record "$OMK_BA_TGT")" backup)
+  [ -n "$ba_saved" ] && echo "saved_before_align=$ba_saved u-boot=$(env_get "$(ba_record "$OMK_BA_TGT")" previous_uboot)"
+  case $ba_action in
+    align)
+      # a reMarkable update that changed the boot partition during install leaves an updater marker on a
+      # slot full mode is not installed on yet: align is its way out (review bootcheck4 L1)
+      [ -f "$OMK_FULL_DIR/state/installed-root_$OMK_TGT_SLOT.env" ] || [ "$(ba_marker_op "$OMK_BA_TGT")" = updater ] \
+        || block "full mode is not installed on root_$OMK_TGT_SLOT ($OMK_FULL_DIR/state/installed-root_$OMK_TGT_SLOT.env missing): /dev/$OMK_BA_TGT stays as reMarkable wrote it"
+      if [ "$OMK_BA_SRC_SHA" = "$OMK_BA_TGT_SHA" ]; then
+        [ "$(ba_setting)" = auto ] && [ ! -e "$(ba_marker "$OMK_BA_TGT")" ] && { echo "NOTHING_TO_DO: /dev/$OMK_BA_TGT already holds the reMarkable OS's imx-boot and automatic alignment is on"; ba_nothing=1; }
+      else
+        ba_source_checks
+        ba_chord_guard_check
+        ba_bk=$(ba_backup_file "$OMK_BA_TGT" "$OMK_BA_TGT_SHA")
+        ba_keep_earlier_backup
+      fi ;;
+    restore)
+      { [ -n "$ba_saved" ] && [ -f "$ba_saved" ] && [ -f "$ba_saved.sha256" ]; } \
+        || { block "no saved imx-boot of /dev/$OMK_BA_TGT ($(ba_record "$OMK_BA_TGT") names none, or the file is gone)"; return 0; }
+      ba_old=$(ba_saved_area_sha "$ba_saved"); echo "saved_area_sha256=$ba_old"
+      if [ "$ba_old" != "$OMK_BA_TGT_SHA" ] || [ -e "$(ba_marker "$OMK_BA_TGT")" ]; then ba_saved_image_check; fi
+      if [ "$ba_old" = "$OMK_BA_TGT_SHA" ] && [ "$(ba_setting)" != auto ] && [ ! -e "$(ba_marker "$OMK_BA_TGT")" ]; then
+        echo "NOTHING_TO_DO: /dev/$OMK_BA_TGT holds the saved imx-boot and automatic alignment is off"; ba_nothing=1
+      elif [ "$ba_old" != "$OMK_BA_TGT_SHA" ]; then
+        if [ ! -e "$(ba_marker "$OMK_BA_TGT")" ] && [ "$OMK_BA_TGT_SHA" != "$(env_get "$(ba_record "$OMK_BA_TGT")" aligned_sha256)" ]; then
+          block "/dev/$OMK_BA_TGT no longer holds what bootloader align wrote there (a reMarkable update wrote it since): the saved one is older than the pair reMarkable installed; nothing to put back"
+        fi
+        if ! _bp=$(omk_ba_checks "$OMK_BA_SRC" "$OMK_BA_TGT"); then ba_block_lines "$_bp"; fi
+        ba_chord_guard_check
+      fi ;;
+  esac
+  return 0
+}
+
+bootloader_steps() {
+  [ "${ba_nothing:-0}" = 1 ] && return 0
+  case $ba_action in
+    align)
+      ba_keep_no=
+      if [ "$OMK_BA_SRC_SHA" != "$OMK_BA_TGT_SHA" ]; then
+        ba_stop_updater_steps || return 1
+        omk_write "save /dev/$OMK_BA_TGT whole (4 MiB: reserved head, imx-boot, persist, devconfig) to $ba_bk, then copy the reMarkable OS's imx-boot area (2560 KiB at 33 KiB; u-boot $OMK_BA_SRC_VER, sha256 $OMK_BA_SRC_SHA) from /dev/$OMK_BA_SRC over /dev/$OMK_BA_TGT's (u-boot $OMK_BA_TGT_VER): force_ro lifted for the write only, read back, nothing outside the area changed; on a mismatch the saved area is written back" \
+          ba_do_align || return 1
+        omk_write "restart the reMarkable updater for this session" restore_updater || return 1
+      elif [ -e "$(ba_marker "$OMK_BA_TGT")" ]; then
+        ba_no_since_marker && ba_keep_no=1
+        omk_check "/dev/$OMK_BA_TGT reads back as the reMarkable OS's imx-boot (sha256 $OMK_BA_SRC_SHA)" ba_reads_back "$OMK_BA_TGT" "$OMK_BA_SRC_SHA" || return 1
+        omk_write "clear the unfinished-write marker $(ba_marker "$OMK_BA_TGT"): /dev/$OMK_BA_TGT reads back as the reMarkable OS's imx-boot" rm -f "$(ba_marker "$OMK_BA_TGT")" || return 1
+      fi
+      if [ -n "$ba_keep_no" ]; then
+        echo "note: keep automatic alignment off ($OMK_BA_SETTING align=off): it was set to no after the unfinished copy started"
+        return 0
+      fi
+      omk_write "turn automatic alignment on ($OMK_BA_SETTING align=auto): every later switch copies the reMarkable OS's imx-boot into /dev/$OMK_BA_TGT first when they differ" ba_set_setting auto || return 1 ;;
+    restore)
+      if [ "$ba_old" != "$OMK_BA_TGT_SHA" ]; then
+        ba_stop_updater_steps || return 1
+        omk_write "write the imx-boot area saved in $ba_saved (sha256 $ba_old) back over /dev/$OMK_BA_TGT's: force_ro lifted for the write only, read back, nothing outside the area changed (if it does not read back, the reMarkable OS's own area from /dev/$OMK_BA_SRC instead)" \
+          ba_do_restore || return 1
+        omk_write "restart the reMarkable updater for this session" restore_updater || return 1
+      elif [ -e "$(ba_marker "$OMK_BA_TGT")" ]; then
+        omk_check "/dev/$OMK_BA_TGT reads back as the saved imx-boot (sha256 $ba_old)" ba_reads_back "$OMK_BA_TGT" "$ba_old" || return 1
+        omk_write "clear the unfinished-write marker $(ba_marker "$OMK_BA_TGT"): /dev/$OMK_BA_TGT reads back as the saved imx-boot" rm -f "$(ba_marker "$OMK_BA_TGT")" || return 1
+      fi
+      omk_write "turn automatic alignment off ($OMK_BA_SETTING align=off): switch keeps /dev/$OMK_BA_TGT as it is" ba_set_setting off || return 1 ;;
+  esac
+}
+
+ba_reads_back() { [ "$(omk_ba_region_sha "$1")" = "$2" ]; }   # node sha: read again right before a marker goes
+# review bootcheck6 M1: a no recorded after a copy started (bootloader setting no after the power cut, or
+# the installer's --bootloader-align=no) stands when the clear of that copy's marker runs; a no recorded
+# before it is older than the yes the copy itself was. No times to compare: the no stands.
+ba_no_since_marker() {
+  [ "$(env_get "$OMK_BA_SETTING" align)" = off ] || return 1
+  _nc=$(env_get "$OMK_BA_SETTING" changed_utc | tr -cd 0-9); _ns=$(env_get "$(ba_marker "$OMK_BA_TGT")" started_utc | tr -cd 0-9)
+  [ -n "$_nc" ] && [ -n "$_ns" ] || return 0
+  awk -v c="$_nc" -v s="$_ns" 'BEGIN { exit !(c + 0 >= s + 0) }'
+}
+
+ba_set_setting() {   # auto|off
+  mkdir -p "$OMK_FULL_DIR/state" || return 1
+  printf 'align=%s\nchanged_utc=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$OMK_BA_SETTING.part" && mv -f "$OMK_BA_SETTING.part" "$OMK_BA_SETTING"
+}
+
+# review bootcheck5 L2: an align or restore that did not finish (its marker is still there) may have left
+# the area torn. A new align saves that area too, under its own name, but when the record's earlier saved
+# area is a whole listed imx-boot the record keeps naming it (backup, previous_sha256, previous_uboot), so
+# bootloader restore and the switch guard never take the torn one as the way back.
+ba_keep_bk=; ba_keep_sha=; ba_keep_uboot=
+ba_keep_earlier_backup() {
+  ba_keep_bk=; ba_keep_sha=; ba_keep_uboot=
+  case $(ba_marker_op "$OMK_BA_TGT") in align | restore) ;; *) return 0 ;; esac
+  _kr=$(ba_record "$OMK_BA_TGT"); _kb=$(env_get "$_kr" backup)
+  { [ -n "$_kb" ] && [ "$_kb" != "$ba_bk" ] && [ -f "$_kb" ] && omk_ba_image_ok "$_kb" "$OMK_BA_PINS"; } || return 0
+  ba_keep_bk=$_kb; ba_keep_sha=$(ba_saved_area_sha "$_kb"); ba_keep_uboot=$(env_get "$_kr" previous_uboot)
+  echo "note: An earlier \`bootloader $(ba_marker_op "$OMK_BA_TGT")\` did not finish on /dev/$OMK_BA_TGT. The bootloader there may be incomplete. \`bootloader align\` also saves the current contents as $ba_bk. The record keeps $_kb as the backup for \`bootloader restore\`. It contains a complete imx-boot image that omarkable lists."
+}
+ba_write_record() {   # state: copying (before the copy), aligned or failed
+  _rec=$(ba_record "$OMK_BA_TGT")
+  {
+    echo "node=$OMK_BA_TGT"
+    echo "slot=$OMK_TGT_SLOT"
+    echo "source=$OMK_BA_SRC"
+    echo "backup=${ba_keep_bk:-$ba_bk}"
+    # review bootcheck6 H1: an area read under a marker may be torn: never the way back the guard accepts
+    _ps=$OMK_BA_TGT_SHA; [ -n "${ba_pre_marker:-}" ] && _ps=; [ -n "$ba_keep_sha" ] && _ps=$ba_keep_sha
+    echo "previous_sha256=$_ps"
+    echo "previous_uboot=${ba_keep_uboot:-$OMK_BA_TGT_VER}"
+    echo "aligned_sha256=$OMK_BA_SRC_SHA"
+    echo "aligned_uboot=$OMK_BA_SRC_VER"
+    echo "state=$1"
+    echo "changed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$_rec.part" && mv -f "$_rec.part" "$_rec"
+}
+
+# The record first (it names the saved partition: the way back must never depend on a write that
+# comes after the copy), then the copy (omk_ba_align saves first and puts the old area back on a
+# mismatch), then the record's final state.
+ba_write_marker() {   # op: before the first byte; gone only once a verified area reads back
+  _m=$(ba_marker "$OMK_BA_TGT")
+  printf 'op=%s\nnode=%s\nsource=%s\nstarted_utc=%s\n' "$1" "$OMK_BA_TGT" "${OMK_BA_SRC:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_m.part" \
+    && mv -f "$_m.part" "$_m" || { rm -f "$_m.part"; echo "could not write $_m; nothing written to /dev/$OMK_BA_TGT" >&2; return 1; }
+}
+ba_do_align() {
+  mkdir -p "$OMK_FULL_DIR/state" || return 1
+  # review bootcheck6 H1: the plan read the area under an earlier unfinished-write marker, so it may be torn.
+  # Finding it again afterwards (nothing was written, or it was put back) verifies nothing: the marker stays
+  # until a copy reads back (or a restore of a whole listed imx-boot)
+  ba_pre_marker=; [ -e "$(ba_marker "$OMK_BA_TGT")" ] && ba_pre_marker=1
+  ba_write_record copying || { echo "could not write $(ba_record "$OMK_BA_TGT"); nothing written to /dev/$OMK_BA_TGT" >&2; return 1; }
+  ba_write_marker align || return 1
+  _arc=0; omk_ba_align "$OMK_BA_SRC" "$OMK_BA_TGT" "$ba_bk" "$OMK_RUN_DIR/bootalign" "$OMK_BA_TGT_SHA" || _arc=1
+  _now=$(omk_ba_region_sha "$OMK_BA_TGT")
+  # a verified area (the copy, or the previous one put back when no marker stood over it): the slot may start again
+  if [ "$_now" = "$OMK_BA_SRC_SHA" ] || { [ -z "$ba_pre_marker" ] && [ "$_now" = "$OMK_BA_TGT_SHA" ]; }; then rm -f "$(ba_marker "$OMK_BA_TGT")"; fi
+  if [ "$_arc" = 0 ] && [ "$_now" = "$OMK_BA_SRC_SHA" ]; then
+    ba_write_record aligned || echo "WARNING: /dev/$OMK_BA_TGT is aligned, but its record still says copying; the saved image is $ba_bk" >&2
+    return 0
+  fi
+  ba_write_record failed || true
+  if [ -e "$(ba_marker "$OMK_BA_TGT")" ] && [ -n "$ba_pre_marker" ]; then
+    echo "/dev/$OMK_BA_TGT still holds the area an earlier unfinished write left, which may be incomplete: its marker stays, and switch refuses root_$OMK_TGT_SLOT until bootloader align reads back" >&2
+  fi
+  if [ -f "$ba_bk" ]; then echo "/dev/$OMK_BA_TGT does not hold the reMarkable OS's imx-boot; its saved image: $ba_bk" >&2
+  else echo "/dev/$OMK_BA_TGT does not hold the reMarkable OS's imx-boot; nothing was saved" >&2; fi
+  return 1
+}
+
+ba_do_restore() {
+  mkdir -p "$OMK_FULL_DIR/state" || return 1
+  ba_write_marker restore || return 1
+  _rrc=0; omk_ba_restore "$OMK_BA_TGT" "$ba_saved" "$OMK_RUN_DIR/bootalign" "${OMK_BA_SRC:-}" "${OMK_BA_TGT_SHA:-}" || _rrc=1
+  _now=$(omk_ba_region_sha "$OMK_BA_TGT")
+  if [ "$_now" = "$ba_old" ] || { [ -n "${OMK_BA_SRC:-}" ] && [ "$_now" = "$(omk_ba_region_sha "$OMK_BA_SRC")" ]; }; then
+    rm -f "$(ba_marker "$OMK_BA_TGT")"
+  fi
+  [ "$_rrc" = 0 ] && [ "$_now" = "$ba_old" ] && return 0
+  if [ ! -e "$(ba_marker "$OMK_BA_TGT")" ]; then
+    echo "/dev/$OMK_BA_TGT does not hold the saved imx-boot; it holds the reMarkable OS's own, read back, so the slot may start; run bootloader restore again to retry" >&2
+  else
+    echo "/dev/$OMK_BA_TGT does not hold the saved imx-boot after the restore" >&2
+  fi
+  return 1
+}
+
+# switch: full mode's bootloader against the reMarkable OS's. With automatic alignment on (the owner
+# said yes to the installer's question, or typed ALIGN once) a difference becomes the switch's first
+# write, for a pinned source only; otherwise a note says what differs and how to fix it (a switch, the
+# Type Folio chord's included, asks nothing).
+bootalign_switch_check() {
+  ba_switch=0
+  [ -n "${OMK_RUN_SLOT:-}" ] && [ -n "${OMK_TGT_SLOT:-}" ] || return 0
+  [ -e "$(omk_ba_dev "$(omk_slot_bootnode "$OMK_RUN_SLOT")")" ] || return 0   # a test tree without boot partitions
+  omk_ba_inventory "$OMK_RUN_SLOT" "$OMK_TGT_SLOT"
+  if ! ba_readable "$OMK_BA_SRC_SHA" || ! ba_readable "$OMK_BA_TGT_SHA"; then
+    [ "$(ba_setting)" = auto ] && block "automatic alignment is on but /dev/$OMK_BA_SRC or /dev/$OMK_BA_TGT could not be read"
+    return 0
+  fi
+  [ "$OMK_BA_SRC_SHA" = "$OMK_BA_TGT_SHA" ] && return 0
+  _bn="note: full mode starts through /dev/$OMK_BA_TGT's bootloader (u-boot ${OMK_BA_TGT_VER:-unknown}), not the reMarkable OS's (u-boot ${OMK_BA_SRC_VER:-unknown}); with a reMarkable passcode, full mode cannot open your files under the other OP-TEE (it starts with a temporary home and spends no try)."
+  if [ "$(ba_setting)" = auto ]; then
+    ba_schema_ok || { block "automatic alignment is on but root_part is writable (reMarkable's legacy A/B scheme)"; return 0; }
+    _bl=$blockers; ba_source_checks; [ "$blockers" = "$_bl" ] || return 0
+    if ! ba_source_pinned > /dev/null; then
+      echo "$_bn It is not copied automatically: $(ba_unpinned_why). Update omarkable and run the installer on your computer again, or copy it by hand: $0 bootloader align (docs/bootloader-align.md)"
+      return 0
+    fi
+    ba_bk=$(ba_backup_file "$OMK_BA_TGT" "$OMK_BA_TGT_SHA"); ba_switch=1
+  elif [ "$(ba_choice)" = no ]; then
+    echo "$_bn Not copied: the copy is off (bootloader restore, bootloader setting no, or no to the installer's question). To copy it: $0 bootloader align, or run the installer on your computer with --bootloader-align=yes (docs/bootloader-align.md)"
+  else
+    echo "$_bn Not copied, because a switch asks nothing. To copy it: run the installer on your computer again (it asks first), or here: $0 bootloader align (docs/bootloader-align.md)"
+  fi
+}
+
+# uninstall: a slot restored from its backup gets back the imx-boot saved before bootloader align, so
+# the pair is again what was there before omarkable; a copy of the running slot keeps the aligned one.
+bootalign_uninstall_check() {
+  ba_undo=0
+  _n=$(omk_slot_bootnode "$OMK_TGT_SLOT") || return 0
+  ba_saved=$(env_get "$(ba_record "$_n")" backup)
+  [ -n "$ba_saved" ] || return 0
+  OMK_BA_TGT=$_n; OMK_BA_SRC=$(omk_slot_bootnode "$OMK_RUN_SLOT")
+  # a record from an earlier cycle (a reMarkable update rewrote the pair since) is ignored
+  if [ "$(omk_ba_region_sha "$_n")" != "$(env_get "$(ba_record "$_n")" aligned_sha256)" ]; then
+    echo "bootloader: /dev/$_n no longer holds what bootloader align wrote (reMarkable wrote it since); it stays as it is"
+    return 0
+  fi
+  OMK_BA_TGT_SHA=$(env_get "$(ba_record "$_n")" aligned_sha256)   # the area this plan read
+  if [ "$src" != backup ]; then
+    echo "bootloader: /dev/$_n keeps the reMarkable OS's own imx-boot (aligned), the pair of the running slot copied into root_$OMK_TGT_SLOT"
+    return 0
+  fi
+  { [ -f "$ba_saved" ] && [ -f "$ba_saved.sha256" ]; } \
+    || { block "bootloader align saved /dev/$_n to $ba_saved, which is gone; uninstall --from running keeps the aligned bootloader instead"; return 0; }
+  ba_old=$(ba_saved_area_sha "$ba_saved")
+  [ "$(omk_ba_region_sha "$_n")" = "$ba_old" ] && return 0
+  omk_ba_image_ok "$ba_saved" "$OMK_BA_PINS" \
+    || { block "$ba_saved holds no i.MX boot image with a U-Boot version at 33 KiB that is, byte for byte, reMarkable's imx-boot of a release listed in $OMK_BA_PINS, so uninstall from the backup does not write it back over /dev/$_n: run uninstall --from running, which keeps the aligned bootloader"; return 0; }
+  echo "bootloader_restore=$ba_saved (the imx-boot area /dev/$_n held before bootloader align, sha256 $ba_old)"
+  ba_undo=1
+}
+
 # ---------------------------------------------------------------- restore
 restore_steps() {
   dev=/dev/$OMK_TGT_DEV
   # shellcheck disable=SC2086
   omk_write "stop the stock updater for this session only (runtime masks): $OMK_UPDATER_UNITS" systemctl mask --runtime --now $OMK_UPDATER_UNITS || return 1
+  ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
   omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
     check_target_idle "$OMK_TGT_DEV" || return 1
   omk_write "write the backup $backup_arg back to $dev (root_$OMK_TGT_SLOT): gunzip -c | dd of=$dev bs=4M conv=fsync, then compare the slot's sha256 with $backup_arg.sha256" \
@@ -2379,16 +2894,67 @@ target_os() {
   slot_os_in "$OMK_VERIFY_MNT"
   verify_release || true
 }
-# The oldest backup of the inactive slot (root_X-1 is the slot as it was before omarkable's first
-# install; later numbers can hold an earlier omarkable system).
-oldest_backup() {
-  _n=1
-  while [ "$_n" -le 99 ]; do
-    _b=$OMK_FULL_DIR/backup/root_$OMK_TGT_SLOT-$_n.img.gz
-    [ -f "$_b" ] && [ -f "$_b.sha256" ] && { echo "$_b"; return 0; }
-    _n=$((_n + 1))
-  done
-  return 1
+# What a backup of the inactive slot holds, for the uninstall's choice of source. A backup's number
+# says nothing: with the backup skipped at the first install (the default over a reMarkable
+# release), root_X-1 can be a reinstall's copy of an omarkable slot (freshuser U2: uninstall wrote it
+# back on every run and failed the check after it, a loop). Read-only, in this order:
+# 1. its content record FILE.env (holds=), written with every backup (do_backup_if_needed) and by
+#    a restore whose check found no reMarkable OS in the slot (check_target_stock);
+# 2. a backup without one (an older payload): its ext4 superblock, the first 2 KiB of the gzip
+#    stream. omarkable's slot file system has the label omarkable (prepare's mke2fs -L); reMarkable's
+#    release images have no label and the time reMarkable's build system stamps on its images
+#    (OMK_RM_MKFS_TIME, 2011-04-05 23:00 UTC, seen on 3.30's root). Anything else is unknown.
+# Prints holds (stock, omarkable or unknown), a space and how it was read. Only stock is a source.
+OMK_RM_MKFS_TIME=1302044400
+backup_holds() {   # file
+  if [ -f "$1.env" ]; then
+    case $(env_get "$1.env" holds) in stock | omarkable) _bh=$(env_get "$1.env" holds) ;; *) _bh=unknown ;; esac
+    echo "$_bh (its content record $1.env)"; return 0
+  fi
+  # hexdump -n reads exactly the first 2 KiB of the stream (BusyBox has no head -c, and its od takes
+  # no -A or -t); one byte per line, the superblock from line 1025 on
+  _sb=$(gunzip -c "$1" 2>/dev/null | hexdump -v -n 2048 -e '1/1 "%u\n"' 2>/dev/null | awk '
+    NR > 1024 { b[n++] = $1 }
+    END {
+      if (n < 1024 || b[56] != 83 || b[57] != 239) { print "none"; exit }
+      l = ""; for (i = 120; i < 136 && b[i] != 0; i++) l = l sprintf("%c", b[i])
+      print "ext4 " (b[264] + b[265] * 256 + b[266] * 65536 + b[267] * 16777216) " " l
+    }')
+  case $_sb in
+    "ext4 $OMK_RM_MKFS_TIME ") echo "stock (no content record; its file system is a reMarkable release's: no label, made at reMarkable's build time $OMK_RM_MKFS_TIME)" ;;
+    "ext4 "*" omarkable") echo "omarkable (no content record; its file system has omarkable's label)" ;;
+    ext4*) echo "unknown (no content record; its file system is neither omarkable's nor a reMarkable release's)" ;;
+    *) echo "unknown (no content record, and no ext4 file system at its start)" ;;
+  esac
+}
+backup_record() {   # file holds how: the content record beside a backup
+  { echo "holds=$2"; echo "how=$3"; echo "recorded_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$1.env.omk-new" \
+    && mv "$1.env.omk-new" "$1.env"
+}
+# The source for uninstall: the oldest backup of the inactive slot that holds the reMarkable OS, each
+# one passed over named in the plan; none (or --from running): the running reMarkable slot.
+uninstall_source() {
+  bk=
+  if [ "$uninstall_from" != running ]; then
+    _n=1
+    while [ "$_n" -le 99 ] && [ -z "$bk" ]; do
+      _b=$OMK_FULL_DIR/backup/root_$OMK_TGT_SLOT-$_n.img.gz
+      if [ -f "$_b" ] && [ -f "$_b.sha256" ]; then
+        _h=$(backup_holds "$_b")
+        case $_h in
+          "stock "*) bk=$_b; echo "backup: $_b holds the reMarkable OS, ${_h#stock }" ;;
+          *) echo "backup: $_b is not the reMarkable OS: it holds $_h; never a source (restore can still write it)" ;;
+        esac
+      fi
+      _n=$((_n + 1))
+    done
+  fi
+  if [ -n "$bk" ]; then
+    src=backup; echo "source=backup $bk $(cut -d' ' -f1 "$bk.sha256")"
+  else
+    [ "$uninstall_from" = backup ] && block "--from backup: no backup of root_$OMK_TGT_SLOT in $OMK_FULL_DIR/backup holds the reMarkable OS (see the backup: lines); uninstall --from running copies the running reMarkable OS instead"
+    src=running; echo "source=running (/dev/$OMK_RUN_DEV, the reMarkable OS now running)"
+  fi
 }
 
 inventory_uninstall() {
@@ -2408,15 +2974,11 @@ inventory_uninstall() {
   tos=$(target_os); echo "target_holds=$tos"
   src=
   if [ "$tos" != stock ]; then
-    bk=$(oldest_backup) || bk=
-    if [ "$uninstall_from" = running ] || [ -z "$bk" ]; then
-      [ "$uninstall_from" = backup ] && block "--from backup: no backup of root_$OMK_TGT_SLOT in $OMK_FULL_DIR/backup"
-      src=running; echo "source=running (/dev/$OMK_RUN_DEV, the reMarkable OS now running)"
-    else
-      src=backup; echo "source=backup $bk $(cut -d' ' -f1 "$bk.sha256")"
-    fi
+    uninstall_source
     have gunzip || block "missing tool on the stock OS: gunzip"
+    bootalign_uninstall_check
   fi
+  if [ "$tos" = stock ]; then bootalign_target_guard nowrite; else bootalign_target_guard uninstall; fi
   tgt_err=$(lp "root${OMK_TGT_SLOT}_errcnt"); echo "root${OMK_TGT_SLOT}_errcnt=$tgt_err"
   echo "stock_auto_update=$(stock_auto_update) recorded_previous=$(recorded_auto_update)"
   if [ -d "$OMK_FULL_DIR" ]; then full_dir=present; else full_dir=absent; fi
@@ -2427,7 +2989,18 @@ inventory_uninstall() {
   return 0
 }
 
-check_target_stock() { [ "$(target_os)" = stock ] || { echo "/dev/$OMK_TGT_DEV does not hold the reMarkable OS after the restore" >&2; return 1; }; }
+check_target_stock() {
+  _tos=$(target_os); [ "$_tos" = stock ] && return 0
+  echo "/dev/$OMK_TGT_DEV does not hold the reMarkable OS after the restore (it holds $_tos)" >&2
+  # The slot now holds exactly the backup's bytes (do_restore compared them): what it holds is what the
+  # backup holds. Recorded, so the next run copies the running reMarkable OS instead of writing this
+  # backup again (no loop).
+  if [ "${src:-}" = backup ] && [ -n "${bk:-}" ]; then
+    backup_record "$bk" "$_tos" "read in root_$OMK_TGT_SLOT after it was restored from this backup" \
+      && echo "$bk is marked as holding $_tos, not the reMarkable OS: the next uninstall copies the running reMarkable OS into root_$OMK_TGT_SLOT; run it again" >&2
+  fi
+  return 1
+}
 
 # Copy the running stock slot (mounted read-only, so its bytes cannot change) into the inactive
 # one and compare both. The vendor's updater writes the same image to either slot, so this is what
@@ -2459,6 +3032,7 @@ uninstall_steps() {
   if [ "$tos" != stock ]; then
     # shellcheck disable=SC2086
     omk_write "stop the stock updater for this session only (runtime masks): $OMK_UPDATER_UNITS" systemctl mask --runtime --now $OMK_UPDATER_UNITS || return 1
+    ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
     omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
       check_target_idle "$OMK_TGT_DEV" || return 1
     if [ "$src" = backup ]; then
@@ -2469,6 +3043,13 @@ uninstall_steps() {
         do_clone_running "$dev" || return 1
     fi
     omk_check "$dev mounted read-only holds the reMarkable OS (Codex Linux, /boot/fitImage)" check_target_stock || return 1
+    if [ "$ba_undo" = 1 ]; then
+      ba_area_check "$OMK_BA_TGT" "$OMK_BA_TGT_SHA" || return 1
+      omk_check "no swupdate process runs" check_no_swupdate || return 1
+      omk_check "no stock update became pending (swu_status=0)" check_no_update || return 1
+      omk_write "write the imx-boot area saved before bootloader align ($ba_saved, sha256 $ba_old) back over /dev/$OMK_BA_TGT's, so root_$OMK_TGT_SLOT and its bootloader are again the pair that was there before omarkable: read back, nothing outside the area changed" \
+        ba_do_restore || return 1
+    fi
     omk_write "restart the stock updater for this session" restore_updater || return 1
   fi
   if [ "$tgt_err" != 0 ]; then
@@ -2497,6 +3078,7 @@ auto_update_steps() {
 phrase_for() {
   case $1 in install) echo "ERASE root_$OMK_TGT_SLOT" ;; switch) echo "BOOT root_$OMK_TGT_SLOT" ;; restore | uninstall) echo "RESTORE root_$OMK_TGT_SLOT" ;;
     kernel) echo "KERNEL root_$OMK_TGT_SLOT" ;;
+    bootloader) if [ "$ba_action" = restore ]; then echo "RESTORE $(omk_ba_short "$OMK_BA_TGT")"; else echo "ALIGN $(omk_ba_short "$OMK_BA_TGT")"; fi ;;
     storage) if [ "$backup_arg" = remove ]; then echo "REMOVE DATA"; else echo "HOME root_${OMK_TGT_SLOT:-b}"; fi ;;
     *) echo "" ;; esac
 }
@@ -2514,7 +3096,7 @@ make_plan() {   # prints inventory and the writes of $cmd, never writes
     kside=$(detect_side); echo "side=$kside"; ks_ready=0
     echo "kernel_wanted=$kernel_opt"
     case $kside in
-      stock) kernel_inventory_stock; [ "$ks_ready" = 1 ] && kernel_steps_stock ;;
+      stock) kernel_inventory_stock; [ "$ks_ready" = 1 ] && { ba_plan_target_read; kernel_steps_stock; } ;;
       full) kernel_inventory_full; [ "$ks_ready" = 1 ] && kernel_steps_full ;;
       *) block "run this on the reMarkable OS (install-full.sh) or in omarkable full mode (omarkable-kernel)" ;;
     esac
@@ -2534,6 +3116,11 @@ make_plan() {   # prints inventory and the writes of $cmd, never writes
     [ -z "$blockers" ] && [ -n "${OMK_TGT_DEV:-}" ] && storage_steps_stock
     return 0
   fi
+  if [ "$cmd" = bootloader ]; then   # the reMarkable side: its boot partition and full mode's
+    bootloader_inventory
+    [ -z "$blockers" ] && bootloader_steps
+    return 0
+  fi
   if [ "$cmd" = uninstall ]; then   # the stock OS only; no stock-release pin needed to put stock back
     inventory_uninstall
     [ -n "${OMK_TGT_DEV:-}" ] && [ -n "${tos:-}" ] || return 0
@@ -2545,6 +3132,7 @@ make_plan() {   # prints inventory and the writes of $cmd, never writes
     return 0
   fi
   inventory_common
+  ba_plan_target_read   # switch and uninstall read it again in the guard
   case $cmd in
     prepare) inventory_prepare; [ -n "${OMK_TGT_DEV:-}" ] && prepare_steps ;;
     install) inventory_install; auto_update_decision_check; target_description; [ -n "${OMK_TGT_DEV:-}" ] && install_steps ;;
@@ -2566,9 +3154,14 @@ case $cmd in
   _rm-prefs) do_rm_prefs "$backup_arg"; exit $? ;;
   _auto-update-write) do_set_auto_update "$backup_arg"; exit $? ;;
   _auto-update-restore) do_restore_auto_update; exit $? ;;
+  _restore-check)   # uninstall's check after writing the backup FILE back, on the fake tree's slot
+    omk_identify_slots > /dev/null || exit 3
+    src=backup; bk=$backup_arg
+    if check_target_stock; then exit 0; else exit 6; fi ;;
   _rollback | _arm-watchdog)
     OMK_RUN_SLOT=$(omk_root_part) && OMK_TGT_SLOT=$(omk_other_slot "$OMK_RUN_SLOT") || exit 3
     OMK_EXECUTE=1
+    record_updater_state
     if [ "$cmd" = _rollback ]; then switch_rollback; else arm_switch_watchdog; fi
     exit $? ;;
   _install-exit)   # the install's exit trap after a good run: exit 0, lock gone (umount stub fails)
@@ -2581,12 +3174,28 @@ case $cmd in
     if slot_kernel_check "$kernel_hook_tree"; then exit 0; else exit 1; fi ;;
   _kernel-apply)   # kernel_apply on a plain directory tree (no mount, no counter, no restart)
     if kernel_apply "$kernel_hook_tree" "$kernel_opt"; then exit 0; else exit 6; fi ;;
+  _switch-steps)   # switch's steps on the fake tree: the counter and flag go to its lpgpr files, the selection to the mmc stub
+    cmd=switch; blockers=
+    inventory_common > /dev/null; target_description > /dev/null; switch_preflight > /dev/null
+    [ -z "$blockers" ] || { printf 'BLOCKED:\n%s' "$blockers"; exit 3; }
+    OMK_EXECUTE=1
+    if switch_steps; then exit 0; else exit 6; fi ;;
+  _boot-align | _boot-restore)   # bootloader align/restore's steps on the fake tree's boot partition files
+    if [ "$cmd" = _boot-align ]; then ba_action=align; else ba_action=restore; fi
+    blockers=; bootloader_inventory || exit 3
+    [ -z "$blockers" ] || exit 3
+    record_updater_state
+    OMK_EXECUTE=1
+    if bootloader_steps; then exit 0; else exit 6; fi ;;
 esac
 
 if [ "$cmd" = status ]; then
   omk_boot_state
   echo "stock_auto_update=$(stock_auto_update)"
-  if omk_identify_slots; then echo "running=root_$OMK_RUN_SLOT inactive=root_$OMK_TGT_SLOT"; else echo "slots: not identified with certainty (normal while a switch is pending)"; fi
+  if omk_identify_slots; then
+    echo "running=root_$OMK_RUN_SLOT inactive=root_$OMK_TGT_SLOT"
+    if [ -e "$(omk_ba_dev "$(omk_slot_bootnode "$OMK_RUN_SLOT")")" ]; then omk_ba_inventory "$OMK_RUN_SLOT" "$OMK_TGT_SLOT"; echo "automatic_alignment=$(ba_setting)"; fi
+  else echo "slots: not identified with certainty (normal while a switch is pending)"; fi
   [ -f "$OMK_IMAGE_ENV" ] && { echo "--- prepared image $OMK_IMAGE"; cat "$OMK_IMAGE_ENV"; }
   for f in "$OMK_FULL_DIR"/state/installed-root_*.env "$OMK_FULL_DIR"/state/installing-root_*.env; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
   exit 0
@@ -2594,6 +3203,24 @@ fi
 
 if [ "$cmd" = kernel ] && [ "$kernel_action" = status ]; then
   kernel_status; exit $?
+fi
+
+if [ "$cmd" = bootloader ] && [ "$ba_action" = setting ]; then   # the choice only: no boot partition write
+  case $ba_value in yes) _sv=auto ;; no) _sv=off ;; *) _sv=ask ;; esac
+  ba_set_setting "$_sv" || { echo "could not write $OMK_BA_SETTING" >&2; exit 6; }
+  case $ba_value in
+    yes) echo "later switches copy the reMarkable OS's imx-boot into full mode's boot partition first when the two differ (a pinned source only)" ;;
+    no) echo "later switches never copy the reMarkable OS's imx-boot; bootloader align still does, when you run it" ;;
+    ask) echo "later switches ask nothing and copy nothing; the installer on your computer asks (default yes)" ;;
+  esac
+  echo "OMK_BOOTLOADER_SETTING=$ba_value"
+  exit 0
+fi
+
+if [ "$cmd" = bootloader ] && [ "$ba_action" = status ]; then   # read-only
+  blockers=; bootloader_inventory
+  [ -z "$blockers" ] || exit 3
+  exit 0
 fi
 
 # The dry run creates no file at all: the plan is held in memory. make_plan runs in a
@@ -2624,6 +3251,7 @@ if [ "$execute" != 1 ]; then
   if [ "$cmd" = prepare ]; then echo "To build exactly this: $0 prepare${from_image:+ --from-image $from_image}$kopts --execute"
   elif [ "$cmd" = base-image ]; then echo "To build exactly this: $0 base-image --execute"
   elif [ "$cmd" = auto-update ]; then echo "To do this: $0 auto-update $backup_arg --execute"
+  elif [ "$cmd" = bootloader ]; then echo "To perform exactly this plan: $0 bootloader $ba_action --execute --plan-id $plan_id --confirm \"$phrase\""
   elif [ "$cmd" = kernel ]; then
     # in full mode the command to run is omarkable-kernel (the same script, from the slot)
     kcmd="$0 kernel"; [ "${kside:-}" = full ] && kcmd=omarkable-kernel
@@ -2671,8 +3299,9 @@ case $cmd in
     echo "installed on root_$OMK_TGT_SLOT; the tablet still starts stock. Next: $0 switch"
     ;;
   switch)
+    record_updater_state   # the rollback and the watchdog start again what ran before the mask
     # shellcheck disable=SC2154
-    trap 'rc=$?; [ "$rc" = 0 ] || switch_rollback || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
+    trap 'rc=$?; [ "$ba_switch" = 1 ] && ba_ro_back; [ "$rc" = 0 ] || switch_rollback || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
     switch_steps || exit 6
     echo "OMK_FULL_REBOOT_QUEUED"
     ;;
@@ -2689,7 +3318,7 @@ case $cmd in
   uninstall)
     record_updater_state
     # shellcheck disable=SC2154
-    trap 'rc=$?; verify_release || true; restore_updater || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
+    trap 'rc=$?; [ "$ba_undo" = 1 ] && ba_ro_back; verify_release || true; restore_updater || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
     uninstall_steps || { echo "uninstall failed; the boot selection was not touched (the reMarkable OS keeps running); $OMK_FULL_DIR is kept until the slot is restored" >&2; exit 6; }
     echo "OMK_FULL_UNINSTALLED: root_$OMK_TGT_SLOT holds the reMarkable OS, full mode's files are gone; the boot selection was not touched"
     ;;
@@ -2705,6 +3334,13 @@ case $cmd in
       storage_steps_stock || { echo "storage failed; the slot keeps its home where it was (an unverified copy in /home/$OMK_DATA_DIRNAME/full-home is marked incomplete and copied again next time)" >&2; exit 6; }
       echo "OMK_STORAGE_DONE: root_$OMK_TGT_SLOT keeps its home in /home/$OMK_DATA_DIRNAME/full-home/$OMK_STORAGE_USER"
     fi
+    ;;
+  bootloader)
+    record_updater_state
+    # shellcheck disable=SC2154
+    trap 'rc=$?; ba_ro_back; restore_updater || true; run_dirs_tidy || true; rm -f "$OMK_LOCK" || true; exit $rc' EXIT INT TERM HUP
+    bootloader_steps || { echo "bootloader $ba_action failed (see above); the boot selection was not touched: the tablet starts the reMarkable OS from /dev/$OMK_BA_SRC" >&2; exit 6; }
+    echo "OMK_BOOTLOADER_DONE: /dev/$OMK_BA_TGT u-boot $(omk_ba_uboot "$OMK_BA_TGT") sha256 $(omk_ba_region_sha "$OMK_BA_TGT"), automatic alignment $(ba_setting); the boot selection was not touched. Next: $0 switch"
     ;;
   kernel)
     if [ "$kside" = stock ]; then

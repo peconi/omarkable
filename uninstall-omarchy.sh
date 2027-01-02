@@ -28,6 +28,7 @@ OMK_TMP=
 OMK_UN_LIGHT=0
 OMK_UN_FULL=0
 OMK_UN_HAD_HOME=0
+OMK_UN_FROM=
 
 usage() {
   cat <<'EOF'
@@ -42,8 +43,8 @@ Modes:
                  is installed, because --full needs them.
   --full         leave full mode for good. If the tablet runs full mode, it first restarts into the
                  reMarkable OS (type reMarkable). Then, on the reMarkable side: the spare slot
-                 gets the reMarkable OS back (from the backup made before full mode was
-                 written, or a copy of the running reMarkable slot when there is none), checked;
+                 gets the reMarkable OS back (from a backup of it, when one holds the reMarkable
+                 OS, else a copy of the running reMarkable slot), checked;
                  the reMarkable's automatic updates go back to the value they had; full mode's
                  files (/home/root/omarkable/full) are removed (type RESTORE root_b).
   --all          --full, then --light (type REMOVE): nothing of omarkable is left on the tablet.
@@ -54,6 +55,11 @@ Options:
   --host HOST    the tablet's address (default 10.11.99.1, the USB-C cable)
   --key FILE     SSH key to use (default ~/.ssh/omarkable_ed25519)
   --wait SECONDS how long to wait for the tablet (default 180) and for a restart (default 420)
+  --from running|backup
+                 with --full or --all: where the spare slot's reMarkable OS comes from. running:
+                 a copy of the reMarkable slot that runs now (always possible); backup: the oldest
+                 backup that holds the reMarkable OS (refused when none does). Default: that
+                 backup when there is one, else running; a backup holding omarkable is never used.
   -v, --verbose  print more detail
   -h, --help     show this help
 
@@ -105,6 +111,16 @@ omk_parse_args() {
         usage
         exit 0
         ;;
+      --from | --from=*)
+        if [ "$1" = --from ]; then
+          [ $# -ge 2 ] || omk_usage_error "$1 needs a value"
+          OMK_UN_FROM=$2
+          shift
+        else
+          OMK_UN_FROM=${1#*=}
+        fi
+        [ -n "$OMK_UN_FROM" ] || omk_usage_error "--from needs a value: running or backup"
+        ;;
       --host | --key | --wait)
         [ $# -ge 2 ] || omk_usage_error "$1 needs a value"
         omk_set_value "$1" "$2"
@@ -124,6 +140,11 @@ omk_parse_args() {
     full) OMK_UN_FULL=1 ;;
     all) OMK_UN_LIGHT=1 OMK_UN_FULL=1 ;;
   esac
+  case $OMK_UN_FROM in
+    '' | running | backup) ;;
+    *) omk_usage_error "--from takes running or backup" ;;
+  esac
+  [ -z "$OMK_UN_FROM" ] || [ "$OMK_UN_FULL" = 1 ] || omk_usage_error "--from goes with --full or --all"
 }
 
 omk_set_value() {
@@ -235,7 +256,9 @@ omk_un_full() {
     omk_info "[dry-run] would run: sh $OMK_FULL_SCRIPT uninstall (its plan), ask you to type RESTORE root_b, then run it"
     return 0
   fi
-  if ! omk_full_run uninstall; then
+  local from_args=()
+  [ -n "$OMK_UN_FROM" ] && from_args=(--from "$OMK_UN_FROM")
+  if ! omk_full_run uninstall ${from_args[@]+"${from_args[@]}"}; then
     omk_die "$OMK_E_UNINSTALL" "the tablet refused the full-mode uninstall (the BLOCKED lines above say why). Nothing was changed."
   fi
   if grep -q '^NOTHING_TO_DO:' "$OMK_TMP/full.out"; then
@@ -259,7 +282,7 @@ omk_un_full() {
     omk_die "$OMK_E_DECLINED" "stopped: RESTORE root_$slot was not typed. Nothing was changed."
   fi
   omk_keep_awake on
-  omk_full_run uninstall --execute --plan-id "$plan_id" --confirm "RESTORE root_$slot" || true
+  omk_full_run uninstall ${from_args[@]+"${from_args[@]}"} --execute --plan-id "$plan_id" --confirm "RESTORE root_$slot" || true
   omk_keep_awake off
   if ! grep -q '^OMK_FULL_UNINSTALLED' "$OMK_TMP/full.out"; then
     omk_die "$OMK_E_UNINSTALL" "the full-mode uninstall did not finish (the message is above)." \
@@ -293,7 +316,9 @@ omk_un_storage() {
       OMK_UN_DATA_KEPT=1
     fi
   else
-    omk_ok "kept: /home/omarkable on the tablet (remove it later with: sh $OMK_FULL_SCRIPT storage remove)"
+    # The reMarkable-side install-full.sh is gone after --all (or --full without light mode), so the
+    # hint names this computer's command, which pushes it again and asks REMOVE DATA (freshuser L1).
+    omk_ok "kept: /home/omarkable on the tablet (remove it later with: ./uninstall-omarchy.sh --full, then type REMOVE DATA)"
     OMK_UN_DATA_KEPT=1
   fi
 }
@@ -427,7 +452,7 @@ omk_main() {
     full) omk_say "omarkable full mode is removed: the reMarkable OS is on both slots, AutoUpdate is back as it was." ;;
     all) omk_say "omarkable is removed from the tablet: the reMarkable OS is on both slots, AutoUpdate is back as it was, $OMK_DEV_HOME is gone." ;;
   esac
-  [ -n "$OMK_UN_DATA_KEPT" ] && omk_say "Full mode's own files were kept on the tablet in /home/omarkable (sh $OMK_FULL_SCRIPT storage remove deletes them)."
+  [ -n "$OMK_UN_DATA_KEPT" ] && omk_say "Full mode's own files were kept on the tablet in /home/omarkable (./uninstall-omarchy.sh --full asks again; type REMOVE DATA there to delete them)."
   omk_say "Your SSH key stays in /home/root/.ssh/authorized_keys; this computer keeps $(omk_tilde "$OMK_KEY") and the"
   omk_say "reMarkable's pinned identity in ~/.ssh/omarkable_known_hosts (docs/recovery.md, section 2)."
   exit "$OMK_E_OK"

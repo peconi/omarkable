@@ -15,7 +15,7 @@
 #                     write only, read back, root_a read-only again at once. The owner approved this
 #                     one exception to "nothing is written to the stock slot" (AGENTS.md rule 3,
 #                     docs/stock-launcher.md section 5). A reMarkable update replaces root_a and drops
-#                     it; install --persist puts it back.
+#                     it; install --persist puts it back (and records the new root's own unit set).
 #   remove            stop it, remove the units (the startup unit on root_a too, root_a read back as
 #                     it was before) and the launcher's files
 #
@@ -74,8 +74,8 @@ P_UNIT=$P_DIR/$UNIT_NAME
 P_WANTS=$P_DIR/multi-user.target.wants
 P_LINK=$P_WANTS/$UNIT_NAME
 P_LINK_TARGET=/$P_UNIT
-P_ENV=$LDIR/startup.env           # what root_a looked like before the first install --persist
-P_LIST=$LDIR/startup-before.list  # /etc/systemd/system on root_a before it, one path per line
+P_ENV=$LDIR/startup.env           # what the running root looked like before install --persist (root=)
+P_LIST=$LDIR/startup-before.list  # /etc/systemd/system on that root before it, one path per line
 
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 cmd=; execute=0; plan_id_given=${OMK_FULL_PLAN_ID:-}; confirm_given=${OMK_FULL_CONFIRM:-}; au_decision=; persist=0
@@ -263,14 +263,28 @@ check_gone() {
   startup_state; [ "$ST_UNIT" = absent ] && [ "$ST_LINK" = absent ]
 }
 
-# The startup unit on root_a. P_WROTE_* say what this run put there, for the take-back.
+# The startup unit on the running root. P_WROTE_* say what this run put there, for the take-back.
 P_WROTE_UNIT=0; P_WROTE_LINK=0; P_MADE_WANTS=0
-startup_record() {   # first install --persist: how root_a's /etc/systemd/system looked before
-  [ -f "$P_ENV" ] && [ -f "$P_LIST" ] && return 0
+# The record (P_ENV, P_LIST) belongs to one reMarkable root: the slot and the release it was taken on
+# (root=root_a 3.29.1.0). A reMarkable update replaces the root (on the other slot, with its own unit
+# set), so a record of another root says nothing about this one: install --persist records again, and
+# remove then checks only the launcher's own paths (freshuser U1: 3.30's own units failed the check
+# against 3.29's list in every first uninstall after an update).
+root_id() {   # the running root, read through $RMNT: root_<slot> <IMG_VERSION>
+  _v=$(sed -n 's/^IMG_VERSION=//p' "$RMNT/etc/os-release" 2>/dev/null | tr -d '"' | sed -n '1p')
+  echo "root_${OMK_RUN_SLOT:-?} ${_v:-unknown}"
+}
+record_root() { sed -n 's/^root=//p' "$P_ENV" 2>/dev/null | sed -n '1p'; }
+record_matches() {   # the record was taken on this root
+  [ -f "$P_ENV" ] && [ -f "$P_LIST" ] || return 1
+  _rr=$(record_root); [ -n "$_rr" ] && [ "$_rr" = "$(root_id)" ]
+}
+startup_record() {   # install --persist: how this root's /etc/systemd/system looked before
+  record_matches && return 0
   mkdir -p "$LDIR" || return 1
   _wb=$ST_WANTS; startup_present && _wb=present   # an older install made it already: never remove it
   (cd "$RMNT/$P_DIR" && find . | sort) | grep -v -x -e "./$UNIT_NAME" -e "./multi-user.target.wants/$UNIT_NAME" > "$P_LIST.omk-new" || true
-  { echo "wants_dir_before=$_wb"; echo "recorded_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$P_ENV.omk-new" \
+  { echo "root=$(root_id)"; echo "wants_dir_before=$_wb"; echo "recorded_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$P_ENV.omk-new" \
     && mv "$P_LIST.omk-new" "$P_LIST" && mv "$P_ENV.omk-new" "$P_ENV"
 }
 startup_put() { P_WROTE_UNIT=1; put_file "$SRC_UNIT" "$RMNT/$P_UNIT" 0644; }
@@ -284,8 +298,8 @@ startup_link() {
 startup_del() {
   [ "$ST_LINK" = present ] && { rm -f "$RMNT/$P_LINK" || return 1; }
   rm -f "$RMNT/$P_UNIT" "$RMNT/$P_UNIT.omk-new" || return 1
-  if [ "$(sed -n 's/^wants_dir_before=//p' "$P_ENV" 2>/dev/null)" = absent ] && [ -d "$RMNT/$P_WANTS" ]; then
-    rmdir "$RMNT/$P_WANTS" 2>/dev/null || true   # only when omarkable made it and it is empty
+  if record_matches && [ "$(sed -n 's/^wants_dir_before=//p' "$P_ENV" 2>/dev/null)" = absent ] && [ -d "$RMNT/$P_WANTS" ]; then
+    rmdir "$RMNT/$P_WANTS" 2>/dev/null || true   # only when omarkable made it on this root and it is empty
   fi
   sync 2>/dev/null || true
   [ ! -e "$RMNT/$P_UNIT" ] && [ ! -L "$RMNT/$P_LINK" ]
@@ -300,10 +314,16 @@ startup_check() {   # install|remove, with root_a read-only again: what changed 
       || { echo "the startup unit or its link does not read back on root_${OMK_RUN_SLOT:-a}" >&2; return 1; }
   else
     [ ! -e "$RMNT/$P_UNIT" ] && [ ! -L "$RMNT/$P_LINK" ] || { echo "the startup unit or its link is still on root_${OMK_RUN_SLOT:-a}" >&2; return 1; }
-    if [ -f "$P_LIST" ]; then
+    if record_matches; then
       (cd "$RMNT/$P_DIR" && find . | sort) > "$MARK.now"
       cmp -s "$P_LIST" "$MARK.now" || { echo "/$P_DIR on root_${OMK_RUN_SLOT:-a} differs from its state before the install:" >&2; diff "$P_LIST" "$MARK.now" >&2 || true; return 1; }
+    elif [ -f "$P_LIST" ]; then
+      _rr=$(record_root)
+      echo "note: $P_LIST was taken on ${_rr:-an earlier reMarkable root (no root= line)}, this is $(root_id) (a reMarkable update since): only the launcher's own paths are checked"
     fi
+    # never an omarkable file left in /etc/systemd/system, whatever the record says
+    _left=$(cd "$RMNT/$P_DIR" && find . -name '*omarkable*' | sort)
+    [ -z "$_left" ] || { echo "omarkable files are still in /$P_DIR on root_${OMK_RUN_SLOT:-a}:" >&2; printf '%s\n' "$_left" >&2; return 1; }
   fi
   rm -f "$MARK" "$MARK.before" "$MARK.after" "$MARK.allowed" "$MARK.now"
 }

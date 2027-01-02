@@ -3,9 +3,12 @@
 # tools/compat/stock-compat.py. Runs on the arm64 build host (the FireFly), never on the Mac or a
 # tablet: the update files are 230 MB each and reMarkable's files never leave that host.
 #
-#   tools/compat/fetch-stock.sh VERSION [production|beta] [KEYREL]
+#   tools/compat/fetch-stock.sh VERSION [CHANNEL] [KEYREL]
 #
-# VERSION  e.g. 3.30.0.121; production = the bucket's top level, beta = its beta/ folder
+# VERSION  e.g. 3.30.0.121
+# CHANNEL  a channel as tools/compat/rm-releases.py names it (default beta): production = the bucket's
+#          top level, beta = its beta/ folder, LINE = remarkable-LINE-image at the top level
+#          (ct-prototype), FOLDER/production or FOLDER/LINE = a key in that folder
 # KEYREL   an extracted release whose swupdate key checks the new sw-description (default: the
 #          newest one under $OMK_STOCK_DIR that has it)
 # Writes $OMK_STOCK_DIR/VERSION/{swu,root,FILELIST.tsv,CAPS.txt,rootfs.ext4.verity} and the download
@@ -16,10 +19,16 @@ set -euo pipefail
 V=${1:-}
 CH=${2:-beta}
 case $V in '' | *[!0-9.]*) echo "usage: fetch-stock.sh VERSION [production|beta] [KEYREL]" >&2; exit 2 ;; esac
-case $CH in production) PREFIX='' ;; beta) PREFIX='beta/' ;; *) echo "channel must be production or beta" >&2; exit 2 ;; esac
+case $CH in
+  production) PREFIX=''; LINE=production ;;
+  beta) PREFIX='beta/'; LINE=production ;;
+  */*) PREFIX=${CH%%/*}/; LINE=${CH#*/} ;;
+  *) PREFIX=''; LINE=$CH ;;
+esac
+case $PREFIX$LINE in *[!a-zA-Z0-9._/-]* | */*/* | *..*) echo "bad channel '$CH'" >&2; exit 2 ;; esac
 D0=${OMK_STOCK_DIR:-$HOME/stock}
 BUCKET=${OMK_STOCK_BUCKET:-https://remarkable-software.s3.us-east-2.amazonaws.com}
-N=remarkable-production-image-$V-ferrari-public.swu
+N=remarkable-$LINE-image-$V-ferrari-public.swu
 D=$D0/$V
 if [ -d "$D/root/etc" ] && [ -f "$D/FILELIST.tsv" ]; then echo "already extracted: $D"; exit 0; fi
 KEYREL=${3:-}
