@@ -11,9 +11,9 @@
 chromium
 google-chrome
 noto-fonts-cjk
-# only if the slot is still over the budget (in this order): vim duplicates neovim; Tailscale
-# runs in userspace mode only on the stock kernel; the GitHub and 1Password CLIs
+# only if the slot is still over the budget: vim duplicates neovim. (Tailscale and the GitHub and
+# 1Password CLIs were here too, but they belong to the default app set and their binaries live on the
+# data partition, data-apps.txt. The budget is measured before the data apps leave the stage, so a
+# ?-name always goes: an install on the tablet lost all three while the slot had 1.5 GB free, 97dda21.
+# keep.txt keeps them now, and prepare refuses a name in both lists.)
 ?vim
-?tailscale
-?github-cli
-?1password-cli

@@ -16,11 +16,35 @@
 #   omarkable-left-out --check   only show it (exit 0 when nothing is pending, 1 when something is)
 # Environment: OMK_ROOT (a scratch root for the tests; empty on a tablet), OMK_USER (default omk).
 # When every installer succeeds the list becomes image-left-out.done.
+# It also compares the default app set itself (apps/defaults: default.txt and the "default" rows of
+# omarchy-repo.txt) with the installed packages, whatever the install method, and installs what is
+# missing with the same installer: an install on the tablet writes no image-left-out.txt, so a default
+# app its slot lacked (Tailscale, the GitHub and 1Password CLIs, 97dda21) went unnoticed and --check
+# said nothing was left out. Names the defaults installer found in no configured repository
+# (/var/lib/omarkable/apps-defaults.skipped) are not counted.
 set -euo pipefail
 R=${OMK_ROOT:-}
 LIST=$R/var/lib/omarkable/image-left-out.txt
 APPS=$R/usr/local/share/omarkable/apps
+DEFAULTS=$APPS/defaults
+SKIPPED=$R/var/lib/omarkable/apps-defaults.skipped
 log() { printf 'omarkable-left-out: %s\n' "$*" >&2; }
+pkg_installed() { ls -d "$R/var/lib/pacman/local/$1"-[0-9]* > /dev/null 2>&1; }
+# "package NAME defaults default-set" for each package of the default app set that is not installed,
+# not named in image-left-out.txt (listed there already) and not recorded as missing from the repos.
+default_missing() {
+  [ -f "$DEFAULTS/default.txt" ] && [ -f "$DEFAULTS/omarchy-repo.txt" ] || return 0
+  local n
+  { sed 's/#.*//' "$DEFAULTS/default.txt" | awk 'NF { print $1 }'
+    sed 's/#.*//' "$DEFAULTS/omarchy-repo.txt" | awk 'NF && $2 == "default" { print $1 }'; } | awk '!seen[$0]++' |
+    while IFS= read -r n; do
+      case $n in '' | *[!a-z0-9@._+-]*) continue ;; esac
+      pkg_installed "$n" && continue
+      [ -f "$SKIPPED" ] && grep -qxF -- "$n" "$SKIPPED" && continue
+      printf '%s\n' "$image_rows" | awk -v n="$n" '$1 == "package" && $2 == n { f = 1 } END { exit !f }' && continue
+      echo "package $n defaults default-set"
+    done
+}
 
 mode=ask
 case ${1:-} in
@@ -30,11 +54,19 @@ case ${1:-} in
   -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
   *) log "unknown option $1 (--yes, --check)"; exit 2 ;;
 esac
-if [ ! -f "$LIST" ]; then echo "nothing left out: this system has everything of the default set"; exit 0; fi
-rows=$(sed 's/#.*//' "$LIST" | awk 'NF >= 3 { print $1, $2, $3, $4 }')
-[ -n "$rows" ] || { echo "nothing left out"; exit 0; }
-echo "left out of the base image (not under a free license), installed from their official sources:"
-printf '%s\n' "$rows" | awk '{ printf "  %-8s %-16s app %-10s license %s\n", $1, $2, $3, $4 }'
+image_rows=''
+[ -f "$LIST" ] && image_rows=$(sed 's/#.*//' "$LIST" | awk 'NF >= 3 { print $1, $2, $3, $4 }')
+set_rows=$(default_missing)
+rows=$(printf '%s\n%s\n' "$image_rows" "$set_rows" | awk 'NF')
+[ -n "$rows" ] || { echo "nothing left out: this system has everything of the default set"; exit 0; }
+if [ -n "$image_rows" ]; then
+  echo "left out of the base image (not under a free license), installed from their official sources:"
+  printf '%s\n' "$image_rows" | awk '{ printf "  %-8s %-16s app %-10s license %s\n", $1, $2, $3, $4 }'
+fi
+if [ -n "$set_rows" ]; then
+  echo "in the default app set but not installed, installed by its installer:"
+  printf '%s\n' "$set_rows" | awk '{ printf "  %-8s %-16s app %s\n", $1, $2, $3 }'
+fi
 [ "$mode" = check ] && exit 1
 if [ -z "$R" ] && [ "$(id -u)" != 0 ]; then log "run as root: sudo omarkable-left-out"; exit 1; fi
 if [ "$mode" = ask ]; then
@@ -63,7 +95,6 @@ failed=''
 # without full mode's data-apps.txt (light mode).
 DATA_APPS=$R/usr/lib/omarkable/full/data-apps.txt
 ASIDE=.omarkable-earlier-install
-pkg_installed() { ls -d "$R/var/lib/pacman/local/$1"-[0-9]* > /dev/null 2>&1; }
 # "PATH PACKAGE" for each directory of data-apps.txt whose package is left out here
 left_out_dirs() {
   [ -f "$DATA_APPS" ] || return 0
@@ -119,5 +150,9 @@ while read -r path pkg; do
   fi
 done < <(left_out_dirs)
 if [ -n "$failed" ]; then log "not finished:$failed (run omarkable-left-out again when online)"; exit 1; fi
-mv -f "$LIST" "${LIST%.txt}.done"
-echo "installed everything the base image left out"
+# The installers can succeed and still leave a default package out (a name they skipped as not in the
+# repositories is recorded in apps-defaults.skipped and no longer counted): count again.
+still=$(default_missing)
+if [ -n "$still" ]; then log "still not installed: $(printf '%s\n' "$still" | awk '{ printf "%s ", $2 }')(run omarkable-left-out again when online)"; exit 1; fi
+[ ! -f "$LIST" ] || mv -f "$LIST" "${LIST%.txt}.done"
+echo "installed everything the base image or this install left out"

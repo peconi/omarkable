@@ -46,7 +46,7 @@ Modes:
                  gets the reMarkable OS back (from a backup of it, when one holds the reMarkable
                  OS, else a copy of the running reMarkable slot), checked;
                  the reMarkable's automatic updates go back to the value they had; full mode's
-                 files (/home/root/omarkable/full) are removed (type RESTORE root_b).
+                 files (/home/root/omarkable/full) are removed (type RESTORE and the slot the plan names).
   --all          --full, then --light (type REMOVE): nothing of omarkable is left on the tablet.
 
 Options:
@@ -57,9 +57,10 @@ Options:
   --wait SECONDS how long to wait for the tablet (default 180) and for a restart (default 420)
   --from running|backup
                  with --full or --all: where the spare slot's reMarkable OS comes from. running:
-                 a copy of the reMarkable slot that runs now (always possible); backup: the oldest
-                 backup that holds the reMarkable OS (refused when none does). Default: that
-                 backup when there is one, else running; a backup holding omarkable is never used.
+                 a copy of the reMarkable slot that runs now (always possible); backup: a backup
+                 that holds the reMarkable OS, the one of the spare slot's bootloader release,
+                 else the newest (refused when none does). Default: that backup when there is
+                 one, else running; a backup holding omarkable is never used.
   -v, --verbose  print more detail
   -h, --help     show this help
 
@@ -246,19 +247,44 @@ omk_un_back_to_remarkable() {
   omk_ok "the tablet runs the reMarkable OS again"
 }
 
+# omk_un_full_dry_plan: the dry run when the tablet lacks this copy's files (they are copied only by a real
+# run): this copy's full/ goes to a temporary folder in the tablet's memory (/tmp), its uninstall plan runs
+# there (no --execute: read-only, as in a dry run with the files current) and the folder is removed. Before,
+# the dry run showed no plan and named RESTORE root_b whatever the real run would ask (freshuser2 F2).
+# Returns 90 when the copy could not be made, else the plan's exit code.
+omk_un_full_dry_plan() {
+  local tmp="/tmp/omk-dry-run-$$" rc=0 keep=$OMK_FULL_SCRIPT
+  omk_info "[dry-run] Running this copy's uninstall plan in read-only mode from a temporary folder in the tablet's memory ($tmp). The folder is removed afterward."
+  omk_tar_flags
+  (cd "$OMK_REPO" && COPYFILE_DISABLE=1 tar "${OMK_TAR_FLAGS[@]}" -cf - full) |
+    omk_ssh_key -T "rm -rf $tmp && mkdir -m 700 $tmp && tar -xf - -C $tmp" >"$OMK_TMP/dryplan.err" 2>&1 || rc=90
+  if [ "$rc" = 0 ]; then
+    OMK_FULL_SCRIPT=$tmp/full/install-full.sh
+    omk_full_run uninstall "$@" || rc=$?
+    OMK_FULL_SCRIPT=$keep
+  fi
+  omk_ssh_key -T "rm -rf $tmp" </dev/null >/dev/null 2>&1 || true
+  return "$rc"
+}
+
 # omk_un_full: on the reMarkable side, run install-full.sh uninstall (plan, typed phrase, execute).
 omk_un_full() {
   omk_step "Full mode: the reMarkable OS back on its spare slot"
   # The uninstaller is install-full.sh from this copy: push the payload when the tablet's differs.
   omk_payload_dirs full
   omk_push_payload
-  if [ "$OMK_DRY_RUN" = 1 ] && [ "$OMK_PAYLOAD_CURRENT" != 1 ]; then
-    omk_info "[dry-run] would run: sh $OMK_FULL_SCRIPT uninstall (its plan), ask you to type RESTORE root_b, then run it"
-    return 0
-  fi
-  local from_args=()
+  local from_args=() prc=0
   [ -n "$OMK_UN_FROM" ] && from_args=(--from "$OMK_UN_FROM")
-  if ! omk_full_run uninstall ${from_args[@]+"${from_args[@]}"}; then
+  if [ "$OMK_DRY_RUN" = 1 ] && [ "$OMK_PAYLOAD_CURRENT" != 1 ]; then
+    omk_un_full_dry_plan ${from_args[@]+"${from_args[@]}"} || prc=$?
+    if [ "$prc" = 90 ]; then
+      omk_info "[dry-run] Could not read the uninstall plan. A real run shows the plan here, then asks you to type RESTORE and the slot named in the plan."
+      return 0
+    fi
+  else
+    omk_full_run uninstall ${from_args[@]+"${from_args[@]}"} || prc=$?
+  fi
+  if [ "$prc" != 0 ]; then
     omk_die "$OMK_E_UNINSTALL" "the tablet refused the full-mode uninstall (the BLOCKED lines above say why). Nothing was changed."
   fi
   if grep -q '^NOTHING_TO_DO:' "$OMK_TMP/full.out"; then

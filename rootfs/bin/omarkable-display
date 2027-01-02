@@ -1718,10 +1718,49 @@ class Daemon:
             self.conf[k] = v
             args += [k, v]
         if args:
-            p = subprocess.Popen(ROOT_HELPER + ["set"] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+            p = self.track(subprocess.Popen(ROOT_HELPER + ["set"] + args, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             for k, v in kv.items():
                 self.pending_saves()[k] = (v, time.monotonic(), p)
+
+    def track(self, p):
+        """A background child (a save's root helper, a helper a setting restarts), reaped once it ends
+        (reap), so none stays a defunct process: `wake-net on` left a `[sudo] <defunct>` child of the
+        daemon (smoke12 S3). Returns p."""
+        if not isinstance(getattr(self, "children", None), list):
+            self.children = []
+        self.children.append(p)
+        return p
+
+    def reap(self):
+        """Poll every background child: poll() reaps an ended one with a wait on its own pid, so no exit
+        status that a subprocess.run of the daemon waits for is taken (a waitpid(-1) would)."""
+        kids = getattr(self, "children", None) or []
+        self.children = [p for p in kids if p.poll() is None]
+        for _v, _t, p in list(self.pending_saves().values()):
+            p.poll()
+
+    def watch_children(self):
+        """SIGCHLD wakes the loop's select through a wakeup fd, so an ended child is reaped at once rather
+        than at the next event (up to 30 s later). The handler itself does nothing (reap does the work
+        in the loop). Returns the fd to select on, or None (not the main thread)."""
+        r, w = os.pipe()
+        try:
+            os.set_blocking(r, False)
+            os.set_blocking(w, False)
+            signal.set_wakeup_fd(w)
+            signal.signal(signal.SIGCHLD, lambda *_: None)
+        except (ValueError, OSError) as e:
+            try:
+                signal.set_wakeup_fd(-1)  # never left pointing at the pipe closed below (review rel12s, low)
+            except (ValueError, OSError):
+                pass
+            log("child watch not set: %s" % e)
+            os.close(r)
+            os.close(w)
+            return None
+        self.child_wake = r
+        return r
 
     def pending_saves(self):
         if not isinstance(getattr(self, "pending", None), dict):
@@ -1809,8 +1848,8 @@ class Daemon:
             except (AttributeError, OSError):
                 pass
         try:
-            subprocess.Popen(["omarkable-osk", "restart"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            self.track(subprocess.Popen(["omarkable-osk", "restart"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True))
         except OSError as e:
             log("omarkable-osk restart: %s" % e)
 
@@ -2079,9 +2118,9 @@ class Daemon:
         """The shell's font base: omarkable-shell-profile installs shell.toml with it (the file stays
         managed), and Omarchy Shell reflows when the file changes."""
         try:
-            subprocess.Popen(["omarkable-shell-profile", "--quiet"], env=dict(os.environ, OMK_MENU_TEXT=name),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+            self.track(subprocess.Popen(["omarkable-shell-profile", "--quiet"], env=dict(os.environ, OMK_MENU_TEXT=name),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True))
         except OSError as e:
             return "omarkable-shell-profile: %s" % e
         return None
@@ -2090,9 +2129,9 @@ class Daemon:
         """Status bar: omarkable-shell-profile --bar rewrites shell.json's bar.background (the file stays
         managed); the shell watches it and repaints the bar once."""
         try:
-            subprocess.Popen(["omarkable-shell-profile", "--quiet", "--bar"], env=dict(os.environ, OMK_BAR_BACKGROUND=name),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+            self.track(subprocess.Popen(["omarkable-shell-profile", "--quiet", "--bar"], env=dict(os.environ, OMK_BAR_BACKGROUND=name),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True))
         except OSError as e:
             return "omarkable-shell-profile: %s" % e
         return None
@@ -2662,8 +2701,8 @@ class Daemon:
         """Settings shows palm rejection too: tell the resident grid, which redraws only an open General
         tab showing another choice. In the background; without a resident grid it does nothing."""
         try:
-            subprocess.Popen(["omarkable-grid", "palm", mode], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            self.track(subprocess.Popen(["omarkable-grid", "palm", mode], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True))
         except OSError as e:
             log("palm rejection: telling Settings: %s" % e)
 
@@ -2735,8 +2774,8 @@ class Daemon:
         # Bar timers follow the profile: omarkable-shell-profile rewrites shell.json, which the shell
         # watches and applies in place. No bar restart: the battery panel's profile buttons run this,
         # and a restart closed the panel under the finger and redrew the whole bar.
-        subprocess.Popen(["omarkable-shell-profile", "--quiet"], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.track(subprocess.Popen(["omarkable-shell-profile", "--quiet"], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
         return None
 
     # --- commands
@@ -2984,8 +3023,8 @@ class Daemon:
                 return None
             if sleep_supported():
                 return self.do_sleep(owner=True)
-            subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            self.track(subprocess.Popen(["omarkable-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True))
             return None
         if cmd == "sleep-now":
             # `omarkable sleep` (over SSH): the product's own sleep, whatever holds it awake (like the power
@@ -3104,9 +3143,9 @@ class Daemon:
         if flip:
             # The e-ink theme follows: the paper variant with nothing of the screen in color, else color.
             try:
-                subprocess.Popen(["omarkable-theme", "variant", "paper" if legacy_level(new) == "off" else "color", "--quiet"],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
+                self.track(subprocess.Popen(["omarkable-theme", "variant", "paper" if legacy_level(new) == "off" else "color", "--quiet"],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            start_new_session=True))
             except OSError as e:
                 log("omarkable-theme: %s" % e)
         self.write_state()  # the bar's item and Settings change first ...
@@ -3136,7 +3175,10 @@ class Daemon:
                            text=True, timeout=30)
         log("profile %s at start: %s" % (self.conf["OMK_POWER_PROFILE"], (p.stdout or p.stderr).strip()))
         self.usb_sleep_leftover()
+        self.child_wake = None
+        self.watch_children()
         while True:
+            self.reap()
             if not self.bridge_ready and os.path.exists(CTL):
                 self.bridge_ready = True
                 self.bridge_settle()
@@ -3151,8 +3193,14 @@ class Daemon:
             timeout = 30.0 if self.bridge_ready else 1.0
             for _n, (t, _f) in self.timers.items():
                 timeout = max(0.0, min(timeout, t - now))
-            rl = [self.srv, self.events.s] + ([self.sensor_proc.stdout] if self.sensor_proc else [])
+            rl = [self.srv, self.events.s] + ([self.sensor_proc.stdout] if self.sensor_proc else []) \
+                + ([self.child_wake] if self.child_wake is not None else [])
             r, _, _ = select.select(rl, [], [], timeout)
+            if self.child_wake is not None and self.child_wake in r:
+                try:
+                    os.read(self.child_wake, 512)  # the signals' bytes; the next turn's reap polls the children
+                except OSError:
+                    pass
             if self.srv in r:
                 c, _ = self.srv.accept()
                 c.settimeout(2)

@@ -13,7 +13,9 @@
 #   omarkable update --rollback [--yes]    back to the version before the last update (run it again
 #                                  to return); the previous files are kept until the next update
 #   omarkable update --system [--yes] [--refresh]   Omarchy and the system packages: runs `omarchy update`,
-#                                  Omarchy's supported update (as the desktop's user; root hands it to that user);
+#                                  Omarchy's supported update, as the desktop's user; started as root (the
+#                                  installer, sudo) it runs only the package transaction (pacman -Syu past
+#                                  Omarchy's guard) and leaves Omarchy's own steps to its next update;
 #                                  --refresh first moves every package to the channel's versions (pacman -Syyuu,
 #                                  marked as Omarchy's), once after the package sources changed
 #                                  (in full mode, while the files are locked by a reMarkable passcode not
@@ -45,7 +47,9 @@
 # Exit: 0 done (or up to date), 1 failed, 2 usage, 3 refused (not root, unknown or bad channel, a dirty
 # or broken payload, another update running), 4 the repository cannot be reached (offline, or private).
 # Test hooks: OMK_UPDATE_TEST_ROOT (prefix of every system path, no root needed), OMK_UPDATE_URL,
-# OMK_UPDATE_APPLY, OMK_UPDATE_KERNEL_CMD, OMK_UPDATE_KERNEL_URL, OMK_UPDATE_OMARCHY_CMD, OMK_UPDATE_UI=plain.
+# OMK_UPDATE_APPLY, OMK_UPDATE_KERNEL_CMD, OMK_UPDATE_KERNEL_URL, OMK_UPDATE_OMARCHY_CMD, OMK_UPDATE_UI=plain,
+# OMK_UPDATE_TEST_ROOT_RUN=1 (a root-started run in the test root), OMK_UPDATE_PACMAN_CMD, OMK_UPDATE_NOTIFY_LOG.
+# Settings: OMK_UPDATE_SYSTEM_TIMEOUT, OMK_UPDATE_SYSTEM_KILL_AFTER, OMK_UPDATE_SYSTEM_LOCK_WAIT (seconds).
 set -u
 export LC_ALL=C
 umask 022
@@ -150,9 +154,170 @@ take_lock() {
     LOCKED=1
   fi
 }
-cleanup() { [ "$LOCKED" = 1 ] && rmdir "$UPD/lock.d" 2>/dev/null; return 0; }
+cleanup() {
+  [ "$LOCKED" = 1 ] && rmdir "$UPD/lock.d" 2>/dev/null
+  [ "${SR_LOCKED:-0}" = 1 ] && rmdir "$UPD/system-lock/run.d" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
+
+# --- Omarchy's update when root starts it: the package transaction alone, as root ---
+# Root starts `omarkable update --system` with nobody at the desktop: the after-unlock runner, the
+# computer's installer over ssh, sudo omarkable update --system --yes. After the first-run wizard sudo asks
+# omk for the PIN (/etc/sudoers.d/20-omarkable-firstrun), so root handing omarchy update to omk sat at
+# "[sudo] password for omk:" for sudo's 5 minutes and failed (qpath F5, seen on the tablet 2027-01-01).
+# Lending root's sudo to that run (6df429a) was no answer: omarchy update runs what omk's own files name
+# (the hooks in ~/.config/omarchy/hooks, mise's config, yay's AUR builds, the migration markers in
+# ~/.local/state/omarchy), and any process of omk's can attach to a process of omk's, so any of them
+# could get root through that run without the PIN (bootcheck8 M1, proven with real sudo).
+# So root runs only what is root's own: the package transaction, the way Omarchy's update runs it
+# (omarchy-update-system-pkgs: pacman -Syu --noconfirm --overwrite '/usr/share/omarchy/*' past its update
+# guard, in a PID 1 scope), with an environment of its own (env -i: nothing of the caller's) and a hard
+# time limit. Nothing of omk's runs, as root or with root's sudo: no migrations, no hooks, no mise, no
+# yay, and no sudo rule is written. Those steps are Omarchy's own update, run as omk with the PIN the
+# next time he chooses Omarchy menu > Update > Omarchy; a notice on the desktop says so.
+# omk running omarchy update himself (the menu, omarkable update --system as omk) is unchanged.
+SR_LIMIT=${OMK_UPDATE_SYSTEM_TIMEOUT:-7200}
+SR_KILL=${OMK_UPDATE_SYSTEM_KILL_AFTER:-300}
+SR_DBLCK=/var/lib/pacman/db.lck
+SR_SUDOERS_D=$TR/etc/sudoers.d
+SR_RUN=$TR/run
+SR_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+root_run() { # root started this run (tests: OMK_UPDATE_TEST_ROOT_RUN=1 in a test root)
+  if [ -n "$TR" ]; then
+    [ "${OMK_UPDATE_TEST_ROOT_RUN:-0}" = 1 ]
+  else
+    [ "$(id -u)" = 0 ]
+  fi
+}
+sr_old_grant_drop() { # what 6df429a's run-only sudo rule left when its run was killed: the rule, its sudo dir
+  rm -f "$SR_SUDOERS_D"/30-omarkable-update-run-* "$SR_SUDOERS_D"/.30-omarkable-update-run-*.tmp
+  rm -rf "$SR_RUN"/omarkable-update-sudo.*
+  return 0
+}
+# One root-started run at a time (review bootcheck8 L5): the after-unlock job, the installer over ssh and
+# sudo omarkable update --system can start together. The second waits a little (OMK_UPDATE_SYSTEM_LOCK_WAIT
+# seconds, 30 by default) for the first to end, then stops with exit 3 and says why (without flock, the
+# mkdir lock cannot wait: the second stops at once). Its own lock, not
+# take_lock's: omarkable's code update beside a package update stays allowed, as before. pacman never
+# holds it (8>&-), so nothing it leaves running keeps later runs out.
+SR_LOCKED=0
+sr_busy() { # LOCK: the second run's words
+  die 3 "another system update that root started is running (lock $1), so this one did not start; that run ends within its limit ($(sr_limit_text "$SR_LIMIT")); pacman's log is /var/log/pacman.log"
+}
+# The lock lives in a directory only root can enter: a lock file any user can open (system.lock was 0644
+# in a 0755 directory) let any process of omk's hold it and keep every root-started system update out
+# (review bootcheck9 L-R1).
+SR_LOCKDIR=$UPD/system-lock
+sr_take_lock() {
+  mkdir -p "$UPD" || die 1 "cannot create $UPD"
+  rm -f "$UPD/system.lock"
+  (umask 077; mkdir -p "$SR_LOCKDIR") && chmod 0700 "$SR_LOCKDIR" || die 1 "cannot create $SR_LOCKDIR"
+  { [ -d "$SR_LOCKDIR" ] && [ ! -L "$SR_LOCKDIR" ] && [ -O "$SR_LOCKDIR" ]; } \
+    || die 3 "$SR_LOCKDIR is not a directory of root's own; the system update did not start"
+  if have flock; then
+    exec 8> "$SR_LOCKDIR/lock"
+    flock -w "${OMK_UPDATE_SYSTEM_LOCK_WAIT:-30}" 8 || sr_busy "$SR_LOCKDIR/lock"
+  else
+    mkdir "$SR_LOCKDIR/run.d" 2>/dev/null || sr_busy "$SR_LOCKDIR/run.d"
+    SR_LOCKED=1
+  fi
+}
+sr_limit_text() { # SECONDS: the time limit in words
+  if [ "$1" -ge 120 ]; then
+    echo "$(($1 / 60)) minutes"
+  else
+    echo "$1 seconds"
+  fi
+}
+sr_notify() { # TITLE BODY: a notice on the desktop, shown as its user with nothing of root's (as omarkable-storage's)
+  local u=${SUDO_USER:-} uid gid
+  if [ -n "$TR" ]; then
+    [ -z "${OMK_UPDATE_NOTIFY_LOG:-}" ] || printf '%s | %s\n' "$1" "$2" >> "$OMK_UPDATE_NOTIFY_LOG"
+    return 0
+  fi
+  { [ -n "$u" ] && [ "$u" != root ]; } || u=omk
+  uid=$(id -u "$u" 2>/dev/null) && gid=$(id -g "$u" 2>/dev/null) || return 0
+  [ -S "/run/user/$uid/bus" ] && have setpriv && have notify-send && have timeout || return 0
+  timeout 30 setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i HOME="/home/$u" PATH="$SR_PATH" \
+    XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    notify-send -a omarkable "$1" "$2" < /dev/null > /dev/null 2>&1 8>&-
+  return 0
+}
+# After the limit stopped pacman: its lock, when it is still there and no pacman runs (a KILL leaves it),
+# is removed, so the next pacman run, his own update included, can start; the words say what was done.
+# In doubt (a pacman runs, or pgrep is missing) the lock stays and the words say so.
+sr_stale_lock() {
+  local f=$TR$SR_DBLCK i=0
+  [ -e "$f" ] || return 0
+  if ! have pgrep; then echo "pacman's lock $SR_DBLCK is still there (no pgrep here to check that no pacman runs)"; return 0; fi
+  while pgrep -x pacman > /dev/null 2>&1; do
+    [ "$i" -ge 5 ] && { echo "pacman's lock $SR_DBLCK is still there: a pacman still runs"; return 0; }
+    sleep 1; i=$((i + 1))
+  done
+  if rm -f "$f"; then echo "pacman's lock $SR_DBLCK was left and no pacman runs, so it was removed"
+  else echo "pacman's lock $SR_DBLCK was left and could not be removed"; fi
+}
+# What pacman did, from the lines it added to its log during the run (an [ALPM] line per package it
+# installed, upgraded, downgraded, reinstalled or removed): its "there is nothing to do" adds none, so
+# the words never say the packages were updated when nothing was (smoke12 S2). - when its log cannot
+# tell (none, or unreadable).
+SR_PACLOG=/var/log/pacman.log
+sr_log_size() { if [ -r "$TR$SR_PACLOG" ]; then wc -c < "$TR$SR_PACLOG" | tr -d ' '; else echo -; fi; }
+sr_changed() { # SIZE-BEFORE: how many packages pacman changed since, or -
+  { [ "$1" != - ] && [ -r "$TR$SR_PACLOG" ]; } || { echo -; return 0; }
+  [ "$(sr_log_size)" -ge "$1" ] 2>/dev/null || { echo -; return 0; }   # rotated or cut meanwhile: it cannot tell
+  tail -c +"$(($1 + 1))" "$TR$SR_PACLOG" | grep -cE '\[ALPM\] (installed|upgraded|downgraded|reinstalled|removed) ' || true
+}
+system_root_run() { # YES REFRESH: the package transaction as root, nothing of omk's (above)
+  local yes=$1 refresh=$2 rc=0 t0 el what cmd=${OMK_UPDATE_PACMAN_CMD:-pacman} log0 n
+  local -a args=(-Syu) lim=() scope=()
+  [ "$refresh" = 1 ] && args=(-Syyuu)
+  what="pacman ${args[0]}"
+  [ "$yes" = 1 ] && args+=(--noconfirm)
+  args+=(--overwrite '/usr/share/omarchy/*')
+  sr_take_lock
+  sr_old_grant_drop
+  # a question pacman asks (no --yes) needs the terminal: timeout then leaves it in the terminal's group.
+  # At the limit pacman gets INT, its own clean stop: it releases its lock (db.lck), and in the middle of
+  # installing it finishes the package it is on. TERM, which pacman does not handle, killed it and left
+  # db.lck, so every later pacman run failed "unable to lock database" (review bootcheck9 M2, proven
+  # with pacman 7.1). KILL comes SR_KILL seconds later only as the last resort; sr_stale_lock then
+  # removes the lock it leaves.
+  if have timeout && [ -t 0 ]; then lim=(timeout --foreground -s INT -k "$SR_KILL" "$SR_LIMIT")
+  elif have timeout; then lim=(timeout -s INT -k "$SR_KILL" "$SR_LIMIT"); fi
+  # as Omarchy's omarchy-update-pacman: a PID 1 scope, so systemd's re-exec mid-upgrade cannot kill it
+  if [ -z "$TR" ] && [ -d /run/systemd/system ] && [ ! -L /run/systemd/system ] && have systemd-run; then
+    scope=(systemd-run --scope --quiet --collect)
+  fi
+  echo "Started as root, so only the package transaction runs now ($what). Omarchy's own update steps (its migrations, your hooks, mise, AUR packages) run as you, with your PIN, the next time you choose Omarchy menu > Update > Omarchy."
+  t0=$(date +%s); log0=$(sr_log_size)
+  ${lim[@]+"${lim[@]}"} env -i PATH="$SR_PATH" HOME=/root LC_ALL=C OMARCHY_UPDATE_PACMAN=1 \
+    ${scope[@]+"${scope[@]}"} "$cmd" "${args[@]}" 8>&- || rc=$?
+  el=$(($(date +%s) - t0))
+  history_add "system packages: $what as root exit $rc (Omarchy's own steps wait for its next update)"
+  # timeout says 124 when the command ended on its INT, 137 (128 + KILL) when -k had to kill it
+  if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ "$el" -ge "$SR_LIMIT" ]; }; then
+    local lck; lck=$(sr_stale_lock)
+    [ -n "$lck" ] && history_add "system packages: $lck"
+    die 1 "the package update ($what) was stopped after $(sr_limit_text "$SR_LIMIT") (the limit for a run root starts); pacman's log is /var/log/pacman.log${lck:+; $lck}"
+  fi
+  [ "$rc" = 0 ] || die 1 "$what failed (exit $rc); pacman's log is /var/log/pacman.log"
+  n=$(sr_changed "$log0")
+  local done_s notice_s steps="Omarchy's own steps (migrations, hooks) run when you choose Omarchy menu > Update > Omarchy."
+  case $n in
+    -) done_s="The package transaction finished (pacman exit 0; /var/log/pacman.log says what changed)."
+       notice_s="The system package transaction finished." ;;
+    0) done_s="The system packages were already current (pacman: there is nothing to do)."
+       notice_s="The system packages were already current; nothing was updated." ;;
+    *) done_s="The system packages are updated ($n changed, listed in /var/log/pacman.log)."
+       notice_s="The system packages were updated ($n changed)." ;;
+  esac
+  echo "$done_s To finish Omarchy's update: Omarchy menu > Update > Omarchy (or omarchy update in a terminal)."
+  sr_notify "Omarchy's update is not finished" "$notice_s $steps"
+}
 
 # --- the repository cache ---
 G_ENV() { env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GCM_INTERACTIVE=never LC_ALL=C "$@"; }
@@ -779,16 +944,11 @@ cmd_rollback() {
 # System packages are Omarchy's: `omarchy update` updates Omarchy and every system package (Arch Linux ARM
 # and Omarchy's packages from Omarchy's aarch64 mirrors) the supported way: its free-space check (omarkable's
 # shim, sized for this tablet), keyrings, pacman -Syu past its own update guard, migrations, hooks and
-# restart checks. It runs as the desktop's user (its state lives in that home, and it asks sudo itself);
-# root hands it to that user. One path for the CLI, the menu and Omarchy menu > Update > Omarchy.
+# restart checks. It runs as the desktop's user (its state lives in that home, and it asks sudo itself).
+# One path for the CLI, the menu and Omarchy menu > Update > Omarchy. Root runs only the package
+# transaction (system_root_run above).
 omarchy_update_as_user() { # ARGS...
-  local cmd=${OMK_UPDATE_OMARCHY_CMD:-omarchy-update} u=""
-  if [ -n "$TR" ] || [ "$(id -u)" != 0 ]; then "$cmd" "$@"; return; fi
-  u=${SUDO_USER:-}
-  if [ -z "$u" ] || [ "$u" = root ]; then u=""; id -u omk >/dev/null 2>&1 && u=omk; fi
-  [ -n "$u" ] || die 3 "omarchy update runs as the desktop's user: Omarchy menu > Update > Omarchy, or omarchy update in a terminal"
-  # OMARCHY_PATH as the session sets it: upstream's scripts stop without it (seen over ssh as root).
-  runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$u")" OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" "$cmd" "$@"
+  "${OMK_UPDATE_OMARCHY_CMD:-omarchy-update}" "$@"
 }
 
 cmd_system() {
@@ -815,6 +975,13 @@ cmd_system() {
       return $?
     fi
     if [ "$refresh" = 1 ]; then as_root system --yes --refresh; else as_root system --yes; fi
+    return $?
+  fi
+  if root_run; then
+    echo "The system packages update from Omarchy's $(system_channel) channel (Arch Linux ARM on Omarchy's mirror, and Omarchy's packages)."
+    pacman_sources
+    if is_full; then echo "Full mode: pacman's downloads and the large apps stay on the reMarkable's data partition."; fi
+    system_root_run "$yes" "$refresh"
     return $?
   fi
   echo "Omarchy and the system packages update with omarchy update, Omarchy's own update (Omarchy's $(system_channel) channel: Arch Linux ARM on Omarchy's mirror, and Omarchy's packages)."

@@ -8,8 +8,9 @@
 # run from the reMarkable slot mounted read-only, load the stock key, and dm-crypt maps the
 # partition with it (never `keystore init` or `homecryptor`, which can provision keys or encrypt).
 # Only omarkable/ on that partition is written: full-home/omk is bound to /home/omk,
-# full-cache/pacman to /var/cache/pacman/pkg, and full-apps/<dir> to each app directory in
-# data-apps.txt (Codex and 1Password, too large for the slot).
+# full-cache/pacman to /var/cache/pacman/pkg, full-apps/<dir> to each app directory in
+# data-apps.txt (Codex and 1Password, too large for the slot), and full-state/var/lib/tailscale to
+# /var/lib/tailscale (Tailscale's node and login, kept across reinstalls).
 #
 #   omarkable-storage status [--json]   where the home lives, free space, what is left in the slot
 #   omarkable-storage setup             move /home/omk to the data partition (plan; then
@@ -43,6 +44,9 @@
 #                                       bound file the transaction replaces
 #   omarkable-storage apps-post         pacman hook after it: move a file entry pacman wrote into
 #                                       the slot to the data partition, bind it
+#   omarkable-storage state-ready       tailscaled.service's condition: exit 0 once Tailscale's state
+#                                       (kept on the data partition) is bound, 1 while the files are
+#                                       locked (tailscaled then starts after the unlock)
 #
 # The start never hangs and never stops the desktop: every step has a time limit, and when the
 # data partition cannot be used the session gets a small temporary home (tmpfs) and the bar says
@@ -598,6 +602,166 @@ app_same() {   # a b: the same files (count, bytes, sum)
   [ "$(omk_tally "$1")" = "$(omk_tally "$2")" ] && [ "$(omk_app_sum "$1")" = "$(omk_app_sum "$2")" ]
 }
 
+# ------------------------------------------------------------------ system state on the data partition
+# Tailscale's node key and login (/var/lib/tailscale) live in omarkable/full-state/ on the data
+# partition, at the same path below it, bound over the slot's directory after the home and the apps
+# (nosuid, nodev, noexec). A reinstall or a new slot then keeps the node and its login; before, the
+# state lived on the slot, so every reinstall logged the owner out of his tailnet and added a new
+# node (leftout, 2027-01-01). REMOVE DATA (uninstall --full or --all) removes it with the rest of
+# omarkable/; Enter keeps it. The first start after this change moves the slot's copy: copied to
+# PATH.omk-new there, compared (files, bytes, modes, owners, times), renamed, and only then removed
+# from the slot, so the keys stay on the encrypted data partition only; a failed copy leaves the
+# slot's copy untouched and unbound. A slot copy that differs from one already on the data partition
+# is never deleted: the data partition's copy is used and the log says so.
+# tailscaled.service waits for it: its ExecCondition (omarkable-tailscale state-ready, which asks
+# state-ready here) skips the start until the state is bound, so a tablet whose reMarkable asks for
+# its passcode starts tailscaled after the unlock (do_switch_home), never on an empty or old copy.
+state_paths() { local p; for p in $OMK_DATA_STATE_PATHS; do echo "$p"; done; }
+state_pkg() { case $1 in /var/lib/tailscale) echo tailscale ;; *) echo - ;; esac; }
+state_base() { omk_data_state_dir "$DATA_MNT"; }
+# The same state: the same files (count, bytes, modes, owners, times) and every file's content.
+state_sum() { (cd "$1" && find . -xdev -type f -exec sha256sum {} + | LC_ALL=C sort -k 2) | sha256sum | cut -d' ' -f1; }
+state_same() { app_same "$1" "$2" && [ "$(state_sum "$1")" = "$(state_sum "$2")" ]; }
+# Bound, and without suid, devices or programs: a bind whose remount failed and that could not be
+# unbound either is not in place (review rel12lows deep, low), so tailscaled never starts on it.
+state_bound() {   # path
+  is_mnt "$R$1" || return 1
+  local o; o=",$(findmnt -rn -o VFS-OPTIONS --mountpoint "$R$1" 2>/dev/null | tail -n 1),"
+  case $o in *,nosuid,*) ;; *) return 1 ;; esac
+  case $o in *,nodev,*) ;; *) return 1 ;; esac
+  case $o in *,noexec,*) ;; *) return 1 ;; esac
+}
+# A running tailscaled has its state open: a move or a bind under it leaves it writing to the slot's
+# copy (removed, or hidden under the bind) while the new one sits on the data partition, so a login or
+# a key change in that window is lost (smoke12 S1: the first update to this build restarted tailscaled
+# before this helper was new, it ran on the slot's copy, and a later state-ready moved it under the
+# daemon). So it is stopped first, the state moved (copy, compare, sync, bind), and started again (its
+# ExecCondition then finds the state bound). Inside its own ExecCondition no daemon runs (the unit is
+# activating, MainPID 0), so nothing is stopped there.
+tailscaled_live() {
+  systemctl is-active --quiet tailscaled.service 2>/dev/null && return 0
+  local pid; pid=$(systemctl show -P MainPID tailscaled.service 2>/dev/null) || return 1
+  [ -n "$pid" ] && [ "$pid" != 0 ]
+}
+bind_state_one() {   # path: 0 when bound (now or before); a running tailscaled is stopped around it
+  local p=$1 rc=0
+  if is_mnt "$R$p" || [ "$(state_pkg "$p")" != tailscale ] || ! tailscaled_live; then
+    bind_state_move "$p"; return
+  fi
+  if ! systemctl stop tailscaled.service; then
+    log "state: $p: tailscaled runs and could not be stopped, so its state is not moved or bound under it"
+    return 1
+  fi
+  log "state: tailscaled stopped to move and bind $p (it never runs on the slot's copy while that moves)"
+  bind_state_move "$p" || rc=$?
+  if systemctl start --no-block tailscaled.service; then
+    log "tailscaled: its start is queued again (its ExecCondition checks the state first)"
+  else
+    log "tailscaled: could not queue its start again (systemctl start tailscaled)"
+  fi
+  return "$rc"
+}
+bind_state_move() {   # path: 0 when bound (now or before); bind_state_one's move and bind
+  local p=$1 src; src=$(state_base)$1
+  if is_mnt "$R$p"; then
+    state_bound "$p" && return 0
+    log "state: $p is bound without nosuid, nodev, noexec; it is not used"; return 1
+  fi
+  if [ -L "$src" ] || [ -L "$R$p" ]; then log "state: $p or its copy on the data partition is a symbolic link; not bound"; return 1; fi
+  # An empty copy on the data partition is no copy: a populated slot copy is moved, never hidden under
+  # it (review bootcheck9, low).
+  if [ -d "$src" ] && ! has_files "$src" dir && has_files "$R$p" dir; then
+    rmdir "$src" || { log "state: $p: could not replace the empty copy on the data partition; it stays in the slot, not bound"; return 1; }
+  fi
+  if [ -d "$src" ]; then
+    has_files "$R$p" dir && ! state_same "$R$p" "$src" \
+      && log "state: $p: the slot's copy differs from the one on the data partition; that one is used, the slot's stays under the bind (never deleted)"
+  elif has_files "$R$p" dir; then
+    rm -rf "$src.omk-new"
+    if ! { mkdir -p "${src%/*}" && omk_app_copy "$R$p" "$src.omk-new" && state_same "$R$p" "$src.omk-new" && mv "$src.omk-new" "$src"; }; then
+      rm -rf "$src.omk-new"; log "state: $p: the copy to the data partition failed; it stays in the slot, not bound"; return 1
+    fi
+    # The copy is on the data partition's disk before the slot's goes: each ext4 commits its own journal
+    # (every 5 s), so a crash could keep the slot's removal and lose the new copy, the only copy of the
+    # keys (review bootcheck9 M1, proven on real ext4). sync -f commits the data partition's whole
+    # filesystem (the files, their directories, its journal). When it fails, both copies stay.
+    if ! sync -f "$src"; then
+      log "state: $p copied to the data partition (verified), but it could not be synced to its disk; the slot's copy stays too (under the bind)"
+    elif find "$R$p" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
+      log "state: $p copied to the data partition (verified, synced); the slot's copy is removed"
+    else
+      log "state: $p copied to the data partition (verified, synced); could not empty the slot's copy (it stays under the bind)"
+    fi
+  else
+    mkdir -p "$src" && chmod 0700 "$src" || return 1
+  fi
+  [ -d "$R$p" ] || { mkdir -p "$R$p" && chmod 0700 "$R$p"; } || return 1
+  mount --bind "$src" "$R$p" || { log "state: could not bind $p"; return 1; }
+  # A bind without nosuid, nodev, noexec is never left in place: later calls would take it as bound
+  # (review tsstate deep, low). Unbound, tailscaled's ExecCondition (state-ready) keeps it from starting.
+  if ! mount -o remount,bind,nosuid,nodev,noexec "$R$p"; then
+    if umount "$R$p" || umount -l "$R$p"; then
+      log "state: $p: the bind could not be made nosuid, nodev, noexec; unbound again, so it is not used"
+    else
+      log "state: $p: the bind could not be made nosuid, nodev, noexec, and it could not be unbound"
+    fi
+    return 1
+  fi
+  log "state: $p bound from the data partition"
+}
+bind_state() { local p; while read -r p; do bind_state_one "$p" || true; done < <(state_paths); return 0; }
+unbind_state() {   # 1 when one is busy (systemd's final unmount takes it)
+  local p busy=0
+  while read -r p; do
+    is_mnt "$R$p" || continue
+    umount "$R$p" || { busy=1; log "shutdown: $R$p busy; systemd's final unmount takes it"; }
+  done < <(state_paths)
+  return "$busy"
+}
+# tailscaled was skipped at start while its state was locked (state-ready exit 1): once the files are
+# open (the unlock's switch, retry), start it when the owner turned it on. Only Tailscale's path of
+# OMK_DATA_STATE_PATHS has a service to start; a second path would need its own line here.
+start_tailscaled_after_unlock() {
+  if state_bound /var/lib/tailscale && systemctl is-enabled --quiet tailscaled.service 2>/dev/null \
+    && ! systemctl is-active --quiet tailscaled.service 2>/dev/null; then
+    systemctl start --no-block tailscaled.service && log "tailscaled: its start is queued (its login is on the data partition)"
+  fi
+  return 0
+}
+state_place() {   # path
+  if state_bound "$1"; then echo "data partition"
+  elif is_mnt "$R$1"; then echo "bound without nosuid, nodev, noexec, so not used (storage.log)"
+  elif [ "$(env_value)" != data ]; then echo "slot (the home is in the slot)"
+  else echo "not bound (the data partition is not open: it starts after the unlock)"; fi
+}
+# tailscaled.service's ExecCondition (through omarkable-tailscale state-ready): 0 when every kept
+# state is in place (bound, or the home is in the slot), 1 while the files are locked. With the data
+# partition open and the state not bound yet (an update that brings this change restarts a running
+# tailscaled), it moves and binds the state now.
+do_state_ready() {
+  [ "$(env_value)" = data ] || return 0
+  local p miss='' bad=''
+  while read -r p; do
+    state_bound "$p" && continue
+    if [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$DATA_MNT"; then
+      bind_state_one "$p" && continue
+      bad="$bad $p"
+    else
+      miss="$miss $p"
+    fi
+  done < <(state_paths)
+  [ -z "$miss$bad" ] && return 0
+  # the files are open, but the move or the bind failed: the log says which (review bootcheck9, low)
+  [ -n "$bad" ] && echo "not ready:$bad could not be moved to or bound from the data partition, which is open; tailscaled does not start on the slot's copy ($LOG says why)" >&2
+  if [ -z "$miss" ]; then :
+  elif [ "$(state_get OMK_STORAGE_ASK)" = passcode ]; then
+    echo "not yet:$miss is kept on the data partition, which opens with the reMarkable passcode; tailscaled starts after the unlock" >&2
+  else
+    echo "not yet:$miss is kept on the data partition, which is not open (omarkable-storage status)" >&2
+  fi
+  return 1
+}
+
 # A small temporary home in RAM: the session starts, nothing is written to the slot, and the files
 # say why. The real home is untouched wherever it is.
 temp_home() {   # reason
@@ -646,6 +810,7 @@ do_boot() {
   fi
   if bind_home; then
     bind_apps
+    bind_state
     write_state data "the home is on the data partition"
   else
     temp_home "binding the home failed" || true
@@ -656,6 +821,7 @@ do_boot() {
 
 do_shutdown() {
   local m busy=0
+  unbind_state || busy=1
   unbind_apps || busy=1
   for m in "$PACMAN_DIR" "$HOME_DIR"; do
     is_mnt "$m" || continue
@@ -721,6 +887,7 @@ do_status() {
   echo "slot_home_copy: $old"
   local path pkg kind
   while read -r path pkg kind; do echo "app: $path ($pkg): $(app_place "$path" "$kind")"; done < <(apps_entries)
+  while read -r path; do echo "system_state: $path ($(state_pkg "$path")): $(state_place "$path")"; done < <(state_paths)
   unview
   [ -e "$FAILED" ] && echo "unlock_failed: $(cat "$FAILED") (omarkable-storage retry)"
   [ -f "$TRIES" ] && echo "passcode_tries: $(passcode_tries) wrong of $PASSCODE_MAX here (omarkable-storage retry)"
@@ -1035,6 +1202,7 @@ do_switch_home() {   # the desktop from its temporary home to the one on the ope
   log "switch: home state $(state_get OMK_STORAGE_STATE)"
   [ "$user" = 1 ] && systemctl start user@1000.service
   [ "$was" = 1 ] && systemctl start omarkable-session
+  start_tailscaled_after_unlock
   do_after_unlock_run
   return 0
 }
@@ -1064,8 +1232,12 @@ AU_MSG_NOCHECK="Your files are locked. Full mode can't unlock them until it uses
 # the runner's read and its removal of a job: review bootcheck5 L4). Wait at most AU_LOCK_WAIT s.
 AU_FLOCK=$AU_DIR/.lock
 AU_LOCK_WAIT=${OMK_STORAGE_AU_LOCK_WAIT:-30}
+# review bootcheck6 L-B1: a job asked for while the runner runs (the add's own start of the unit is refused
+# then) runs in the same run: another pass while the files stay open, at most AU_PASSES in all
+AU_PASSES=3
 files_locked() { [ "$(env_value)" = data ] && [ "$(state_get OMK_STORAGE_STATE)" != data ]; }
 au_pending() { local j; for j in $AU_JOBS; do [ -f "$AU_DIR/$j" ] && return 0; done; return 1; }
+au_list() { local j l=; for j in $AU_JOBS; do [ -f "$AU_DIR/$j" ] && l="$l${l:+ }$j"; done; echo "$l"; }
 do_after_unlock_add() {   # job [refresh]
   [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "refused: run as root" >&2; return 3; }
   local job=${1:-} opt=${2:-}
@@ -1123,35 +1295,47 @@ do_after_unlock_jobs() {
   exec 9> "$AU_LOCK" || return 6
   if ! flock -n 9; then log "after-unlock: already running"; return 0; fi
   au_wait_online
-  local job opt title again rc out last
-  for job in $AU_JOBS; do
-    [ -f "$AU_DIR/$job" ] || continue
-    # the files must still be open (a shutdown may have begun): the rest waits for the next unlock
-    [ "$(state_get OMK_STORAGE_STATE)" = data ] || { log "after-unlock: the files are closed again; $job waits"; break; }
-    # once: the job is gone before it runs, so a failure is shown and never retried by itself
-    opt=$(au_take "$job" 8> "$AU_FLOCK") || { log "after-unlock: $job's file is busy; it waits"; break; }
-    case $job in
-      system)
-        set -- "$R/usr/local/bin/omarkable-update" system --yes; [ "$opt" = refresh ] && set -- "$@" --refresh
-        title="The system update did not finish"; again="omarkable update --system" ;;
-      left-out)
-        set -- "$R/usr/local/bin/omarkable-left-out" --yes
-        title="Some apps could not be installed"; again="sudo omarkable-left-out" ;;
-    esac
-    log "after-unlock: running $job"
-    printf '%s after the unlock: %s\n' "$(date '+%F %T')" "$again" >> "$AU_LOG"
-    out=$AU_DIR/.$job.out; : > "$out"
-    # 9>&-: nothing the job leaves running may hold the runner's lock
-    "$@" 9>&- < /dev/null 2>&1 | tee -a "$AU_LOG" "$out"; rc=${PIPESTATUS[0]}
-    last=$(grep -v '^[[:space:]]*$' "$out" | tail -n 1); rm -f "$out"
-    # the files closed between this loop's check and the command's own: it kept itself again (review
-    # bootcheck5 L4), so it is not finished and shows no failure; it runs after the next unlock
-    if [ -f "$AU_DIR/$job" ]; then log "after-unlock: $job waits again (the files closed while it started)"; continue; fi
-    if [ "$rc" = 0 ]; then log "after-unlock: $job finished"; continue; fi
-    log "after-unlock: $job failed (exit $rc); see ${AU_LOG#"$R"}"
-    au_notify "$title" "${last:+$last
+  local job opt title again rc out last pass=1 stop
+  while :; do
+    stop=
+    for job in $AU_JOBS; do
+      [ -f "$AU_DIR/$job" ] || continue
+      # the files must still be open (a shutdown may have begun): the rest waits for the next unlock
+      [ "$(state_get OMK_STORAGE_STATE)" = data ] || { log "after-unlock: the files are closed again; $job waits"; stop=1; break; }
+      # once: the job is gone before it runs, so a failure is shown and never retried by itself
+      opt=$(au_take "$job" 8> "$AU_FLOCK") || { log "after-unlock: $job's file is busy; it waits"; stop=1; break; }
+      case $job in
+        system)
+          set -- "$R/usr/local/bin/omarkable-update" system --yes; [ "$opt" = refresh ] && set -- "$@" --refresh
+          title="The system update did not finish"; again="omarkable update --system" ;;
+        left-out)
+          set -- "$R/usr/local/bin/omarkable-left-out" --yes
+          title="Some apps could not be installed"; again="sudo omarkable-left-out" ;;
+      esac
+      log "after-unlock: running $job"
+      printf '%s after the unlock: %s\n' "$(date '+%F %T')" "$again" >> "$AU_LOG"
+      out=$AU_DIR/.$job.out; : > "$out"
+      # 9>&-: nothing the job leaves running may hold the runner's lock
+      "$@" 9>&- < /dev/null 2>&1 | tee -a "$AU_LOG" "$out"; rc=${PIPESTATUS[0]}
+      last=$(grep -v '^[[:space:]]*$' "$out" | tail -n 1); rm -f "$out"
+      # the job is there again: the files closed between this loop's check and the command's own, so it
+      # kept itself (review bootcheck5 L4: not finished, no failure shown, it runs after the next unlock),
+      # or it was asked for again while it ran with the files open (the next pass runs it)
+      if [ -f "$AU_DIR/$job" ]; then
+        if [ "$(state_get OMK_STORAGE_STATE)" = data ]; then log "after-unlock: $job was asked for again while it ran"
+        else log "after-unlock: $job waits again (the files closed while it started)"; fi
+        continue
+      fi
+      if [ "$rc" = 0 ]; then log "after-unlock: $job finished"; continue; fi
+      log "after-unlock: $job failed (exit $rc); see ${AU_LOG#"$R"}"
+      au_notify "$title" "${last:+$last
 }Details: ${AU_LOG#"$R"}
 Try again in a terminal: $again"
+    done
+    # a job asked for during this pass (the same one again, or one this pass had gone by) runs now
+    [ -z "$stop" ] && [ "$(state_get OMK_STORAGE_STATE)" = data ] && au_pending || break
+    if [ "$pass" -ge "$AU_PASSES" ]; then log "after-unlock: $(au_list) was asked for again; it waits for the next unlock or session start"; break; fi
+    pass=$((pass + 1)); log "after-unlock: pass $pass for $(au_list), asked for during the run"
   done
   return 0
 }
@@ -1178,6 +1362,7 @@ case $cmd in
   bar) do_bar; exit 0 ;;
   apps-guard) do_apps_guard; exit $? ;;
   apps-post) do_apps_post; exit 0 ;;
+  state-ready) do_state_ready; exit $? ;;
   status) do_status "$json"; exit 0 ;;
   _unlock-ns) unlock_ns "$1" "${2:-0}"; exit $? ;;
   _askpass-agent) [ -n "${1:-}" ] || { echo "usage: omarkable-storage _askpass-agent STOCK_ROOT" >&2; exit 2; }; do_askpass_agent "$1"; exit $? ;;
@@ -1197,6 +1382,7 @@ case $cmd in
     if [ "$(env_value)" = data ] && [ "$(state_get OMK_STORAGE_STATE)" != data ]; then
       is_mnt "$HOME_DIR" && [ "$(state_get OMK_STORAGE_STATE)" = fallback ] && { echo "the desktop runs on a temporary home: restart it after this (systemctl restart omarkable-session)"; umount "$HOME_DIR" 2>/dev/null; }
       do_boot; do_status
+      start_tailscaled_after_unlock
     fi
     exit 0 ;;
   setup | free-old | apps) ;;

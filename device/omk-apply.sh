@@ -5,6 +5,9 @@
 # (unless --apps) and no slot write, and is safe to run again:
 #   1. SRC/share -> /usr/local/share/omarkable: each top-level entry of the pushed share replaces its
 #      installed twin; entries only the installed tree has (pen/, written by apps/pen) stay
+#   1b. full mode only: the overlay's programs (SRC/full/overlay/usr/bin: omarkable-storage) and the slot
+#      library they source, before any installer runs (an installer that restarts a service runs its
+#      helpers at once: tailscaled's ExecCondition asks omarkable-storage); step 4 installs them again
 #   2. setup-chroot.sh --configs-only: helper links, desktop entries, sudoers, identity
 #      (/etc/os-release and its pacman hook), time zone, system-wide config files
 #   3. --apps: every apps/*/install.sh in name order, as install-light.sh runs them (these may use pacman);
@@ -39,7 +42,8 @@
 # Usage: omk-apply.sh SRC [--apps] [--dry-run] [--restart auto|session|reload|shell|grid|helpers|none]
 # Output: "changed: PATH" lines, "restart: WHAT" (what is needed) and "done: WHAT" (what was done).
 # Test hooks (tests/host/run.sh, device/tests/test-update.sh): omk-apply.sh _slot-files SRC DEST runs
-# only step 4's installer copies into DEST instead of /usr/lib/omarkable/full; _bridge NEW DEST only the
+# only step 4's installer copies into DEST instead of /usr/lib/omarkable/full; _helpers SRC ROOT only step
+# 1b's install into ROOT instead of /; _bridge NEW DEST only the
 # bridge's install (prints "changed: DEST" when it replaced it); _need full|light CHANGED-FILE only
 # step 5's choice of what to restart; _apps CHANGED-FILE SHARE [dry] only step 3's rerun of the changed
 # apps' installers from SHARE/apps; _units-manifest ROOT prints step 4b's list of user units under ROOT
@@ -71,6 +75,24 @@ slot_files_install() { # SRC DEST: each one 0644 (owner root when run as root), 
     if [ "$(id -u)" = 0 ]; then chown 0:0 "$n.omk-new" || exit 1; fi
     mv -f "$n.omk-new" "$n" || exit 1
   done
+}
+# The overlay's programs (usr/bin: omarkable-storage and the rest) and the slot library they source
+# (/usr/lib/omarkable/full/omk-storage.sh), in place BEFORE the setup and the apps' installers (step
+# 1b): an installer that restarts a service runs that service's helpers at once (tailscaled's
+# ExecCondition asks omarkable-storage state-ready), and the old helper must not answer for the new
+# unit (smoke12 S1: the first update to the Tailscale state build restarted tailscaled while the old
+# omarkable-storage said "unknown command", so it ran on the slot's unbound copy). Step 4 installs
+# them again with the rest of the overlay (the same bytes); units and the bridge wait for step 4.
+helpers_install() { # SRC ROOT: ROOT empty on the tablet (a fake root in tests)
+  local o=$1/full/overlay r=$2 f
+  if [ -d "$o/usr/bin" ]; then
+    (cd "$o" && find usr/bin \( -type f -o -type l \) -print) | while IFS= read -r f; do
+      mkdir -p "$r/$(dirname "$f")" && cp -a "$o/$f" "$r/$f.omk-new" \
+        && { [ "$(id -u)" != 0 ] || chown -h 0:0 "$r/$f.omk-new"; } && mv -f "$r/$f.omk-new" "$r/$f" \
+        || { rm -f "$r/$f.omk-new"; log "warning: could not install /$f before the apps (step 4 tries again)"; }
+    done
+  fi
+  slot_files_install "$1" "$r/usr/lib/omarkable/full" || log "warning: could not install the slot library before the apps (step 4 tries again)"
 }
 # The panel bridge: its place in the overlay (and so on /), and its install. The running session keeps
 # the old binary's inode until it restarts; the rename never leaves a half-written file at the path.
@@ -164,6 +186,11 @@ rerun_apps() { # CHANGED-FILE SHARE [dry]: each one's SHARE/apps/NAME/install.sh
   done
   return 0
 }
+if [ "${1:-}" = _helpers ]; then
+  [ $# = 3 ] && [ -d "$2/full" ] && [ -d "$3" ] || { echo "omk-apply: _helpers SRC ROOT" >&2; exit 2; }
+  helpers_install "$2" "$3"
+  exit 0
+fi
 if [ "${1:-}" = _apps ]; then
   [ $# -ge 3 ] && [ $# -le 4 ] && [ -f "$2" ] && [ -d "$3" ] || die "usage: omk-apply.sh _apps CHANGED-FILE SHARE [dry]"
   rerun_apps "$2" "$3" "${4:-}"
@@ -411,6 +438,8 @@ fi
   # the user units before the setup and the installers write theirs (4b compares)
   UNITS_OLD=$CHANGED.units
   units_manifest "" > "$UNITS_OLD"
+  # --- 1b. full mode: the overlay's programs and the slot library before any installer (helpers_install) ---
+  if [ "$MODE" = full ] && [ -d "$SRC/full/overlay" ]; then helpers_install "$SRC" ""; fi
   # --- 2. the base setup's configuration steps (no pacman) ---
   bash "$S/setup-chroot.sh" --configs-only
   # --- 3. apps ---

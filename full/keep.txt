@@ -33,6 +33,11 @@ claude-code
 openai-codex
 base-devel
 ?1password
+# the default set's Tailscale and the GitHub and 1Password CLIs (their binaries are data apps; a base
+# image leaves 1password-cli out, image-left-out.txt, and the tablet installs it after the first start)
+?tailscale
+?github-cli
+?1password-cli
 # LocalSend, KOReader and Xournal++ when the apps and pen work lands them
 path? /usr/local/lib/omarkable/localsend
 path? /usr/local/lib/omarkable/koreader

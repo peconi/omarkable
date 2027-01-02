@@ -119,7 +119,7 @@ COMMANDS = (
     ("rootfs/bin/omarkable-pacman", "omarkable-pacman", "updates", "both",
      "The package sources for an Omarchy channel."),
     ("rootfs/bin/omarkable-left-out", "omarkable-left-out", "updates", "full",
-     "Install what a base image left out (1Password, Claude Code) from their official sources."),
+     "Install the default apps a base image or an install left out, from their official sources."),
     ("rootfs/bin/omarkable-keys", "omarkable-keys", "updates", "both",
      "The SSH keys that may log in as root: list, remove."),
     ("full/overlay/usr/bin/omarkable-kernel", "omarkable-kernel", "updates", "full",

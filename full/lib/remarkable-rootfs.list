@@ -1,0 +1,13 @@
+# reMarkable's root file system per release (reMarkable Paper Pro): release, the ext4 superblock's
+# mkfs time and UUID, read from rootfs.ext4.verity in the release's signed update (docs/recovery.md
+# section 7). The uninstaller takes an older backup without a content record for the reMarkable OS
+# when its superblock is one of these rows, with no label (backup_holds); tools/compat/newrel-checks.sh
+# names the row a new release needs.
+3.26.0.68 1773838481 2fa93db452a043fea614a0c5ee6f112d
+3.27.0.97 1777994910 891999a04ff34d23928ba76bf9925a0e
+3.27.1.0 1778139833 00d7579f5d124bb9b8b36deb4e0b2842
+3.27.3.0 1782132879 f55992d825ac42c2a468c436c8835b56
+3.28.0.172 1787908441 29d1b9fe1e9542998ed1bee018594491
+3.29.0.153 1302044400 a9ed846ad778412796b912828563e395
+3.29.1.0 1302044400 6fb9b04a3cfe428ba9e2545fcdf619b6
+3.30.0.121 1302044400 10ee9ebb6c8e4a21aca5c023200883d3

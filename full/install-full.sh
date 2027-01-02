@@ -27,13 +27,14 @@
 #                    startup unit to the running reMarkable root (docs/stock-launcher.md)
 #   restore BACKUP   write a backup made by install back to the inactive slot
 #   uninstall        leave full mode for good, from the reMarkable side: put the reMarkable
-#                    OS back on the inactive slot (the oldest backup install made, which is
-#                    the slot as it was before omarkable; without one, a copy of the running stock
-#                    slot, the same image the vendor's updater writes to either slot), check it,
+#                    OS back on the inactive slot (a backup install made of the slot as it was
+#                    before omarkable: the one of its bootloader's release, else the newest; without
+#                    one, a copy of the running stock slot, the same image the vendor's updater
+#                    writes to either slot), check it,
 #                    put AutoUpdate back as it was, remove /home/root/omarkable/full; first of all
 #                    the launcher's startup unit comes off the running reMarkable root.
-#                    --from running|backup chooses the source (default: the oldest backup whose
-#                    content is the reMarkable OS, else a copy of the running slot; backup_holds)
+#                    --from running|backup chooses the source (default: a backup whose content is the
+#                    reMarkable OS, else a copy of the running slot; backup_holds, uninstall_source)
 #   auto-update off|on|restore   switch the reMarkable OS's automatic updates off (or
 #                    back on, or back to the value recorded when omarkable switched them off):
 #                    its updater writes new releases into the inactive slot, which is omarkable's
@@ -300,6 +301,7 @@ while [ $# -gt 0 ]; do
     _auto-update-write) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;
     _wifi) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
     _restore-check) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
+    _restore-write) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
     _rm-prefs) cmd=$1; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;   # test hook only
     restore) cmd=restore; [ $# -ge 2 ] || { usage >&2; exit 2; }; backup_arg=$2; shift ;;
     bootloader) cmd=bootloader; [ $# -ge 2 ] || { echo "bootloader takes status, align, restore or setting" >&2; exit 2; }
@@ -2569,15 +2571,22 @@ ba_source_pinned() { omk_ba_known_image_at "$(omk_ba_dev "$OMK_BA_SRC")" "$OMK_B
 ba_unpinned_why() { echo "the reMarkable OS's imx-boot (release $(ba_release)) is not one of reMarkable's imx-boot files omarkable lists ($OMK_BA_PINS)"; }
 # bootloader status, when the two areas differ: may the host installer offer the copy by default (its
 # question, default yes)? Only for a pinned source whose guards, the ones align runs, all pass.
+# bootloader_align_offer_code says why not, for the host installer to match (review bootcheck6 owner
+# choice 1; the reason text is for people): unpinned, source-check (the source proof or a node check
+# failed) or chord-outdated (the chord's installer predates the guard; an install puts this one there).
 ba_offer() {
-  _or=
+  _or=; _oc=
   if ! ba_source_pinned > /dev/null; then
-    _or="$(ba_unpinned_why): it is never copied by default; update omarkable, or copy it by hand: $0 bootloader align"
+    _or="$(ba_unpinned_why): it is never copied by default; update omarkable, or copy it by hand: $0 bootloader align"; _oc=unpinned
   else
-    _og=$(blockers=; ba_source_checks; ba_chord_guard_check)
-    _or=$(printf '%s\n' "$_og" | sed -n 's/^BLOCKED: //p' | sed -n '1p')
+    _og=$(blockers=; ba_source_checks)
+    _or=$(printf '%s\n' "$_og" | sed -n 's/^BLOCKED: //p' | sed -n '1p'); [ -n "$_or" ] && _oc=source-check
+    if [ -z "$_or" ]; then
+      _og=$(blockers=; ba_chord_guard_check)
+      _or=$(printf '%s\n' "$_og" | sed -n 's/^BLOCKED: //p' | sed -n '1p'); [ -n "$_or" ] && _oc=chord-outdated
+    fi
   fi
-  if [ -z "$_or" ]; then echo "bootloader_align_offer=yes"; else echo "bootloader_align_offer=no"; echo "bootloader_align_offer_reason=$_or"; fi
+  if [ -z "$_or" ]; then echo "bootloader_align_offer=yes"; else echo "bootloader_align_offer=no"; echo "bootloader_align_offer_reason=$_or"; echo "bootloader_align_offer_code=$_oc"; fi
 }
 # bootloader status, for the host installer (review bootcheck5 M1, L1): would a switch start full mode
 # through its boot partition as it is now (the switch's own guard), and did a bootloader write there not
@@ -2856,14 +2865,40 @@ restore_steps() {
   ba_area_check "$ba_guard_node" "$ba_guard_sha" || return 1
   omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
     check_target_idle "$OMK_TGT_DEV" || return 1
-  omk_write "write the backup $backup_arg back to $dev (root_$OMK_TGT_SLOT): gunzip -c | dd of=$dev bs=4M conv=fsync, then compare the slot's sha256 with $backup_arg.sha256" \
+  omk_write "write the backup $backup_arg back to $dev (root_$OMK_TGT_SLOT): its stream checked against $backup_arg.sha256 first (a damaged one is marked, nothing written), then gunzip -c | dd of=$dev bs=4M conv=fsync, then compare the slot's sha256 with it" \
     do_restore "$backup_arg" "$dev" || return 1
   omk_write "forget the omarkable install marker of root_$OMK_TGT_SLOT and restart the stock updater" \
     sh -c "rm -f '$OMK_FULL_DIR/state/installed-root_$OMK_TGT_SLOT.env' '$OMK_FULL_DIR/state/installing-root_$OMK_TGT_SLOT.env'" || return 1
   omk_write "restart the stock updater for this session" restore_updater || return 1
 }
+# The backup's stream is checked against its .sha256 before a byte is written (review bootcheck6 L-W2:
+# the check after the write left a damaged backup unmarked, and every rerun wrote it again). A damaged
+# one is marked in its content record, so the next uninstall copies the running reMarkable OS instead.
+# A stream that does not match is read once more before the backup is marked (review bootcheck7 L5: a
+# transient read error marked a good backup for good): a second read that matches is written; two reads
+# that differ from each other are marked as a read error, the same wrong stream twice as damaged.
 do_restore() {
   want=$(cut -d' ' -f1 "$1.sha256")
+  pre=$(gunzip -c "$1" 2>/dev/null | sha_stream)
+  _dr_what=damaged; _dr_how="its stream does not match $1.sha256 (damaged), read before a restore"
+  if [ -n "$want" ] && [ "$pre" != "$want" ]; then
+    _dr_first=$pre; pre=$(gunzip -c "$1" 2>/dev/null | sha_stream)
+    if [ "$pre" = "$want" ]; then
+      echo "$1: its stream read as ${_dr_first:-nothing} once, then as $1.sha256 says (a passing read error): written" >&2
+    elif [ "$pre" != "$_dr_first" ]; then
+      _dr_what="unreadable (a read error)"
+      _dr_how="two reads of its stream differed (${_dr_first:-nothing}, then ${pre:-nothing}) and neither matches $1.sha256 (a read error, not a damaged file), read before a restore"
+    fi
+  fi
+  if [ -z "$want" ] || [ "$pre" != "$want" ]; then
+    echo "$1 does not match $1.sha256 (its stream reads as ${pre:-nothing}, the record says ${want:-nothing}): $_dr_what; nothing was written to $2" >&2
+    if backup_record "$1" unknown "$_dr_how"; then
+      echo "$1 is marked as $_dr_what: it is never the uninstall's source again. Copy the running reMarkable OS instead: on the computer, ./uninstall-omarchy.sh --all --from running (or --full --from running to keep light mode); here, $0 uninstall --from running" >&2
+    else
+      echo "$1 could not be marked as $_dr_what, so the next uninstall would try it again: on the computer, ./uninstall-omarchy.sh --all --from running (or --full --from running to keep light mode); here, $0 uninstall --from running" >&2
+    fi
+    return 1
+  fi
   gunzip -c "$1" | dd of="$2" bs=4M conv=fsync 2>/dev/null
   got=$(dd if="$2" bs=4M 2>/dev/null | sha_stream)
   [ "$got" = "$want" ] || { echo "restored slot does not match the backup" >&2; return 1; }
@@ -2901,53 +2936,118 @@ target_os() {
 # 1. its content record FILE.env (holds=), written with every backup (do_backup_if_needed) and by
 #    a restore whose check found no reMarkable OS in the slot (check_target_stock);
 # 2. a backup without one (an older payload): its ext4 superblock, the first 2 KiB of the gzip
-#    stream. omarkable's slot file system has the label omarkable (prepare's mke2fs -L); reMarkable's
-#    release images have no label and the time reMarkable's build system stamps on its images
-#    (OMK_RM_MKFS_TIME, 2011-04-05 23:00 UTC, seen on 3.30's root). Anything else is unknown.
-# Prints holds (stock, omarkable or unknown), a space and how it was read. Only stock is a source.
-OMK_RM_MKFS_TIME=1302044400
-backup_holds() {   # file
-  if [ -f "$1.env" ]; then
-    case $(env_get "$1.env" holds) in stock | omarkable) _bh=$(env_get "$1.env" holds) ;; *) _bh=unknown ;; esac
-    echo "$_bh (its content record $1.env)"; return 0
-  fi
-  # hexdump -n reads exactly the first 2 KiB of the stream (BusyBox has no head -c, and its od takes
-  # no -A or -t); one byte per line, the superblock from line 1025 on
-  _sb=$(gunzip -c "$1" 2>/dev/null | hexdump -v -n 2048 -e '1/1 "%u\n"' 2>/dev/null | awk '
+#    stream. omarkable's slot file system has the label omarkable (prepare's mke2fs -L). A reMarkable
+#    release's root has no label, and its mkfs time and UUID are one row of OMK_RM_ROOTFS (each release
+#    3.26.0.68 to 3.30.0.121, read from its signed update: 3.26-3.28 carry their own build time, review
+#    bootcheck6 L-W1). The rows alone decide: from 3.29 on every release's root is made at 1302044400,
+#    which is Yocto's default for any reproducible build, so that time alone proves nothing (review
+#    bootcheck7 L4); a new release's row comes from the release watch (tools/compat/newrel-checks.sh
+#    prints it), and until then an older backup of it reads unknown. Anything else is unknown.
+# Prints holds (stock, omarkable or unknown), a space and how it was read. Only stock is a source; the
+# check after the restore (check_target_stock) still reads the slot and marks a backup that was not.
+OMK_RM_ROOTFS=$OMK_SELF_DIR/lib/remarkable-rootfs.list
+# A backup's ext4 superblock, read-only: "ext4 MKFS_TIME UUID LABEL", or none. hexdump -n reads exactly
+# the first 2 KiB of the stream (BusyBox has no head -c, and its od takes no -A or -t); one byte per
+# line, the superblock from line 1025 on: magic, mkfs time, UUID, label.
+backup_sb() {   # file
+  gunzip -c "$1" 2>/dev/null | hexdump -v -n 2048 -e '1/1 "%u\n"' 2>/dev/null | awk '
     NR > 1024 { b[n++] = $1 }
     END {
       if (n < 1024 || b[56] != 83 || b[57] != 239) { print "none"; exit }
+      u = ""; for (i = 104; i < 120; i++) u = u sprintf("%02x", b[i])
       l = ""; for (i = 120; i < 136 && b[i] != 0; i++) l = l sprintf("%c", b[i])
-      print "ext4 " (b[264] + b[265] * 256 + b[266] * 65536 + b[267] * 16777216) " " l
-    }')
-  case $_sb in
-    "ext4 $OMK_RM_MKFS_TIME ") echo "stock (no content record; its file system is a reMarkable release's: no label, made at reMarkable's build time $OMK_RM_MKFS_TIME)" ;;
-    "ext4 "*" omarkable") echo "omarkable (no content record; its file system has omarkable's label)" ;;
-    ext4*) echo "unknown (no content record; its file system is neither omarkable's nor a reMarkable release's)" ;;
-    *) echo "unknown (no content record, and no ext4 file system at its start)" ;;
-  esac
+      print "ext4 " (b[264] + b[265] * 256 + b[266] * 65536 + b[267] * 16777216) " " u " " l
+    }'
+}
+# The reMarkable release whose root a backup is: no label, and the mkfs time and UUID of one row of
+# OMK_RM_ROOTFS; nothing otherwise. SUPERBLOCK: backup_sb's line when it was read already.
+backup_release() {   # file [superblock]
+  _rs=${2:-$(backup_sb "$1")}
+  case $_rs in ext4\ *) ;; *) return 0 ;; esac
+  _rt=$(echo "$_rs" | cut -d' ' -f2); _ru=$(echo "$_rs" | cut -d' ' -f3); _rl=$(echo "$_rs" | cut -d' ' -f4-)
+  { [ -z "$_rl" ] && [ -f "$OMK_RM_ROOTFS" ]; } || return 0
+  awk -v t="$_rt" -v u="$_ru" '$1 !~ /^#/ && $2 == t && $3 == u { print $1; exit }' "$OMK_RM_ROOTFS" 2>/dev/null
+  return 0
+}
+backup_holds() {   # file
+  if [ -f "$1.env" ]; then
+    case $(env_get "$1.env" holds) in stock | omarkable) _bh=$(env_get "$1.env" holds) ;; *) _bh=unknown ;; esac
+    _bw=$(env_get "$1.env" how)
+    echo "$_bh (its content record $1.env${_bw:+: $_bw})"; return 0
+  fi
+  _sb=$(backup_sb "$1")
+  case $_sb in ext4\ *) ;; *) echo "unknown (no content record, and no ext4 file system at its start)"; return 0 ;; esac
+  _bt=$(echo "$_sb" | cut -d' ' -f2); _bl=$(echo "$_sb" | cut -d' ' -f4-)
+  if [ "$_bl" = omarkable ]; then echo "omarkable (no content record; its file system has omarkable's label)"; return 0; fi
+  _br=$(backup_release "$1" "$_sb")
+  if [ -n "$_br" ]; then
+    echo "stock (no content record; its file system is reMarkable $_br's root: no label, that release's build time $_bt and UUID, listed in $OMK_RM_ROOTFS)"
+  else
+    echo "unknown (no content record; its file system is neither omarkable's nor the root of a reMarkable release listed in $OMK_RM_ROOTFS)"
+  fi
 }
 backup_record() {   # file holds how: the content record beside a backup
   { echo "holds=$2"; echo "how=$3"; echo "recorded_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$1.env.omk-new" \
     && mv "$1.env.omk-new" "$1.env"
 }
-# The source for uninstall: the oldest backup of the inactive slot that holds the reMarkable OS, each
-# one passed over named in the plan; none (or --from running): the running reMarkable slot.
+# The reMarkable release of the imx-boot root_$OMK_TGT_SLOT starts through once uninstall wrote a backup
+# back, by its bytes against OMK_BA_PINS: after bootloader align (its record still matches the
+# partition) the area saved before it, which uninstall from a backup writes back
+# (bootalign_uninstall_check); else the slot's boot partition as it is. Prints "RELEASE WHERE", or
+# nothing when no boot partition is there or its imx-boot is no listed release's.
+uninstall_boot_release() {
+  _un=$(omk_slot_bootnode "$OMK_TGT_SLOT") || return 0
+  [ -e "$(omk_ba_dev "$_un")" ] || return 0
+  _ur=$(ba_record "$_un"); _us=$(env_get "$_ur" backup)
+  if [ -n "$_us" ] && [ -f "$_us" ] && [ "$(omk_ba_region_sha "$_un")" = "$(env_get "$_ur" aligned_sha256)" ]; then
+    _rr=$(omk_ba_known_image_at "$_us" "$OMK_BA_PINS") \
+      && echo "$_rr the imx-boot area saved from /dev/$_un before bootloader align, which uninstall from a backup writes back"
+  else
+    _rr=$(omk_ba_known_image_at "$(omk_ba_dev "$_un")" "$OMK_BA_PINS") \
+      && echo "$_rr the imx-boot in /dev/$_un, which root_$OMK_TGT_SLOT starts through"
+  fi
+  return 0
+}
+# The source for uninstall, of the backups of the inactive slot that hold the reMarkable OS (each one
+# passed over named in the plan): the one of the release of the imx-boot the slot starts through
+# (uninstall_boot_release), so the slot and its bootloader are one release's pair again; else the newest
+# by the time the backup was saved (its file's mtime; the higher number on the same second). Review
+# bootcheck7 L3: the oldest could put an older root beside a newer bootloader. Not the highest number:
+# backup_path takes the lowest free one, so after a backup in the middle was deleted by hand the next
+# one fills the gap (review bootcheck8 L9). Not recorded_utc either: the content record is written again
+# after a restore and added later to an older backup, so it dates the record, not the backup.
+# None (or --from running): the running reMarkable slot.
+backup_saved_s() {   # file: when the backup was saved, in seconds since 1970 (0 when unreadable)
+  _bs=$(stat -c %Y "$1" 2>/dev/null) || _bs=0
+  case $_bs in '' | *[!0-9]*) _bs=0 ;; esac
+  echo "$_bs"
+}
 uninstall_source() {
   bk=
   if [ "$uninstall_from" != running ]; then
-    _n=1
-    while [ "$_n" -le 99 ] && [ -z "$bk" ]; do
+    _ubr=$(uninstall_boot_release); _urel=${_ubr%% *}; _uwhere=${_ubr#* }
+    _bnew=; _bnew_s=0; _bmatch=; _n=1
+    while [ "$_n" -le 99 ]; do
       _b=$OMK_FULL_DIR/backup/root_$OMK_TGT_SLOT-$_n.img.gz
       if [ -f "$_b" ] && [ -f "$_b.sha256" ]; then
         _h=$(backup_holds "$_b")
         case $_h in
-          "stock "*) bk=$_b; echo "backup: $_b holds the reMarkable OS, ${_h#stock }" ;;
+          "stock "*) echo "backup: $_b holds the reMarkable OS, ${_h#stock }"
+            _bs=$(backup_saved_s "$_b")
+            if [ -z "$_bnew" ] || [ "$_bs" -ge "$_bnew_s" ]; then _bnew=$_b; _bnew_s=$_bs; fi
+            if [ -n "$_urel" ] && [ "$(backup_release "$_b")" = "$_urel" ]; then _bmatch=$_b; fi ;;
           *) echo "backup: $_b is not the reMarkable OS: it holds $_h; never a source (restore can still write it)" ;;
         esac
       fi
       _n=$((_n + 1))
     done
+    if [ -n "$_bmatch" ]; then
+      bk=$_bmatch; echo "backup_choice=$bk (reMarkable $_urel, the release of $_uwhere)"
+    elif [ -n "$_bnew" ]; then
+      bk=$_bnew
+      if [ -n "$_urel" ]; then echo "backup_choice=$bk (the newest backup that holds the reMarkable OS, by the time it was saved; none is of reMarkable $_urel, the release of $_uwhere)"
+      else echo "backup_choice=$bk (the newest backup that holds the reMarkable OS, by the time it was saved; the imx-boot root_$OMK_TGT_SLOT starts through is of no release listed in $OMK_BA_PINS)"; fi
+    fi
   fi
   if [ -n "$bk" ]; then
     src=backup; echo "source=backup $bk $(cut -d' ' -f1 "$bk.sha256")"
@@ -3036,7 +3136,7 @@ uninstall_steps() {
     omk_check "$dev is not mounted, not swap, not held, not open, and its device node is the partition sysfs describes" \
       check_target_idle "$OMK_TGT_DEV" || return 1
     if [ "$src" = backup ]; then
-      omk_write "write the backup $bk back to $dev (root_$OMK_TGT_SLOT): gunzip -c | dd of=$dev bs=4M conv=fsync, then compare the slot's sha256 with $bk.sha256" \
+      omk_write "write the backup $bk back to $dev (root_$OMK_TGT_SLOT): its stream checked against $bk.sha256 first (a damaged one is marked, nothing written), then gunzip -c | dd of=$dev bs=4M conv=fsync, then compare the slot's sha256 with it" \
         do_restore "$bk" "$dev" || return 1
     else
       omk_write "copy the running reMarkable slot /dev/$OMK_RUN_DEV (root_$OMK_RUN_SLOT, mounted read-only) into $dev: dd bs=4M conv=fsync, then compare both sha256" \
@@ -3158,6 +3258,9 @@ case $cmd in
     omk_identify_slots > /dev/null || exit 3
     src=backup; bk=$backup_arg
     if check_target_stock; then exit 0; else exit 6; fi ;;
+  _restore-write)   # uninstall's write of the backup FILE back, into the fake tree only (its dd is a stub)
+    [ -n "$S" ] || exit 2
+    do_restore "$backup_arg" "$S/dev/mmcblk0p3"; exit $? ;;
   _rollback | _arm-watchdog)
     OMK_RUN_SLOT=$(omk_root_part) && OMK_TGT_SLOT=$(omk_other_slot "$OMK_RUN_SLOT") || exit 3
     OMK_EXECUTE=1

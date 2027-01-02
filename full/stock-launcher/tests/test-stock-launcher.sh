@@ -464,6 +464,24 @@ sed -i.bak '/^root=/d' "$H/full/launcher/startup.env"; rm -f "$H/full/launcher/s
 un_step "$work/p12b"; rc=$?
 check "P12 an older record (another release, no root= line): the step passes, the launcher's paths are gone, the rest untouched" \
   '[ "$rc" = 0 ] && grep -q OMK_LAUNCHER_STARTUP_REMOVED "$work/p12b" && [ "$(rsnap)" = "$(cat "$work/rs-330b")" ] && root_ro && grep -q "only the launcher" "$work/p12b"' "$work/p12b"
+# P12b-P12d (freshuser2 F3): the note says what is known. A record without root= says only that (it was the
+# same 3.30 root_b on the tablet, with no update, and the note claimed one); a record of another release
+# says a reMarkable update since; one of the same release on the other slot says so.
+check "P12b a record without root= says so and claims no reMarkable update" \
+  'grep -q "has no root= line (an older omarkable wrote it), so it is not compared with root_a 3.30.0.121" "$work/p12b" && ! grep -q "update since" "$work/p12b"' "$work/p12b"
+p12_rec() {   # out root-line: the startup unit back on root_a, the record naming that root
+  chmod -R u+w "$FR"; cp "$sl/omarkable-stock-launcher.service" "$FR/$PU"; ln -sf /etc/systemd/system/omarkable-stock-launcher.service "$FR/$PL"; chmod -R a-w "$FR"
+  printf 'root=%s\n' "$2" >> "$H/full/launcher/startup.env"
+  un_step "$1"
+}
+stree; persist_install "$work/p12c0"; rm_update 3.30.0.121; sed -i.bak '/^root=/d' "$H/full/launcher/startup.env"; rm -f "$H/full/launcher/startup.env.bak"
+p12_rec "$work/p12c" "root_a 3.29.1.0"; rc=$?
+check "P12c a record of another release: the note says a reMarkable update since" \
+  '[ "$rc" = 0 ] && grep -q "was taken on root_a 3.29.1.0, this is root_a 3.30.0.121 (a reMarkable update since)" "$work/p12c"' "$work/p12c"
+stree; persist_install "$work/p12d0"; rm_update 3.30.0.121; sed -i.bak '/^root=/d' "$H/full/launcher/startup.env"; rm -f "$H/full/launcher/startup.env.bak"
+p12_rec "$work/p12d" "root_b 3.30.0.121"; rc=$?
+check "P12d a record of the same release on the other slot: the note says so, no update" \
+  '[ "$rc" = 0 ] && grep -q "was taken on root_b 3.30.0.121, this is root_a 3.30.0.121 (the same release on the other slot)" "$work/p12d" && ! grep -q "update since" "$work/p12d"' "$work/p12d"
 
 # P13: whatever the record, no omarkable file may stay in /etc/systemd/system: a leftover one fails the
 # step (exit 6) and is named

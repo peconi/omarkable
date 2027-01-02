@@ -511,6 +511,18 @@ if grep -qx 'swayidle' "$full/keep.txt" && grep -qx 'iw' "$full/keep.txt" \
    && grep -qx 'swayidle' "$here/../../rootfs/packages.txt" && grep -qx 'iw' "$here/../../rootfs/packages.txt"; then
   ok "keep.txt keeps swayidle and iw, which the session's auto-sleep and power profiles run"
 else bad "keep.txt lacks swayidle or iw"; fi
+# 31d. every install method ends with the same app set: no package of the default app set
+#      (apps/defaults: default.txt, the "default" rows of omarchy-repo.txt) is a slim-packages.txt
+#      name, and keep.txt keeps Tailscale and the GitHub and 1Password CLIs. The budget tier ran
+#      before the data apps left the stage, so its ?-names always went: an install on the tablet at
+#      97dda21 had no tailscale, github-cli or 1password-cli with 1.5 GB free in the slot.
+defs=$full/../apps/defaults
+dset=$({ sed 's/#.*//' "$defs/default.txt" | awk 'NF { print $1 }'; sed 's/#.*//' "$defs/omarchy-repo.txt" | awk 'NF && $2 == "default" { print $1 }'; } | sort -u)
+slimmed=$(sed 's/#.*//' "$full/slim-packages.txt" | awk 'NF { sub(/^\?/, "", $1); print $1 }' | grep -xF -f <(printf '%s\n' "$dset") | tr '\n' ' ')
+if [ -n "$dset" ] && [ -z "$slimmed" ] && grep -qx '?tailscale' "$full/keep.txt" && grep -qx '?github-cli' "$full/keep.txt" \
+   && grep -qx '?1password-cli' "$full/keep.txt"; then
+  ok "no package of the default app set is left out of the slot by slim-packages.txt; keep.txt keeps tailscale, github-cli and 1password-cli"
+else bad "the slot leaves default apps out: slim-packages.txt names '$slimmed', or keep.txt lacks ?tailscale/?github-cli/?1password-cli"; fi
 
 # 32. the reMarkable's automatic updates: switched off and back on in xochitl.conf, every other
 #     setting kept, the old value recorded
@@ -707,13 +719,15 @@ if [ $rc = 0 ] && grep -q 'source=running' "$work/o40d" && grep -q "root_b-1.img
   ok "uninstall: an older backup without a content record is read from its superblock; omarkable's or an unknown one is passed over"
 else bad "uninstall with an older omarkable backup (rc=$rc)" "$work/o40d"; fi
 no_writes "uninstall plan reading a backup's superblock"
-# 40e. an older backup whose superblock is a reMarkable release's (no label, reMarkable's build time)
-#      is still the source (3.26-3.29 tablets with a backup of the slot as it was before omarkable)
+# 40e. review bootcheck7 L4: reMarkable's build time alone (1302044400, Yocto's default for every
+#      reproducible build) is no reMarkable release: an unlabelled file system with that time and a UUID
+#      in no row of full/lib/remarkable-rootfs.list is unknown (each shipped release has its row, 40i)
 uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
 runit "$work/o40e" uninstall; rc=$?
-if [ $rc = 0 ] && grep -q 'source=backup .*root_b-1.img.gz' "$work/o40e" && grep -q 'would write: write the backup .*root_b-1.img.gz back' "$work/o40e"; then
-  ok "uninstall: an older backup with a reMarkable release's superblock is still the source"
-else bad "uninstall with an older stock backup (rc=$rc)" "$work/o40e"; fi
+if [ $rc = 0 ] && grep -q 'source=running' "$work/o40e" && grep -q 'root_b-1.img.gz is not the reMarkable OS: it holds unknown' "$work/o40e" \
+   && ! grep -q 'would write: write the backup' "$work/o40e"; then
+  ok "L4: an unlabelled file system with only reMarkable's build time and an unlisted UUID is unknown, never the source"
+else bad "L4: a file system with only the build time $RMT is taken for the reMarkable OS (rc=$rc)" "$work/o40e"; fi
 # 40f. --from backup when no backup holds the reMarkable OS: refused before anything is written
 uninstall_fixture omarkable; for n in 1 2; do printf 'holds=omarkable\n' > "$H/full/backup/root_b-$n.img.gz.env"; done
 runit "$work/o40f" uninstall --from backup; rc=$?
@@ -734,6 +748,108 @@ else bad "restore check marks the backup (rc=$rc/$rc2)" "$work/o40g"; fi
 if sed -n '/^do_backup_if_needed()/,/^}/p' "$script" | awk '/backup_record "\$file"/ {a=NR} /> "\$file.sha256"/ {b=NR} END {exit !(a && b && a < b)}'; then
   ok "the install's backup writes its content record before its .sha256"
 else bad "do_backup_if_needed does not record what the saved slot holds"; fi
+# 40i. review bootcheck6 L-W1: an older backup without a content record holds the reMarkable OS of
+#      any release omarkable supports (3.26.0.68 to 3.30.0.121). Each release's own superblock, read
+#      from the root image of its signed update (3.26-3.28 carry their own build time, not 1302044400),
+#      is a backup's first bytes here: each is the uninstall's source, named by its release
+while read -r _rel _b64 <&3; do
+  case $_rel in '' | '#'*) continue ;; esac
+  uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env
+  { head -c 1024 /dev/zero; printf '%s' "$_b64" | base64 -d; head -c 4096 /dev/zero; } | gzip -c > "$H/full/backup/root_b-1.img.gz"
+  runit "$work/o40i" uninstall; rc=$?
+  if [ $rc = 0 ] && grep -q 'source=backup .*root_b-1.img.gz' "$work/o40i" && grep -q "root_b-1.img.gz holds the reMarkable OS, .*reMarkable $_rel" "$work/o40i"; then
+    ok "L-W1: an older backup of reMarkable $_rel's root (its real superblock, no content record) is the uninstall's source"
+  else bad "L-W1: an older backup of reMarkable $_rel's root is not taken for the reMarkable OS (rc=$rc)" "$work/o40i"; fi
+done 3< "$here/data/remarkable-rootfs-superblocks.b64"
+# 40j. exact: a listed release's build time with another file system's UUID is not that release
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" 1778139833
+runit "$work/o40j" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=running' "$work/o40j" && grep -q 'root_b-1.img.gz is not the reMarkable OS: it holds unknown' "$work/o40j"; then
+  ok "L-W1: an unlabelled file system with a listed release's build time but not its UUID is not taken for it"
+else bad "L-W1: a file system with only a listed build time (rc=$rc)" "$work/o40j"; fi
+# 40k. review bootcheck6 L-W2: the backup's stream is checked against its .sha256 BEFORE a byte is
+#      written; a damaged one is marked, so the next uninstall copies the running reMarkable OS instead
+#      of writing it again on every run
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
+runit "$work/o40k" _restore-write "$H/full/backup/root_b-1.img.gz"; rc=$?; cp "$log" "$work/o40k.log"
+runit "$work/o40k2" uninstall; rc2=$?
+if [ $rc != 0 ] && ! grep -q '^dd ' "$work/o40k.log" && grep -q 'nothing was written' "$work/o40k" && grep -qx 'holds=unknown' "$H/full/backup/root_b-1.img.gz.env" \
+   && grep -q 'marked as damaged: .*\./uninstall-omarchy\.sh --all --from running' "$work/o40k" && ! grep -q 'run it again' "$work/o40k" \
+   && grep -q '^how=.*(damaged)' "$H/full/backup/root_b-1.img.gz.env" && ! grep -q 'read error' "$H/full/backup/root_b-1.img.gz.env" \
+   && [ $rc2 = 0 ] && grep -q 'source=running' "$work/o40k2" \
+   && grep -q 'root_b-1.img.gz is not the reMarkable OS: it holds unknown .*does not match' "$work/o40k2"; then
+  ok "L-W2: a backup whose stream does not match its .sha256 is refused before the write and marked; the next uninstall copies the running OS"
+else bad "L-W2: damaged backup (rc=$rc/$rc2)" "$work/o40k"; sed 's/^/     | /' "$work/o40k.log" "$work/o40k2"; fi
+# 40l. a backup whose stream matches its .sha256 is written (dd runs) and keeps no mark
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
+echo "$(gunzip -c "$H/full/backup/root_b-1.img.gz" | sha256sum | cut -d' ' -f1)  raw-mmcblk0p3" > "$H/full/backup/root_b-1.img.gz.sha256"
+runit "$work/o40l" _restore-write "$H/full/backup/root_b-1.img.gz"
+if grep -q '^dd .*of=' "$log" && [ ! -e "$H/full/backup/root_b-1.img.gz.env" ]; then ok "L-W2: a backup that matches its .sha256 is written, and not marked"
+else bad "L-W2: a good backup was not written" "$work/o40l"; sed 's/^/     | /' "$log"; fi
+# 40m. a damaged backup that cannot be marked (its record's temporary file cannot be written: a folder
+#      stands there, which stops root too) says how to go on
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"; mkdir "$H/full/backup/root_b-1.img.gz.env.omk-new"
+runit "$work/o40m" _restore-write "$H/full/backup/root_b-1.img.gz"; rc=$?; rmdir "$H/full/backup/root_b-1.img.gz.env.omk-new"
+if [ $rc != 0 ] && ! grep -q '^dd ' "$log" && grep -q 'could not be marked as damaged.*--from running' "$work/o40m" && [ ! -e "$H/full/backup/root_b-1.img.gz.env" ]; then
+  ok "L-W2: a damaged backup that cannot be marked writes nothing and names --from running"
+else bad "L-W2: unmarkable damaged backup (rc=$rc)" "$work/o40m"; fi
+# rel_gz FILE RELEASE [LABEL]: a backup whose first bytes are RELEASE's real root superblock (its row in
+# data/remarkable-rootfs-superblocks.b64), LABEL written into its volume name when given, with a .sha256
+rel_gz() {
+  awk -v r="$2" '$1 == r { print $2; exit }' "$here/data/remarkable-rootfs-superblocks.b64" | base64 -d > "$work/sb.bin"
+  [ -n "${3:-}" ] && printf '%s' "$3" | dd of="$work/sb.bin" bs=1 seek=120 conv=notrunc 2>/dev/null
+  { head -c 1024 /dev/zero; cat "$work/sb.bin"; head -c 4096 /dev/zero; } | gzip -c > "$1"
+  echo "abc  raw-mmcblk0p3" > "$1.sha256"
+}
+# 40n. review bootcheck7 L1: a listed row's superblock is a reMarkable root only with no label: each
+#      release's real superblock carrying the label foo is unknown, never the source
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*; _i=0
+while read -r _rel _b64 <&3; do
+  case $_rel in '' | '#'*) continue ;; esac
+  _i=$((_i + 1)); rel_gz "$H/full/backup/root_b-$_i.img.gz" "$_rel" foo
+done 3< "$here/data/remarkable-rootfs-superblocks.b64"
+runit "$work/o40n" uninstall; rc=$?
+if [ $rc = 0 ] && [ "$_i" -ge 8 ] && grep -q 'source=running' "$work/o40n" \
+   && [ "$(grep -c 'root_b-[0-9]*.img.gz is not the reMarkable OS: it holds unknown' "$work/o40n")" = "$_i" ]; then
+  ok "L1: each listed release's superblock with a label ($_i rows) is unknown, never the source"
+else bad "L1: a labelled file system with a listed release's build time and UUID is taken for it (rc=$rc, rows $_i)" "$work/o40n"; fi
+no_writes "uninstall plan over labelled release superblocks"
+# 40q. review bootcheck7 L3: with no readable boot partition, the NEWEST backup that holds the reMarkable
+#      OS is the source (74c-74e: the one of the boot partition's release first)
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*
+rel_gz "$H/full/backup/root_b-1.img.gz" 3.28.0.172; rel_gz "$H/full/backup/root_b-2.img.gz" 3.29.1.0
+runit "$work/o40q" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-2.img.gz' "$work/o40q" && grep -q 'backup_choice=.*root_b-2.img.gz (the newest' "$work/o40q"; then
+  ok "L3: with no readable boot partition, the newest backup of the reMarkable OS is the source"
+else bad "L3: newest backup without a boot partition (rc=$rc)" "$work/o40q"; fi
+# 40s. review bootcheck8 L9: the newest is by the time the backup was saved, not the highest number: after
+#      backup 2 was deleted by hand, the next backup took its number (backup_path takes the lowest free one)
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*
+rel_gz "$H/full/backup/root_b-1.img.gz" 3.28.0.172; rel_gz "$H/full/backup/root_b-2.img.gz" 3.29.1.0
+rel_gz "$H/full/backup/root_b-3.img.gz" 3.28.0.172
+touch -t 202601010000 "$H/full/backup/root_b-1.img.gz"; touch -t 202606010000 "$H/full/backup/root_b-3.img.gz"
+touch -t 202612010000 "$H/full/backup/root_b-2.img.gz"
+runit "$work/o40s" uninstall; rc=$?
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-2.img.gz' "$work/o40s" \
+   && grep -q 'backup_choice=.*root_b-2.img.gz (the newest backup that holds the reMarkable OS, by the time it was saved' "$work/o40s"; then
+  ok "L9: the newest backup by the time it was saved is the source, not the highest number"
+else bad "L9: newest by time after a deleted middle backup (rc=$rc)" "$work/o40s"; fi
+# 40r. review bootcheck7 L5: a read that does not match is read once more before the backup is marked: a
+#      second read that matches writes it (a transient read error marks nothing); two reads that differ
+#      from each other mark it as a read error, not as a damaged file
+flaky=$work/flakybin; mkdir -p "$flaky"
+printf '#!/bin/sh\nn=$(cat "%s" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "%s"\nif [ "$1" = -c ] && [ "$n" -le "${OMK_TEST_FLAKY_N:-1}" ]; then echo "a read error $n"; exit 0; fi\nexec "%s" "$@"\n' \
+  "$work/flaky.n" "$work/flaky.n" "$bin/gunzip" > "$flaky/gunzip"; chmod +x "$flaky/gunzip"
+uninstall_fixture omarkable; rm -f "$H"/full/backup/*.env; sb_gz "$H/full/backup/root_b-1.img.gz" "" "$RMT"
+echo "$(gunzip -c "$H/full/backup/root_b-1.img.gz" | sha256sum | cut -d' ' -f1)  raw-mmcblk0p3" > "$H/full/backup/root_b-1.img.gz.sha256"
+rm -f "$work/flaky.n"; export OMK_TEST_FLAKY_N=1; XPATH="$flaky:"; runit "$work/o40r" _restore-write "$H/full/backup/root_b-1.img.gz"; cp "$log" "$work/o40r.log"
+envA=no; [ -e "$H/full/backup/root_b-1.img.gz.env" ] && envA=yes
+rm -f "$work/flaky.n"; export OMK_TEST_FLAKY_N=99; runit "$work/o40r2" _restore-write "$H/full/backup/root_b-1.img.gz"; rc2=$?; XPATH=; unset OMK_TEST_FLAKY_N
+if [ "$envA" = no ] && grep -q '^dd .*of=' "$work/o40r.log" && ! grep -q 'damaged' "$work/o40r" \
+   && [ $rc2 != 0 ] && ! grep -q '^dd ' "$log" && grep -qx 'holds=unknown' "$H/full/backup/root_b-1.img.gz.env" \
+   && grep -q '^how=.*read error' "$H/full/backup/root_b-1.img.gz.env" && grep -q 'read error' "$work/o40r2"; then
+  ok "L5: a backup is read again before it is marked; a transient read error writes it, two different reads mark a read error"
+else bad "L5: retry before the damaged mark (marked after one bad read: $envA, rc2=$rc2)" "$work/o40r"; sed 's/^/     | /' "$work/o40r.log" "$work/o40r2" "$H/full/backup/root_b-1.img.gz.env" 2>/dev/null; fi
 
 # 41. root_b already holds the reMarkable OS (restored before, or replaced by a reMarkable
 #     update): no slot write, only AutoUpdate and the files
@@ -1253,7 +1369,7 @@ if [ $rc = 0 ] && grep -q '^keep: /home/omarkable/full-home/omk already holds a 
 else bad "storage with a populated home (rc=$rc)" "$work/o75b"; fi
 
 runit "$work/o76" storage remove; rc=$?
-if [ $rc = 0 ] && grep -q 'would write: remove /home/omarkable' "$work/o76" && grep -q 'storage remove --execute --plan-id .* --confirm "REMOVE DATA"' "$work/o76" && [ -d "$R/home/omarkable" ]; then
+if [ $rc = 0 ] && grep -q 'would write: remove /home/omarkable' "$work/o76" && grep -q "Tailscale's login" "$work/o76" && grep -q 'storage remove --execute --plan-id .* --confirm "REMOVE DATA"' "$work/o76" && [ -d "$R/home/omarkable" ]; then
   ok "storage remove: plan with the phrase REMOVE DATA, nothing removed by the dry run"
 else bad "storage remove plan (rc=$rc)" "$work/o76"; fi
 rm -rf "$R/home/omarkable"; runit "$work/o76b" storage remove; rc=$?
@@ -1808,6 +1924,41 @@ if [ $rc = 0 ] && grep -q "keeps the reMarkable OS's own imx-boot" "$work/o74b" 
 else bad "uninstall --from running with an aligned bootloader (rc=$rc)" "$work/o74b"; fi
 XPATH=
 
+# 74c. review bootcheck7 L3: of several backups that hold the reMarkable OS, the one whose release is the
+#      release of the imx-boot root_b starts through (/dev/mmcblk0boot1: 3.28.0.172 here) is the source,
+#      so the slot and its bootloader are again one release's pair (not the oldest, not the newest)
+uninstall_fixture omarkable; bootparts a; rm -f "$H"/full/backup/*
+rel_gz "$H/full/backup/root_b-1.img.gz" 3.29.1.0; rel_gz "$H/full/backup/root_b-2.img.gz" 3.28.0.172; rel_gz "$H/full/backup/root_b-3.img.gz" 3.30.0.121
+printf 'holds=stock\nhow=the slot read read-only before it was saved\n' > "$H/full/backup/root_b-2.img.gz.env"
+XPATH="$rdbin:"; runit "$work/o74c" uninstall; rc=$?; XPATH=
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-2.img.gz' "$work/o74c" && grep -q 'would write: write the backup .*root_b-2.img.gz back' "$work/o74c" \
+   && grep -q 'backup_choice=.*root_b-2.img.gz (reMarkable 3.28.0.172, .*mmcblk0boot1' "$work/o74c"; then
+  ok "L3: the backup of the release of root_b's imx-boot is the source"
+else bad "L3: the backup matching the boot partition's release is not the source (rc=$rc)" "$work/o74c"; fi
+no_writes "uninstall plan choosing a backup by the boot partition's release"
+# 74d. after bootloader align, uninstall from a backup writes back the area saved before the align: the
+#      backup of THAT area's release (3.28.0.172) is the source, not the aligned area's (3.29.1.0)
+uninstall_fixture omarkable; bootparts a; rm -f "$H"/full/backup/*
+cp "$R/dev/mmcblk0boot1" "$H/full/backup/mmcblk0boot1-old.img"; fsha "$H/full/backup/mmcblk0boot1-old.img" > "$H/full/backup/mmcblk0boot1-old.img.sha256"
+dd if="$R/dev/mmcblk0boot0" of="$R/dev/mmcblk0boot1" bs=1024 skip=33 seek=33 count=2560 conv=notrunc 2>/dev/null
+printf 'node=mmcblk0boot1\nbackup=%s\nprevious_uboot=2025.04-gcaca3f2591c5\naligned_sha256=%s\n' "$H/full/backup/mmcblk0boot1-old.img" "$(area "$R/dev/mmcblk0boot1")" > "$H/full/state/bootloader-mmcblk0boot1.env"
+rel_gz "$H/full/backup/root_b-1.img.gz" 3.29.1.0; rel_gz "$H/full/backup/root_b-2.img.gz" 3.28.0.172
+XPATH="$rdbin:"; runit "$work/o74d" uninstall; rc=$?; XPATH=
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-2.img.gz' "$work/o74d" && grep -q 'bootloader_restore=' "$work/o74d" \
+   && grep -q 'backup_choice=.*root_b-2.img.gz (reMarkable 3.28.0.172' "$work/o74d"; then
+  ok "L3: after bootloader align, the backup of the saved area's release is the source (the pair as before omarkable)"
+else bad "L3: after align, the backup does not match the area uninstall writes back (rc=$rc)" "$work/o74d"; fi
+# 74e. no backup of that release: the NEWEST backup that holds the reMarkable OS (an omarkable one is
+#      still passed over; 40q: the same with no readable boot partition)
+uninstall_fixture omarkable; bootparts a; rm -f "$H"/full/backup/*
+rel_gz "$H/full/backup/root_b-1.img.gz" 3.30.0.121; rel_gz "$H/full/backup/root_b-2.img.gz" 3.29.1.0
+sb_gz "$H/full/backup/root_b-3.img.gz" omarkable 1767225600; echo "abc  raw-mmcblk0p3" > "$H/full/backup/root_b-3.img.gz.sha256"
+XPATH="$rdbin:"; runit "$work/o74e" uninstall; rc=$?; XPATH=
+if [ $rc = 0 ] && grep -q 'source=backup .*root_b-2.img.gz' "$work/o74e" && grep -q 'backup_choice=.*root_b-2.img.gz (the newest' "$work/o74e" \
+   && grep -q 'root_b-3.img.gz is not the reMarkable OS: it holds omarkable' "$work/o74e"; then
+  ok "L3: without a backup of the boot partition's release, the newest backup of the reMarkable OS is the source"
+else bad "L3: newest backup over known boot partitions (rc=$rc)" "$work/o74e"; fi
+
 # 75. the slot carries the library (the dev loop copies full/lib/* into /usr/lib/omarkable/full), and
 #     the shell syntax of the library
 if sh -n "$full/lib/omk-bootalign.sh" 2>"$work/o75" && grep -q 'omk-bootalign.sh' "$full/install-full.sh"; then ok "omk-bootalign.sh: syntax, sourced by install-full.sh"; else bad "omk-bootalign.sh syntax or sourcing" "$work/o75"; fi
@@ -2093,6 +2244,11 @@ installed_b_to_a; dd if="$R/dev/mmcblk0boot1" of="$R/dev/mmcblk0boot0" bs=1024 s
 runit "$work/o95d" bootloader status; rc=$?
 if [ $rc = 0 ] && grep -q '^bootloader_aligned=yes$' "$work/o95d" && ! grep -q '^bootloader_align_offer=' "$work/o95d"; then ok "alignux status: areas equal, no offer at all"
 else bad "alignux status equal (rc=$rc)" "$work/o95d"; fi
+# 95e. review bootcheck6 owner choice 1: status names why the copy is not offered by a code the host
+#      installer matches (the text is for people): unpinned, source-check (chord-outdated: 99i)
+if grep -q '^bootloader_align_offer_code=unpinned$' "$work/o95b" && grep -q '^bootloader_align_offer_code=source-check$' "$work/o95c" \
+   && ! grep -q '^bootloader_align_offer_code=' "$work/o95a"; then ok "alignux status: the reason the copy is not offered has a code (unpinned, source-check); an offer has none"
+else bad "alignux status reason code" "$work/o95b"; sed 's/^/     | /' "$work/o95c"; fi
 # 96. switch: automatic alignment on but the source is not pinned: no automatic copy, a note on how to
 #     proceed; nobody chose yet (ask) or the copy is off (no): notes that say how to fix it
 installed_b_to_a; printf 'align=auto\n' > "$H/full/state/bootloader.env"; unpin_source; runit "$work/o96a" switch; rc=$?
@@ -2268,6 +2424,8 @@ if [ $rc = 0 ] && grep -q '^bootloader_align_offer=no$' "$work/o99i" && grep -q 
    && [ $rc2 = 0 ] && grep -q '^bootloader_setting=yes$' "$work/o99k"; then
   ok "T1, T2: status offers no copy while the chord's installer predates the guard, and says yes once automatic alignment is on"
 else bad "T1/T2 status ($rc/$rc2)" "$work/o99i"; sed 's/^/     | /' "$work/o99k"; fi
+if grep -q '^bootloader_align_offer_code=chord-outdated$' "$work/o99i"; then ok "alignux status: the chord's outdated installer has its own reason code (chord-outdated)"
+else bad "alignux status: no chord-outdated code" "$work/o99i"; fi
 
 # ---- 100. review bootcheck6 (H1, M1 and the surviving mutants N6-N10)
 XPATH="$rdbin:"

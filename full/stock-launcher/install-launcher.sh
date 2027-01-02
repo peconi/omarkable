@@ -318,8 +318,16 @@ startup_check() {   # install|remove, with root_a read-only again: what changed 
       (cd "$RMNT/$P_DIR" && find . | sort) > "$MARK.now"
       cmp -s "$P_LIST" "$MARK.now" || { echo "/$P_DIR on root_${OMK_RUN_SLOT:-a} differs from its state before the install:" >&2; diff "$P_LIST" "$MARK.now" >&2 || true; return 1; }
     elif [ -f "$P_LIST" ]; then
-      _rr=$(record_root)
-      echo "note: $P_LIST was taken on ${_rr:-an earlier reMarkable root (no root= line)}, this is $(root_id) (a reMarkable update since): only the launcher's own paths are checked"
+      # which note: the record may only lack its root= line (an older omarkable wrote it; no update is
+      # known then), or name a root of another release (a reMarkable update since) or of the other slot
+      _rr=$(record_root); _now=$(root_id)
+      if [ -z "$_rr" ]; then
+        echo "note: $P_LIST has no root= line (an older omarkable wrote it), so it is not compared with $_now: only the launcher's own paths are checked"
+      elif [ "${_rr#* }" != "${_now#* }" ]; then
+        echo "note: $P_LIST was taken on $_rr, this is $_now (a reMarkable update since): only the launcher's own paths are checked"
+      else
+        echo "note: $P_LIST was taken on $_rr, this is $_now (the same release on the other slot): only the launcher's own paths are checked"
+      fi
     fi
     # never an omarkable file left in /etc/systemd/system, whatever the record says
     _left=$(cd "$RMNT/$P_DIR" && find . -name '*omarkable*' | sort)

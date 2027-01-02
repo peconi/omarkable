@@ -865,6 +865,77 @@ class KeepTheUsersSize(unittest.TestCase):
         self.assertIn("pkill -u $U -f 'omarkable-display daemon'", src)
 
 
+class ReapChildren(unittest.TestCase):
+    """smoke12 S3: `omarkable-display wake-net on` left a `[sudo] <defunct>` child of the daemon: a save's root
+    helper (sudo -n omarkable-settings-root set, run in the background) was kept for the pending-save check
+    and polled only at the next reload of the settings, so it stayed a zombie. The daemon reaps each
+    background child once it ends: SIGCHLD wakes its loop (a wakeup fd in the select), and each turn polls
+    them (poll waits on that pid only, so no exit status a subprocess.run waits for is taken)."""
+
+    setUp = KeepTheUsersSize.setUp
+    tearDown = KeepTheUsersSize.tearDown
+    daemon = KeepTheUsersSize.daemon
+
+    def ended(self, p):
+        """Until p has ended, without reaping it (waitid WNOWAIT), so the daemon's reap is what counts."""
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+        else:
+            __import__("time").sleep(0.5)
+
+    def test_a_saves_root_helper_is_reaped_once_it_ends(self):
+        dm = self.daemon()
+        dm.save(OMK_WAKE_NET="on")
+        p = dm.pending["OMK_WAKE_NET"][2]
+        self.ended(p)
+        dm.reap()
+        self.assertEqual(p.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(p.pid, os.WNOHANG)
+
+    def test_a_background_child_is_reaped_and_forgotten(self):
+        dm = self.daemon()
+        p = dm.track(subprocess.Popen(["true"], stdin=subprocess.DEVNULL))
+        self.ended(p)
+        dm.reap()
+        self.assertEqual(p.returncode, 0)
+        self.assertNotIn(p, dm.children)
+
+    def test_sigchld_wakes_the_loop(self):
+        import select
+        import signal
+        dm = self.daemon()
+        fd = dm.watch_children()
+        try:
+            self.assertIsNotNone(fd)
+            p = dm.track(subprocess.Popen(["true"], stdin=subprocess.DEVNULL))
+            r, _, _ = select.select([fd], [], [], 5)
+            self.assertIn(fd, r)
+            dm.reap()
+            self.assertIsNotNone(p.poll())
+        finally:
+            signal.set_wakeup_fd(-1)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            if fd is not None:
+                os.close(fd)
+
+    def test_the_loop_selects_on_the_wakeup_and_reaps_each_turn(self):
+        import inspect
+        src = inspect.getsource(D.Daemon.run)
+        self.assertIn("self.watch_children()", src)
+        self.assertIn("self.child_wake", src)
+        self.assertIn("self.reap()", src)
+
+    def test_the_daemons_background_starts_are_tracked(self):
+        with open(D.Daemon.run.__code__.co_filename) as f:
+            whole = f.read()
+        src = whole[whole.index("\nclass Daemon:"):]
+        m = re.search(r"\n(class |def )", src[1:])
+        src = src[:m.start() + 1] if m else src
+        untracked = [ln.strip() for ln in src.splitlines()
+                     if "subprocess.Popen(" in ln and "self.track(" not in ln and "= subprocess.Popen(" not in ln]
+        self.assertEqual(untracked, [])
+
 
 def upstream_file(rel):
     """upstream Omarchy's file at the pin: this checkout's submodule, else the main checkout's."""
@@ -9316,7 +9387,7 @@ GROUPS = {
     "bar": ["BarPanels", "BarDoubleTap", "BarPercent", "BarClock", "TouchBar", "GridScrolling",
             "MacStyleWording"],
     # about 10 s: color, zones, orientation, sizes, defaults and Settings' pages
-    "rest": ["ColorApps", "ColorTicks", "Zones", "Orientation", "Levels", "InterfaceSize", "KeepTheUsersSize",
+    "rest": ["ColorApps", "ColorTicks", "Zones", "Orientation", "Levels", "InterfaceSize", "KeepTheUsersSize", "ReapChildren",
              "MediumByDefault", "CalmByDefault", "FolioRotatesByDefault", "HelpTexts", "SettingsTabs",
              "UpdateTab", "UsbDriveSize", "SettingsUsbRefresh", "SettingsLibraryRowTests", "SimFoundBugs",
              "ClassGroups", "DirectInkSwitch", "DeveloperSwitches", "NewInstallSwitches",

@@ -720,7 +720,7 @@ FULL
   expect_rc 0
   # The times agree with each other and with install.md (measured 2026-12-29, 1.0.1290: light mode
   # 15.9 minutes, the whole full install 13.5, its on-tablet build 7.1)
-  has "Install on the tablet: about 14 minutes (light mode is already installed)"
+  has "Install on the tablet: about 14 minutes with light mode already installed; backing up the spare slot first adds about 5 to 14"
   has "Building full mode's system image on the tablet (about 7 minutes, allow up to 30;"
   lacks "about 20 minutes"
   has "Download the base image"
@@ -1348,6 +1348,10 @@ FULL
   ba_before_switch
   finish_case
 
+  # freshuser2 F1: equal areas (the wipe leaves the aligned one) and no setting recorded (the wipe removed
+  # it): nothing is copied, but the keep-aligned question is asked once, default yes, and the answer
+  # recorded; --yes records yes only with --bootloader-align=yes, else leaves ask and says so
+  local qk="Keep full mode on the reMarkable OS's bootloader after future reMarkable updates? [Y/n]:"
   new_case full-bootalign-equal
   preseed_key
   with_full
@@ -1357,9 +1361,66 @@ FULL
 " --full --yes --bootloader-align=yes --wait 0
   expect_rc 0
   lacks "$q"
+  lacks "$qk"
   file_lacks "$LOG/device-scripts.log" "bootloader-align"
-  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-setting-yes"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=auto"
   has "full mode's bootloader is the reMarkable OS's already"
+  has "automatic copying is on. Each switch to full mode copies the reMarkable OS's bootloader if the two differ."
+  finish_case
+
+  new_case full-bootalign-equal-ask
+  preseed_key
+  with_full
+  light_installed
+  # Build it now? y, the ssh alias: n, the keep question: Enter (yes)
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+n
+
+" --full --wait 0
+  expect_rc 0
+  lacks "$q"
+  has "$qk"
+  has "Full mode and the reMarkable OS have matching bootloaders now."
+  has "To stop automatic copying later, run \`bootloader setting ask\` over SSH on the reMarkable side."
+  file_lacks "$LOG/device-scripts.log" "bootloader-align"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-setting-yes"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=auto"
+  # the answer is remembered: the next install asks nothing
+  echo stock >"$C/devcfg/os"
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+n
+" --full --wait 0
+  expect_rc 0
+  lacks "$qk"
+  finish_case
+
+  new_case full-bootalign-equal-no
+  preseed_key
+  with_full
+  light_installed
+  EXTRA_ENV="OMK_CONFIRM_FULL=FULL OMK_AUTO_UPDATE=off OMK_BACKUP=skip" inst "y
+n
+n
+" --full --wait 0
+  expect_rc 0
+  has "$qk"
+  file_has "$LOG/device-scripts.log" "install-full bootloader-setting-no"
+  file_has "$C/dev/home/root/omarkable/full/state/bootloader.env" "align=off"
+  has "automatic copying is off. After a reMarkable update, full mode keeps its current bootloader."
+  finish_case
+
+  new_case full-bootalign-equal-yes-only
+  preseed_key
+  with_full
+  light_installed
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  lacks "$qk"
+  file_lacks "$LOG/device-scripts.log" "bootloader-setting"
+  has "automatic copying is off: --yes skips this question, so the setting stays ask; --bootloader-align=yes turns it on"
   finish_case
 
   new_case full-bootalign-unpinned
@@ -1603,6 +1664,91 @@ FULL
   finish_case
 }
 
+t_bootalign_nooffer() {
+  # review bootcheck6 owner choice 1: the copy is not offered and the switch would refuse full mode's boot
+  # partition as it is (bootloader_target_known=no): the installer stops before FULL, so the spare slot is
+  # not overwritten for a switch that cannot happen. It matches the tablet's reason code, not its text;
+  # only the chord's outdated installer (code chord-outdated: the install updates it) goes on.
+  local kind
+  for kind in unpinned guard; do
+    new_case "full-bootalign-nooffer-$kind"
+    preseed_key
+    with_full
+    light_installed
+    echo "$kind" >"$C/devcfg/bootloader"
+    echo unknown >"$C/devcfg/bootloader_target"
+    inst "off
+FULL
+" --full --yes --bootloader-align=yes --wait 0
+    expect_rc 13
+    has "stopped. Nothing was written to a slot or a boot partition."
+    lacks "Type FULL (in capitals)"
+    file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+    file_lacks "$LOG/device-scripts.log" "bootloader-align"
+    case $kind in
+      unpinned) has "is not one of reMarkable's imx-boot files omarkable lists"; has "Update omarkable" ;;
+      guard) has "does not hold the running reMarkable OS's /boot/u-boot.itb"; has "bootloader status" ;;
+    esac
+    finish_case
+  done
+  # the code decides, not the text: the chord's reason text with the code source-check stops
+  new_case full-bootalign-nooffer-code
+  preseed_key
+  with_full
+  light_installed
+  echo chord >"$C/devcfg/bootloader"
+  echo unknown >"$C/devcfg/bootloader_target"
+  EXTRA_ENV="FAKE_OFFER_CODE=source-check" inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "stopped. Nothing was written to a slot or a boot partition."
+  file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+  finish_case
+  # review bootcheck7 L2: no code line at all (a payload that names no reason code) stops too: only the
+  # code chord-outdated goes on, so a missing code is never read as the chord's
+  new_case full-bootalign-nooffer-nocode
+  preseed_key
+  with_full
+  light_installed
+  echo chord >"$C/devcfg/bootloader"
+  echo unknown >"$C/devcfg/bootloader_target"
+  EXTRA_ENV="FAKE_OFFER_CODE=none" inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 13
+  has "stopped. Nothing was written to a slot or a boot partition."
+  lacks "Type FULL (in capitals)"
+  file_lacks "$LOG/device-scripts.log" "install-full install execute=1"
+  finish_case
+  # chord-outdated: the install goes on (it puts this payload's installer where the chord runs it)
+  new_case full-bootalign-nooffer-chord
+  preseed_key
+  with_full
+  light_installed
+  echo chord >"$C/devcfg/bootloader"
+  echo unknown >"$C/devcfg/bootloader_target"
+  inst "off
+FULL
+" --full --yes --wait 0
+  lacks "stopped. Nothing was written to a slot or a boot partition."
+  file_has "$LOG/device-scripts.log" "install-full install execute=1"
+  finish_case
+  # the copy not offered over a known area (the switch starts through it): goes on as before
+  new_case full-bootalign-nooffer-known
+  preseed_key
+  with_full
+  light_installed
+  echo unpinned >"$C/devcfg/bootloader"
+  inst "off
+FULL
+" --full --yes --wait 0
+  expect_rc 0
+  file_has "$LOG/device-scripts.log" "install-full install execute=1"
+  has "omarkable full mode is running on root_b"
+  finish_case
+}
+
 t_bootalign_bc6() {
   local q="Use the same bootloader as your reMarkable OS for full mode? [Y/n]:"
   # review bootcheck6 M1: a leftover align marker over equal areas with an explicit no. This run's
@@ -1751,6 +1897,26 @@ t_uninstall() {
   expect_rc 0
   [ "$(cat "$C/devcfg/os")" = full ] || bad "the dry run restarted the tablet"
   [ "$(snap "$C/dev")$(snap "$C/devfull")" = "$before" ] || bad "the dry run changed the fake tablet"
+  # freshuser2 F2: on the reMarkable OS, with a newer copy than the tablet's files, the dry run shows the
+  # tablet's own plan (this copy's installer, read-only, from a temporary folder in the tablet's memory)
+  # and the RESTORE slot that plan names, and changes nothing
+  echo stock >"$C/devcfg/os"
+  echo "a newer copy" >"$C/repo/full/newer-copy.txt"
+  before=$(snap "$C/dev")$(snap "$C/devfull")
+  uninst "" --all --dry-run --wait 0
+  expect_rc 0
+  has "Running this copy's uninstall plan in read-only mode from a temporary folder in the tablet's memory (/tmp/omk-dry-run-"
+  has "target_holds="
+  has "a real run asks you to type RESTORE root_b here"
+  lacks "ask you to type RESTORE root_b, then run it"
+  [ "$(snap "$C/dev")$(snap "$C/devfull")" = "$before" ] || bad "the dry run with a newer copy changed the fake tablet"
+  # this run's own folder (review rel12fix: a glob could match another run's leftover)
+  local dry_tmp
+  dry_tmp=$(sed -n "s/.*tablet's memory (\(\/tmp\/omk-dry-run-[0-9]*\)).*/\1/p" "$OUT" | sed -n '1p')
+  [ -n "$dry_tmp" ] || bad "the dry run did not name its temporary folder"
+  [ -n "$dry_tmp" ] && [ -e "$dry_tmp" ] && bad "the dry run left its temporary folder $dry_tmp"
+  rm -f "$C/repo/full/newer-copy.txt"
+  echo full >"$C/devcfg/os"
   uninst "" --light --wait 0
   expect_rc 18
   uninst "nope
@@ -2417,7 +2583,7 @@ UPSTREAM=$WORK/upstream
 mkdir -p "$UPSTREAM"
 awk 'BEGIN { srand(7); for (i = 0; i < 30000; i++) printf "%08x\n", int(rand() * 4294967295) }' >"$UPSTREAM/ArchLinuxARM-aarch64-latest.tar.gz"
 
-CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_older_releases t_bootalign t_bootalign_bc6 t_uninstall t_cli t_keys t_ssh_alias"
+CASES="t_fresh_install_and_rerun t_dry_run_fresh t_dry_run_installed t_refusals t_password t_wifi_wait t_privacy t_declined t_device_failure t_download t_full_a t_full_b t_older_releases t_bootalign t_bootalign_nooffer t_bootalign_bc6 t_uninstall t_cli t_keys t_ssh_alias"
 for FLAVOR in bsd gnu; do
   for pair in $BASHES; do
     BASHV=bash${pair%%=*}

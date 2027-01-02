@@ -425,6 +425,10 @@ if not missing:
     check("\nAfter=omarkable-storage.service\n" in drop and "\nExecStart=\nExecStart=/usr/local/bin/omarkable-tailscale daemon " in drop
           and "ExecStartPost=-/usr/local/bin/omarkable-tailscale post-start" in drop,
           "install: the drop-in starts after the data partition's apps, through the helper, operator after start", drop)
+    # tsstate: the node key and login live on the data partition (omarkable-storage binds them over
+    # /var/lib/tailscale): tailscaled starts only once they are there (after the passcode on a tablet with one)
+    check("\nExecCondition=/usr/local/bin/omarkable-tailscale state-ready\n" in drop and "\nWants=omarkable-storage.service\n" in drop,
+          "install: the drop-in waits for Tailscale's state on the data partition (ExecCondition) and pulls in the storage unit", drop)
     check(all(os.access(files[p], os.X_OK) for p in files if p.startswith("usr/local/bin")), "install: the programs are executable")
 check(os.readlink(os.path.join(ROOT, "usr/local/lib/omarkable/tailscale/iptables-legacy/iptables")) == "/usr/bin/iptables-legacy",
       "install: legacy iptables links for tailscaled's PATH")
@@ -436,6 +440,39 @@ check(r3.returncode == 0 and not os.path.exists(os.path.join(T, "root2")), "inst
 # apps/defaults no longer installs Tailscale's files itself.
 dinst = open(os.path.join(APP, "..", "defaults", "install.sh")).read()
 check("omarkable-tailscale" not in dinst, "apps/defaults leaves Tailscale's files to apps/tailscale")
+
+# 9. state-ready (tailscaled.service's ExecCondition): omarkable-storage says whether the state is bound. Its
+# exit 1 skips the start (files still locked); an older omarkable-storage without the command (exit 2), or
+# none at all, starts tailscaled as before, so an update that restarts tailscaled never leaves it down.
+def ready(code, full=True, missing=False, say="", out=False):
+    st = os.path.join(T, "fake-storage")
+    put(st, "echo \"storage $*\" >> %s\n%sexit %d\n" % (os.path.join(T, "storage-calls"),
+                                                     "echo '%s' >&2\n" % say if say else "", code))
+    e = {"OMK_TS_STORAGE": os.path.join(T, "no-such-storage") if missing else st}
+    r = subprocess.run([BASH, os.path.join(BINDIR, "omarkable-tailscale"), "state-ready"], env=env(full=full, extra=e),
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+    return (r.returncode, r.stderr) if out else r.returncode
+
+
+check(ready(0) == 0, "state-ready: the state is bound: tailscaled starts")
+check(ready(1) == 1, "state-ready: the files are locked: exit 1, systemd skips tailscaled (no new node, no old copy)")
+check(ready(2) == 0 and ready(0, missing=True) == 0, "state-ready: an older omarkable-storage (or none): tailscaled starts as before")
+# smoke12 S1 (c): an older omarkable-storage answers "unknown command: state-ready" (exit 2). Failing closed there
+# would strand a user without Tailscale: an update that stopped between the apps and the overlay, or a rollback
+# that kept this omarkable-tailscale, leaves the old helper, which never binds the state, so nothing would ever
+# start tailscaled again. The old helper never moves the state either, so the slot's copy IS the state: start
+# on it, and say so. The new helper stops a running tailscaled before it moves the state (test-storage.sh).
+rc_o, err_o = ready(2, say="omarkable-storage: unknown command: state-ready", out=True)
+check(rc_o == 0 and "older omarkable-storage" in err_o and "unknown command: state-ready" in err_o,
+      "state-ready: an older omarkable-storage's 'unknown command' starts tailscaled on the slot's state and says why", err_o)
+rc_n, err_n = ready(1, say="not yet: /var/lib/tailscale is kept on the data partition", out=True)
+check(rc_n == 1 and "not yet:" in err_n and "older" not in err_n,
+      "state-ready: the new omarkable-storage's 'not yet' still skips tailscaled (exit 1), its reason passed on", err_n)
+calls_s = open(os.path.join(T, "storage-calls")).read()
+check("storage state-ready\n" in calls_s, "state-ready: asks omarkable-storage state-ready", calls_s)
+os.remove(os.path.join(T, "storage-calls"))
+check(ready(1, full=False) == 0 and not os.path.exists(os.path.join(T, "storage-calls")),
+      "state-ready: light mode asks nothing (its daemon keeps its state in the home)")
 
 shutil.rmtree(T, ignore_errors=True)
 print("test-tailscale: %s" % ("FAILED" if failed else "OK"))

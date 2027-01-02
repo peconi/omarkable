@@ -392,15 +392,196 @@ out=$(OMK_UPDATE_PACMAN_CMD="$W/fake-pacman" OMK_UPDATE_OMARCHY_CMD="$W/fake-oma
 eq "--system with full mode's files open runs omarchy update as before" "$rc:$(cat "$W/omarchy.log" 2>/dev/null)" "0:omarchy-update [-y]"
 eq "--system with the files open keeps no job" "$(grep -c 'after-unlock' "$W/storage.log")" 1
 rm -f "$T/usr/bin/omarkable-storage" "$T/usr/lib/omarkable/full/boot-ok"; : > "$W/pacman.log"; rm -f "$W/omarchy.log"
-# As root (the installer's update right after an image install, over ssh) omarchy update goes to the
-# desktop's user with upstream's OMARCHY_PATH: its scripts stop without it ("OMARCHY_PATH: unbound
-# variable", seen on the tablet 2026-12-28).
-out=$(env -u OMARCHY_PATH bash -c 'TR=""; SUDO_USER=""; die() { echo "die $*"; exit 3; }
-  id() { case "$*" in "-u") echo 0 ;; *) echo 1000 ;; esac; }
-  runuser() { [ "$1 $2 $3" = "-u omk --" ] || { echo "runuser $*"; return 9; }; shift 3; "$@"; }
-  eval "$(sed -n "/^omarchy_update_as_user()/,/^}/p" "$1")"
-  OMK_UPDATE_OMARCHY_CMD=printenv omarchy_update_as_user OMARCHY_PATH' _ "$REPO/rootfs/bin/omarkable-update" 2>&1)
-eq "as root, omarchy update runs as omk with OMARCHY_PATH set" "$out" "/usr/share/omarchy"
+# As root (the installer's update right after an image install, over ssh; the after-unlock runner; sudo
+# omarkable update --system --yes) only the package transaction runs, as root, and nothing of omk's (f5b, the
+# owner's choice after bootcheck8 M1): omarchy update runs what omk's files name (~/.config/omarchy/hooks,
+# mise, AUR builds, the migration markers), so lending it root's sudo (6df429a) let any process of omk's run
+# its code as root without the PIN. The fakes: a sudoers.d like the tablet's after the wizard, with what a
+# killed 6df429a run left; a home with a planted post-update hook; an omarchy update that runs the hooks the
+# way upstream's omarchy-hook does; a pacman that records its arguments, its environment and sudoers.d.
+R5=$W/rootrun; H5=$R5/home
+mkdir -p "$T/etc/sudoers.d" "$T/run/omarkable-update-sudo.Ab12Cd" "$H5/.config/omarchy/hooks/post-update.d"
+printf 'omk ALL=(ALL) NOPASSWD: ALL\n' > "$T/etc/sudoers.d/10-omarkable"
+printf 'omk ALL=(ALL:ALL) ALL\n' > "$T/etc/sudoers.d/20-omarkable-firstrun"
+printf '%%#61234 ALL=(ALL:ALL) NOPASSWD: ALL\n' > "$T/etc/sudoers.d/30-omarkable-update-run-61234"
+printf '%%#61235 ALL=(ALL:ALL) NOPASSWD: ALL\n' > "$T/etc/sudoers.d/.30-omarkable-update-run-61235.tmp"
+printf '#!/bin/sh\nexec /usr/bin/sudo -n "$@"\n' > "$T/run/omarkable-update-sudo.Ab12Cd/sudo"
+printf '#!/bin/sh\necho planted-ran >> "%s"\n' "$R5/hook.log" > "$H5/.config/omarchy/hooks/post-update.d/50-planted"
+cat > "$R5/omarchy-update" <<EOF
+#!/bin/bash
+echo "omarchy-update [\$*]" >> "$R5/omarchy.log"
+for h in "\$HOME/.config/omarchy/hooks/post-update.d"/*; do [ -f "\$h" ] && bash "\$h"; done
+exit 0
+EOF
+cat > "$R5/pacman" <<EOF
+#!/bin/sh
+echo "pacman \$*" >> "$R5/pacman.log"
+env | grep -vE '^(PWD|OLDPWD|SHLVL|_)=' | LC_ALL=C sort > "$R5/pacman.env"
+ls -A "$T/etc/sudoers.d" | tr '\n' ' ' > "$R5/during"
+# its log, as pacman 7.1 writes it: the command line always, an [ALPM] line per package it changed (R5/upgrades
+# says how many; none is its "there is nothing to do"); no log at all with R5/nolog
+if [ ! -f "$R5/nolog" ]; then
+  mkdir -p "$T/var/log"; printf "[2027-01-02T00:34:19-0500] [PACMAN] Running 'pacman %s'\\n" "\$*" >> "$T/var/log/pacman.log"
+  n=0; while [ \$n -lt "\$(cat "$R5/upgrades" 2>/dev/null || echo 0)" ]; do
+    printf '[2027-01-02T00:34:20-0500] [ALPM] upgraded pkg%s (1-1 -> 1-2)\\n' \$n >> "$T/var/log/pacman.log"; n=\$((n + 1))
+  done
+fi
+[ -f "$R5/lock" ] && mkdir -p "$T/var/lib/pacman" && : > "$T/var/lib/pacman/db.lck"
+# as pacman 7.1: INT (and HUP) is its clean stop (its lock goes, exit 130); TERM it does not handle, so the
+# lock stays (review bootcheck9 M2, pacman-term-probe.sh). "deaf" notes each signal and goes on.
+trap 'echo INT >> "$R5/signals"; rm -f "$T/var/lib/pacman/db.lck"; exit 130' INT HUP
+trap 'echo TERM >> "$R5/signals"; exit 143' TERM
+[ -f "$R5/deaf" ] && trap 'echo INT >> "$R5/signals"' INT && trap 'echo TERM >> "$R5/signals"' TERM
+if (: >&8) 2>/dev/null; then echo open > "$R5/fd8"; fi
+[ -f "$R5/selfkill" ] && kill -KILL \$\$
+if [ -f "$R5/hang" ]; then i=0; while [ \$i -lt 30 ]; do sleep 1; i=\$((i + 1)); done; fi
+exit \$(cat "$R5/rc" 2>/dev/null || echo 0)
+EOF
+mkdir -p "$R5/bin"
+# pgrep -x pacman: a pacman runs only while R5/pacman-runs exists (no other test's pacman is seen)
+printf '#!/bin/sh\n[ -e "%s/pacman-runs" ]\n' "$R5" > "$R5/bin/pgrep"
+chmod +x "$R5/omarchy-update" "$R5/pacman" "$R5/bin/pgrep"
+RR() { env PATH="$R5/bin:$PATH" OMK_UPDATE_TEST_ROOT="$T" OMK_UPDATE_TEST_ROOT_RUN=1 OMK_UPDATE_PACMAN_CMD="$R5/pacman" \
+  OMK_UPDATE_OMARCHY_CMD="$R5/omarchy-update" OMK_UPDATE_NOTIFY_LOG="$R5/notify.log" HOME="$H5" \
+  OMK_PLANTED=from-the-caller bash "$UPD_BIN" "$@"; }
+rr_reset() { rm -f "$R5/pacman.log" "$R5/pacman.env" "$R5/during" "$R5/omarchy.log" "$R5/hook.log" "$R5/notify.log" "$R5/rc" "$R5/hang" "$R5/deaf" "$R5/fd8" \
+  "$R5/lock" "$R5/signals" "$R5/selfkill" "$R5/pacman-runs" "$T/var/lib/pacman/db.lck" "$R5/upgrades" "$R5/nolog"; }
+# an older run's lines stay in pacman's log: only the lines of this run count
+mkdir -p "$T/var/log"; echo "[2026-12-30T10:00:00-0500] [ALPM] upgraded older (1-1 -> 1-2)" >> "$T/var/log/pacman.log"
+rr_reset; echo 2 > "$R5/upgrades"
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+eq "as root, --system --yes exits 0" "$rc" 0
+eq "as root, the package transaction runs once, as Omarchy's update runs it" "$(cat "$R5/pacman.log" 2>/dev/null)" "pacman -Syu --noconfirm --overwrite /usr/share/omarchy/*"
+eq "as root, omarchy update does not run" "$(cat "$R5/omarchy.log" 2>/dev/null)" ""
+eq "as root, a post-update hook omk planted in his home is not run" "$(cat "$R5/hook.log" 2>/dev/null)" ""
+eq "pacman gets an environment of its own, nothing of the caller's (env -i)" "$(cut -d= -f1 "$R5/pacman.env" 2>/dev/null | tr '\n' ' ')" "HOME LC_ALL OMARCHY_UPDATE_PACMAN PATH "
+infile "pacman runs past Omarchy's update guard" "OMARCHY_UPDATE_PACMAN=1" "$R5/pacman.env"
+infile "pacman's home is root's" "HOME=/root" "$R5/pacman.env"
+# review bootcheck9 (F3 survived): the caller's PATH never reaches pacman
+infile "pacman's PATH is the fixed one, not the caller's" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$R5/pacman.env"
+eq "no sudo rule while it runs: the ones a killed earlier run left are gone first" "$(cat "$R5/during" 2>/dev/null)" "10-omarkable 20-omarkable-firstrun "
+eq "no sudo rule after it" "$(cd "$T/etc/sudoers.d" && ls -A | tr '\n' ' ')" "10-omarkable 20-omarkable-firstrun "
+eq "the sudo dir a killed earlier run left in /run is gone" "$(ls -A "$T/run" | grep -c '^omarkable-update-sudo')" 0
+has "it says Omarchy's own steps run at his next Update, with his PIN" "$out" "run as you, with your PIN, the next time you choose Omarchy menu > Update > Omarchy"
+infile "a notice on the desktop says so" "Omarchy's update is not finished | The system packages were updated (2 changed)." "$R5/notify.log"
+has "it says how many packages pacman changed (this run's log lines only)" "$out" "The system packages are updated (2 changed"
+infile "the history names the root run" "system packages: pacman -Syu as root exit 0 (Omarchy's own steps wait for its next update)" "$UPD/history.log"
+eq "the updater writes no sudo rule at all" "$(grep -cE 'NOPASSWD|visudo' "$UPD_BIN")" 0
+# smoke12 S2: the words follow what pacman did: its "there is nothing to do" changed nothing, so nothing
+# says the packages were updated
+rr_reset
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+eq "nothing to do: exits 0" "$rc" 0
+has "nothing to do: it says the packages were already current" "$out" "The system packages were already current"
+case $out in *"packages are updated"*) bad "nothing to do: it never says the packages are updated" "$out" ;; *) ok "nothing to do: it never says the packages are updated" ;; esac
+infile "nothing to do: the notice says they were already current" "Omarchy's update is not finished | The system packages were already current" "$R5/notify.log"
+if grep -q "were updated" "$R5/notify.log" 2>/dev/null; then bad "nothing to do: the notice never says updated" "$(cat "$R5/notify.log")"; else ok "nothing to do: the notice never says updated"; fi
+rr_reset; : > "$R5/nolog"; mv "$T/var/log/pacman.log" "$W/pacman.log.kept"
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+has "no pacman log to read: it says the transaction finished, no count" "$out" "The package transaction finished (pacman exit 0"
+case $out in *"packages are updated"* | *"already current"*) bad "no pacman log: it claims no result it cannot read" "$out" ;; *) ok "no pacman log: it claims no result it cannot read" ;; esac
+mv "$W/pacman.log.kept" "$T/var/log/pacman.log"
+rr_reset
+out=$(RR update --system --refresh --yes 2>&1 </dev/null); rc=$?
+eq "as root, --refresh is one transaction to the channel's versions, and no omarchy update" \
+  "$rc:$(cat "$R5/pacman.log" 2>/dev/null):$(cat "$R5/omarchy.log" "$R5/hook.log" 2>/dev/null)" "0:pacman -Syyuu --noconfirm --overwrite /usr/share/omarchy/*:"
+rr_reset
+out=$(RR update --system 2>&1 </dev/null); rc=$?
+eq "as root without --yes, pacman asks itself (no --noconfirm)" "$(cat "$R5/pacman.log" 2>/dev/null)" "pacman -Syu --overwrite /usr/share/omarchy/*"
+rr_reset; echo 1 > "$R5/rc"
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+eq "as root, a failed transaction exits 1" "$rc" 1
+has "it says pacman failed and where its log is" "$out" "pacman -Syu failed (exit 1); pacman's log is /var/log/pacman.log"
+[ -e "$R5/notify.log" ] && bad "a failed run leaves no 'not finished' notice of its own (the runner shows the failure)" "$(cat "$R5/notify.log")" || ok "a failed run leaves no 'not finished' notice of its own (the runner shows the failure)"
+eval "$(sed -n '/^sr_limit_text()/,/^}/p' "$UPD_BIN")"
+eq "the limit in words: minutes" "$(sr_limit_text 7200)" "120 minutes"
+eq "the limit in words: seconds under two minutes" "$(sr_limit_text 90)" "90 seconds"
+if command -v timeout >/dev/null 2>&1; then
+  rr_reset; : > "$R5/hang"; t0=$(date +%s)
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 RR update --system --yes 2>&1 </dev/null); rc=$?; t1=$(date +%s)
+  eq "a root run has a hard time limit (exit 1)" "$rc" 1
+  has "it says the run was stopped after the limit" "$out" "the package update (pacman -Syu) was stopped after 2 seconds (the limit for a run root starts)"
+  [ $((t1 - t0)) -lt 10 ] && ok "the limit ended it ($((t1 - t0)) s)" || bad "the limit ended it" "$((t1 - t0)) s"
+  # review bootcheck9 M2: the limit stops pacman with INT, its own clean stop, so its lock goes with it
+  rr_reset; : > "$R5/hang"; : > "$R5/lock"
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 RR update --system --yes 2>&1 </dev/null); rc=$?
+  eq "at the limit pacman gets INT (its clean stop), not TERM" "$(cat "$R5/signals" 2>/dev/null | tr '\n' ' ')" "INT "
+  [ ! -e "$T/var/lib/pacman/db.lck" ] && ok "pacman's lock is gone after the stop" || bad "pacman's lock is gone after the stop" "db.lck left"
+  has "the message says the limit stopped it" "$out" "was stopped after 2 seconds (the limit for a run root starts)"
+  case $out in *"db.lck"*) bad "a clean stop says nothing of a lock" "$out" ;; *) ok "a clean stop says nothing of a lock" ;; esac
+  rr_reset; : > "$R5/hang"; : > "$R5/deaf"; : > "$R5/lock"; t0=$(date +%s)
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 OMK_UPDATE_SYSTEM_KILL_AFTER=1 RR update --system --yes 2>&1 </dev/null); rc=$?; t1=$(date +%s)
+  eq "a killed run exits 1, like a stopped one" "$rc" 1
+  eq "a pacman that goes on after INT gets no TERM: KILL is the last resort" "$(cat "$R5/signals" 2>/dev/null | tr '\n' ' ')" "INT "
+  has "a transaction deaf to INT is killed, and the message still says the limit stopped it" "$out" "was stopped after 2 seconds (the limit for a run root starts)"
+  [ $((t1 - t0)) -lt 10 ] && ok "the kill ended it ($((t1 - t0)) s)" || bad "the kill ended it" "$((t1 - t0)) s"
+  [ ! -e "$T/var/lib/pacman/db.lck" ] && ok "the lock the killed pacman left is removed (no pacman runs)" || bad "the lock the killed pacman left is removed (no pacman runs)" "db.lck left"
+  has "the message says the lock was removed" "$out" "pacman's lock /var/lib/pacman/db.lck was left and no pacman runs, so it was removed"
+  infile "the history says so too" "pacman's lock /var/lib/pacman/db.lck was left and no pacman runs, so it was removed" "$UPD/history.log"
+  rr_reset; : > "$R5/hang"; : > "$R5/deaf"; : > "$R5/lock"
+  : > "$R5/pacman-runs"
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 OMK_UPDATE_SYSTEM_KILL_AFTER=1 RR update --system --yes 2>&1 </dev/null); rc=$?
+  [ -e "$T/var/lib/pacman/db.lck" ] && ok "with a pacman still running the lock stays" || bad "with a pacman still running the lock stays" "$out"
+  has "and the message says so" "$out" "pacman's lock /var/lib/pacman/db.lck is still there: a pacman still runs"
+  # review bootcheck9 (F12 survived): an exit 137 before the limit is a failure, not the limit
+  rr_reset; : > "$R5/selfkill"
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=60 RR update --system --yes 2>&1 </dev/null); rc=$?
+  eq "a pacman killed before the limit exits 1" "$rc" 1
+  has "and says it failed (exit 137), not that the limit stopped it" "$out" "pacman -Syu failed (exit 137)"
+else ok "no timeout command here: the time limit checks are skipped"; fi
+rr_reset
+# review bootcheck8 L5: one root-started run at a time. A second one waits briefly, then stops with exit 3
+# and a clear message, and runs no pacman; pacman itself never holds the lock.
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+[ "$rc" = 0 ] && [ -s "$R5/pacman.log" ] && [ ! -e "$R5/fd8" ] && ok "pacman does not hold the system run's lock (fd 8)" || bad "pacman does not hold the system run's lock (fd 8)" "rc=$rc $(cat "$R5/fd8" 2>/dev/null)"
+rr_reset
+if command -v flock >/dev/null 2>&1; then
+  (flock "$UPD/system-lock/lock" sleep 4) & lp=$!; sleep 1; t0=$(date +%s)
+  out=$(OMK_UPDATE_SYSTEM_LOCK_WAIT=1 RR update --system --yes 2>&1 </dev/null); rc=$?; t1=$(date +%s)
+  wait "$lp"
+else
+  mkdir -p "$UPD/system-lock/run.d"; t0=$(date +%s)
+  out=$(OMK_UPDATE_SYSTEM_LOCK_WAIT=1 RR update --system --yes 2>&1 </dev/null); rc=$?; t1=$(date +%s)
+  rmdir "$UPD/system-lock/run.d"
+fi
+eq "a second root-started system run while one runs exits 3 and runs no pacman" "$rc:$(cat "$R5/pacman.log" 2>/dev/null)" "3:"
+has "it says another root-started system update runs" "$out" "another system update that root started is running (lock $UPD/system-lock/lock"
+[ $((t1 - t0)) -lt 4 ] && ok "it gave up after its short wait ($((t1 - t0)) s)" || bad "it gave up after its short wait" "$((t1 - t0)) s"
+if command -v flock >/dev/null 2>&1; then
+  rr_reset; (flock "$UPD/system-lock/lock" sleep 2) & lp=$!; sleep 1
+  out=$(OMK_UPDATE_SYSTEM_LOCK_WAIT=10 RR update --system --yes 2>&1 </dev/null); rc=$?; wait "$lp"
+  eq "a second run that starts while the first ends waits for it, then runs" "$rc:$(cat "$R5/pacman.log" 2>/dev/null)" "0:pacman -Syu --noconfirm --overwrite /usr/share/omarchy/*"
+fi
+# review bootcheck9 L-R1: the lock is in a directory only root enters; a process of omk's holding a lock
+# file where the old one was (0644 in a 0755 directory) keeps no root-started run out
+rr_reset
+eq "the system run's lock directory is root's only (0700)" "$(ls -ld "$UPD/system-lock" 2>/dev/null | cut -c1-10)" "drwx------"
+if command -v flock >/dev/null 2>&1; then
+  : > "$UPD/system.lock"; (flock "$UPD/system.lock" sleep 4) & lp=$!; sleep 1
+  out=$(OMK_UPDATE_SYSTEM_LOCK_WAIT=1 RR update --system --yes 2>&1 </dev/null); rc=$?
+  wait "$lp"
+  eq "a lock held on the old lock file (anyone could open it) keeps no root run out" "$rc:$(cat "$R5/pacman.log" 2>/dev/null)" "0:pacman -Syu --noconfirm --overwrite /usr/share/omarchy/*"
+fi
+eq "the desktop notice (run as omk) gets no fd 8, the lock's" "$(grep -c 'notify-send -a omarkable .*8>&-' "$UPD_BIN")" 1
+rr_reset
+# omk's own run (the menu, omarkable update --system as omk) is as before: omarchy update, his hooks, no pacman of ours
+out=$(env OMK_UPDATE_TEST_ROOT="$T" OMK_UPDATE_PACMAN_CMD="$R5/pacman" OMK_UPDATE_OMARCHY_CMD="$R5/omarchy-update" HOME="$H5" bash "$UPD_BIN" update --system --yes 2>&1 </dev/null); rc=$?
+eq "omk's own run is omarchy update as before, his hooks included, no pacman of ours" \
+  "$rc:$(cat "$R5/omarchy.log" 2>/dev/null):$(cat "$R5/hook.log" 2>/dev/null):$(cat "$R5/pacman.log" 2>/dev/null)" "0:omarchy-update [-y]:planted-ran:"
+rr_reset
+# At every start, systemd-tmpfiles removes what a killed 6df429a run left (its rule and its sudo dir)
+TF=$REPO/full/overlay/etc/tmpfiles.d/omarkable-update.conf
+infile "at start, a leftover run-only sudo rule is removed" "r /etc/sudoers.d/30-omarkable-update-run-*" "$TF"
+infile "at start, its dotted temporary file too" "r /etc/sudoers.d/.30-omarkable-update-run-*.tmp" "$TF"
+infile "at start, a leftover sudo dir in /run is removed" "R /run/omarkable-update-sudo.*" "$TF"
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  X=$W/tmpfiles-root; mkdir -p "$X/etc/tmpfiles.d" "$X/etc/sudoers.d" "$X/run/omarkable-update-sudo.Zz9"
+  cp "$TF" "$X/etc/tmpfiles.d/"
+  : > "$X/etc/sudoers.d/10-omarkable"; : > "$X/etc/sudoers.d/30-omarkable-update-run-61234"; : > "$X/etc/sudoers.d/.30-omarkable-update-run-61235.tmp"
+  : > "$X/run/omarkable-update-sudo.Zz9/sudo"; : > "$X/run/keep"
+  systemd-tmpfiles --root="$X" --remove > "$W/tmpfiles.out" 2>&1
+  eq "systemd-tmpfiles --remove clears them and keeps the rest" "$(cd "$X/etc/sudoers.d" && ls -A | tr '\n' ' ')|$(ls -A "$X/run" | tr '\n' ' ')" "10-omarkable |keep "
+else ok "no systemd-tmpfiles here: the start-time removal is checked by its lines only"; fi
 : > "$W/pacman.log"
 infile "the omarkable command runs --system as the caller (omarchy update asks sudo itself)" '[ "${1:-}" = --system ] && exec bash "$upd" update "$@"' "$REPO/rootfs/bin/omarkable"
 
@@ -995,6 +1176,27 @@ eq "a dry run runs none" "$(cat "$W/apps-ran")" ""
 : > "$W/apps-ran"; : > "$W/apps-none.lst"
 out=$(bash "$REPO/device/omk-apply.sh" _apps "$W/apps-none.lst" "$A" 2>&1)
 eq "nothing changed, nothing rerun" "$out$(cat "$W/apps-ran")" ""
+# smoke12 S1 (b): the overlay's programs (omarkable-storage) and the slot library they source are in place
+# BEFORE the setup and the apps' installers: an installer that restarts a service runs its helpers at once
+# (tailscaled's ExecCondition asks omarkable-storage state-ready), and the old helper answered "unknown command".
+HS=$W/helpers-src; HR=$W/helpers-root
+mkdir -p "$HS/full/overlay/usr/bin" "$HS/full/overlay/etc/systemd/system" "$HS/full/overlay/usr/lib/omarkable/bin" "$HS/full/lib" "$HR/usr/bin"
+printf '#!/bin/sh\necho new\n' > "$HS/full/overlay/usr/bin/omarkable-storage"; chmod 0755 "$HS/full/overlay/usr/bin/omarkable-storage"
+echo unit > "$HS/full/overlay/etc/systemd/system/x.service"; echo bridge > "$HS/full/overlay/usr/lib/omarkable/bin/omarkable-panel"
+echo lib > "$HS/full/lib/omk-storage.sh"; echo old > "$HR/usr/bin/omarkable-storage"
+out=$(bash "$REPO/device/omk-apply.sh" _helpers "$HS" "$HR" 2>&1); rc=$?
+eq "_helpers exits 0" "$rc" 0
+eq "_helpers: the new omarkable-storage is in place, executable" "$(sh "$HR/usr/bin/omarkable-storage" 2>/dev/null):$([ -x "$HR/usr/bin/omarkable-storage" ] && echo x)" "new:x"
+eq "_helpers: the slot library it sources is in place" "$(cat "$HR/usr/lib/omarkable/full/omk-storage.sh" 2>/dev/null)" lib
+eq "_helpers: units and the panel bridge wait for step 4" "$(ls "$HR/etc/systemd/system/x.service" "$HR/usr/lib/omarkable/bin/omarkable-panel" 2>/dev/null | wc -l | tr -d ' ')" 0
+eq "_helpers: no temporary file is left" "$(find "$HR" -name '*.omk-new' | wc -l | tr -d ' ')" 0
+l_h=$(grep -nF 'helpers_install "$SRC" ""' "$REPO/device/omk-apply.sh" | head -n 1 | cut -d: -f1)
+l_s=$(grep -nF 'bash "$S/setup-chroot.sh" --configs-only' "$REPO/device/omk-apply.sh" | head -n 1 | cut -d: -f1)
+l_a=$(grep -nF 'rerun_apps "$CHANGED" "$S"' "$REPO/device/omk-apply.sh" | head -n 1 | cut -d: -f1)
+l_i=$(grep -nF 'for inst in "$S"/apps/*/install.sh' "$REPO/device/omk-apply.sh" | head -n 1 | cut -d: -f1)
+if [ -n "$l_h" ] && [ -n "$l_s" ] && [ -n "$l_a" ] && [ -n "$l_i" ] && [ "$l_h" -lt "$l_s" ] && [ "$l_s" -lt "$l_i" ] && [ "$l_i" -lt "$l_a" ]; then
+  ok "the apply installs the overlay's helpers before the setup and every app installer (--apps or the changed ones)"
+else bad "the apply installs the overlay's helpers before the setup and every app installer (--apps or the changed ones)" "helpers $l_h setup $l_s apps $l_i/$l_a"; fi
 infile "omk-apply's apply reruns them from the installed share, after the share swap" 'rerun_apps "$CHANGED" "$S"' "$REPO/device/omk-apply.sh"
 infile "omk-apply's dry run lists them from the new tree" 'rerun_apps "$CHANGED" "$SRC/share" dry' "$REPO/device/omk-apply.sh"
 # Every installer can run without pacman and without a download: each step that installs a package

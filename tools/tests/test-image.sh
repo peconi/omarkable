@@ -656,6 +656,26 @@ else bad "omarkable-left-out (rc=$rc1/$rc2/$rc3/$rc4)" "$W/lo2"; fi
 if [ "$(grep -c '^defaults direct=1$' "$L/ran-direct")" = 2 ] && ! grep -q 'direct=unset' "$L/ran-direct"; then
   ok "omarkable-left-out: the apps' installers run with OMARCHY_ALLOW_DIRECT_PACMAN=1 (Omarchy's hook refused their pacman -Su)"
 else bad "omarkable-left-out: installers without OMARCHY_ALLOW_DIRECT_PACMAN=1" "$L/ran-direct"; fi
+# An install on the tablet writes no image-left-out.txt: --check compared only that list and said
+# "nothing left out" while the slot had no tailscale, github-cli or 1password-cli (97dda21). It now
+# also compares the default app set with pacman's local database; a name the defaults installer found
+# in no repository (apps-defaults.skipped) and an optional row do not count.
+LD=$W/leftout-set; mkdir -p "$LD/var/lib/omarkable" "$LD/usr/local/share/omarkable/apps/defaults" "$LD/var/lib/pacman/local/neovim-0.11-1"
+printf 'neovim\ngithub-cli   # gh\ntailscale\nnot-in-repos\n' > "$LD/usr/local/share/omarkable/apps/defaults/default.txt"
+printf '1password-cli  default  # op\nherdr  optional\n' > "$LD/usr/local/share/omarkable/apps/defaults/omarchy-repo.txt"
+printf 'not-in-repos\n' > "$LD/var/lib/omarkable/apps-defaults.skipped"
+printf '#!/bin/bash\necho ran >> "%s/ran"\n[ -n "${HALF:-}" ] && exit 0\nfor p in github-cli tailscale 1password-cli; do mkdir -p "%s/var/lib/pacman/local/$p-1.0-1"; done\n' "$LD" "$LD" > "$LD/usr/local/share/omarkable/apps/defaults/install.sh"
+OMK_ROOT=$LD bash "$REPO/rootfs/bin/omarkable-left-out" --check >"$W/ls1" 2>&1; ls1=$?
+OMK_ROOT=$LD HALF=1 bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/ls2" 2>&1; ls2=$?
+OMK_ROOT=$LD bash "$REPO/rootfs/bin/omarkable-left-out" --yes >"$W/ls3" 2>&1; ls3=$?
+OMK_ROOT=$LD bash "$REPO/rootfs/bin/omarkable-left-out" --check >"$W/ls4" 2>&1; ls4=$?
+if [ $ls1 = 1 ] && grep -q 'package  github-cli .*app defaults' "$W/ls1" && grep -q 'package  tailscale ' "$W/ls1" \
+  && grep -q 'package  1password-cli ' "$W/ls1" && ! grep -q 'herdr\|not-in-repos\|neovim' "$W/ls1" \
+  && [ $ls2 = 1 ] && grep -q 'still not installed: github-cli tailscale 1password-cli' "$W/ls2" \
+  && [ $ls3 = 0 ] && [ "$(grep -c '^ran$' "$LD/ran")" = 2 ] && [ ! -e "$LD/var/lib/omarkable/image-left-out.done" ] \
+  && [ $ls4 = 0 ] && grep -q 'nothing left out' "$W/ls4"; then
+  ok "omarkable-left-out: without image-left-out.txt, --check names the default set's missing packages (not skipped or optional ones), --yes runs the defaults installer and fails while one is still missing"
+else bad "omarkable-left-out: the default set against the installed packages (rc=$ls1/$ls2/$ls3/$ls4)" "$W/ls1"; fi
 # A reinstall that kept full mode's data (the reMarkable's own update, or an uninstall without REMOVE
 # DATA, then an install) finds the earlier install's /opt/1Password and /usr/lib/claude-code on the
 # data partition, bound in the new slot whose pacman never installed them: pacman refused them

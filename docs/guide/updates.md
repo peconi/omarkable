@@ -48,7 +48,11 @@ The channel is the line of development you follow: `main` by default, or a branc
 2. Answer **Yes** to start. Type your PIN if you set one. Expected: the packages download and install, then "Updated" lines; nothing to do when everything is current.
 3. If it asks to reboot because "the kernel was updated", answer **No**: omarkable's kernel does not come from these packages (full mode keeps its own, light mode runs the reMarkable's), so that question always appears here and never means a new kernel. Reboot only when it names another reason.
 
-`omarkable update --system` and the omarkable menu's **Update Omarchy and system packages** run the same `omarchy update`. **System packages channel** picks Omarchy's stable (the default, its tested snapshot), rc or edge.
+`omarkable update --system` and the omarkable menu's **Update Omarchy and system packages** run the same `omarchy update`.
+
+When the computer's installer updates the tablet, or the update waits for your reMarkable passcode and runs right after you unlock, nobody is there to type your PIN. Then only the system packages are updated, and a notice says "Omarchy's update is not finished". The notice says how many packages changed, or that they were already current when pacman had nothing to do. Omarchy's own steps (its migrations and your hooks) run the next time you open the Omarchy menu, then **Update** > **Omarchy**, as in the steps above.
+
+**System packages channel** picks Omarchy's stable (the default, its tested snapshot), rc or edge.
 
 Omarchy's own check asks for 10 GiB free, which full mode's 4 GiB system never has; omarkable's version of that check asks for what an update here needs: 500 MiB on the system and 2 GiB where the downloads go, which in full mode is the reMarkable's data partition. If it says there is not enough room, it says where and how to make some.
 

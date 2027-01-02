@@ -266,15 +266,26 @@ omk_full_wait_boot() {
 # When the tablet's switch would refuse full mode's area as it is (bootloader_target_known=no: an imx-boot
 # omarkable does not list, a reMarkable release before 3.26 or a torn one) and the copy is declined, the
 # installer stops before FULL, so nothing is written for a switch that cannot happen (review bootcheck5 M1).
+# The same when the tablet does not offer the copy (bootloader_align_offer_code unpinned or source-check)
+# and the area is unknown; the chord's outdated installer (chord-outdated) goes on (review bootcheck6).
 OMK_BOOTLOADER_ALIGN=${OMK_BOOTLOADER_ALIGN:-ask}
 OMK_BA_DO=
 OMK_BA_CLEAR_NO=
+OMK_BA_NOOFFER=
 omk_ba_value() { sed -n "s/^$1=//p" "$OMK_TMP/bootloader.out" | tail -n 1; }
 omk_full_bootloader_choice() {
   OMK_BA_STOP=
   omk_full_bootloader_decide
   [ "$OMK_BA_STOP" = 1 ] || return 0
   [ "$OMK_BA_DO" = yes ] && return 0
+  if [ "$OMK_BA_NOOFFER" = 1 ]; then
+    local hint
+    case $(omk_ba_value bootloader_align_offer_code) in
+      unpinned) hint="Update omarkable (a newer one may list this reMarkable release's bootloader), or copy it by hand on the reMarkable side: \`sh $OMK_FULL_SCRIPT bootloader align\` (docs/bootloader-align.md). Then run this installer again." ;;
+      *) hint="On the reMarkable side, \`sh $OMK_FULL_SCRIPT bootloader status\` names the reason. Fix it, then run this installer again." ;;
+    esac
+    omk_die "$OMK_E_DECLINED" "stopped. Nothing was written to a slot or a boot partition. The tablet won't start full mode with its current bootloader (u-boot $(omk_ba_value bootloader_target | sed -n 's/.* u-boot=\([^ ]*\).*/\1/p')), and omarkable does not copy your reMarkable OS's here: $(omk_ba_value bootloader_align_offer_reason)." "$hint"
+  fi
   # review bootcheck6 L1, L2: the payload and the image may be on the tablet by now (not a slot or a boot
   # partition), and the reason is the unfinished write when there is one, not an unknown bootloader
   local why
@@ -292,6 +303,7 @@ omk_full_bootloader_decide() {
   local aligned setting offer why src tgt known unfinished bcmd
   OMK_BA_DO=
   OMK_BA_CLEAR_NO=
+  OMK_BA_NOOFFER=
   if ! omk_ssh_key -T "sh $OMK_FULL_SCRIPT bootloader status" </dev/null >"$OMK_TMP/bootloader.out" 2>&1; then
     why=$(sed -n 's/^BLOCKED: //p' "$OMK_TMP/bootloader.out" | head -n 1)
     omk_info "Full mode's bootloader: not checked (${why:-the tablet could not report it}); full mode starts through its own."
@@ -306,7 +318,10 @@ omk_full_bootloader_decide() {
   known=$(omk_ba_value bootloader_target_known)
   unfinished=$(omk_ba_value bootloader_write_unfinished)
   case $aligned:$unfinished in
-    yes:) omk_ok "full mode's bootloader is the reMarkable OS's already (u-boot ${src:-unknown})"; return 0 ;;
+    yes:)
+      omk_ok "full mode's bootloader is the reMarkable OS's already (u-boot ${src:-unknown})"
+      omk_full_bootloader_keep_decide "$setting"
+      return 0 ;;
     yes:align)
       # review bootcheck5 L1: the copy's last byte landed, its marker did not go (power lost); the earlier
       # yes stands, and bootloader align reads the area back before it clears the marker
@@ -332,6 +347,13 @@ omk_full_bootloader_decide() {
   omk_say "Full mode's bootloader (u-boot ${tgt:-unknown}) is not your reMarkable OS's (u-boot ${src:-unknown})."
   if [ "$offer" != yes ]; then
     omk_warn "it is not copied: ${why:-the tablet did not offer the copy}"
+    # review bootcheck6 owner choice 1: not offered, and the switch would refuse full mode's area as it is:
+    # stop before FULL (the install would overwrite the spare slot for a switch that cannot happen). The
+    # tablet's reason code decides, not its text: only the chord's outdated installer goes on (this install
+    # puts the new one where the chord runs it).
+    if [ "$known" = no ] && [ "$(omk_ba_value bootloader_align_offer_code)" != chord-outdated ]; then
+      OMK_BA_STOP=1; OMK_BA_NOOFFER=1; return 0
+    fi
     omk_info "With a reMarkable passcode, full mode can't open your files then (it starts with a temporary home; no try is spent)."
     omk_info "To copy it later: on the reMarkable side, sh $OMK_FULL_SCRIPT bootloader align (docs/bootloader-align.md)."
     return 0
@@ -353,7 +375,7 @@ omk_full_bootloader_decide() {
   fi
   omk_say "  Full mode will start through the same bootloader as your reMarkable OS, so your reMarkable passcode works."
   omk_say "  omarkable saves the current one first, checks every byte, and \`bootloader restore\` puts it back."
-  omk_say "  Yes also turns on automatic copying. Each time you switch to full mode, omarkable copies your reMarkable OS's bootloader if the two differ, as they do after a reMarkable update. \`bootloader setting ask\` turns this off."
+  omk_say "  Yes also turns on automatic copying. Each switch to full mode copies the reMarkable OS's bootloader if the two differ, as they do after a reMarkable update. To stop automatic copying later, run \`bootloader setting ask\` over SSH on the reMarkable side. This leaves the bootloader you just copied in place."
   while :; do
     if ! omk_ask "Use the same bootloader as your reMarkable OS for full mode? [Y/n]:"; then
       omk_info "not copied: no answer; --bootloader-align=yes copies it"
@@ -367,6 +389,36 @@ omk_full_bootloader_decide() {
   done
 }
 
+# omk_full_bootloader_keep_decide SETTING: the two areas are equal already (after the wipe, which leaves the
+# aligned one in place, or an earlier copy), so nothing is copied now; but with no choice recorded (the wipe
+# removed it with full/), the next reMarkable update would leave full mode on the older bootloader, and the
+# first install after it asked nothing (freshuser2 F1). Ask once, default yes, and record the answer right
+# before the switch (omk_full_bootloader_apply). --yes does not answer it: only --bootloader-align=yes or =no.
+omk_full_bootloader_keep_decide() {
+  case $1 in yes | no) return 0 ;; esac
+  case $OMK_BOOTLOADER_ALIGN in
+    yes) OMK_BA_DO=setting-yes; omk_ok "automatic copying will be on (--bootloader-align=yes): each switch to full mode copies the reMarkable OS's bootloader if the two differ"; return 0 ;;
+    no) OMK_BA_DO=setting-no; omk_info "automatic copying will be off (--bootloader-align=no): after a reMarkable update, full mode keeps its current bootloader"; return 0 ;;
+  esac
+  if [ "$OMK_YES" = 1 ]; then
+    omk_info "automatic copying is off: --yes skips this question, so the setting stays ask; --bootloader-align=yes turns it on"
+    return 0
+  fi
+  omk_say "  Full mode and the reMarkable OS have matching bootloaders now. A reMarkable update replaces only the reMarkable OS's bootloader. With the older one, full mode may reject your reMarkable passcode and fail to open your files."
+  omk_say "  If you choose yes, each switch to full mode copies the reMarkable OS's bootloader if the two differ. omarkable saves full mode's bootloader first. \`bootloader restore\` puts it back. To stop automatic copying later, run \`bootloader setting ask\` over SSH on the reMarkable side."
+  while :; do
+    if ! omk_ask "Keep full mode on the reMarkable OS's bootloader after future reMarkable updates? [Y/n]:"; then
+      omk_info "automatic copying is off: no answer, so the setting stays ask; --bootloader-align=yes turns it on"
+      return 0
+    fi
+    case $(omk_lower "$OMK_ANSWER") in
+      '' | y | yes) OMK_BA_DO=setting-yes; return 0 ;;
+      n | no) OMK_BA_DO=setting-no; return 0 ;;
+      *) omk_info "type y or n" ;;
+    esac
+  done
+}
+
 # omk_full_bootloader_apply SLOT: right before the switch (full mode is installed, the FULL was typed).
 omk_full_bootloader_apply() {
   local plan_id phrase pinned
@@ -374,6 +426,14 @@ omk_full_bootloader_apply() {
     no)
       if omk_full_run bootloader setting no; then omk_ok "later switches keep full mode's own bootloader (your choice)"
       else omk_warn "could not record your choice on the tablet; later switches ask nothing and copy nothing"; fi
+      return 0 ;;
+    setting-yes)
+      if omk_full_run bootloader setting yes; then omk_ok "automatic copying is on. Each switch to full mode copies the reMarkable OS's bootloader if the two differ."
+      else omk_warn "could not record your choice on the tablet; the setting stays ask (no automatic copying). On the reMarkable side: sh $OMK_FULL_SCRIPT bootloader setting yes"; fi
+      return 0 ;;
+    setting-no)
+      if omk_full_run bootloader setting no; then omk_ok "automatic copying is off. After a reMarkable update, full mode keeps its current bootloader. Use --bootloader-align=yes to turn automatic copying on."
+      else omk_warn "could not record your choice on the tablet; the setting stays ask (no automatic copying)"; fi
       return 0 ;;
     yes | clear) ;;
     *) return 0 ;;
@@ -456,8 +516,11 @@ OMK_METHOD=${OMK_METHOD:-}
 omk_full_methods() {
   local t2 img=0 want=$OMK_METHOD
   # Measured on the test tablet (docs/install-speed.md section 8; again on 2026-12-29 with 1.0.1290):
-  # light mode 15.9 minutes, then the whole full install 13.5 (its image build on the tablet 7.1).
-  if [ "$OMK_DEV_INSTALLED" = 1 ]; then t2="about 14 minutes (light mode is already installed)"; else t2="about 29 minutes (about 14 with light mode already installed)"; fi
+  # light mode 15.9 minutes, then the whole full install 13.5 (its image build on the tablet 7.1); a fresh
+  # tablet 28.8 and 31 minutes (2026-12-28, 2027-01-01). Backing up the spare slot first took 5 to 14
+  # minutes on its own (304 s for an omarkable root_a, 830 s in another run: qpath, freshuser2).
+  if [ "$OMK_DEV_INSTALLED" = 1 ]; then t2="about 14 minutes with light mode already installed; backing up the spare slot first adds about 5 to 14"
+  else t2="about 30 minutes on a fresh tablet, or about 14 with light mode already installed; backing up the spare slot first adds about 5 to 14"; fi
   if [ "$want" != tablet ] && omk_image_probe; then img=1; fi
   omk_say ""
   omk_say "Install methods (estimated times for this tablet over the USB-C cable):"
@@ -498,7 +561,7 @@ omk_full_image() {
 }
 
 # omk_full_post_update: after the first start of an image install, bring the system current with
-# omarkable's updater and Omarchy's update, only when the tablet has internet; never fatal.
+# omarkable's updater and the package update, only when the tablet has internet; never fatal.
 omk_full_post_update() {
   [ "${OMK_POST_UPDATE:-1}" = 1 ] || return 0
   omk_ssh_target full
@@ -508,9 +571,11 @@ omk_full_post_update() {
       && omk_info "the apps the base image leaves out come later too, online: sudo omarkable-left-out"
     return 0
   fi
-  omk_info "bringing full mode current: omarkable update --yes, then omarkable update --system --yes (Omarchy's own update)"
+  # Started from here, the system update runs as root: the package update only (pacman -Syu); Omarchy's
+  # own steps wait for the owner's next Omarchy menu > Update > Omarchy (docs/update.md, f5b).
+  omk_info "bringing full mode current: omarkable update --yes, then omarkable update --system --yes (started from here it runs as root: the package update only; Omarchy's own steps wait for your next Omarchy menu > Update > Omarchy)"
   omk_remote_ro 'omarkable update --yes' 2>&1 | sed 's/^/  | /' || omk_warn "omarkable update did not finish; run it later on the tablet"
-  omk_remote_ro 'omarkable update --system --yes' 2>&1 | tail -n 20 | sed 's/^/  | /' || omk_warn "Omarchy's update did not finish; run it later: omarkable update --system"
+  omk_remote_ro 'omarkable update --system --yes' 2>&1 | tail -n 20 | sed 's/^/  | /' || omk_warn "the package update did not finish; run it later on the tablet: omarkable update --system"
   omk_full_left_out
   return 0
 }
@@ -803,9 +868,9 @@ omk_main_full() {
   fi
 
   if [ "$OMK_BACKUP_ARG" = skip ]; then
-    omk_step "Writing omarkable to root_$slot (write, read-back check: about 2 minutes)"
+    omk_step "Writing omarkable to root_$slot and checking the result (about 3 minutes)"
   else
-    omk_step "Writing omarkable to root_$slot (backup, write, read-back check: about 4 minutes)"
+    omk_step "Backing up root_$slot, writing omarkable to it and checking the result (about 8 to 17 minutes)"
   fi
   if ! omk_full_run "$@" --execute --plan-id "$plan_id" --confirm "ERASE root_$slot"; then
     omk_die "$OMK_E_DEVICE" "writing the slot failed (the message is above); the tablet still starts the reMarkable OS." \

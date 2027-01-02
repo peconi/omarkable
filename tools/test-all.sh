@@ -32,6 +32,7 @@ SUITES=(
   "bash tools/tests/test-install-speed.sh"
   "bash tools/tests/test-image.sh"
   "bash tools/compat/tests/test-watch-stock.sh"
+  "bash tools/compat/tests/test-newrel-rootfs.sh"
   "python3 tools/compat/tests/test_rm_releases.py"
   "python3 tools/compat/tests/test_stock_compat.py"
   "bash tests/host/run.sh"

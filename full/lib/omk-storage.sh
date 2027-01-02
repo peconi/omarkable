@@ -10,6 +10,8 @@
 #   omarkable/                     0755 root, with the marker file .omarkable-data
 #   omarkable/full-home/omk/       0700 omk: full mode's /home/omk (a bind mount at boot)
 #   omarkable/full-cache/pacman/   0755 root: full mode's /var/cache/pacman/pkg (a bind mount)
+#   omarkable/full-state/PATH/     system state kept across reinstalls, at its own path below it:
+#                                  var/lib/tailscale (0700 root), Tailscale's node key and login
 # The slot keeps /home/omk as the mount point. /etc/omarkable/storage.env in the slot says where
 # the home lives: OMK_STORAGE=data (the data partition) or slot (absent means slot).
 
@@ -24,6 +26,12 @@ OMK_STORAGE_LOW_KB=307200   # 300 MiB free on the slot: the bar warns below this
 omk_data_top() { echo "$1/$OMK_DATA_DIRNAME"; }
 omk_data_home() { echo "$1/$OMK_DATA_DIRNAME/full-home/$OMK_STORAGE_USER"; }
 omk_data_pacman() { echo "$1/$OMK_DATA_DIRNAME/full-cache/pacman"; }
+# System state that outlives the slot: bound over its place at every start (omarkable-storage), so a
+# reinstall or a new slot keeps it (Tailscale's node and login; before, each reinstall logged the
+# owner out of his tailnet and added a new node). Removed with the rest only by REMOVE DATA.
+omk_data_state_dir() { echo "$1/$OMK_DATA_DIRNAME/full-state"; }   # data_root
+# shellcheck disable=SC2034  # read by omarkable-storage
+OMK_DATA_STATE_PATHS="/var/lib/tailscale"
 
 # The omarkable directory on the data partition: absent, ours (a real directory with our marker)
 # or foreign (anything else: a symlink, a file, a directory without the marker). Foreign is never
@@ -76,7 +84,8 @@ omk_data_make_dirs() {   # data_root uid gid
   if [ ! -f "$_t/$OMK_DATA_MARK" ]; then
     {
       echo "omarkable full mode's files on the reMarkable's data partition (docs/storage.md)."
-      echo "full-home/omk: the home of full mode's session user; full-cache: package downloads."
+      echo "full-home/omk: the home of full mode's session user; full-cache: package downloads;"
+      echo "full-apps: the large apps; full-state: system state kept across reinstalls (Tailscale's login)."
       echo "Removed only on request: ./uninstall-omarchy.sh --full asks (the default keeps it)."
     } > "$_t/$OMK_DATA_MARK" || return 1
   fi
@@ -322,7 +331,7 @@ storage_remove_inventory() {
     absent) echo "NOTHING_TO_DO: /home/$OMK_DATA_DIRNAME does not exist"; return 0 ;;
     foreign) block "/home/$OMK_DATA_DIRNAME is not omarkable's (no $OMK_DATA_MARK); it is never removed" ;;
     ours) echo "data_dir_content: $(omk_tally "$(omk_data_top "$S/home")")"
-      omk_write "remove /home/$OMK_DATA_DIRNAME (full mode's home and package cache); nothing else in /home" st_remove_data ;;
+      omk_write "remove /home/$OMK_DATA_DIRNAME (full mode's home, large apps, package cache and kept system state, Tailscale's login among it); nothing else in /home" st_remove_data ;;
   esac
   return 0
 }

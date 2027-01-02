@@ -39,9 +39,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ "$priv" = 1 ] && exit 0
-case $o in remount*) exit 0 ;; esac
 if [ $# = 1 ]; then src=; dst=$1; else src=$1; dst=$2; fi
 dst=$(printf '%s' "$dst" | sed 's:/*$::')
+case $o in remount*)
+  if [ -f "$FAKE/remount-fail" ] && grep -qxF -- "$dst" "$FAKE/remount-fail"; then exit 32; fi
+  # the mount's options follow the remount (findmnt below reads them)
+  awk -v p="$dst" -v o="$o" '$1 == p { $4 = ($4 == "" ? o : $4 "," o) } { print }' "$FAKE/mounts" > "$FAKE/mounts.new" && mv "$FAKE/mounts.new" "$FAKE/mounts"
+  exit 0 ;;
+esac
 if [ -f "$FAKE/mount-fail" ] && grep -qF -- "$dst" "$FAKE/mount-fail"; then exit 32; fi
 echo "$dst $src ${t:-bind} $o" >> "$FAKE/mounts"
 # A bind onto an empty directory shows the source there (the slot view of free-old and setup).
@@ -56,6 +61,25 @@ dst=$(printf '%s' "$dst" | sed 's:/*$::')
 if [ -f "$FAKE/umount-busy" ] && grep -qxF -- "$dst" "$FAKE/umount-busy"; then exit 32; fi
 awk -v p="$dst" '$1 != p' "$FAKE/mounts" > "$FAKE/mounts.new" 2>/dev/null; mv "$FAKE/mounts.new" "$FAKE/mounts"
 [ -L "$dst" ] && rm "$dst" && mkdir "$dst"
+exit 0
+EOF
+# findmnt -rn -o VFS-OPTIONS --mountpoint P: the options of the last mount on P
+cat > "$bin/findmnt" <<'EOF'
+#!/bin/sh
+for a in "$@"; do p=$a; done
+p=$(printf '%s' "$p" | sed 's:/*$::')
+awk -v p="$p" '$1 == p { o = $4; f = 1 } END { if (!f) exit 1; print "rw," o }' "$FAKE/mounts"
+EOF
+# sync: recorded; with FAKE/sync-watch (lines "SLOTDIR DATAFILE") it records what each one held at that moment
+cat > "$bin/sync" <<'EOF'
+#!/bin/sh
+echo "sync $*" >> "$FAKE/calls"
+[ -f "$FAKE/sync-fail" ] && exit 1
+if [ -f "$FAKE/sync-watch" ]; then
+  while read -r a b; do
+    echo "sync-saw slot=$([ -n "$(ls -A "$a" 2>/dev/null)" ] && echo yes || echo no) data=$([ -f "$b" ] && echo yes || echo no)" >> "$FAKE/calls"
+  done < "$FAKE/sync-watch"
+fi
 exit 0
 EOF
 cat > "$bin/dmsetup" <<'EOF'
@@ -172,6 +196,18 @@ EOF
 cat > "$bin/systemctl" <<'EOF'
 #!/bin/sh
 echo "systemctl $*" >> "$FAKE/calls"
+# tailscaled.service has its own state here (enabled-tailscaled, active-tailscaled); every other unit the session's
+unit=; for a in "$@"; do case $a in -*) ;; *) unit=$a ;; esac; done
+case $unit in
+  tailscaled*)
+    case $1 in
+      is-enabled) [ -f "$FAKE/enabled-tailscaled" ] ;;
+      is-active) [ -f "$FAKE/active-tailscaled" ] ;;
+      start) : > "$FAKE/active-tailscaled" ;;
+      stop) [ -f "$FAKE/stop-fail-tailscaled" ] && exit 1; rm -f "$FAKE/active-tailscaled" ;;
+    esac
+    exit ;;
+esac
 case $1 in
   is-active) [ -f "$FAKE/session-active" ] ;;
   stop) rm -f "$FAKE/session-active" ;;
@@ -1020,10 +1056,34 @@ LOCKF=run/omarkable/after-unlock.lock
 # the log must not call it finished
 tablet au-again; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
 mkdir -p "$T/$AU" && : > "$T/$AU/system"
-printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\n: > "%s/%s/system"\necho "%s"\nexit 0\n' "$T" "$AU" "$MSG" > "$T/usr/local/bin/omarkable-update"
+# (the files really closed: the state says so, as after the command's own check)
+printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\n: > "%s/%s/system"\nsed "s/^OMK_STORAGE_STATE=.*/OMK_STORAGE_STATE=fallback/" "%s/run/omarkable/storage.state" > "%s/st.x" && mv "%s/st.x" "%s/run/omarkable/storage.state"\necho "%s"\nexit 0\n' "$T" "$AU" "$T" "$T" "$T" "$T" "$MSG" > "$T/usr/local/bin/omarkable-update"
 st _after-unlock-jobs > /dev/null 2>&1
 check "after the unlock: a job that kept itself again (the files closed while it started) is logged as waiting again, not as finished, and no failure is shown" \
-  'grep -q "after-unlock: system waits again" "$T/var/log/omarkable/storage.log" && ! grep -q "after-unlock: system finished" "$T/var/log/omarkable/storage.log" && [ -f "$T/$AU/system" ] && ! called notify-send' "$T/var/log/omarkable/storage.log"
+  'grep -q "after-unlock: system waits again" "$T/var/log/omarkable/storage.log" && ! grep -q "after-unlock: system finished" "$T/var/log/omarkable/storage.log" && [ -f "$T/$AU/system" ] && ! called notify-send && [ "$(grep -c "^update" "$FAKE/jobs")" = 1 ]' "$T/var/log/omarkable/storage.log"
+# review bootcheck6 L-B1: a job asked for again while the runner runs it (the files still open) runs once
+# more in the same run, not after the next unlock
+tablet au-readd; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/system"
+printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\n[ -e "%s/readd.done" ] || { : > "%s/readd.done"; : > "%s/%s/system"; }\nexit 0\n' "$T" "$T" "$T" "$AU" > "$T/usr/local/bin/omarkable-update"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock (L-B1): a job asked for again while it ran, with the files still open, runs once more in the same run" \
+  '[ "$(grep -c "^update system" "$FAKE/jobs")" = 2 ] && [ ! -e "$T/$AU/system" ] && grep -q "after-unlock: system finished" "$T/var/log/omarkable/storage.log" && ! called notify-send' "$T/var/log/omarkable/storage.log"
+# L-B1: a job asked for while a later one runs (system during left-out) runs in the same run too
+tablet au-readd2; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/left-out"
+printf '#!/bin/sh\necho "left-out $*" >> "$FAKE/jobs"\n: > "%s/%s/system"\nexit 0\n' "$T" "$AU" > "$T/usr/local/bin/omarkable-left-out"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock (L-B1): a job asked for while another one runs starts in the same run" \
+  '[ "$(cat "$FAKE/jobs")" = "$(printf "left-out --yes\nupdate system --yes")" ] && [ ! -e "$T/$AU/system" ]' "$T/var/log/omarkable/storage.log"
+# L-B1: bounded: a job that asks for itself on every run (the files open) runs at most 3 times, then
+# waits for the next unlock or session start, and says so
+tablet au-readd3; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
+mkdir -p "$T/$AU" && : > "$T/$AU/system"
+printf '#!/bin/sh\necho "update $*" >> "$FAKE/jobs"\n: > "%s/%s/system"\nexit 0\n' "$T" "$AU" > "$T/usr/local/bin/omarkable-update"
+st _after-unlock-jobs > /dev/null 2>&1
+check "after the unlock (L-B1): a job that asks for itself every time runs at most 3 times in one run, then waits" \
+  '[ "$(grep -c "^update system" "$FAKE/jobs")" = 3 ] && [ -f "$T/$AU/system" ] && grep -q "after-unlock: system was asked for again; it waits for the next unlock or session start" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
 # L4: a stale lock file naming a live process (a PID reused after a crash) does not skip the run
 tablet au-pid; set_data; populate_data; fake_jobs; st boot > /dev/null 2>&1
 mkdir -p "$T/$AU" && : > "$T/$AU/left-out"; echo $$ > "$T/$LOCKF"
@@ -1079,6 +1139,195 @@ mkdir -p "$T/$AU" && : > "$T/$AU/left-out"
 printf '#!/bin/sh\nif (: >&9) 2>/dev/null; then echo fd9-open >> "$FAKE/jobs"; else echo fd9-closed >> "$FAKE/jobs"; fi\nexit 0\n' > "$T/usr/local/bin/omarkable-left-out"
 st _after-unlock-jobs > /dev/null 2>&1
 check "after the unlock: a job runs without the runner's lock descriptor (fd 9)" '[ "$(cat "$FAKE/jobs" 2>/dev/null)" = fd9-closed ]' "$T/var/log/omarkable/storage.log"
+
+# ---------------------------------------------------------------- Tailscale's state on the data partition
+# leftout (2027-01-01): /var/lib/tailscale lived on the slot, so every reinstall logged the owner out of his
+# tailnet and added a new node. Now it lives in omarkable/full-state/var/lib/tailscale on the data partition,
+# bound over the slot's directory at start (like the home and the apps), and removed only with REMOVE DATA.
+TS=/var/lib/tailscale
+ts_slot() {   # the slot's own state, as tailscaled wrote it before this change
+  mkdir -p "$T$TS/profiles"; chmod 0700 "$T$TS"
+  printf '{"_machinekey":"privkey:abc","_current-profile":"p1"}\n' > "$T$TS/tailscaled.state"; chmod 0600 "$T$TS/tailscaled.state"
+  echo "derp" > "$T$TS/derpmap.cached.json"; echo "prof" > "$T$TS/profiles/p1"
+}
+ts_sum() { (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s ' "$f"; cat "$f"; done) | cksum; }
+ts_data() { S=$T/run/omarkable/data/omarkable/full-state$TS; }
+tablet ts-migrate; set_data; populate_data; ts_slot; ts_data
+want=$(ts_sum "$T$TS")
+st boot > "$T/out" 2>&1; rc=$?
+check "tailscale: the first start after the change copies the slot's state to the data partition, identical, mode 0700" \
+  '[ $rc = 0 ] && [ -f "$S/tailscaled.state" ] && [ "$(ts_sum "$S")" = "$want" ] && [ "$(stat -c %a "$S")" = 700 ] && [ "$(stat -c %a "$S/tailscaled.state")" = 600 ]' "$T/var/log/omarkable/storage.log"
+check "tailscale: it is bound over /var/lib/tailscale, without suid, devices or programs" \
+  'grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q "remount,bind,nosuid,nodev,noexec $T$TS" "$FAKE/calls"' "$FAKE/calls"
+# (the fake bind shows the source only over an empty directory: the slot's directory was emptied first)
+check "tailscale: the slot keeps no copy of the node key once the data partition holds the verified one" \
+  '[ -L "$T$TS" ] && grep -q "state: $TS copied to the data partition" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+st boot > /dev/null 2>&1
+check "tailscale: a second start binds once and copies nothing again" \
+  '[ "$(grep -c "^$T$TS " "$FAKE/mounts")" = 1 ] && [ "$(grep -c "copied to the data partition" "$T/var/log/omarkable/storage.log")" = 1 ]' "$FAKE/mounts"
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: state-ready says yes once it is bound" '[ $rc = 0 ]' "$T/out"
+st status > "$T/out" 2>&1
+check "tailscale: status says where its state lives" 'grep -q "^system_state: $TS (tailscale): data partition" "$T/out"' "$T/out"
+st shutdown > /dev/null 2>&1
+check "tailscale: shutdown unbinds it with the rest" '! grep -q "^$T$TS " "$FAKE/mounts"' "$FAKE/mounts"
+
+tablet ts-reinstall; set_data; populate_data; ts_data
+mkdir -p "$S"; chmod 0700 "$S"; echo '{"_machinekey":"privkey:kept"}' > "$S/tailscaled.state"
+st boot > "$T/out" 2>&1
+check "tailscale: after a reinstall (empty slot) the kept state is bound: the same node, still logged in" \
+  'grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q kept "$S/tailscaled.state" && ! grep -q "copied to the data partition" "$T/var/log/omarkable/storage.log"' "$FAKE/mounts"
+
+tablet ts-both; set_data; populate_data; ts_slot; ts_data
+mkdir -p "$S"; chmod 0700 "$S"; echo '{"_machinekey":"privkey:kept"}' > "$S/tailscaled.state"
+st boot > "$T/out" 2>&1
+check "tailscale: a slot copy that differs from the kept one is never deleted; the kept one is used, the log says so" \
+  'grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q abc "$T$TS/tailscaled.state" && grep -q kept "$S/tailscaled.state" && grep -q "differs" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+
+tablet ts-fresh; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1
+check "tailscale: a tablet that never ran it gets an empty 0700 directory on the data partition, bound (the first login lands there)" \
+  '[ -d "$S" ] && [ "$(stat -c %a "$S")" = 700 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts"' "$FAKE/mounts"
+
+tablet ts-slotmode; ts_slot
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: with the home in the slot (storage.env slot) its state stays in the slot and tailscaled starts as before" \
+  '[ $rc = 0 ] && ! grep -q "$TS" "$FAKE/mounts" && [ -f "$T$TS/tailscaled.state" ]' "$T/out"
+
+# A passcode tablet before the unlock: tailscaled does not start (state-ready says no, so systemd skips it); it
+# starts once the passcode opens the files. Never on the slot's old copy, never as a new node.
+tablet ts-passcode; set_data; populate_data; ts_slot; ts_data; echo ask > "$FAKE/unlock"; : > "$FAKE/enabled-tailscaled"
+want=$(ts_sum "$T$TS")
+st boot > /dev/null 2>&1
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: before the passcode, state-ready exits 1 (systemd skips tailscaled), says why, moves and binds nothing" \
+  '[ $rc = 1 ] && grep -q "passcode" "$T/out" && ! grep -q "$TS" "$FAKE/mounts" && [ "$(ts_sum "$T$TS")" = "$want" ] && [ ! -e "$S" ]' "$T/out"
+echo "pass:246813" > "$FAKE/unlock"; : > "$FAKE/calls"
+printf '246813\n' | st unlock > "$T/out" 2>&1; rc=$?
+check "tailscale: the unlock moves the state, binds it and starts tailscaled (enabled, not running)" \
+  '[ $rc = 0 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && [ "$(ts_sum "$S")" = "$want" ] && called "systemctl start --no-block tailscaled.service"' "$FAKE/calls"
+check "tailscale: the log says the start was queued, not that tailscaled started (--no-block)" \
+  'grep -q "tailscaled: its start is queued" "$T/var/log/omarkable/storage.log" && ! grep -q "tailscaled started" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+tablet ts-passcode-off; set_data; populate_data; echo ask > "$FAKE/unlock"
+st boot > /dev/null 2>&1; echo "pass:246813" > "$FAKE/unlock"
+printf '246813\n' | st unlock > /dev/null 2>&1
+check "tailscale: the unlock starts no tailscaled the owner never turned on" '! called "start --no-block tailscaled"' "$FAKE/calls"
+# review tsstate (deep, low): retry after a failed unlock opens the files too, so it starts tailscaled as the unlock does
+tablet ts-retry; set_data; populate_data; ts_slot; ts_data; echo fail > "$FAKE/unlock"; : > "$FAKE/enabled-tailscaled"
+st boot > /dev/null 2>&1; echo ok > "$FAKE/unlock"; : > "$FAKE/calls"
+st retry > "$T/out" 2>&1; rc=$?
+check "tailscale: retry binds the state and starts tailscaled (enabled, not running)" \
+  '[ $rc = 0 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && called "systemctl start --no-block tailscaled.service"' "$FAKE/calls"
+
+# An update that brings this change restarts a running tailscaled before any restart of the tablet: its
+# ExecCondition (state-ready) moves and binds the state then, with the data partition already open.
+tablet ts-live; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1; "$bin/umount" "$T$TS"; rm -rf "$T/run/omarkable/data/omarkable/full-state"; ts_slot
+want=$(ts_sum "$T$TS")
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: state-ready on an open data partition moves and binds the state at once (the update's restart)" \
+  '[ $rc = 0 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && [ "$(ts_sum "$S")" = "$want" ]' "$T/var/log/omarkable/storage.log"
+check "tailscale: inside its ExecCondition (tailscaled starting, not running) nothing is stopped or started" \
+  '! called "systemctl stop tailscaled" && ! called "systemctl start --no-block tailscaled"' "$FAKE/calls"
+
+# smoke12 S1: the first update to this build restarted tailscaled (the app's configs-only install) while the old
+# omarkable-storage answered 'unknown command', so it ran on the slot's unbound copy; a later state-ready then
+# moved and bound the state UNDER the running daemon (it kept writing to the removed slot copy). A running
+# tailscaled is stopped first, the state moved (copy, compare, sync, bind), and then it is started again.
+line_of() { grep -n -- "$1" "$FAKE/calls" | head -n 1 | cut -d: -f1; }
+tablet ts-running; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1; "$bin/umount" "$T$TS"; rm -rf "$T/run/omarkable/data/omarkable/full-state"; ts_slot
+want=$(ts_sum "$T$TS"); : > "$FAKE/active-tailscaled"; : > "$FAKE/calls"
+st state-ready > "$T/out" 2>&1; rc=$?
+ls_stop=$(line_of "systemctl stop tailscaled.service"); ls_bind=$(line_of "mount --bind $S $T$TS")
+ls_start=$(line_of "systemctl start --no-block tailscaled.service")
+check "tailscale: a running tailscaled is stopped before its state moves and binds, and started again after" \
+  '[ $rc = 0 ] && [ -n "$ls_stop" ] && [ -n "$ls_bind" ] && [ -n "$ls_start" ] && [ "$ls_stop" -lt "$ls_bind" ] && [ "$ls_bind" -lt "$ls_start" ] && [ "$(ts_sum "$S")" = "$want" ]' "$FAKE/calls"
+check "tailscale: the log says tailscaled was stopped for the move and its start queued again" \
+  'grep -q "state: tailscaled stopped" "$T/var/log/omarkable/storage.log" && grep -q "tailscaled: its start is queued again" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+tablet ts-running-stopfail; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1; "$bin/umount" "$T$TS"; rm -rf "$T/run/omarkable/data/omarkable/full-state"; ts_slot
+want=$(ts_sum "$T$TS"); : > "$FAKE/active-tailscaled"; : > "$FAKE/stop-fail-tailscaled"
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: a running tailscaled that cannot be stopped: nothing moves or binds under it, state-ready exits 1" \
+  '[ $rc = 1 ] && ! grep -q "^$T$TS " "$FAKE/mounts" && [ "$(ts_sum "$T$TS")" = "$want" ] && [ ! -e "$S" ] && grep -q "could not be stopped" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+rm -f "$FAKE/active-tailscaled" "$FAKE/stop-fail-tailscaled"
+
+tablet ts-bindfail; set_data; populate_data; ts_slot; ts_data; echo "$T$TS" > "$FAKE/mount-fail"
+want=$(ts_sum "$T$TS")
+st boot > /dev/null 2>&1
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: a bind that fails keeps tailscaled from starting on an empty slot directory; the verified copy stays" \
+  '[ $rc = 1 ] && [ "$(ts_sum "$S")" = "$want" ]' "$T/out"
+
+# review tsstate (deep, low): a bind that cannot be made nosuid, nodev, noexec is unbound again and not used
+tablet ts-remountfail; set_data; populate_data; ts_slot; ts_data; echo "$T$TS" > "$FAKE/remount-fail"
+st boot > /dev/null 2>&1
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: a bind whose nosuid, nodev, noexec remount fails is unbound, logged, and state-ready says no" \
+  '[ $rc = 1 ] && called "mount --bind $S $T$TS" && called "umount $T$TS" && ! grep -q "^$T$TS " "$FAKE/mounts" && grep -q "state: $TS: the bind could not be made nosuid, nodev, noexec; unbound again" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+
+tablet ts-copyfail; set_data; populate_data; ts_slot; ts_data; : > "$FAKE/rsync-fail"
+want=$(ts_sum "$T$TS")
+st boot > /dev/null 2>&1
+check "tailscale: a copy that fails leaves the slot's state where it was, untouched, and nothing half-copied" \
+  '[ "$(ts_sum "$T$TS")" = "$want" ] && [ ! -e "$S" ] && [ ! -e "$S.omk-new" ] && ! grep -q "^$T$TS " "$FAKE/mounts"' "$T/var/log/omarkable/storage.log"
+
+tablet ts-marker; d=$T/run/omarkable/data
+OMK_STORAGE_USER=omk sh -c '. "$1"; omk_data_make_dirs "$2" "$3" "$4"' sh "$lib" "$d" "$TUID" "$TGID" > /dev/null 2>&1
+check "tailscale: the data partition's marker names full-state (kept by Enter, removed only with REMOVE DATA)" \
+  'grep -q "full-state" "$d/omarkable/.omarkable-data"' "$d/omarkable/.omarkable-data"
+
+# review bootcheck9 M1: the verified copy is on the data partition's disk (a sync) before the slot's copy is
+# removed; on real ext4 a crash without it kept the removal and lost the new copy (ts-crash-probe.sh).
+tablet ts-sync; set_data; populate_data; ts_slot; ts_data; echo "$T$TS $S/tailscaled.state" > "$FAKE/sync-watch"
+st boot > /dev/null 2>&1
+check "tailscale: the copy is synced to the data partition's disk while the slot still holds its own, and only then removed" \
+  'grep -q "^sync-saw slot=yes data=yes" "$FAKE/calls" && [ -L "$T$TS" ] && grep -q "verified, synced); the slot.s copy is removed" "$T/var/log/omarkable/storage.log"' "$FAKE/calls"
+tablet ts-syncfail; set_data; populate_data; ts_slot; ts_data; : > "$FAKE/sync-fail"
+want=$(ts_sum "$T$TS")
+st boot > /dev/null 2>&1
+check "tailscale: a sync that fails keeps both copies (the verified one is bound), and the log says so" \
+  '[ "$(ts_sum "$T$TS")" = "$want" ] && [ "$(ts_sum "$S")" = "$want" ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q "could not be synced to its disk; the slot.s copy stays too" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+
+# review bootcheck9 (low): the copy is compared by content too, not only by names, sizes, modes and times
+tablet ts-corrupt; set_data; populate_data; ts_slot; ts_data
+mkdir -p "$work/bin2"
+cat > "$work/bin2/rsync" <<'EOF'
+#!/bin/sh
+"$REAL_RSYNC" "$@" || exit $?
+for d in "$@"; do last=$d; done
+f=${last%/}/tailscaled.state; [ -f "$f" ] || exit 0
+python3 -c 'import os, sys; p = sys.argv[1]; s = os.stat(p); b = bytearray(open(p, "rb").read()); b[2] ^= 1; open(p, "wb").write(bytes(b)); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))' "$f"
+EOF
+chmod +x "$work/bin2/rsync"
+want=$(ts_sum "$T$TS")
+OMK_STORAGE_ROOT=$T OMK_STORAGE_LIB=$lib OMK_STORAGE_TEST_UID=$TUID OMK_STORAGE_TEST_GID=$TGID REAL_RSYNC=$bin/rsync \
+  FAKE_DATA_DEV_PREFIX=$T/run/omarkable/data PATH="$work/bin2:$bin:$PATH" "$BASH_BIN" "$tool" boot > /dev/null 2>&1
+check "tailscale: a copy whose content differs (same size and time) is refused: the slot's copy stays, nothing is bound" \
+  'called "^rsync" && [ "$(ts_sum "$T$TS")" = "$want" ] && [ ! -e "$S" ] && [ ! -e "$S.omk-new" ] && ! grep -q "^$T$TS " "$FAKE/mounts" && grep -q "the copy to the data partition failed" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+
+# review bootcheck9 (low): an empty directory on the data partition is no copy: the slot's is moved, not hidden
+tablet ts-emptydata; set_data; populate_data; ts_slot; ts_data; mkdir -p "$S"; chmod 0700 "$S"
+want=$(ts_sum "$T$TS")
+st boot > /dev/null 2>&1
+check "tailscale: an empty copy on the data partition does not hide a slot copy with files: that one is moved and bound" \
+  '[ "$(ts_sum "$S")" = "$want" ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q "state: $TS copied to the data partition" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+
+# review bootcheck9 (low): with the files open, a failed move says so, not that the data partition is locked
+tablet ts-copyfail2; set_data; populate_data; ts_slot; ts_data; : > "$FAKE/rsync-fail"
+st boot > /dev/null 2>&1
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: state-ready after a failed move on an open data partition exits 1 and says the move failed, not that it is not open" \
+  '[ $rc = 1 ] && grep -q "could not be moved to or bound from the data partition, which is open" "$T/out" && ! grep -q "which is not open" "$T/out"' "$T/out"
+
+# review rel12lows (deep, low): a bind whose remount fails and that cannot be unbound either is not taken as bound
+tablet ts-stuck; set_data; populate_data; ts_slot; ts_data; echo "$T$TS" > "$FAKE/remount-fail"; echo "$T$TS" > "$FAKE/umount-busy"
+st boot > /dev/null 2>&1
+st state-ready > "$T/out" 2>&1; rc=$?
+st status > "$T/out2" 2>&1
+check "tailscale: a bind left without nosuid, nodev, noexec (remount and unmount failed): state-ready exits 1, status says it is not used" \
+  '[ $rc = 1 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts" && grep -q "could not be moved to or bound from" "$T/out" && grep -q "^system_state: $TS (tailscale): bound without nosuid, nodev, noexec, so not used" "$T/out2"' "$T/out"
 
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -S warning -s bash "$tool" > "$work/sc" 2>&1 && shellcheck -S warning -s sh "$lib" >> "$work/sc" 2>&1; sc_rc=$?

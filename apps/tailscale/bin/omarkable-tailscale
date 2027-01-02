@@ -21,6 +21,10 @@
 #   daemon ARGS...   tailscaled.service's ExecStart (root): TUN or userspace networking, then exec tailscaled
 #   post-start       tailscaled.service's ExecStartPost (root): the session user as operator; netfilter off
 #                    where the kernel lacks what tailscaled's firewall rules need
+#   state-ready      tailscaled.service's ExecCondition (root, full mode): the node key and login live on the
+#                    data partition (omarkable-storage binds them over /var/lib/tailscale); exit 1 skips the
+#                    start while they are locked (a reMarkable passcode not typed yet: omarkable-storage starts
+#                    tailscaled after the unlock); an omarkable-storage without the check starts it as before
 set -euo pipefail
 U=${OMK_USER:-omk}
 FULL_MARK=${OMK_TS_FULL_MARK:-/usr/lib/omarkable/full/boot-ok}   # only a booted slot (full mode) has it
@@ -34,6 +38,7 @@ TUN=${OMK_TS_TUN:-/dev/net/tun}
 LEGACY=${OMK_TS_LEGACY_DIR:-/usr/local/lib/omarkable/tailscale/iptables-legacy}
 SYSTEMCTL=${OMK_TS_SYSTEMCTL:-/usr/bin/systemctl}
 SUDO=${OMK_TS_SUDO:-/usr/bin/sudo}
+STORAGE=${OMK_TS_STORAGE:-/usr/bin/omarkable-storage}
 PROXY=${OMK_TAILSCALE_PROXY:-localhost:1055}
 UID_U=${OMK_TS_UID:-$(id -u "$U" 2>/dev/null || echo 1000)}
 RT=${OMK_TS_USER_RUNDIR:-/run/user/$UID_U/tailscale}
@@ -165,5 +170,25 @@ case "${1:-status}" in
   up-args) shift; up_args "$@" ;;
   daemon) shift; daemon "$@" ;;
   post-start) post_start ;;
+  state-ready)
+    # Only its exit 1 (locked, or the move failed) holds the start back. An older omarkable-storage
+    # answers "unknown command: state-ready" (exit 2) and tailscaled starts as before, on purpose
+    # (smoke12 S1 (c)): failing closed there would strand the user without Tailscale, because an
+    # update that stopped between the apps and the overlay, or a rollback that kept this script, leaves
+    # the old helper, which never binds the state, so nothing would start tailscaled again. The old
+    # helper never moves the state either, so the slot's copy is the state; and the new one stops a
+    # running tailscaled before it moves it (omarkable-storage bind_state_one). The update installs
+    # the new helper before the apps' installers (omk-apply step 1b), so this is the rare case.
+    if full_mode && [ -x "$STORAGE" ]; then
+      rc=0; msg=$("$STORAGE" state-ready 2>&1) || rc=$?
+      [ -z "$msg" ] || printf '%s\n' "$msg" >&2
+      [ "$rc" = 1 ] && exit 1
+      case $rc:$msg in
+        0:*) ;;
+        2:*"unknown command"*) echo "omarkable-tailscale: an older omarkable-storage (no state-ready): tailscaled starts on /var/lib/tailscale as before; the new one, once an update puts it in place, stops tailscaled before it moves the state" >&2 ;;
+        *) echo "omarkable-tailscale: omarkable-storage state-ready exit $rc: tailscaled starts as before" >&2 ;;
+      esac
+    fi
+    exit 0 ;;
   *) echo "usage: omarkable-tailscale start|stop|status|autostart|mode|socket" >&2; exit 2 ;;
 esac

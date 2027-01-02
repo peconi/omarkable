@@ -17,6 +17,8 @@
 #   bootloader   reMarkable's imx-boot of the release (swu/imx-boot): size inside the window the bootloader
 #                copy handles, its sha256 against full/lib/imx-boot.sha256 (a new imx-boot needs a pin row,
 #                printed ready to add), update-bootloader.sh unchanged from BASE
+#   rootfs       its root file system's superblock (mkfs time, UUID, no label) against
+#                full/lib/remarkable-rootfs.list (a new release needs its row, printed ready to add)
 #   keystore     the passcode path: homekey present, its "Error retrieving PIN" answer (omarkable-storage
 #                shows the passcode pad on it) still in it, tee-supplicant present, homekey.service when BASE had one
 #   busybox      tools/test-busybox.sh --local VERSION: the reMarkable-side shell under the release's own
@@ -115,6 +117,27 @@ else
     line bootloader "OK the same imx-boot as $pinrel ($z bytes); pin row to add: $V $z $s"
   else
     line bootloader "FINDING a new imx-boot ($z bytes): the bootalign pins need a row in full/lib/imx-boot.sha256: $V $z $s"
+  fi
+fi
+
+# the root file system's superblock: the uninstaller knows an older backup of the slot as this release's
+# by its mkfs time and UUID, with no label (full/lib/remarkable-rootfs.list, backup_holds; review bootcheck6
+# L-W1). The rows alone decide (review bootcheck7 L4: reMarkable's build time 1302044400 is Yocto's default
+# for any reproducible build), so a new release always needs its row: printed ready to add, like the
+# imx-boot pin above.
+rf=$N/rootfs.ext4.verity
+rl=$REPO/full/lib/remarkable-rootfs.list
+if [ ! -f "$rf" ]; then
+  line rootfs "FINDING no rootfs.ext4.verity in $N"
+else
+  rt=$(od -An -tu4 -j 1288 -N 4 "$rf" | tr -d ' '); ru=$(od -An -tx1 -j 1128 -N 16 "$rf" | tr -d ' \n')
+  rlab=$(dd if="$rf" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\000')
+  if [ -n "$rlab" ]; then
+    line rootfs "FINDING its root has the label '$rlab': backup_holds takes only an unlabelled root for a reMarkable release, so an older backup of it reads as unknown (full/install-full.sh needs a change, then the row: $V $rt $ru)"
+  elif awk -v v="$V" -v t="$rt" -v u="$ru" '!/^#/ && $1 == v && $2 == t && $3 == u { f = 1 } END { exit !f }' "$rl"; then
+    line rootfs "OK its root's superblock is listed in full/lib/remarkable-rootfs.list"
+  else
+    line rootfs "FINDING its root's superblock (mkfs time $rt) is not in full/lib/remarkable-rootfs.list: an older backup of it reads as unknown until it has the row; row to add: $V $rt $ru"
   fi
 fi
 

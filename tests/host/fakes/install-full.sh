@@ -41,13 +41,16 @@ blocked=''
 block() { echo "BLOCKED: $*"; blocked=1; }
 # Full mode's boot partition against the reMarkable OS's ($FAKE_DEVCFG/bootloader: absent or equal =
 # the same area; differ = a pinned source, every guard passes; unpinned = a source no pin lists;
-# guard = a pinned source whose guard fails; oldpayload = a payload without bootloader status; weird = a
+# guard = a pinned source whose guard fails; chord = the chord's installer predates the guard (codes: the
+# kind's own, or FAKE_OFFER_CODE; none prints no code line); oldpayload = a payload without bootloader status; weird = a
 # status whose bootloader_aligned is neither yes nor no). $FAKE_DEVCFG/bootloader_target unknown: the
 # switch's guard would refuse full mode's area as it is; $FAKE_DEVCFG/bootloader_marker OP: a bootloader
 # write that did not finish (both block the switch like the real guard).
 ba() { cat "$FAKE_DEVCFG/bootloader" 2>/dev/null || echo equal; }
 ba_marker() { cat "$FAKE_DEVCFG/bootloader_marker" 2>/dev/null; }
 ba_known() { if [ -n "$(ba_marker)" ] || { [ "$(ba)" != equal ] && [ "$(cat "$FAKE_DEVCFG/bootloader_target" 2>/dev/null)" = unknown ]; }; then echo no; else echo yes; fi; }
+# the reason code line (FAKE_OFFER_CODE=none: a status with no code line at all)
+ba_code() { [ "${FAKE_OFFER_CODE:-$1}" = none ] || echo "bootloader_align_offer_code=${FAKE_OFFER_CODE:-$1}"; }
 ba_set() { v=$(sed -n 's/^align=//p' "$F/state/bootloader.env" 2>/dev/null); case $v in auto) echo yes ;; off) echo no ;; *) echo ask ;; esac; }
 ba_inv() {
   echo "bootloader_source=mmcblk0boot0 (started the running reMarkable OS on root_a) u-boot=2025.04-ge5f45eb01208 sha256=aaaa"
@@ -67,8 +70,12 @@ case $cmd in
     [ -n "$(ba_marker)" ] && echo "bootloader_write_unfinished=$(ba_marker)"
     case $(ba) in
       differ) echo bootloader_align_offer=yes ;;
-      unpinned) echo bootloader_align_offer=no; echo "bootloader_align_offer_reason=the reMarkable OS's imx-boot (release 3.31.0.1) is not one of reMarkable's imx-boot files omarkable lists (full/lib/imx-boot.sha256)" ;;
-      guard) echo bootloader_align_offer=no; echo "bootloader_align_offer_reason=/dev/mmcblk0boot0 does not hold the running reMarkable OS's /boot/u-boot.itb (TF-A, OP-TEE, U-Boot) at 384 KiB" ;;
+      unpinned) echo bootloader_align_offer=no; echo "bootloader_align_offer_reason=the reMarkable OS's imx-boot (release 3.31.0.1) is not one of reMarkable's imx-boot files omarkable lists (full/lib/imx-boot.sha256)"
+        ba_code unpinned ;;
+      guard) echo bootloader_align_offer=no; echo "bootloader_align_offer_reason=/dev/mmcblk0boot0 does not hold the running reMarkable OS's /boot/u-boot.itb (TF-A, OP-TEE, U-Boot) at 384 KiB"
+        ba_code source-check ;;
+      chord) echo bootloader_align_offer=no; echo "bootloader_align_offer_reason=the Type Folio chord's installer /home/root/omarkable/payload/full/install-full.sh predates the bootloader guard"
+        ba_code chord-outdated ;;
     esac
     # $FAKE_DEVCFG/bootloader_after_status: the areas change right after this status (before the align plan)
     [ -f "$FAKE_DEVCFG/bootloader_after_status" ] && mv -f "$FAKE_DEVCFG/bootloader_after_status" "$FAKE_DEVCFG/bootloader"
