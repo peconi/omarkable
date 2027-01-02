@@ -214,9 +214,12 @@ SR_LOCKDIR=$UPD/system-lock
 sr_take_lock() {
   mkdir -p "$UPD" || die 1 "cannot create $UPD"
   rm -f "$UPD/system.lock"
-  (umask 077; mkdir -p "$SR_LOCKDIR") && chmod 0700 "$SR_LOCKDIR" || die 1 "cannot create $SR_LOCKDIR"
+  (umask 077; mkdir -p "$SR_LOCKDIR") || die 1 "cannot create $SR_LOCKDIR"
+  # checked before the chmod: a link or a directory of someone else's is never changed through (review
+  # bootcheck10 L2: root chmod'ed a planted link's target before this check stopped the run)
   { [ -d "$SR_LOCKDIR" ] && [ ! -L "$SR_LOCKDIR" ] && [ -O "$SR_LOCKDIR" ]; } \
     || die 3 "$SR_LOCKDIR is not a directory of root's own; the system update did not start"
+  chmod 0700 "$SR_LOCKDIR" || die 1 "cannot create $SR_LOCKDIR"
   if have flock; then
     exec 8> "$SR_LOCKDIR/lock"
     flock -w "${OMK_UPDATE_SYSTEM_LOCK_WAIT:-30}" 8 || sr_busy "$SR_LOCKDIR/lock"
@@ -234,13 +237,11 @@ sr_limit_text() { # SECONDS: the time limit in words
 }
 sr_notify() { # TITLE BODY: a notice on the desktop, shown as its user with nothing of root's (as omarkable-storage's)
   local u=${SUDO_USER:-} uid gid
-  if [ -n "$TR" ]; then
-    [ -z "${OMK_UPDATE_NOTIFY_LOG:-}" ] || printf '%s | %s\n' "$1" "$2" >> "$OMK_UPDATE_NOTIFY_LOG"
-    return 0
-  fi
+  # tests: the line in OMK_UPDATE_NOTIFY_LOG, and the real call below only with a bus in the test root's run
+  [ -z "$TR" ] || [ -z "${OMK_UPDATE_NOTIFY_LOG:-}" ] || printf '%s | %s\n' "$1" "$2" >> "$OMK_UPDATE_NOTIFY_LOG"
   { [ -n "$u" ] && [ "$u" != root ]; } || u=omk
   uid=$(id -u "$u" 2>/dev/null) && gid=$(id -g "$u" 2>/dev/null) || return 0
-  [ -S "/run/user/$uid/bus" ] && have setpriv && have notify-send && have timeout || return 0
+  [ -S "$SR_RUN/user/$uid/bus" ] && have setpriv && have notify-send && have timeout || return 0
   timeout 30 setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i HOME="/home/$u" PATH="$SR_PATH" \
     XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
     notify-send -a omarkable "$1" "$2" < /dev/null > /dev/null 2>&1 8>&-
@@ -300,7 +301,9 @@ system_root_run() { # YES REFRESH: the package transaction as root, nothing of o
   history_add "system packages: $what as root exit $rc (Omarchy's own steps wait for its next update)"
   # timeout says 124 when the command ended on its INT, 137 (128 + KILL) when -k had to kill it
   if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ "$el" -ge "$SR_LIMIT" ]; }; then
-    local lck; lck=$(sr_stale_lock)
+    # Only after our KILL (137): a pacman that stopped on INT (124) released its own lock, so a db.lck
+    # there now is another pacman's, one the owner's update started in that moment (review bootcheck10 L1).
+    local lck=''; [ "$rc" = 137 ] && lck=$(sr_stale_lock)
     [ -n "$lck" ] && history_add "system packages: $lck"
     die 1 "the package update ($what) was stopped after $(sr_limit_text "$SR_LIMIT") (the limit for a run root starts); pacman's log is /var/log/pacman.log${lck:+; $lck}"
   fi

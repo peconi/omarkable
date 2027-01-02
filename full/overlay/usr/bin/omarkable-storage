@@ -643,6 +643,7 @@ tailscaled_live() {
   local pid; pid=$(systemctl show -P MainPID tailscaled.service 2>/dev/null) || return 1
   [ -n "$pid" ] && [ "$pid" != 0 ]
 }
+TS_SLOT_ONCE=$RUN/tailscaled-slot-once   # bind_state_one: the next state-ready lets it start on the slot's copy
 bind_state_one() {   # path: 0 when bound (now or before); a running tailscaled is stopped around it
   local p=$1 rc=0
   if is_mnt "$R$p" || [ "$(state_pkg "$p")" != tailscale ] || ! tailscaled_live; then
@@ -654,9 +655,17 @@ bind_state_one() {   # path: 0 when bound (now or before); a running tailscaled 
   fi
   log "state: tailscaled stopped to move and bind $p (it never runs on the slot's copy while that moves)"
   bind_state_move "$p" || rc=$?
+  # A move that failed leaves the state in the slot as it was: the daemon that ran on that copy runs on it
+  # again, as before the stop (its ExecCondition lets it start on it once, TS_SLOT_ONCE); every later start
+  # asks for the move again. An empty slot directory (the copy went, the bind failed) is never started on
+  # (review rel12s, low: a failed move took down a running tailscaled until the move worked).
+  if [ "$rc" != 0 ] && ! is_mnt "$R$p" && has_files "$R$p" dir && mkdir -p "$RUN" && : > "$TS_SLOT_ONCE"; then
+    log "state: $p: the move failed, so tailscaled, which ran on the slot's copy, starts on it once more (the next start tries the move again)"
+  fi
   if systemctl start --no-block tailscaled.service; then
     log "tailscaled: its start is queued again (its ExecCondition checks the state first)"
   else
+    rm -f "$TS_SLOT_ONCE"
     log "tailscaled: could not queue its start again (systemctl start tailscaled)"
   fi
   return "$rc"
@@ -740,9 +749,14 @@ state_place() {   # path
 # tailscaled), it moves and binds the state now.
 do_state_ready() {
   [ "$(env_value)" = data ] || return 0
-  local p miss='' bad=''
+  local p miss='' bad='' once=0
+  [ -e "$TS_SLOT_ONCE" ] && rm -f "$TS_SLOT_ONCE" && once=1
   while read -r p; do
     state_bound "$p" && continue
+    if [ "$once" = 1 ] && ! is_mnt "$R$p" && has_files "$R$p" dir; then
+      log "state: $p: tailscaled starts on the slot's copy once more (it ran on it before a move that failed)"
+      continue
+    fi
     if [ "$(state_get OMK_STORAGE_STATE)" = data ] && is_mnt "$DATA_MNT"; then
       bind_state_one "$p" && continue
       bad="$bad $p"

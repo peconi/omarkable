@@ -429,7 +429,7 @@ fi
 [ -f "$R5/lock" ] && mkdir -p "$T/var/lib/pacman" && : > "$T/var/lib/pacman/db.lck"
 # as pacman 7.1: INT (and HUP) is its clean stop (its lock goes, exit 130); TERM it does not handle, so the
 # lock stays (review bootcheck9 M2, pacman-term-probe.sh). "deaf" notes each signal and goes on.
-trap 'echo INT >> "$R5/signals"; rm -f "$T/var/lib/pacman/db.lck"; exit 130' INT HUP
+trap 'echo INT >> "$R5/signals"; rm -f "$T/var/lib/pacman/db.lck"; [ -f "$R5/relock" ] && : > "$T/var/lib/pacman/db.lck"; exit 130' INT HUP
 trap 'echo TERM >> "$R5/signals"; exit 143' TERM
 [ -f "$R5/deaf" ] && trap 'echo INT >> "$R5/signals"' INT && trap 'echo TERM >> "$R5/signals"' TERM
 if (: >&8) 2>/dev/null; then echo open > "$R5/fd8"; fi
@@ -445,7 +445,7 @@ RR() { env PATH="$R5/bin:$PATH" OMK_UPDATE_TEST_ROOT="$T" OMK_UPDATE_TEST_ROOT_R
   OMK_UPDATE_OMARCHY_CMD="$R5/omarchy-update" OMK_UPDATE_NOTIFY_LOG="$R5/notify.log" HOME="$H5" \
   OMK_PLANTED=from-the-caller bash "$UPD_BIN" "$@"; }
 rr_reset() { rm -f "$R5/pacman.log" "$R5/pacman.env" "$R5/during" "$R5/omarchy.log" "$R5/hook.log" "$R5/notify.log" "$R5/rc" "$R5/hang" "$R5/deaf" "$R5/fd8" \
-  "$R5/lock" "$R5/signals" "$R5/selfkill" "$R5/pacman-runs" "$T/var/lib/pacman/db.lck" "$R5/upgrades" "$R5/nolog"; }
+  "$R5/lock" "$R5/signals" "$R5/selfkill" "$R5/pacman-runs" "$T/var/lib/pacman/db.lck" "$R5/upgrades" "$R5/nolog" "$R5/relock"; }
 # an older run's lines stay in pacman's log: only the lines of this run count
 mkdir -p "$T/var/log"; echo "[2026-12-30T10:00:00-0500] [ALPM] upgraded older (1-1 -> 1-2)" >> "$T/var/log/pacman.log"
 rr_reset; echo 2 > "$R5/upgrades"
@@ -509,6 +509,12 @@ if command -v timeout >/dev/null 2>&1; then
   [ ! -e "$T/var/lib/pacman/db.lck" ] && ok "pacman's lock is gone after the stop" || bad "pacman's lock is gone after the stop" "db.lck left"
   has "the message says the limit stopped it" "$out" "was stopped after 2 seconds (the limit for a run root starts)"
   case $out in *"db.lck"*) bad "a clean stop says nothing of a lock" "$out" ;; *) ok "a clean stop says nothing of a lock" ;; esac
+  # review bootcheck10 L1: after INT pacman's own lock is gone, so a db.lck there now is another pacman's
+  # (R5/relock: one made in that moment, after ours stopped): it is never removed, and nothing is said of it
+  rr_reset; : > "$R5/hang"; : > "$R5/lock"; : > "$R5/relock"
+  out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 RR update --system --yes 2>&1 </dev/null); rc=$?
+  [ -e "$T/var/lib/pacman/db.lck" ] && ok "after a clean stop a lock made since (another pacman's) stays" || bad "after a clean stop a lock made since (another pacman's) stays" "$out"
+  case $out in *"db.lck"*) bad "and the message says nothing of it" "$out" ;; *) ok "and the message says nothing of it" ;; esac
   rr_reset; : > "$R5/hang"; : > "$R5/deaf"; : > "$R5/lock"; t0=$(date +%s)
   out=$(OMK_UPDATE_SYSTEM_TIMEOUT=2 OMK_UPDATE_SYSTEM_KILL_AFTER=1 RR update --system --yes 2>&1 </dev/null); rc=$?; t1=$(date +%s)
   eq "a killed run exits 1, like a stopped one" "$rc" 1
@@ -556,6 +562,15 @@ fi
 # file where the old one was (0644 in a 0755 directory) keeps no root-started run out
 rr_reset
 eq "the system run's lock directory is root's only (0700)" "$(ls -ld "$UPD/system-lock" 2>/dev/null | cut -c1-10)" "drwx------"
+# review bootcheck10 L2 (U5 survived): a system-lock that is a link stops the root run (exit 3) before anything
+# is changed through it: the link's target keeps its mode
+rr_reset; mkdir -p "$R5/elsewhere"; chmod 0755 "$R5/elsewhere"; mv "$UPD/system-lock" "$R5/lockdir.saved"
+ln -s "$R5/elsewhere" "$UPD/system-lock"
+out=$(RR update --system --yes 2>&1 </dev/null); rc=$?
+eq "a system-lock that is a link stops the root run (exit 3) and runs no pacman" "$rc:$(cat "$R5/pacman.log" 2>/dev/null)" "3:"
+has "it says the lock directory is not root's own" "$out" "system-lock is not a directory of root's own; the system update did not start"
+eq "nothing is changed through the link: its target keeps 0755" "$(ls -ld "$R5/elsewhere" | cut -c1-10)" "drwxr-xr-x"
+rm -f "$UPD/system-lock"; mv "$R5/lockdir.saved" "$UPD/system-lock"
 if command -v flock >/dev/null 2>&1; then
   : > "$UPD/system.lock"; (flock "$UPD/system.lock" sleep 4) & lp=$!; sleep 1
   out=$(OMK_UPDATE_SYSTEM_LOCK_WAIT=1 RR update --system --yes 2>&1 </dev/null); rc=$?
@@ -563,6 +578,33 @@ if command -v flock >/dev/null 2>&1; then
   eq "a lock held on the old lock file (anyone could open it) keeps no root run out" "$rc:$(cat "$R5/pacman.log" 2>/dev/null)" "0:pacman -Syu --noconfirm --overwrite /usr/share/omarchy/*"
 fi
 eq "the desktop notice (run as omk) gets no fd 8, the lock's" "$(grep -c 'notify-send -a omarkable .*8>&-' "$UPD_BIN")" 1
+# review bootcheck9 (F9 survived): the notice runs as the desktop's user through setpriv, never as root. The
+# real path, with a fake setpriv, timeout and notify-send and the user's bus socket in the test root (through a
+# short link: a socket path is at most 104 bytes on macOS); the caller's user stands for omk.
+rr_reset; NB=$R5/nbin; mkdir -p "$NB"
+printf '#!/bin/sh\necho "$*" >> "%s/setpriv.log"\n' "$R5" > "$NB/setpriv"
+# a timeout that notes its call and runs the command with no limit (the root run's own pacman limit included)
+printf '#!/bin/sh\necho "$*" >> "%s/timeout.log"\nwhile :; do case $1 in -s|-k) shift 2 ;; --foreground) shift ;; *) break ;; esac; done\nshift\nexec "$@"\n' "$R5" > "$NB/timeout"
+printf '#!/bin/sh\necho "as $(id -u): $*" >> "%s/notify-send.log"\n' "$R5" > "$NB/notify-send"
+chmod +x "$NB/setpriv" "$NB/timeout" "$NB/notify-send"
+nu=$(id -un); nuid=$(id -u); ngid=$(id -g); NS=$(mktemp -d /tmp/omk-nb.XXXXXX)
+mkdir -p "$T/run/user"; rm -rf "$T/run/user/$nuid"
+out=$(PATH="$NB:$PATH" SUDO_USER=$nu RR update --system --yes 2>&1 </dev/null); rc=$?
+eq "without his session's bus there is no notice to show (exit 0, no setpriv)" "$rc:$(cat "$R5/setpriv.log" 2>/dev/null)" "0:"
+if python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).bind(sys.argv[1])' "$NS/bus" 2>/dev/null; then
+  ln -s "$NS" "$T/run/user/$nuid"
+  rr_reset; rm -f "$R5/setpriv.log" "$R5/timeout.log" "$R5/notify-send.log"
+  out=$(PATH="$NB:$PATH" SUDO_USER=$nu RR update --system --yes 2>&1 </dev/null); rc=$?
+  eq "with his bus, the root run still exits 0" "$rc" 0
+  eq "the notice runs as the desktop's user through setpriv, with nothing of root's (env -i)" "$(cat "$R5/setpriv.log" 2>/dev/null)" \
+    "--reuid=$nuid --regid=$ngid --init-groups -- env -i HOME=/home/$nu PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin XDG_RUNTIME_DIR=/run/user/$nuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$nuid/bus notify-send -a omarkable Omarchy's update is not finished The system packages were already current; nothing was updated. Omarchy's own steps (migrations, hooks) run when you choose Omarchy menu > Update > Omarchy."
+  eq "the notice has a time limit of its own (30 s)" "$(grep setpriv "$R5/timeout.log" 2>/dev/null | cut -d' ' -f1-2)" "30 setpriv"
+  eq "notify-send is never run by root's run itself" "$(cat "$R5/notify-send.log" 2>/dev/null)" ""
+  rm -f "$T/run/user/$nuid"
+else
+  bad "a unix socket for the fake bus" "python3 could not bind $NS/bus"
+fi
+rm -rf "$NS" "$NB" "$R5/setpriv.log" "$R5/timeout.log" "$R5/notify-send.log"
 rr_reset
 # omk's own run (the menu, omarkable update --system as omk) is as before: omarchy update, his hooks, no pacman of ours
 out=$(env OMK_UPDATE_TEST_ROOT="$T" OMK_UPDATE_PACMAN_CMD="$R5/pacman" OMK_UPDATE_OMARCHY_CMD="$R5/omarchy-update" HOME="$H5" bash "$UPD_BIN" update --system --yes 2>&1 </dev/null); rc=$?

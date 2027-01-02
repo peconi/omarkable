@@ -405,6 +405,8 @@ SLEEP_DRAWN = "omarkable-sleep-drawn"
 # ends, kept when the daemon is stopped during it (a deploy over SSH during a Wake on LAN wake). A new daemon
 # that finds it at its start knows the Sleeping page is up over an awake tablet (reconcile_sleep).
 SLEEP_MARK = "omarkable-display-sleeping"
+# A daemon that stops during its suspend helper's wait waits this long for the helper's abort (stop_suspend).
+SUSPEND_STOP_WAIT_S = 3.0
 SLEEP_DRAW_WAIT_S = 5.0
 SCREENCOPY_SETTLE_S = 0.5
 FULL_REFRESH_WAIT_S = 2.0
@@ -1740,12 +1742,31 @@ class Daemon:
         for _v, _t, p in list(self.pending_saves().values()):
             p.poll()
 
+    def child_fds(self):
+        """The SIGCHLD wakeup fd (watch_children) for a select, as a list: [] when none is set."""
+        cw = getattr(self, "child_wake", None)
+        return [cw] if cw is not None else []
+
+    def child_turn(self, r):
+        """After a select that watched child_fds: the signals' bytes read and every ended child reaped. The
+        waits inside a sleep (run_suspend, charge_wait, dark_wait) call it each turn as the main loop does: a
+        save's sudo child ended during a dark wake stayed a zombie until the next client (smoke13 S3b)."""
+        cw = getattr(self, "child_wake", None)
+        if cw is not None and cw in r:
+            try:
+                os.read(cw, 512)
+            except OSError:
+                pass
+        self.reap()
+
     def watch_children(self):
         """SIGCHLD wakes the loop's select through a wakeup fd, so an ended child is reaped at once rather
         than at the next event (up to 30 s later). The handler itself does nothing (reap does the work
-        in the loop). Returns the fd to select on, or None (not the main thread)."""
-        r, w = os.pipe()
+        in the loop). Returns the fd to select on, or None (not the main thread, or no pipe: EMFILE must
+        not stop the daemon; review rel12s, deep, low)."""
+        r = w = None
         try:
+            r, w = os.pipe()
             os.set_blocking(r, False)
             os.set_blocking(w, False)
             signal.set_wakeup_fd(w)
@@ -1756,8 +1777,9 @@ class Daemon:
             except (ValueError, OSError):
                 pass
             log("child watch not set: %s" % e)
-            os.close(r)
-            os.close(w)
+            for fd in (r, w):
+                if fd is not None:
+                    os.close(fd)
             return None
         self.child_wake = r
         return r
@@ -2298,17 +2320,38 @@ class Daemon:
         try:
             while srv is not None and proc.poll() is None:
                 try:
-                    r, _, _ = select.select([srv], [], [], 0.2)
+                    r, _, _ = select.select([srv] + self.child_fds(), [], [], 0.2)
                 except (OSError, ValueError):
                     break
-                if r:
+                self.child_turn(r)
+                if srv in r:
                     c, _ = srv.accept()
                     c.settimeout(2)
                     self.on_client(c)
             out, err = proc.communicate()
         finally:
             self.suspend_proc = None
+            if proc.poll() is None:
+                self.stop_suspend(proc)
         return subprocess.CompletedProcess(argv, proc.returncode, out or "", err or "")
+
+    def stop_suspend(self, proc):
+        """The daemon leaves while its suspend helper still runs (a helpers restart's TERM: run()'s sys.exit in
+        the wait above). The helper gets "abort", its own stop before the suspend (exit 5), and a short wait.
+        The pipe's end alone is no abort for it (abort_wait), so after a restart the old helper went on waiting
+        as an orphan of init (smoke13) beside the new daemon's own dark wake (reconcile_sleep), free to suspend
+        the tablet whenever its wait ended. A helper past its wait (in the suspend itself) finishes that."""
+        try:
+            proc.stdin.write("abort\n")
+            proc.stdin.flush()
+            log("stop: the suspend helper (pid %d) was told to stop before its suspend" % proc.pid)
+        except (OSError, ValueError) as e:   # it ended between the poll and the write: a broken pipe
+            log("stop: the suspend helper (pid %d) could not be told to stop (%s); it may have just ended"
+                % (proc.pid, e))
+        try:
+            proc.communicate(timeout=SUSPEND_STOP_WAIT_S)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            log("stop: the suspend helper (pid %d) still runs after %.0f s" % (proc.pid, SUSPEND_STOP_WAIT_S))
 
     def abort_suspend(self, why):
         """The owner pressed the power key (or opened the folio) while a sleep was on its way: no suspend,
@@ -2626,11 +2669,12 @@ class Daemon:
                         return "input limit still %d mA after %.1f s" % (limit // 1000, elapsed)
                     return "input limit %d mA after %.1f s" % (limit // 1000, elapsed)
                 try:
-                    r, _, _ = select.select([self.srv], [], [], 0.2)
+                    r, _, _ = select.select([self.srv] + self.child_fds(), [], [], 0.2)
                 except (OSError, ValueError, AttributeError, TypeError):
                     time.sleep(0.2)
                     continue
-                if r:
+                self.child_turn(r)
+                if self.srv in r:
                     c, _ = self.srv.accept()
                     c.settimeout(2)
                     self.on_client(c)
@@ -2674,11 +2718,12 @@ class Daemon:
             if now >= busy_until:
                 return "quiet for %d s" % DARK_WAKE_S
             try:
-                r, _, _ = select.select([self.srv], [], [], min(1.0, busy_until - now))
+                r, _, _ = select.select([self.srv] + self.child_fds(), [], [], min(1.0, busy_until - now))
             except (OSError, ValueError, AttributeError):
                 time.sleep(min(1.0, max(0.0, busy_until - now)))
                 continue
-            if r:
+            self.child_turn(r)
+            if self.srv in r:
                 c, _ = self.srv.accept()
                 c.settimeout(2)
                 self.on_client(c)

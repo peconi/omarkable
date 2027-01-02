@@ -96,6 +96,7 @@ SUITES=(
   "apps/radio/tests/test-radio.sh"
   "python3 tools/sim/tests/test_sim.py"
   "python3 tools/dev/tests/test_review_diff.py"
+  "python3 tools/dev/tests/test_release_gate.py"
   "python3 tools/bench/battery/tests/test_battbench.py"
   "python3 tools/bench/pen/tests/test_swap_trace.py"
   "python3 tools/bench/perf/tests/test_perf_tablet.py"

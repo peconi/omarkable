@@ -935,6 +935,90 @@ class ReapChildren(unittest.TestCase):
         untracked = [ln.strip() for ln in src.splitlines()
                      if "subprocess.Popen(" in ln and "self.track(" not in ln and "= subprocess.Popen(" not in ln]
         self.assertEqual(untracked, [])
+        self.assertEqual(popen_assignments_unhandled(whole), [])
+
+    def test_the_reap_guard_sees_a_popen_assigned_to_a_variable(self):
+        # review rel12s (quick, medium): the line check above skips "= subprocess.Popen(" lines
+        src = ("class Daemon:\n"
+               "    def a(self):\n        p = subprocess.Popen(['x'])\n        return p\n"
+               "    def b(self):\n        p = subprocess.Popen(['x'])\n        self.track(p)\n"
+               "    def c(self):\n        p = subprocess.Popen(['x'])\n        self.lock_proc = p\n"
+               "    def d(self):\n        p = subprocess.Popen(['x'])\n        p.communicate()\n"
+               "    def e(self):\n        self.sensor_proc = subprocess.Popen(['x'])\n"
+               "    def f(self):\n        self.other = subprocess.Popen(['x'])\n")
+        self.assertEqual(popen_assignments_unhandled(src), ["a: p", "f: self.other"])
+
+    def test_a_pipe_that_cannot_be_made_leaves_the_daemon_running(self):
+        # review rel12s (deep, low): os.pipe() failing (EMFILE) raised out of watch_children
+        import errno
+        import signal
+        dm = self.daemon()
+        orig = D.os.pipe
+
+        def full():
+            raise OSError(errno.EMFILE, "Too many open files")
+        D.os.pipe = full
+        try:
+            self.assertIsNone(dm.watch_children())
+        finally:
+            D.os.pipe = orig
+            signal.set_wakeup_fd(-1)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+
+POPEN_MANAGED = ("sensor_proc", "idle_proc", "lock_idle_proc", "lock_proc", "suspend_proc")
+
+
+def popen_assignments_unhandled(source):
+    """Each `NAME = subprocess.Popen(...)` in class Daemon whose child nothing reaps: NAME is neither passed to
+    self.track, waited (NAME.wait / NAME.communicate), nor kept as one of the managed long-lived children
+    (POPEN_MANAGED, each with its own wait); `self.X = subprocess.Popen(...)` only for X in POPEN_MANAGED.
+    Returns "function: target" strings."""
+    import ast
+
+    def is_popen(v):
+        return (isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "Popen"
+                and isinstance(v.func.value, ast.Name) and v.func.value.id == "subprocess")
+
+    def pairs(node):
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Tuple) and isinstance(node.value, ast.Tuple):
+                yield from zip(tgt.elts, node.value.elts)
+            else:
+                yield tgt, node.value
+
+    def managed(t):
+        return (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self"
+                and t.attr in POPEN_MANAGED)
+
+    def handled(fn, name):
+        for n in ast.walk(fn):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "track"
+                    and any(isinstance(a, ast.Name) and a.id == name for a in n.args)):
+                return True
+            if (isinstance(n, ast.Attribute) and n.attr in ("wait", "communicate")
+                    and isinstance(n.value, ast.Name) and n.value.id == name):
+                return True
+            if isinstance(n, ast.Assign) and any(managed(t) and isinstance(v, ast.Name) and v.id == name
+                                                 for t, v in pairs(n)):
+                return True
+        return False
+
+    tree = ast.parse(source)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Daemon")
+    bad = []
+    for fn in [n for n in ast.walk(cls) if isinstance(n, ast.FunctionDef)]:
+        for n in ast.walk(fn):
+            if not isinstance(n, ast.Assign):
+                continue
+            for t, v in pairs(n):
+                if not is_popen(v) or managed(t):
+                    continue
+                if isinstance(t, ast.Name) and handled(fn, t.id):
+                    continue
+                bad.append("%s: %s" % (fn.name, ast.unparse(t) if hasattr(ast, "unparse") else
+                                       getattr(t, "id", "self." + getattr(t, "attr", "?"))))
+    return bad
 
 
 def upstream_file(rel):
@@ -6110,6 +6194,28 @@ class ThePowerKeyAlwaysWakes(unittest.TestCase):
                     % (self.fl, self.log, self.log, self.log))
         os.chmod(path, 0o755)
 
+    def quick_sleep_screen(self):
+        """The sleep screen's waits made short (the fixture's grid never writes its drawn mark, so the daemon
+        would wait SLEEP_DRAW_WAIT_S + SCREENCOPY_SETTLE_S + FULL_REFRESH_WAIT_S, 7.5 s, before the suspend)."""
+        saved = (D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S)
+        D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S = 0.3, 0.0, 0.0
+
+        def back():
+            D.SLEEP_DRAW_WAIT_S, D.SCREENCOPY_SETTLE_S, D.FULL_REFRESH_WAIT_S = saved
+        self.addCleanup(back)
+
+    def wait_calls(self, what, secs=20):
+        """True once a fake's call starting with WHAT is logged, False after SECS (a deadline, not a count of
+        polls: time.sleep(0.1) takes about 0.18 s on a loaded Mac and 0.1 s on Linux, so the old 30 polls
+        were 5.4 s on the Mac and 3.0 s on the FireFly, where this test then pressed before the helper ran)."""
+        import time
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            if any(c.startswith(what) for c in self.calls()):
+                return True
+            time.sleep(0.05)
+        return False
+
     def serve(self, dm):
         import socket
         sock = os.path.join(self.d, "display.sock")
@@ -6135,12 +6241,14 @@ class ThePowerKeyAlwaysWakes(unittest.TestCase):
         import threading
         import time
         self.slow_helper()
+        self.quick_sleep_screen()
         dm = self.daemon()
         sock = self.serve(dm)
         res = {}
         t = threading.Thread(target=lambda: res.setdefault("err", dm.command("power-key")), daemon=True)
         t.start()
-        self.calls(wait_for="suspend")
+        # the press comes while the helper waits (it logs its "suspend" line before its 6 s wait)
+        self.assertTrue(self.wait_calls("suspend"), "the helper never started: %s" % self.calls())
         t0 = time.monotonic()
         got = {}
         k = threading.Thread(target=lambda: got.setdefault("reply", self.send(sock, "power-key")), daemon=True)
@@ -6158,6 +6266,44 @@ class ThePowerKeyAlwaysWakes(unittest.TestCase):
         self.assertIn("swayidle -w timeout 30 omarkable-display lock-idle", self.calls(wait_for="swayidle"))
         k.join(5)
         self.assertIn('"ok": true', got.get("reply", ""))
+
+    def test_the_power_key_during_the_sleep_screen_still_stops_the_suspend(self):
+        """A press before the helper even starts (the daemon is still drawing the sleep screen, and answers
+        no client then) waits for it, and the helper's wait then stops at once: never a suspend after it."""
+        import socket
+        import threading
+        self.slow_helper()
+        self.quick_sleep_screen()
+        grid = os.path.join(self.d, "bin", "omarkable-grid")
+        with open(grid, "w") as f:   # the sleep page is drawn only once the test's press is in
+            f.write("#!/bin/sh\necho \"grid $1 light=$(cat %s/brightness)\" >> %s\n"
+                    "[ \"$1\" = sleep ] || exit 0\nwhile [ ! -e %s/go ]; do sleep 0.1; done\n"
+                    % (self.fl, self.log, self.d))
+        os.chmod(grid, 0o755)
+        dm = self.daemon()
+        sock = self.serve(dm)
+        res = {}
+        t = threading.Thread(target=lambda: res.setdefault("err", dm.command("power-key")), daemon=True)
+        t.start()
+        self.assertTrue(self.wait_calls("grid sleep"), "no sleep screen: %s" % self.calls())
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(15)
+        try:
+            c.connect(sock)                           # the daemon is in the grid: the press waits for it
+            c.sendall(b"power-key\n")
+            self.assertNotIn("suspend --abortable light=0", self.calls())
+            open(os.path.join(self.d, "go"), "w").close()
+            t.join(15)
+            self.assertFalse(t.is_alive(), "the press before the helper did not stop it: %s" % self.calls())
+            calls = self.calls()
+            self.assertIn("suspend --abortable light=0", calls)
+            self.assertIn("aborted", calls)
+            self.assertNotIn("slept", calls)
+            self.assertIsNone(res["err"])
+            self.assertEqual(self.light(), 1234)
+            self.assertIn('"ok": true', c.recv(65536).decode())
+        finally:
+            c.close()
 
     def test_the_helper_stops_its_wait_at_abort_and_only_with_abortable(self):
         import time
@@ -7140,6 +7286,47 @@ class DarkWake(SleepLocksAndDimsTheLight):
                                                for ln in lines) or True
         return dm
 
+    def test_a_save_during_the_dark_wake_is_reaped_without_another_client(self):
+        """smoke13 S3b: the dark wake's loop served clients but never reaped, so a save's sudo child (wake-net
+        on at the Sleeping screen) stayed a zombie until the next client command."""
+        import socket
+        import threading
+        import time
+        D.DARK_WAKE_S = 8.0                          # the class's tearDown puts it back
+        self.net_wakes(1)
+        dm = self.dark_daemon()
+        res = {}
+        t = threading.Thread(target=lambda: res.setdefault("err", dm.command("power-key")), daemon=True)
+        t.start()
+        end = time.monotonic() + 15
+        while not (dm.__dict__.get("dark") and any(c.startswith("grid sleep wol") for c in self.calls())):
+            self.assertLess(time.monotonic(), end, "no dark wake: %s" % self.calls())
+            time.sleep(0.05)
+        dm.save(OMK_REAP_TEST="1")                   # the root helper's set ends at once
+        p = dm.pending_saves()["OMK_REAP_TEST"][2]
+        end = time.monotonic() + 4
+        while p.returncode is None and time.monotonic() < end:
+            time.sleep(0.05)                         # never polled here: only the daemon's reap sets it
+        alive = p.returncode is None
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(15)
+        try:
+            c.connect(os.path.join(self.d, "display.sock"))
+            c.sendall(b"power-key\n")               # his wake ends the dark wake
+            t.join(15)
+        finally:
+            c.close()
+        self.assertFalse(alive, "the save's child was not reaped during the dark wake")
+        self.assertNotIn(p, dm.children)
+        self.assertFalse(t.is_alive())
+
+    def test_every_wait_inside_a_sleep_reaps_each_turn(self):
+        import inspect
+        for f in (D.Daemon.run_suspend, D.Daemon.charge_wait, D.Daemon.dark_wait):
+            src = inspect.getsource(f)
+            self.assertIn("self.child_fds()", src, f.__name__)
+            self.assertIn("self.child_turn(r)", src, f.__name__)
+
     def test_a_network_wake_stays_dark_shows_the_wol_icon_and_sleeps_again(self):
         self.net_wakes(1)
         dm = self.dark_daemon()
@@ -8022,6 +8209,78 @@ class DaemonRestartDuringASleep(DarkWake):
         dm = self.dark_daemon()
         dm.reconcile_sleep()
         self.assertEqual(self.calls(), [])
+
+    def test_a_daemon_stopped_during_its_suspend_stops_the_helper(self):
+        """smoke13: after a helpers restart (pkill's TERM, run()'s sys.exit) the old daemon's `suspend
+        --abortable` helper went on waiting as an orphan of init beside the new daemon's own dark wake, free to
+        suspend the tablet whenever its wait ended. A daemon that leaves run_suspend while the helper still runs
+        writes it "abort" (its own stop before the suspend, exit 5) and waits a little for it."""
+        import signal
+        import sys
+        import time
+        log = os.path.join(self.d, "helper.log")
+        helper = os.path.join(self.d, "suspend-helper")
+        with open(helper, "w") as f:   # as omarkable-settings-root's abort_wait: the pipe's end alone is no abort
+            f.write("#!/bin/sh\necho $$ > '%s.pid'\nwhile read -r l; do [ \"$l\" = abort ] && { echo aborted >> '%s';"
+                    " exit 5; }; done\necho eof >> '%s'\nsleep 30\n" % (log, log, log))
+        os.chmod(helper, 0o755)
+        dm = self.dark_daemon()
+        old = signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))   # run()'s TERM handler
+        pid = None
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.6)
+            with self.assertRaises(SystemExit):
+                dm.run_suspend([helper])
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            with open(log + ".pid") as f:
+                pid = int(f.read())
+            end = time.monotonic() + 2
+            while time.monotonic() < end and not os.path.exists(log):
+                time.sleep(0.05)
+            alive = True
+            try:
+                alive = os.waitpid(pid, os.WNOHANG) == (0, 0)
+            except ChildProcessError:
+                alive = False                        # already reaped (by the daemon's wait)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        told = open(log).read() if os.path.exists(log) else "(nothing: it still waited on its pipe)"
+        self.assertEqual(told, "aborted\n")
+        self.assertFalse(alive, "the helper still ran after its daemon stopped")
+        self.assertIsNone(dm.suspend_proc)
+        with open(D.LOG) as f:
+            self.assertIn("stop: the suspend helper (pid %d) was told to stop before its suspend" % pid, f.read())
+
+    def test_a_helper_that_ended_before_its_abort_is_not_logged_as_told(self):
+        """A helper that ends between the daemon's poll and its "abort" makes the write fail (a broken pipe).
+        The log said "was told to stop" anyway (Cerebras deep review of rel13fix, L1); now it names the failure."""
+        from unittest import mock
+
+        class Pipe:
+            def write(self, s):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                pass
+
+        class Proc:
+            pid = 4242
+            stdin = Pipe()
+
+            def communicate(self, timeout=None):
+                return "", ""
+        dm = self.dark_daemon()
+        with mock.patch.object(D, "log") as log:
+            dm.stop_suspend(Proc())
+        lines = [c.args[0] for c in log.call_args_list]
+        self.assertEqual([x for x in lines if "was told to stop" in x], [], lines)
+        self.assertEqual(len([x for x in lines if "(pid 4242) could not be told to stop" in x]), 1, lines)
 
     def test_the_start_reconciles(self):
         body = open(SRC, encoding="utf-8").read().split("    def run(self):", 1)[1].split("\n    def ", 1)[0]

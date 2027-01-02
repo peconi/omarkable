@@ -66,6 +66,7 @@ EOF
 # findmnt -rn -o VFS-OPTIONS --mountpoint P: the options of the last mount on P
 cat > "$bin/findmnt" <<'EOF'
 #!/bin/sh
+[ -f "$FAKE/findmnt-fail" ] && exit 1
 for a in "$@"; do p=$a; done
 p=$(printf '%s' "$p" | sed 's:/*$::')
 awk -v p="$p" '$1 == p { o = $4; f = 1 } END { if (!f) exit 1; print "rw," o }' "$FAKE/mounts"
@@ -1252,6 +1253,40 @@ st state-ready > "$T/out" 2>&1; rc=$?
 check "tailscale: a running tailscaled that cannot be stopped: nothing moves or binds under it, state-ready exits 1" \
   '[ $rc = 1 ] && ! grep -q "^$T$TS " "$FAKE/mounts" && [ "$(ts_sum "$T$TS")" = "$want" ] && [ ! -e "$S" ] && grep -q "could not be stopped" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
 rm -f "$FAKE/active-tailscaled" "$FAKE/stop-fail-tailscaled"
+
+# review rel12s (low): a move that fails after the stop leaves the state in the slot; the tailscaled that ran on it
+# runs on it again (its ExecCondition lets it start there once), and the next start asks for the move again
+tablet ts-running-movefail; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1; "$bin/umount" "$T$TS"; rm -rf "$T/run/omarkable/data/omarkable/full-state"; ts_slot
+want=$(ts_sum "$T$TS"); mkdir -p "${S%/*/*}"; : > "${S%/*}"   # a file where the copy's parent goes: the copy fails
+: > "$FAKE/active-tailscaled"; : > "$FAKE/calls"
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: a move that fails after the stop keeps the slot's copy and queues the start again" \
+  '[ $rc = 1 ] && [ "$(ts_sum "$T$TS")" = "$want" ] && ! grep -q "^$T$TS " "$FAKE/mounts" && called "systemctl start --no-block tailscaled.service" && [ -e "$T/run/omarkable/tailscaled-slot-once" ]' "$T/var/log/omarkable/storage.log"
+rm -f "$FAKE/active-tailscaled"   # its ExecCondition: the unit activating, no daemon yet
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: its ExecCondition then lets it start on the slot's copy, once" \
+  '[ $rc = 0 ] && [ ! -e "$T/run/omarkable/tailscaled-slot-once" ] && ! grep -q "^$T$TS " "$FAKE/mounts" && grep -q "starts on the slot.s copy once more" "$T/var/log/omarkable/storage.log"' "$T/var/log/omarkable/storage.log"
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: the next start asks for the move again (fail closed)" '[ $rc = 1 ]' "$T/out"
+rm -f "${S%/*}"
+tablet ts-running-bindfail; set_data; populate_data; ts_data
+st boot > /dev/null 2>&1; "$bin/umount" "$T$TS"; rm -rf "$T/run/omarkable/data/omarkable/full-state"; ts_slot
+echo "$T$TS" > "$FAKE/mount-fail"; : > "$FAKE/active-tailscaled"
+st state-ready > "$T/out" 2>&1; rc=$?
+check "tailscale: a bind that fails after the move (the slot's directory now empty) is never started on" \
+  '[ $rc = 1 ] && [ ! -e "$T/run/omarkable/tailscaled-slot-once" ]' "$T/var/log/omarkable/storage.log"
+rm -f "$FAKE/mount-fail" "$FAKE/active-tailscaled"
+
+# review bootcheck10 (S3 survived): a bound state whose options findmnt cannot read is not ready (fail closed)
+tablet ts-findmnt; set_data; populate_data; ts_slot; ts_data
+st boot > /dev/null 2>&1
+st state-ready > /dev/null 2>&1; rc0=$?
+: > "$FAKE/findmnt-fail"
+st state-ready > "$T/out" 2>&1; rc=$?
+rm -f "$FAKE/findmnt-fail"
+check "tailscale: a bound state whose mount options cannot be read (findmnt fails) is not ready" \
+  '[ $rc0 = 0 ] && [ $rc = 1 ] && grep -q "^$T$TS $S bind" "$FAKE/mounts"' "$T/out"
 
 tablet ts-bindfail; set_data; populate_data; ts_slot; ts_data; echo "$T$TS" > "$FAKE/mount-fail"
 want=$(ts_sum "$T$TS")
